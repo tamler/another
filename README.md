@@ -55,6 +55,19 @@ retained private proof supports explicit resume; callbacks without current epoch
 carriage refuse instead of adopting it. These are stated coverage limits, not
 claims of full native runtime or human acceptance.
 
+On 30 Nov 2026, Claude Code 2.1.332 completed a read/write smoke in a temporary
+Git project: a model copied a random marker, and hook records showed actor
+registration, checkout, renewal, edit completion, release and session close.
+This verifies that specific Claude runtime path. Mail, requests and ready-work
+discovery were not part of the smoke, and it does not establish Codex, Grok or
+Cursor runtime coverage.
+
+The first release requires fresh Claude Code and Codex sessions to hand off
+work in both directions and discover admitted work using the published setup.
+This remains open. Other harnesses can currently integrate through the private
+actor protocol. Its [operation and retry rules](docs/AGENT-CONTRACT.md) explain
+how to handle a lost reply after a message or claim may already have committed.
+
 Cursor remains installed and **unguarded**. Its live
 `2026.11.22-e9042b2` mapping is recorded; shell/CLI mutations remain
 `NO_ACTOR` until tested private carriage exists. Herdr/Pi private per-agent
