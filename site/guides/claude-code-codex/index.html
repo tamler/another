@@ -4,24 +4,24 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Coordinate Claude Code and Codex in one repo - Another</title>
-  <meta name="description" content="Coordinate Claude Code and Codex in one repository with Another. Connect session hooks and MCP, send review requests and coordinate file edits.">
+  <title>SPEC-B7 candidate: Claude Code and Codex - Another</title>
+  <meta name="description" content="Review SPEC-B7 candidate runtime evidence, hook limits and the open bidirectional handoff and ready-work acceptance for v0.1.0 before using candidate builds.">
   <link rel="canonical" href="https://toanother.one/guides/claude-code-codex/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Another">
-  <meta property="og:title" content="Coordinate Claude Code and Codex in one repo - Another">
-  <meta property="og:description" content="Coordinate Claude Code and Codex in one repository with Another. Connect session hooks and MCP, send review requests and coordinate file edits.">
+  <meta property="og:title" content="SPEC-B7 candidate: Claude Code and Codex - Another">
+  <meta property="og:description" content="Review SPEC-B7 candidate runtime evidence, hook limits and the open bidirectional handoff and ready-work acceptance for v0.1.0 before using candidate builds.">
   <meta property="og:url" content="https://toanother.one/guides/claude-code-codex/">
   <meta property="og:image" content="https://toanother.one/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Another. Many agents, one project.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Coordinate Claude Code and Codex in one repo - Another">
-  <meta name="twitter:description" content="Coordinate Claude Code and Codex in one repository with Another. Connect session hooks and MCP, send review requests and coordinate file edits.">
+  <meta name="twitter:title" content="SPEC-B7 candidate: Claude Code and Codex - Another">
+  <meta name="twitter:description" content="Review SPEC-B7 candidate runtime evidence, hook limits and the open bidirectional handoff and ready-work acceptance for v0.1.0 before using candidate builds.">
   <meta name="twitter:image" content="https://toanother.one/twitter.png">
   <meta name="twitter:image:alt" content="Another. Many agents, one project.">
-  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Claude Code and Codex, one handoff","description":"Coordinate Claude Code and Codex in one repository with Another. Connect session hooks and MCP, send review requests and coordinate file edits.","url":"https://toanother.one/guides/claude-code-codex/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Guides","item":"https://toanother.one/guides/"},{"@type":"ListItem","position":3,"name":"Claude Code + Codex","item":"https://toanother.one/guides/claude-code-codex/"}]}]}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"SPEC-B7 candidate: Claude Code and Codex","description":"Review SPEC-B7 candidate runtime evidence, hook limits and the open bidirectional handoff and ready-work acceptance for v0.1.0 before using candidate builds.","url":"https://toanother.one/guides/claude-code-codex/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Guides","item":"https://toanother.one/guides/"},{"@type":"ListItem","position":3,"name":"Claude Code + Codex","item":"https://toanother.one/guides/claude-code-codex/"}]}]}</script>
   <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
@@ -36,37 +36,29 @@
     <nav aria-label="Main"><a href="/docs/getting-started/">Get started</a> <a href="/docs/">Docs</a> <a href="/guides/">Guides</a> <a href="/compare/">Compare</a> <a href="/changelog/">Changelog</a></nav>
   </header>
   <main class="wrap" id="main" tabindex="-1">
-    <div class="guide-hero"><h1>Claude Code and Codex, one handoff</h1><p class="definition">Give independently run sessions a shared place for review requests.</p><nav class="guide-nav" aria-label="Setup guides"><a href="/docs/getting-started/">Getting started</a> <a href="/docs/install/">Install</a> <a href="/docs/">Full guide</a></nav></div>
+    <div class="guide-hero"><h1>SPEC-B7 candidate: Claude Code and Codex</h1><p class="definition">Candidate coverage and open v0.1.0 acceptance. For installable main workflows, use <a href="/docs/getting-started/">Getting started</a>.</p><nav class="guide-nav" aria-label="Setup guides"><a href="/docs/getting-started/">Getting started</a> <a href="/docs/install/">Install</a> <a href="/docs/">Full guide</a></nav></div>
     <section class="guide-section" aria-labelledby="project">
       <h2 id="project">Use the same project and node</h2>
       <p>Start both clients from the same physical checkout root. They need the same Another binary and local data directory: <code>~/.another</code> by default, or the same <code>ANOTHER_HOME</code> value. Different checkout paths can become separate registered projects.</p>
-      <p>After <a href="/docs/install/">installation</a>, run from the repository root:</p>
-      <pre class="code-block shell" tabindex="0" aria-label="Register both clients for this project"><code>cd "$(pwd -P)"
-another init
-another agent register claude --program claude --project .
-another agent register codex --program codex --project .
-another agent list</code></pre>
-      <p><code>--project .</code> associates the identity with this checkout. Without it, agent registration is node-wide. Use the actual qualified addresses printed by the list if a bare name is not unique.</p>
+      <p>Both clients must use the same Another home and intended project. Public client identities can select recipients and filter read-only views, but names and <code>ANOTHER_AGENT</code> do not authorize writes. Actor identity and session epochs are private state; see the <a href="https://github.com/tamler/another/blob/e9302b1802194caffd0b6dd815343556293b5e06/docs/AGENT-CONTRACT.md">candidate actor contract</a>.</p>
+      <p>Candidate actor leases default to 120 seconds; requested checkout durations are clamped to 30 seconds through 24 hours. Renewals name an exact live generation and cannot revive an expired one. For files, only a successful edit completion or confirmed targeted failure can renew the admitted generations; prompts and presence do not. See the <a href="https://github.com/tamler/another/blob/e9302b1802194caffd0b6dd815343556293b5e06/docs/AGENT-CONTRACT.md#one-record-and-clock">candidate lease rules</a>.</p>
     </section>
     <section class="guide-section" aria-labelledby="hooks">
-      <h2 id="hooks">Announce waiting messages, and guard edits</h2>
+      <h2 id="hooks">Connect supported native hooks</h2>
       <pre class="code-block shell" tabindex="0" aria-label="Preview client hook changes"><code>another hook install --client claude,codex --dry-run</code></pre>
-      <p>Inspect the plan, then remove <code>--dry-run</code> when you want to install. This changes user-global client configuration, backs up changed files and preserves existing hooks and permissions. In Codex, review and trust new hooks under <code>/hooks</code>. Start a new session after setup.</p>
-      <p>The default hook identity is the client name within its project. For <a href="/guides/multiple-claude-code-sessions/">multiple sessions of one client</a>, register distinct identities and set <code>ANOTHER_AGENT</code> in each session's environment. Session-start digests, a notice after the next tool call and prompt notices announce waiting work; a busy agent sees it at its next tool call and may handle it later. Before each file edit, the hook takes a hold on that file, or stops the edit when the other agent holds it. <a href="https://github.com/tamler/another/blob/main/docs/HOOKS.md">Hook identity and lifecycle reference</a>.</p>
-      <figure class="illustration"><img src="/illustrations/mid-task-notice.svg" width="1200" height="600" alt="Diagram: on bob@shop's session timeline, a message from alice@shop arrives between two tool calls. After the next tool call the post-tool hook adds a one-line notice naming the message. An idle agent makes no tool calls, so the loopback daemon wakes an idle Herdr agent; tmux and cmux panes are woken on demand. Each message is announced once."></figure>
+      <p>Inspect the plan, then remove <code>--dry-run</code> when you want to install. This changes user-global client configuration, backs up changed files and preserves existing hooks and permissions. In Codex, review and trust new hooks under <code>/hooks</code>. Start a new session after setup. See the <a href="https://github.com/tamler/another/blob/e9302b1802194caffd0b6dd815343556293b5e06/docs/HOOKS.md#install-and-trust">candidate hook install and trust notes</a>.</p>
+      <p>Hooks provide the native callback coverage listed in <a href="https://github.com/tamler/another/blob/e9302b1802194caffd0b6dd815343556293b5e06/docs/AGENT-CONTRACT.md">the candidate actor contract</a>. Public client names and <code>ANOTHER_AGENT</code> are selectors, not actor authority. Supported pre-edit admission uses private actor proof and denies when it cannot check. Routine hook delivery and name-based mail writes remain limited; a hook installation alone does not grant message-sending authority. Codex hook trust still needs user review under <code>/hooks</code>.</p>
+      <p>On 30 Nov 2026, Claude Code 2.1.332 completed a read/write smoke in a temporary Git project. The model copied a random marker through an edit; hook records showed actor registration, checkout, renewal, edit completion, release and session close. This verifies that Claude path only. Mail, requests and ready-work discovery were not tested, and it is not Codex runtime evidence. See <a href="https://github.com/tamler/another/blob/e9302b1802194caffd0b6dd815343556293b5e06/docs/HOOKS.md#runtime-evidence">candidate hook runtime evidence</a>.</p>
     </section>
     <section class="guide-section" aria-labelledby="mcp">
       <h2 id="mcp">Connect the MCP tools</h2>
-      <p>Add <code>another serve --stdio</code> as an MCP server in each client's supported configuration format. Both use the shared local node. <a href="/guides/mcp-agent-messaging/">MCP messaging</a> explains the tool arguments and state changes.</p>
-      <p>Hooks supply short digests without message bodies. MCP tools fetch messages, send replies and claim requests. You choose the tasks and run the clients; Another supplies their coordination state.</p>
+      <p>Add <code>another serve --stdio</code> as an MCP server in each client's supported configuration format. The candidate's default MCP catalogue exposes identity and lease tools only. See the <a href="https://github.com/tamler/another/blob/e9302b1802194caffd0b6dd815343556293b5e06/docs/AGENT-CONTRACT.md">candidate actor contract</a> for its MCP coverage.</p>
+      <p>Private integrations use <code>another.agent/1</code>; the default MCP catalogue does not provide a message handoff or ready-work workflow. See <a href="https://github.com/tamler/another/blob/e9302b1802194caffd0b6dd815343556293b5e06/docs/AGENT-CONTRACT.md">candidate operation coverage</a>. You choose the tasks and run the clients.</p>
     </section>
     <section class="guide-section" aria-labelledby="handoff">
-      <h2 id="handoff">Make the review handoff explicit</h2>
-      <pre class="code-block shell" tabindex="0" aria-label="Send a review request"><code>another send --from claude --to codex --subject "Review the parser" --body "Please check the error paths." --request --ack
-another inbox --agent codex
-another activity --summary</code></pre>
-      <p>The recipient can list its messages, claim the request before starting, reply in its thread and acknowledge the message. Completing a request and acknowledging a message are separate operations. This is a workflow to run, not a terminal recording. <a href="/guides/hand-off-tasks/">Hand off a task</a> covers claiming and completing in full.</p>
-      <p>For review-only work, specify the files and behavior to inspect. If both agents need to edit, agree on separate scopes and use <a href="/guides/avoid-agent-file-conflicts/">path holds</a> to reduce conflicts. The edit guard fails open if the database is unavailable; shell edits bypass it, Cursor has no edit guard and Codex hooks require trust. Another does not merge changes or evaluate the review.</p>
+      <h2 id="handoff">Handoff and ready-work access are still open</h2>
+      <p>The default MCP catalogue exposes identity and lease operations only. It does not provide ordinary mail, request or ready-work discovery to Claude Code or Codex. The authenticated private contract has mail and queue operations, but v0.1.0 requires the normal bidirectional handoff to work without users writing a private adapter. The project also needs a general documented interface and explicit capabilities for clients without hooks. This acceptance requirement is open; see <a href="https://github.com/tamler/another/blob/e9302b1802194caffd0b6dd815343556293b5e06/docs/V0.1.0-SCOPE.md">candidate M6</a>.</p>
+      <p>Supported pre-edit admission refuses conflicting exact targets. Shell edits bypass hooks, Cursor has no edit guard, and Codex hooks still require user trust. Another does not merge changes or evaluate reviews.</p>
     </section>
     <section class="guide-section" aria-labelledby="related"><h2 id="related">Related guides</h2><nav class="guide-nav" aria-label="Related task guides"><a href="/guides/mcp-agent-messaging/">MCP messaging</a> <a href="/guides/avoid-agent-file-conflicts/">File holds</a> <a href="/guides/coordinate-local-agents/">Coordinate local agents</a></nav></section>
   </main>

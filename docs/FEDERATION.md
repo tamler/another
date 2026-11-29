@@ -4,6 +4,8 @@ Several machines, such as a laptop, a remote runner and a GPU box, each run thei
 
 **Status:** Hub and spoke between the owner's Mac and VPS is in scope for v0.1.0 (M9) and required for the tag, including a tested hub backup restore. Fixes to this path are admitted case by case. Bearer-token remote peers and hosted OAuth connectors remain frozen and experimental; federation does not depend on them.
 
+**SPEC-B7 command boundary:** Federation transports signed events but does not authorize a participating actor. The name-based `send`, hold, renewal and repair commands shown in historical recovery examples require explicit `--unguarded-repair` when they mutate legacy records. That operator mode must not run alongside participating actors. Private actor mail through federation still needs its supported authenticated integration path; successful transport tests do not prove ordinary client handoff.
+
 ## Model
 
 Legacy hold rows whose node differs from their agent's or project's node are inert and reported by `another doctor`, along with orphan holds whose agent, project or referenced node is missing. They remain stored, without automatic repair or release. A refused acquisition or update naming another node's agent, project or hold writes a `federation hold ownership` audit row. A renewal, release or expiry naming another node's holds still travels, applies only its origin's ids, and reports the ignored ids under `not applied`. Ownership audits are capped at 20 rows per sync call plus one summary; a refused replay is audited again on the next call. Accepted duplicates add no ownership audit.
@@ -242,6 +244,27 @@ From now on every change to a peer's name, permissions or revoked state is on re
 - **Path holds**: holds stay node- and repo-local and are never distributed locks. When an agent acquires a hold that overlaps a live hold on another node, in a project with the **same name**, the result carries a **warning** (`warnings` in JSON, `warning:` lines in the CLI), never a conflict. The comparison with other nodes' holds is best effort: it runs after the acquire has been committed, within one fixed budget of work for the command (about 40 ms), lists at most ten overlapping holds and counts the rest, and when the budget is spent says in one line how many holds of which nodes were not compared (`not_compared` in JSON). A peer decides how many holds it sends and how costly their patterns are to compare, so this is what keeps its holds from slowing a command. A hold from another node whose stored pattern cannot be read (a glob that does not compile, or a row over the limit that an earlier build stored) warns on every acquire in that project until it ends, and the warning names the node and the hold. Details and measurements: [HOLDS.md](HOLDS.md#pattern-size-and-a-pattern-that-cannot-be-read).
 
 ## Mac and Linux VPS field check
+
+On 30 November 2026 (Manila), a separate check paired two disposable homes
+on one Mac using the lease candidate's local federation listener. Each node
+enrolled its own private adapter and registered an actor. The spoke sent a
+message to the hub actor and the hub actor sent a message back. In each
+direction the recipient saw the exact message ID once after two syncs. The
+recipient address on the sending node was `ACTOR_ID@@NODE_NAME`; a bare
+remote ID did not resolve. This exercised private actor mail over the
+federation protocol.
+
+A second test used a temporary SSH tunnel between the Mac candidate hub and
+a disposable home on the Linux VPS. The installed VPS binary paired but its
+first sync was refused because it did not supply the v2 signed nonce. A
+fresh pairing using the checksummed Linux x86_64 archive from packaging PR
+#293 at `a6e9e41a` synced successfully. The Mac actor sent one message to
+the VPS agent, the VPS agent sent one back, and both inboxes contained their
+expected message ID once after repeated syncs. The archive ran from a
+temporary directory; both installed services kept their existing binaries
+and databases. Upgrade a pre-v2 spoke before switching its hub to a build
+that requires v2. This checked mixed-build delivery through the private
+adapter and CLI. The stock-client handoff remains a separate M6 check.
 
 On 29 November 2026, the installed pre-release binaries both reported version `0.1.0`. The check did not record their commit IDs. The Mac hub sent a message to a test agent on the Linux VPS. The agent acknowledged it on the VPS and replied in the original thread. The Mac inbox contained one matching reply with the original message as its parent. The VPS activity feed also showed a Mac path hold being acquired and released. Under the current federation rules, remote holds are advisory and each node assigns its own queue items.
 

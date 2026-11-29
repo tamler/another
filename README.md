@@ -17,12 +17,18 @@ The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. No release has been published.
 
-This candidate includes `another adapter stdio --label NAME` for
+This portable-handoff branch includes `another adapter stdio --label NAME` for
 harnesses that can dedicate a child process to each agent. It lets agents
 exchange messages and discover admitted work without a hook pack.
 Real Claude Code and Codex sessions exchanged messages in both directions
 through a temporary bridge. Stock setup without that bridge remains open.
+The four adapter process tests passed on macOS and on the Linux VPS at
+`7e7c6da7`; the macOS local-safe suite passed 1,050 tests on that revision.
 See [Connecting an agent harness](docs/HARNESS-INTEGRATION.md).
+
+The separate packaging and lease candidate built all five release targets.
+Fresh Apple Silicon, Linux x86_64 and Windows x86_64 runners verified their
+archives and exercised actor mail and file edits. [CI results](https://github.com/tamler/another/actions/runs/46289299963).
 
 Admitted pre-tag work on main: the Q31 security fixes (M9, tamler/another#281),
 the FLE-23 consolidations M-A time helpers (#287), M-B crypto helpers with
@@ -62,6 +68,19 @@ retained private proof supports explicit resume; callbacks without current epoch
 carriage refuse instead of adopting it. These are stated coverage limits, not
 claims of full native runtime or human acceptance.
 
+On 30 Nov 2026, Claude Code 2.1.332 completed a read/write smoke in a temporary
+Git project: a model copied a random marker, and hook records showed actor
+registration, checkout, renewal, edit completion, release and session close.
+This verifies that specific Claude runtime path. Mail, requests and ready-work
+discovery were not part of the smoke, and it does not establish Codex, Grok or
+Cursor runtime coverage.
+
+The first release requires fresh Claude Code and Codex sessions to hand off
+work in both directions and discover admitted work using the published setup.
+This remains open. Other harnesses can currently integrate through the private
+actor protocol. Its [operation and retry rules](docs/AGENT-CONTRACT.md) explain
+how to handle a lost reply after a message or claim may already have committed.
+
 Cursor remains installed and **unguarded**. Its live
 `2026.11.22-e9042b2` mapping is recorded; shell/CLI mutations remain
 `NO_ACTOR` until tested private carriage exists. Herdr/Pi private per-agent
@@ -78,6 +97,12 @@ Historical queue grace controls affect repair records only; participating claims
 always use the common lease policy.
 
 ## Install and inspect
+
+The `cargo install --locked --git https://github.com/tamler/another another`
+command installs public `main`; follow its [public quickstart](https://toanother.one/docs/getting-started/).
+This checkout is the SPEC-B7 candidate. Its separate runtime and acceptance
+notes are in the [candidate guide source](site/guides/claude-code-codex/index.html)
+and [candidate actor contract](docs/AGENT-CONTRACT.md).
 
 Build from this checkout:
 
