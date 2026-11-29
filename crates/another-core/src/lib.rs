@@ -74,9 +74,9 @@ pub use identity::{
 };
 pub use lease_policy::{checkout_ttl, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS, MIN_TTL_SECONDS};
 pub use mail::{
-    display_line, is_unsafe_text_char, reply_subject, single_line, AckOutcome, Importance, Inbox,
-    InboxItem, InboxQuery, Message, NewRequest, Reply, SendMessage, Thread, ThreadSummary,
-    UnreadAfter, UnreadItem, MAX_SUBJECT_CHARS,
+    display_line, is_unsafe_text_char, reply_subject, single_line, AckOutcome, ActorInbox,
+    Importance, Inbox, InboxItem, InboxQuery, Message, NewRequest, Reply, SendMessage, Thread,
+    ThreadSummary, UnreadAfter, UnreadItem, MAX_SUBJECT_CHARS,
 };
 pub use native_actor::{
     cursor_task_child, map_native_actor, NativeBinding, NativeProfile, CURSOR_COVERAGE,

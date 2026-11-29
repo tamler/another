@@ -474,6 +474,10 @@ fn check_actor(conn: &Connection, proof: &ActorProof, now: i64, live: bool) -> R
     Ok(actor)
 }
 
+pub(crate) fn actor_for_read(conn: &Connection, proof: &ActorProof, now: i64) -> Result<ActorView> {
+    check_actor(conn, proof, now, true)
+}
+
 fn valid_label(label: &str) -> Result<()> {
     if label.is_empty() || label.len() > 256 || label.chars().any(char::is_control) {
         return Err(Error::Invalid(
@@ -1097,6 +1101,23 @@ impl Store {
                 renew_tx(tx, &actor, &LeaseRef::from(&presence), "attributed_activity")?;
             }
             Ok(reminder)
+        })
+    }
+
+    /// Whether a public id names a closed or retired contract actor. `None` means it
+    /// is not a contract actor, so legacy mail addressing keeps its offline behavior.
+    pub fn contract_actor_closed(&self, actor_id: &str) -> Result<Option<bool>> {
+        self.read(|conn| {
+            let state: Option<(Option<i64>, Option<i64>)> = conn
+                .query_row(
+                    "SELECT s.closed_at, a.retired_at FROM contract_actors a
+                     JOIN session_scopes s ON s.scope_id = a.session_scope_id
+                     WHERE a.actor_id = ?1",
+                    [actor_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            Ok(state.map(|(closed_at, retired_at)| closed_at.is_some() || retired_at.is_some()))
         })
     }
 

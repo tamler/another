@@ -466,6 +466,12 @@ pub enum Command {
 pub enum AdapterCmd {
     /// Enroll a local integration; write its grant privately and print only its location.
     Enroll,
+    /// Run a bounded NDJSON adapter for one process-scoped actor.
+    Stdio {
+        /// Public actor label shown to other local agents.
+        #[arg(long)]
+        label: String,
+    },
     /// Read one proof-bearing another.agent/1 envelope from stdin. Never put proof in argv.
     Event,
     /// Read actors, lease history and adapter coverage without updating them.
@@ -1564,6 +1570,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
 
     if let Command::Adapter(cmd) = &cli.command {
+        if let AdapterCmd::Stdio { label } = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "stdio adapter refuses --unguarded-repair"
+            );
+            crate::adapter_stdio::run(open(home)?, label)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         if matches!(cmd, AdapterCmd::Enroll) {
             let home = another_home()?;
             println!(
@@ -1574,6 +1588,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         let envelope = match cmd {
             AdapterCmd::Enroll => unreachable!("handled above"),
+            AdapterCmd::Stdio { .. } => unreachable!("handled above"),
             AdapterCmd::Event => {
                 let mut raw = String::new();
                 std::io::stdin()

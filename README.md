@@ -17,6 +17,13 @@ The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. No release has been published.
 
+This candidate includes `another adapter stdio --label NAME` for
+harnesses that can dedicate a child process to each agent. It lets agents
+exchange messages and discover admitted work without a hook pack.
+Real Claude Code and Codex sessions exchanged messages in both directions
+through a temporary bridge. Stock setup without that bridge remains open.
+See [Connecting an agent harness](docs/HARNESS-INTEGRATION.md).
+
 Admitted pre-tag work on main: the Q31 security fixes (M9, tamler/another#281),
 the FLE-23 consolidations M-A time helpers (#287), M-B crypto helpers with
 constant-time digest compare (#283), M-C git-root/path/`shell_word` helpers
