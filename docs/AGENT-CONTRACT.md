@@ -23,12 +23,15 @@ Optional minor additions are additive. JSON replies include authority time,
 request id and typed result/error. A timeout is unknown acknowledgement: query
 or retry the same request id, never create a second write. Compatibility business
 operations reserve their request id durably before execution; an interrupted
-pending acknowledgement refuses instead of executing twice. A retry while the
-reservation is younger than 60 seconds is refused as `UNKNOWN_ACK` (still in
-flight). An older reservation belongs to an attempt that stopped (a crash or kill)
-before recording its outcome: it is settled once as `INTERRUPTED` and never re-run,
-because its effect may have committed. Check the business record, then use a new
-request id.
+pending acknowledgement refuses instead of executing twice. A retry against a
+pending reservation returns `UNKNOWN_ACK` for the first 60 seconds. After that,
+the reservation is settled as `INTERRUPTED`. A failure after the business
+operation may have committed can settle the receipt as `INTERRUPTED`
+immediately. The original caller may see the underlying database, I/O or
+serialization error. If saving the final receipt fails, the reservation can
+remain pending. These outcomes can occur even when no business change occurred.
+Retry an uncertain call with its original request id. On `INTERRUPTED`, inspect
+the message or queue item before deciding whether a new operation is needed.
 
 File subjects (`checkout` of a file, `edit_begin` targets) are exact absolute
 paths. The serving process's folder is not the caller's, so core refuses a
@@ -160,6 +163,33 @@ The default MCP catalogue has only identity and lease facade tools. An unbound
 connection reports/refuses `NO_ACTOR`; no model-selected id substitutes for a
 private connection context. The historical broad catalogue is an explicitly
 selected legacy repair surface, not a default integration.
+
+### Portability and native handoff evidence
+
+On 30 Nov 2026 (Manila), Claude Code 2.1.332 and Codex CLI 0.172.0
+each invoked the same local stdio MCP marker tool. The tool accepted no
+arguments. A root and two subagents in each client made three calls.
+Claude's MCP requests carried a distinct `claudecode/toolUseId` on each call.
+Its pre- and post-tool callbacks carried the matching `tool_use_id` on all
+three. The two child callbacks carried distinct `agent_id` values. Codex sent distinct
+`callId` and `threadId` values across its three calls. This test did not
+compare Codex hook values or exercise mail delivery or retries. In a separate
+Claude check, a hook declined the call and the marker server received nothing.
+
+For a harness integrator, the existing `adapter event` protocol works over
+stdin and stdout even when the host has no hooks. Its backend retains the
+private grant, registers each actor and supplies proof for that actor's
+operations. A host with no lifecycle events can perform explicit operations
+and let leases expire. Immediate release requires a reliable end signal.
+Enforcing edits made through other tools requires the host to report and
+honor edit admission before writing. A host that shares a tool connection
+among agents needs trusted per-call attribution for guarded operations.
+
+The M6 release check requires a first-party interface as well. A developer
+must be able to exchange work between fresh Claude Code and Codex sessions
+in both directions, and discover admitted work, using the published setup.
+The marker test establishes a candidate route for correlating native calls.
+It does not satisfy the handoff check.
 
 ## Cutover, legacy repair and evidence
 

@@ -8,6 +8,36 @@ use crate::{
     ActorProof, CheckoutRight, EditOutcome, Error, LeaseRef, ParticipantProof, Result, Store,
 };
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_NEXT_COMPATIBILITY_PROJECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn fail_next_compatibility_projection() {
+    FAIL_NEXT_COMPATIBILITY_PROJECTION.with(|fail| fail.set(true));
+}
+
+fn compatibility_effect<T: Serialize>(
+    effect_may_have_committed: &mut bool,
+    result: Result<T>,
+) -> Result<Value> {
+    match result {
+        Ok(value) => {
+            *effect_may_have_committed = true;
+            Ok(serde_json::to_value(value)?)
+        }
+        Err(error) => {
+            // Store::write rolls back domain refusals; low-level failures can leave the
+            // transaction's commit outcome uncertain and must never authorize a retry.
+            if matches!(&error, Error::Db(_) | Error::Io(_) | Error::Json(_)) {
+                *effect_may_have_committed = true;
+            }
+            Err(error)
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentEnvelope {
@@ -190,7 +220,7 @@ impl Store {
                     &actor,
                     id,
                     &fingerprint,
-                    |scoped, key| {
+                    |scoped, key, effect_may_have_committed| {
                         // `scoped` carries the typed proof; `key` is the public actor id
                         // selecting it. Every called mutation revalidates proof and epoch
                         // inside its own transaction.
@@ -200,8 +230,9 @@ impl Store {
                                 project,
                                 paths,
                                 ttl_seconds,
-                            } => serde_json::to_value(scoped.acquire_holds(
-                                crate::AcquireHolds {
+                            } => compatibility_effect(
+                                effect_may_have_committed,
+                                scoped.acquire_holds(crate::AcquireHolds {
                                     agent: key,
                                     project,
                                     paths,
@@ -209,21 +240,24 @@ impl Store {
                                     exclusive: true,
                                     reason: None,
                                     repo_wide: false,
-                                },
-                            )?)?,
-                            CompatibilityAction::RenewHolds { hold_ids } => {
-                                serde_json::to_value(scoped.renew_holds(&key, &hold_ids)?)?
-                            }
-                            CompatibilityAction::ReleaseHolds { hold_ids } => {
-                                serde_json::to_value(scoped.release_holds(&key, &hold_ids)?)?
-                            }
+                                }),
+                            )?,
+                            CompatibilityAction::RenewHolds { hold_ids } => compatibility_effect(
+                                effect_may_have_committed,
+                                scoped.renew_holds(&key, &hold_ids),
+                            )?,
+                            CompatibilityAction::ReleaseHolds { hold_ids } => compatibility_effect(
+                                effect_may_have_committed,
+                                scoped.release_holds(&key, &hold_ids),
+                            )?,
                             CompatibilityAction::RegisterResource {
                                 name,
                                 kind,
                                 endpoint,
                                 ttl_seconds,
-                            } => serde_json::to_value(scoped.register_resource(
-                                crate::RegisterResource {
+                            } => compatibility_effect(
+                                effect_may_have_committed,
+                                scoped.register_resource(crate::RegisterResource {
                                     agent: key,
                                     name,
                                     kind,
@@ -235,49 +269,60 @@ impl Store {
                                     purpose: None,
                                     mode: crate::LeaseMode::Shared,
                                     metadata: None,
-                                },
-                            )?)?,
+                                }),
+                            )?,
                             CompatibilityAction::Borrow {
                                 resource_id,
                                 ttl_seconds,
-                            } => serde_json::to_value(scoped.borrow_resource(
-                                &key,
-                                &crate::ResourceRef::Id(resource_id),
-                                ttl_seconds,
-                            )?)?,
-                            CompatibilityAction::ReleaseResource { resource_id, lease } => {
-                                serde_json::to_value(scoped.release_resource_with_lease(
+                            } => compatibility_effect(
+                                effect_may_have_committed,
+                                scoped.borrow_resource(
                                     &key,
                                     &crate::ResourceRef::Id(resource_id),
-                                    false,
-                                    Some(&lease),
-                                )?)?
+                                    ttl_seconds,
+                                ),
+                            )?,
+                            CompatibilityAction::ReleaseResource { resource_id, lease } => {
+                                compatibility_effect(
+                                    effect_may_have_committed,
+                                    scoped.release_resource_with_lease(
+                                        &key,
+                                        &crate::ResourceRef::Id(resource_id),
+                                        false,
+                                        Some(&lease),
+                                    ),
+                                )?
                             }
-                            CompatibilityAction::Next { ttl_seconds } => serde_json::to_value(
-                                scoped.queue_next_with_ttl(&key, ttl_seconds)?,
+                            CompatibilityAction::Next { ttl_seconds } => compatibility_effect(
+                                effect_may_have_committed,
+                                scoped.queue_next_with_ttl(&key, ttl_seconds),
                             )?,
                             CompatibilityAction::Done {
                                 item,
                                 summary,
                                 commit,
                                 lease,
-                            } => serde_json::to_value(scoped.queue_done_with_lease(
-                                &key,
-                                &item,
-                                crate::DoneItem {
-                                    summary,
-                                    pointer_kind: crate::PointerKind::Commit,
-                                    pointer: commit,
-                                },
-                                Some(&lease),
-                            )?)?,
+                            } => compatibility_effect(
+                                effect_may_have_committed,
+                                scoped.queue_done_with_lease(
+                                    &key,
+                                    &item,
+                                    crate::DoneItem {
+                                        summary,
+                                        pointer_kind: crate::PointerKind::Commit,
+                                        pointer: commit,
+                                    },
+                                    Some(&lease),
+                                ),
+                            )?,
                             CompatibilityAction::Send {
                                 to,
                                 subject,
                                 body,
                                 create_request,
                                 due_in_seconds,
-                            } => serde_json::to_value(
+                            } => compatibility_effect(
+                                effect_may_have_committed,
                                 scoped.send_message(crate::SendMessage {
                                     from: key,
                                     to,
@@ -286,18 +331,19 @@ impl Store {
                                     request: create_request
                                         .then_some(crate::NewRequest { due_in_seconds }),
                                     ..Default::default()
-                                })?,
+                                }),
                             )?,
                             CompatibilityAction::ClaimRequest { request_id } => {
-                                serde_json::to_value(scoped.update_request(
-                                    crate::RequestUpdate {
+                                compatibility_effect(
+                                    effect_may_have_committed,
+                                    scoped.update_request(crate::RequestUpdate {
                                         agent: key,
                                         request_id,
                                         action: crate::RequestAction::Claim,
                                         due_in_seconds: None,
                                         note: None,
-                                    },
-                                )?)?
+                                    }),
+                                )?
                             }
                             CompatibilityAction::Request {
                                 request_id,
@@ -305,21 +351,28 @@ impl Store {
                                 ttl_seconds,
                                 lease,
                                 note,
-                            } => serde_json::to_value(scoped.update_request_with_lease(
-                                crate::RequestUpdate {
-                                    agent: key,
-                                    request_id,
-                                    action: request_action,
-                                    note,
-                                    due_in_seconds: None,
-                                },
-                                None,
-                                ttl_seconds,
-                                lease.as_ref(),
-                            )?)?,
+                            } => compatibility_effect(
+                                effect_may_have_committed,
+                                scoped.update_request_with_lease(
+                                    crate::RequestUpdate {
+                                        agent: key,
+                                        request_id,
+                                        action: request_action,
+                                        note,
+                                        due_in_seconds: None,
+                                    },
+                                    None,
+                                    ttl_seconds,
+                                    lease.as_ref(),
+                                ),
+                            )?,
                         };
                         // The actor's live leases only: ended ones are history, and
                         // returning them made every call grow with that history.
+                        #[cfg(test)]
+                        if FAIL_NEXT_COMPATIBILITY_PROJECTION.with(|fail| fail.replace(false)) {
+                            return Err(Error::Db(rusqlite::Error::InvalidQuery));
+                        }
                         let leases = self.live_leases_of(&actor.actor_id)?;
                         Ok(json!({"projection":projection, "leases":leases}))
                     },
@@ -375,5 +428,142 @@ impl Store {
         Ok(
             json!({"contract": "another.agent/1", "major": 1, "minor": 0, "request_id": request.request_id, "authority_now": self.now(), "reminder": reminder, "result": result}),
         )
+    }
+}
+
+#[cfg(test)]
+mod compatibility_receipt_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::{Clock, RegisteredActor};
+
+    fn setup() -> (
+        Store,
+        RegisteredActor,
+        RegisteredActor,
+        std::sync::Arc<std::sync::atomic::AtomicI64>,
+    ) {
+        let (clock, now) = Clock::manual(1_800_000_000_000);
+        let store = Store::open_in_memory(clock).unwrap();
+        let participant = store.enroll_participant().unwrap();
+        let sender = store
+            .register_actor(&participant, "sender", "sender", None)
+            .unwrap();
+        let recipient = store
+            .register_actor(&participant, "recipient", "recipient", None)
+            .unwrap();
+        (store, sender, recipient, now)
+    }
+
+    fn send_request(
+        sender: &RegisteredActor,
+        recipient: &RegisteredActor,
+        request_id: &str,
+    ) -> AgentEnvelope {
+        AgentEnvelope {
+            major: 1,
+            minor: 0,
+            request_id: request_id.into(),
+            required_features: Vec::new(),
+            operation: AgentOperation::Compatibility {
+                actor: sender.proof.clone(),
+                action: CompatibilityAction::Send {
+                    to: vec![recipient.actor.name.clone()],
+                    subject: "receipt reliability".into(),
+                    body: "one durable send".into(),
+                    create_request: false,
+                    due_in_seconds: None,
+                },
+            },
+        }
+    }
+
+    fn assert_one_sent_message(store: &Store) {
+        let (messages, sent_events): (i64, i64) = store
+            .read(|conn| {
+                Ok((
+                    conn.query_row("SELECT count(*) FROM messages", [], |row| row.get(0))?,
+                    conn.query_row(
+                        "SELECT count(*) FROM events WHERE kind = 'message.sent'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(messages, 1, "message effect must occur exactly once");
+        assert_eq!(sent_events, 1, "sent event must occur exactly once");
+    }
+
+    #[test]
+    fn post_send_projection_failure_interrupts_the_same_request_immediately() {
+        let (store, sender, recipient, now) = setup();
+        let request = send_request(&sender, &recipient, "projection-failure");
+        fail_next_compatibility_projection();
+
+        assert!(matches!(
+            store.agent_contract(request.clone()),
+            Err(Error::Db(_))
+        ));
+        assert_one_sent_message(&store);
+        for advance in [0, crate::actor_leases::PENDING_ORPHAN_MS + 1] {
+            if advance > 0 {
+                now.fetch_add(advance, Ordering::SeqCst);
+            }
+            match store.agent_contract(request.clone()) {
+                Err(Error::Conflict(message)) => {
+                    assert!(message.starts_with("INTERRUPTED"), "{message}");
+                }
+                other => panic!("expected interrupted receipt, got {other:?}"),
+            }
+            assert_one_sent_message(&store);
+        }
+    }
+
+    #[test]
+    fn failed_final_receipt_save_is_unknown_then_interrupted_without_resend() {
+        let (store, sender, recipient, now) = setup();
+        store
+            .write(|tx| {
+                tx.execute(
+                    "CREATE TRIGGER fail_compatibility_receipt_settlement
+                     BEFORE UPDATE ON contract_receipts
+                     WHEN NEW.fingerprint NOT LIKE 'pending:%'
+                     BEGIN SELECT RAISE(ABORT, 'injected receipt save failure'); END",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let request = send_request(&sender, &recipient, "receipt-save-failure");
+
+        assert!(matches!(
+            store.agent_contract(request.clone()),
+            Err(Error::Db(_))
+        ));
+        assert_one_sent_message(&store);
+        store
+            .write(|tx| {
+                tx.execute("DROP TRIGGER fail_compatibility_receipt_settlement", [])?;
+                Ok(())
+            })
+            .unwrap();
+        match store.agent_contract(request.clone()) {
+            Err(Error::Conflict(message)) => {
+                assert!(message.starts_with("UNKNOWN_ACK"), "{message}")
+            }
+            other => panic!("expected unknown acknowledgement, got {other:?}"),
+        }
+        assert_one_sent_message(&store);
+
+        now.fetch_add(crate::actor_leases::PENDING_ORPHAN_MS + 1, Ordering::SeqCst);
+        match store.agent_contract(request) {
+            Err(Error::Conflict(message)) => {
+                assert!(message.starts_with("INTERRUPTED"), "{message}")
+            }
+            other => panic!("expected interrupted receipt, got {other:?}"),
+        }
+        assert_one_sent_message(&store);
     }
 }

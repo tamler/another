@@ -102,7 +102,7 @@ pub(crate) fn compatibility_call(
     proof: &ActorProof,
     request: &str,
     action: &impl Serialize,
-    run: impl FnOnce(&Store, &str) -> Result<serde_json::Value>,
+    run: impl FnOnce(&Store, &str, &mut bool) -> Result<serde_json::Value>,
 ) -> Result<serde_json::Value> {
     let hash = fingerprint("compatibility", action)?;
     let pending = format!("pending:{hash}");
@@ -142,16 +142,26 @@ pub(crate) fn compatibility_call(
         Err(()) => return Err(Error::Conflict(INTERRUPTED_RECEIPT.into())),
     }
     let scoped = store.with_actor(proof);
-    let result = store.actor_activity(proof).and_then(|reminder| {
-        run(&scoped, &proof.actor_id).map(|mut value| {
-            value["reminder"] = serde_json::json!(reminder);
-            value
-        })
-    });
+    let mut effect_may_have_committed = false;
+    let result = match store.actor_activity(proof) {
+        Ok(reminder) => {
+            run(&scoped, &proof.actor_id, &mut effect_may_have_committed).map(|mut value| {
+                value["reminder"] = serde_json::json!(reminder);
+                value
+            })
+        }
+        Err(error) => {
+            if matches!(&error, Error::Db(_) | Error::Io(_) | Error::Json(_)) {
+                effect_may_have_committed = true;
+            }
+            Err(error)
+        }
+    };
     store.write(|tx| {
         authenticate_actor(tx, proof, tx.now)?;
         match &result {
             Ok(result) => { tx.execute("UPDATE contract_receipts SET fingerprint = ?4, result = ?5 WHERE actor_id = ?1 AND session_epoch = ?2 AND request_id = ?3 AND fingerprint = ?6", params![proof.actor_id, proof.session_epoch, request, hash, serde_json::to_string(result)?, format!("pending:{hash}")])?; }
+            Err(_) if effect_may_have_committed => { tx.execute("UPDATE contract_receipts SET fingerprint = ?4, result = ?5 WHERE actor_id = ?1 AND session_epoch = ?2 AND request_id = ?3 AND fingerprint = ?6", params![proof.actor_id, proof.session_epoch, request, interrupted, json!({"interrupted_at": tx.now}).to_string(), format!("pending:{hash}")])?; }
             Err(_) => { tx.execute("DELETE FROM contract_receipts WHERE actor_id = ?1 AND session_epoch = ?2 AND request_id = ?3 AND fingerprint = ?4", params![proof.actor_id, proof.session_epoch, request, format!("pending:{hash}")])?; }
         }
         Ok(())
@@ -1196,14 +1206,14 @@ mod receipt_tests {
             .unwrap();
         let action = json!({"action": "probe"});
         let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            compatibility_call(&store, &actor.proof, "req", &action, |_, _| {
+            compatibility_call(&store, &actor.proof, "req", &action, |_, _, _| {
                 panic!("process killed mid-call")
             })
         }));
         assert!(crashed.is_err());
         let runs = std::cell::Cell::new(0);
         let retry = |id: &str| {
-            compatibility_call(&store, &actor.proof, id, &action, |_, _| {
+            compatibility_call(&store, &actor.proof, id, &action, |_, _, _| {
                 runs.set(runs.get() + 1);
                 Ok(json!({"ran": true}))
             })
@@ -1232,5 +1242,97 @@ mod receipt_tests {
         assert!(settled.starts_with("interrupted:"), "{settled}");
         assert_eq!(retry("fresh").unwrap()["ran"], true);
         assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn committed_partial_compatibility_effect_is_not_retried_after_later_failure() {
+        let store = Store::open_in_memory(crate::Clock::manual(1_800_000_000_000).0).unwrap();
+        let participant = store.enroll_participant().unwrap();
+        let actor = store
+            .register_actor(&participant, "root", "codex", None)
+            .unwrap();
+        store
+            .write(|tx| {
+                tx.execute(
+                    "CREATE TABLE compatibility_effect_probe (value TEXT NOT NULL)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let action = json!({"action": "two_item_batch"});
+        let calls = std::cell::Cell::new(0);
+        let attempt = || {
+            compatibility_call(
+                &store,
+                &actor.proof,
+                "batch",
+                &action,
+                |store, _, uncertain| {
+                    calls.set(calls.get() + 1);
+                    // Model item one committing before item two fails in a multi-item
+                    // compatibility operation.
+                    store.write(|tx| {
+                        tx.execute(
+                            "INSERT INTO compatibility_effect_probe (value) VALUES ('first item')",
+                            [],
+                        )?;
+                        Ok(())
+                    })?;
+                    *uncertain = true;
+                    Err::<serde_json::Value, _>(Error::Conflict(
+                        "injected failure after the first item committed".into(),
+                    ))
+                },
+            )
+        };
+
+        assert!(attempt().is_err());
+        match attempt() {
+            Err(Error::Conflict(message)) => {
+                assert!(message.starts_with("INTERRUPTED"), "{message}");
+            }
+            other => panic!("expected interrupted receipt, got {other:?}"),
+        }
+        assert_eq!(
+            calls.get(),
+            1,
+            "the committed batch item must not be repeated"
+        );
+        let rows: i64 = store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM compatibility_effect_probe",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            rows, 1,
+            "retry must not duplicate the committed business effect"
+        );
+    }
+
+    #[test]
+    fn clean_compatibility_refusal_remains_retryable() {
+        let store = Store::open_in_memory(crate::Clock::manual(1_800_000_000_000).0).unwrap();
+        let participant = store.enroll_participant().unwrap();
+        let actor = store
+            .register_actor(&participant, "root", "codex", None)
+            .unwrap();
+        let action = json!({"action": "clean_refusal"});
+        let refused = compatibility_call(&store, &actor.proof, "refusal", &action, |_, _, _| {
+            Err::<serde_json::Value, _>(Error::Conflict("known clean refusal".into()))
+        });
+        assert!(
+            matches!(refused, Err(Error::Conflict(message)) if message == "known clean refusal")
+        );
+
+        let retry = compatibility_call(&store, &actor.proof, "refusal", &action, |_, _, _| {
+            Ok(json!({"retried": true}))
+        });
+        assert_eq!(retry.unwrap()["retried"], true);
     }
 }
