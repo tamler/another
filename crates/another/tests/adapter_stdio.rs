@@ -258,7 +258,7 @@ fn oversized_inbox_returns_recoverable_error_and_keeps_actor_open() {
     assert!(large["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("Retry inbox with a smaller limit"));
+        .contains("Retry the same read with a smaller limit"));
 
     let small = recipient.request(request("inbox-small-1", json!({"op":"inbox","limit":1})));
     assert_eq!(small["ok"], true, "same actor should accept the next poll");

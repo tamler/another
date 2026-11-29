@@ -401,7 +401,7 @@ fn serve(session: &Session) -> Result<()> {
                     &mut output,
                     Some(&request.request_id),
                     "response_too_large",
-                    "This read was a pure snapshot and changed no state. Retry inbox with a smaller limit; limit 1 returns one full message. The actor session remains open.",
+                    "Retry the same read with a smaller limit. The actor session remains open.",
                 )?,
                 ResponseWrite::TooLarge => write_error(
                     &mut output,
