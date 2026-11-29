@@ -1,19 +1,24 @@
 # Verify a release archive
 
-No GitHub Release of Another has been published as of 27 Nov 2026. This page describes what the release workflow will publish and how to check it, and records a run of those checks against a local fixture archive, labeled as such. Install from the repository until a release exists. After a tag is published, you can pin a source install to that tag ([README](../README.md#quickstart)).
+No GitHub Release of Another has been published as of 29 Nov 2026. This page describes what the release workflow will publish and how to check it, and records a run of those checks against a local fixture archive, labeled as such. Install with Cargo until a release exists. After a tag is published, you can pin a source install to that tag ([README](../README.md#quickstart)).
 
 ## What the workflow publishes
 
 A tag such as `v0.1.0-rc1` is rejected because the crate version is `0.1.0`; the tag must match it exactly.
 
-Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflows/release.yml). For each target it writes two files and uploads both to the release:
+Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflows/release.yml). It uploads each archive and its checksum, plus one `install.sh` asset for macOS and Linux:
 
 | File | Written by |
 |---|---|
 | `another-VERSION-TARGET.tar.gz` | `tar -czf` of a folder named `another-VERSION-TARGET` holding the `another` binary, `LICENSE`, `NOTICE`, and `README.md` |
 | `another-VERSION-TARGET.tar.gz.sha256` | `shasum -a 256 another-VERSION-TARGET.tar.gz` |
+| `another-VERSION-x86_64-pc-windows-msvc.zip` | PowerShell `Compress-Archive` of a folder with `another.exe`, `LICENSE`, `NOTICE`, and `README.md` |
+| `another-VERSION-x86_64-pc-windows-msvc.zip.sha256` | PowerShell `Get-FileHash -Algorithm SHA256`, written in the same format |
+| `install.sh` | The macOS and Linux installer, included once in the release assets |
 
-`TARGET` is `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. The checksum file is one line in the format both `shasum` and `sha256sum` write and read: the hex digest, two spaces, the archive's file name. Use the checksum file for your archive.
+For `.tar.gz` archives, `TARGET` is `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. Windows uses the `x86_64-pc-windows-msvc` ZIP. Each checksum file is one line in the format both `shasum` and `sha256sum` write and read: the hex digest, two spaces, the archive's file name. Use the checksum file for your archive. The workflow does not publish a combined `SHA256SUMS` file.
+
+The `install.sh` asset selects the matching macOS or Linux archive, checks its SHA-256 sidecar, then unpacks and installs the binary. It is not a Windows installer.
 
 Download the archive and its `.sha256` from the same release page, put them in one folder, and run the check from that folder. The file name in the checksum line must match the archive's name on disk, so do not rename the download.
 
@@ -121,3 +126,19 @@ Not run: GNU coreutils `sha256sum` on Linux. The Darwin `sha256sum` used here is
 ## What a matching checksum proves
 
 A match proves the bytes you have are the bytes the checksum file names. It does not say who built them. The archives are unsigned, and the `.sha256` sits next to the archive on the same release page, so anyone who can replace one can replace the other. Verification protects against a truncated or corrupted download and against a file that was swapped on one of the two paths, not against a compromised publisher. If that distinction matters to you, build from source with `cargo install --locked --git https://github.com/tamler/another another`, which fetches the code from the repository and compiles it on your machine.
+
+## Windows
+
+In PowerShell, set `$archive` to the name of the Windows zip you downloaded. The archive and its `.sha256` sidecar must be in the current folder.
+
+```powershell
+$archive = 'another-0.1.0-x86_64-pc-windows-msvc.zip'
+& {
+    $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive -ErrorAction Stop).Hash.ToLowerInvariant()
+    $expected = (Get-Content -Raw -LiteralPath "${archive}.sha256" -ErrorAction Stop).TrimEnd()
+    if ($expected -cne "${digest}  ${archive}") { throw 'SHA-256 verification failed' }
+    Expand-Archive -LiteralPath $archive -DestinationPath .
+}
+```
+
+Alternatively, run `certutil -hashfile <archive> SHA256` and compare the full digest with the sidecar before extraction. Put the directory containing `another.exe` on `PATH`.

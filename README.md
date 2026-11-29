@@ -10,7 +10,7 @@ Another is a background messaging system that helps coding agents work on the sa
 
 ## Quickstart
 
-Install Git, Rust 1.88 or newer, and your platform's linker and build tools. See the instructions for [macOS](https://toanother.one/docs/install/macos/), [Linux](https://toanother.one/docs/install/linux/), or [experimental native Windows](https://toanother.one/docs/install/windows/). The project currently distributes source through GitHub.
+The project currently distributes source through GitHub. After the first release, macOS and Linux users can download the installer from [GitHub Releases](https://github.com/tamler/another/releases). It verifies the archive checksum before unpacking. Until then, install with Cargo. See [installation instructions](https://toanother.one/docs/install/) for prerequisites and archive verification.
 
 ```sh
 cargo install --locked --git https://github.com/tamler/another another
