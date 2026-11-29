@@ -8,7 +8,9 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [".github/workflows/release.yml"]
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/e2e-release-archive.py"
   workflow_dispatch:
 
 concurrency:
@@ -171,9 +173,36 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  archive-consumption:
+    name: consume ${{ matrix.target }} archive
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: another-${{ matrix.target }}
+          path: dist
+      - name: Verify, extract, and exercise the packaged binary
+        run: python scripts/e2e-release-archive.py ${{ matrix.target }} dist
+
   publish:
     name: publish GitHub Release
-    needs: build
+    needs: [build, archive-consumption]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10

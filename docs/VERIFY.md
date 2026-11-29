@@ -2,6 +2,8 @@
 
 No GitHub Release of Another has been published as of 29 Nov 2026. This page describes what the release workflow will publish and how to check it, and records a run of those checks against a local fixture archive, labeled as such. Install with Cargo until a release exists. After a tag is published, you can pin a source install to that tag ([README](../README.md#quickstart)).
 
+Before a tagged release can publish, the workflow also consumes the built Linux x64, Windows x64, and macOS arm64 artifacts on fresh native runners. It verifies the artifact-specific sidecar and digest before extracting only the expected binary, then checks version output, initialization, agent registration, mail delivery, and hold conflict/release behavior. Pull request artifacts use the `dev` name; tagged artifacts use the version without the leading `v`. This automated check complements the manual verification below; it does not replace checking the downloaded release assets yourself.
+
 ## What the workflow publishes
 
 A tag such as `v0.1.0-rc1` is rejected because the crate version is `0.1.0`; the tag must match it exactly.
