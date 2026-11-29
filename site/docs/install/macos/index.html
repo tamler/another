@@ -59,17 +59,17 @@ another --version</code></pre>
       <p>If the client cannot start the server, put that absolute path in its MCP <code>command</code> field in place of <code>another</code>. Terminal-launched clients normally inherit your shell's <code>PATH</code>.</p>
     </section>
     <section class="guide-section" aria-labelledby="try-title">
-      <h2 id="try-title">4. Try legacy repair without touching your setup</h2>
-      <p>This historical name-based exchange runs in throwaway state as explicit operator repair. It demonstrates legacy compatibility only, not a participating-agent integration. Repair mode must not run alongside participating actors.</p>
+      <h2 id="try-title">4. Try it without touching your setup</h2>
+      <p>This runs in throwaway state. It changes no client configuration and starts no server.</p>
       <pre class="code-block shell" tabindex="0" aria-label="Try a local exchange"><code>(
   export ANOTHER_HOME="$(mktemp -d)"
   another init
   another agent register alice --program claude --project .
   another agent register bob --program codex --project .
-  another --unguarded-repair send --from alice --to bob --subject "Hello" --body "First message." --request
-  another --unguarded-repair inbox --agent bob
+  another send --from alice --to bob --subject "Hello" --body "First message." --request
+  another inbox --agent bob
 )</code></pre>
-      <p>Bob's inbox should show one unread message and one open request. For current participating-agent coverage, see <a href="/docs/getting-started/">getting started</a> and the actor contract.</p>
+      <p>Bob's inbox should show one unread message and one open request. Then <a href="/docs/getting-started/">connect hooks and MCP</a> using your real <code>~/.another</code>.</p>
     </section>
     <section class="guide-section" aria-labelledby="archive-title">
       <h2 id="archive-title">When a release exists</h2>

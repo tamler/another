@@ -17,6 +17,10 @@ The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. No release has been published.
 
+The combined packaging and lease candidate built all five release targets.
+Fresh Apple Silicon, Linux x86_64 and Windows x86_64 runners verified their
+archives and exercised actor mail and file edits. [CI results](https://github.com/tamler/another/actions/runs/46289299963).
+
 Admitted pre-tag work on main: the Q31 security fixes (M9, tamler/another#281),
 the FLE-23 consolidations M-A time helpers (#287), M-B crypto helpers with
 constant-time digest compare (#283), M-C git-root/path/`shell_word` helpers
@@ -84,6 +88,12 @@ Historical queue grace controls affect repair records only; participating claims
 always use the common lease policy.
 
 ## Install and inspect
+
+The `cargo install --locked --git https://github.com/tamler/another another`
+command installs public `main`; follow its [public quickstart](https://toanother.one/docs/getting-started/).
+This checkout is the SPEC-B7 candidate. Its separate runtime and acceptance
+notes are in the [candidate guide source](site/guides/claude-code-codex/index.html)
+and [candidate actor contract](docs/AGENT-CONTRACT.md).
 
 Build from this checkout:
 

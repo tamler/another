@@ -1,8 +1,18 @@
 # Waking agents through a transport
 
-Current participating policy: contract-minted actors authorize actions; names and transport labels are selectors only. All rights use a 120-second default TTL with requested bounds of 30 seconds through 24 hours. Observed session end releases all session and dependent rights immediately. Presence, idle reminders, status and transport observations renew no file leases. Routine hooks are quiet except for conflicts and one idle reminder. Cursor remains unguarded. The older operational examples below describe operator compatibility, not participating authority; see [AGENT-CONTRACT.md](AGENT-CONTRACT.md).
+Current participating policy: wake and delivery reservation routes are not converted to private actor carriage and refuse for participating actors. Name-based wake commands work only under explicit `--unguarded-repair`, for operator repair; never use repair mode alongside participating actors. Routine hooks do not announce messages or send wake digests. The operational examples below describe legacy compatibility only. See [AGENT-CONTRACT.md](AGENT-CONTRACT.md).
 
-A working agent learns about mail from its hooks: a notice after its next tool call or at its next prompt (see [HOOKS.md](HOOKS.md)). An agent sitting idle at its prompt runs no hook, so something has to type into its session. That is a wake, and it is a core part of Another (D84): the daemon wakes idle agents by itself, and `another wake` does it on demand. Hooks are the fallback everywhere: with no transport and no daemon, mail still arrives at the agent's next turn.
+The candidate supports authenticated mail through the private actor contract. Automatic mail notifications and transport wakes still require separate integration. See [supported hook events](HOOKS.md) and [the actor contract](AGENT-CONTRACT.md).
+
+## Installed-build field check
+
+On 30 November 2026, an untagged macOS build reporting `another 0.1.0` exercised the name-based wake command available on main. The installed binary had SHA-256 `97b4afd6752e2e8d0559f36114907942d8b2f2511892aa1c570a9a2410efd21a`. Its source commit was not recorded. The SPEC-B7 candidate's actor wake path remains unverified.
+
+With unread mail and the unique Herdr agent name as the wake target, Another woke a disposable Codex CLI 0.172.0 agent in Herdr 0.9.5. It reported `outcome: started`, `delivered: yes` and `started: yes`. Herdr later reported `done`. That session looked for the message in its global Another home. In a separate session that inherited the sender's test `ANOTHER_HOME`, Codex read and acknowledged the exact message. The inbox then showed zero unread messages and the event log recorded `delivery.acked`.
+
+An agent that asked a question and returned to its prompt appeared as `done` in Herdr. Live checks of Herdr's `blocked` state and of a delivered wake that fails to start work remain open.
+
+## Transport operations
 
 A **transport** is a tool that runs agent sessions. Another talks to every transport through one interface with three operations:
 

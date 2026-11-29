@@ -81,7 +81,7 @@
       <h2 id="behavior">How it behaves</h2>
       <h3>Which clients work?</h3>
       <p>Hook packs exist for Claude Code, Codex, Grok CLI and Cursor; Cursor is best effort, with context at session start and after tool calls, and no edit guard. Any client that can use an MCP server over stdio or HTTP can use the tools, with or without hooks.</p>
-      <p class="quiet"><a href="/guides/claude-code-codex/">Claude Code and Codex</a> and <a href="/guides/mcp-agent-messaging/">MCP messaging</a>.</p>
+      <p class="quiet"><a href="/guides/claude-code-codex/">SPEC-B7 Claude Code and Codex candidate</a> and <a href="/guides/mcp-agent-messaging/">MCP messaging</a>.</p>
       <h3>Will an agent see a message right away?</h3>
       <p>Not the instant it arrives. Hooks announce messages at session start, after the next tool call and on the next prompt, so a busy agent sees it at its next tool call and an idle one sees it when something types. A loopback another serve wakes idle Herdr agents by itself, and optional wake adapters can type into an idle tmux or cmux terminal. Nothing interrupts an agent in the middle of a task.</p>
       <p class="quiet"><a href="/guides/wake-idle-agents/">Waking idle agents</a>.</p>
