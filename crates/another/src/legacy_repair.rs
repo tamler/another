@@ -66,7 +66,14 @@ pub(crate) fn event(
     }
     crate::wake::stamp_session(store, &agent, session, client.as_str(), &cwd);
     if event == HookEvent::PreEdit {
-        let projects = store.projects()?;
+        let projects: Vec<_> = store
+            .projects()?
+            .into_iter()
+            .map(|p| {
+                let resolved = hooks::resolve_existing(Path::new(&p.abs_path));
+                (p.abs_path, resolved)
+            })
+            .collect();
         let mut groups = std::collections::BTreeMap::<String, Vec<String>>::new();
         let mut conflicts = Vec::new();
         let mut first = false;
@@ -79,27 +86,30 @@ pub(crate) fn event(
                 }
                 let registered = projects
                     .iter()
-                    .filter(|p| target.starts_with(hooks::resolve_existing(Path::new(&p.abs_path))))
-                    .max_by_key(|p| p.abs_path.len());
+                    .filter(|(_, real)| target.starts_with(real) && target != *real)
+                    .max_by_key(|(_, real)| real.components().count());
                 // The file's own entry never counts, only the directories above it.
                 let git = another_core::git_root(&target, false);
-                let base = match (registered, git) {
-                    (Some(p), Some(g))
-                        if hooks::resolve_existing(Path::new(&p.abs_path))
-                            .components()
-                            .count()
-                            > g.components().count() =>
-                    {
-                        hooks::resolve_existing(Path::new(&p.abs_path))
-                    }
+                let base = match (registered, git.as_deref()) {
+                    (Some((_, r)), Some(g)) if r.components().count() > g.components().count() => r,
                     (_, Some(g)) => g,
-                    (Some(p), None) => hooks::resolve_existing(Path::new(&p.abs_path)),
+                    (Some((_, r)), None) => r,
                     (None, None) => continue,
                 };
-                let key = base.to_string_lossy();
+                // Compare physical paths, but keep the identity used when the checkout registered.
+                // Older databases can also contain a row for the resolved spelling.
+                // Prefer that row when present, as older repair edits used it.
+                let key = projects
+                    .iter()
+                    .filter(|(_, real)| git.is_some() && real == base)
+                    .max_by_key(|(abs, _)| Path::new(abs) == base)
+                    .map_or_else(
+                        || base.to_string_lossy().into_owned(),
+                        |(abs, _)| abs.clone(),
+                    );
                 store.ensure_project("operator", &key)?;
-                let rel = target.strip_prefix(&base)?.to_string_lossy().into_owned();
-                groups.entry(key.into_owned()).or_default().push(rel);
+                let rel = target.strip_prefix(base)?.to_string_lossy().into_owned();
+                groups.entry(key).or_default().push(rel);
             }
         }
         let mut blocked = Vec::new();

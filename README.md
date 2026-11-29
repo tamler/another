@@ -14,8 +14,8 @@ Free and open source, always. Apache-2.0; Rust MSRV 1.88.
 ## Status
 
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
-cutover (one lease model, owner decision Q1) is implemented for the v0.1.0
-single-node queue release. No release has been published.
+cutover (one lease model, owner decision Q1) is the current release candidate
+for the v0.1.0 single-node queue release. No release has been published.
 
 Admitted pre-tag work on main: the Q31 security fixes (M9, tamler/another#281),
 the FLE-23 consolidations M-A time helpers (#287), M-B crypto helpers with
@@ -99,6 +99,10 @@ unknown/newer schemas. Quiesce participating writers and upgrade the binaries,
 daemon and integrations together. Legacy claims are disposed at cutover, not
 adopted by name. [Upgrade safety](docs/DOCTOR.md).
 
+In explicit operator repair mode, edit hooks match the physical checkout while
+keeping its registered path spelling. If both a symlink and its resolved path
+are registered, the resolved-path row is preferred to preserve older holds.
+
 After upgrading, a missing working directory used in a weak wake match is
 resolved through its existing physical parent, including on Windows where that
 can restore a verbatim prefix and on-disk letter case. A cwd value stored by an
@@ -164,6 +168,10 @@ database files and build records are created owner-only (0600), and normal
 database opens tighten those existing files too. Federation hub calls refuse
 redirects, and unknown pairing invites are refused before taking the write
 transaction.
+
+Federated path hold authority follows the hold's node. Foreign ownership rows
+are inert on this node, and ownership collisions appear in audit and sync output
+(D111, tamler/another#313; see [federation](docs/FEDERATION.md#model)).
 
 Hub backups are secret material: they contain the node's private signing key,
 mail and authentication records. Keep them owner-only and protect every copy.

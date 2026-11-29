@@ -4,6 +4,8 @@ Participating holds are exact file leases owned by contract-minted actors. The d
 
 Holds do not lock files on disk. An exclusive hold conflicts with overlapping holds inside the same checkout. Worktrees and clones do not block each other (see [Holds and checkouts](#holds-and-checkouts)). Operator repair also supports shared and glob holds.
 
+Federated holds are owned by their origin node. A foreign hold row cannot cover a local agent or project, and a collision is reported in the audit and sync output. Legacy rows with inconsistent hold, agent and project ownership stay stored but are inert; `another doctor` reports them. No other node's hold blocks a local edit.
+
 ```bash
 another hold acquire --agent claude@shop src/api/routes.rs
 ```
@@ -71,6 +73,8 @@ A hold blocks only inside the checkout it was taken in. A checkout is one workin
 - a file in neither is not held.
 
 A hold applies to a file exactly when the file's checkout is the hold's checkout and the hold's pattern, read from the top of that checkout, matches the file's path from there. Other checkouts are told nothing: the edit guard, `hold acquire` and `hold check` say nothing about holds elsewhere. `another holds` still lists every hold with its project, for anyone who looks, and marks the ones that were taken in another checkout than the one the command is run in:
+
+The explicit operator repair hook compares resolved paths to recognize a checkout, then keeps its registered project spelling as the hold key. If both a symlink spelling and its resolved path are registered, it prefers the resolved-path row used by earlier repair versions. This avoids creating another project just because the filesystem reports a different spelling.
 
 ```text
 exclusive codex@w1         w1:src/a.rs  until 2026-11-17T13:00:30.288Z  (editing (taken by the edit hook))  [01M7MQSGWGDZMF8TB8BGYKW8QZ]

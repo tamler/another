@@ -119,7 +119,7 @@ const CODEX_DESCRIPTION: &str =
 /// Codex's `--dangerously-bypass-hook-trust` runs enabled hooks without persisted trust for
 /// one invocation, so the note describes the default flow and names the bypass without
 /// recommending it.
-pub const CODEX_TRUST_NOTE: &str = "Codex trust is not checked. In Codex's default trust flow, new or changed hooks provide no automatic mail or edit-hold coverage until you review and trust them yourself in Codex /hooks. Codex's --dangerously-bypass-hook-trust runs enabled hooks without persisted trust for that one invocation; Another does not recommend it. Another does not grant trust.";
+pub const CODEX_TRUST_NOTE: &str = "Codex trust is not checked. In Codex's default trust flow, new or changed hooks provide no automatic message or edit-hold coverage until you review and trust them yourself in Codex /hooks. Codex's --dangerously-bypass-hook-trust runs enabled hooks without persisted trust for that one invocation; Another does not recommend it. Another does not grant trust.";
 
 /// One hook entry Another installs for a client.
 #[derive(Debug, Clone, Copy)]
@@ -206,13 +206,28 @@ impl HookEnv {
         Ok(HookEnv {
             home,
             another_home,
-            exe: std::env::current_exe().context("locating the another binary")?,
+            exe: crate::bin_path::resolve_current_exe()?,
         })
     }
 
     pub fn script_path(&self) -> PathBuf {
         self.another_home.join("hooks").join(MARKER)
     }
+}
+
+/// When the wrapper exists but the recorded `another` path is gone, a short
+/// note for `hook status` (and the same condition doctor reports).
+pub fn missing_recorded_bin_note(env: &HookEnv) -> Option<String> {
+    let path = env.script_path();
+    let text = std::fs::read_to_string(&path).ok()?;
+    let bin = crate::bin_path::recorded_bin_from_wrapper(&text)?;
+    if crate::bin_path::is_runnable_exe(&bin) {
+        return None;
+    }
+    Some(format!(
+        "recorded another binary {} is missing or not executable; run another hook install",
+        bin.display()
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -254,7 +269,13 @@ fn script_text(env: &HookEnv) -> String {
          # Admission denies on an unavailable binary or failed check.\n\
          ANOTHER_BIN={exe}\n\
          if [ ! -x \"$ANOTHER_BIN\" ]; then\n\
-         \x20 ANOTHER_BIN=$(command -v another 2>/dev/null) || ANOTHER_BIN=\n\
+           ANOTHER_BIN=\n\
+           for candidate in \"$HOME/.local/bin/another\" \"$HOME/.cargo/bin/another\" /usr/local/bin/another /usr/bin/another; do\n\
+             if [ -x \"$candidate\" ]; then\n\
+              ANOTHER_BIN=$candidate\n\
+              break\n\
+             fi\n\
+           done\n\
          fi\n\
          if [ -z \"${{ANOTHER_HOME:-}}\" ]; then\n\
          \x20 ANOTHER_HOME={home}\n\
@@ -861,7 +882,7 @@ impl std::fmt::Display for NotPlain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the address of this agent is not plain: \"{}\" holds a character outside A-Z, a-z, 0-9, \".\", \"_\", \"@\" and \"-\", so the hook printed nothing and claimed no mail",
+            "the address of this agent is not plain: \"{}\" holds a character outside A-Z, a-z, 0-9, \".\", \"_\", \"@\" and \"-\", so the hook printed nothing and claimed no messages",
             another_core::display_line(&self.0, MAX_SHOWN_ADDRESS)
         )
     }
@@ -1523,6 +1544,29 @@ mod tests {
         assert_eq!(cursor.session_id.as_deref(), Some("c"));
         let junk = HookInput::parse("not json");
         assert!(junk.cwd.is_none() && junk.session_id.is_none());
+    }
+
+    #[test]
+    fn hook_wrapper_falls_back_to_trusted_bindirs_not_path() {
+        let env = HookEnv {
+            home: PathBuf::from("/tmp/home"),
+            another_home: PathBuf::from("/tmp/another"),
+            exe: PathBuf::from("/opt/another/bin/another"),
+        };
+        let text = script_text(&env);
+        assert!(
+            !text.contains("command -v another"),
+            "PATH search can pick a hijacked another: {text}"
+        );
+        assert!(text.contains("'/opt/another/bin/another'"));
+        for dir in [
+            "$HOME/.local/bin/another",
+            "$HOME/.cargo/bin/another",
+            "/usr/local/bin/another",
+            "/usr/bin/another",
+        ] {
+            assert!(text.contains(dir), "missing {dir} in {text}");
+        }
     }
 
     #[test]

@@ -2365,8 +2365,8 @@ fn wake_all_runs_one_wake_pass() {
             .clone()
     };
     // Skips are explained.
-    assert_eq!(plan("claude@shop")["skipped"], "no unannounced mail");
-    assert_eq!(plan("claude@idle")["skipped"], "no unannounced mail");
+    assert_eq!(plan("claude@shop")["skipped"], "no unannounced messages");
+    assert_eq!(plan("claude@idle")["skipped"], "no unannounced messages");
     assert!(
         plan("byhand")["skipped"]
             .as_str()
@@ -2376,7 +2376,7 @@ fn wake_all_runs_one_wake_pass() {
     );
     let text = fx.run(&["wake", "--all"]).1;
     assert!(
-        text.contains("skipped claude@shop: no unannounced mail"),
+        text.contains("skipped claude@shop: no unannounced messages"),
         "{text}"
     );
 
@@ -2840,7 +2840,13 @@ fn pre_edit_stamps_the_session_and_renews_no_hold() {
 /// name still reaches it. The shipped value is on.
 #[test]
 fn weak_matches_are_woken_only_while_the_switch_is_on() {
-    const { assert!(another::transport::herdr::HERDR_WAKES_WEAK_MATCH) };
+    #[allow(
+        clippy::assertions_on_constants,
+        reason = "Keep a compile-time check of the shipped default"
+    )]
+    const {
+        assert!(another::transport::herdr::HERDR_WAKES_WEAK_MATCH)
+    };
     let codex_fx = || {
         let fx = Fx::new();
         let codex = fx.agent("codex", Program::Codex);

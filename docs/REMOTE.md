@@ -82,7 +82,7 @@ another token list
 another token revoke <token-id>
 ```
 
-Project globs match a project's absolute path and its slug (`*` stays within one path segment, `**` crosses segments). With no `--project`, the token can still use its own mailbox, heartbeat and the activity feed, but every project-scoped call is denied.
+Project globs match a project's absolute path and its slug (`*` stays within one path segment, `**` crosses segments). With no `--project`, the token can still read and send messages, send a heartbeat and read the activity feed, but every project-scoped call is denied.
 
 ### 2. Run an authenticated server on loopback
 
@@ -125,7 +125,7 @@ another oauth pending
 another oauth approve abcd-efgh --agent chatgpt --project '/path/to/work/*'
 ```
 
-Register the agent first (`another agent register chatgpt --program other`). `--project` repeats, and uses the same globs as bearer tokens. Omit it and the grant can use its mailbox, heartbeat and the feed, and nothing project-scoped.
+Register the agent first (`another agent register chatgpt --program other`). `--project` repeats, and uses the same globs as bearer tokens. Omit it and the grant can read and send messages, send a heartbeat and read the feed, and nothing project-scoped.
 
 ```bash
 another oauth deny abcd-efgh
@@ -326,7 +326,7 @@ Unknown `Host` values are rejected on every HTTP route except `/fed`, including 
 
 **Proxy Host rewriting:** reverse proxies may replace the public `Host` with the loopback upstream address. Host checks cannot identify a remote caller in that setup, nor can a loopback peer IP. Expose only an `--auth` listener for MCP/activity access, or a federation-only listener (`--federation` without `--auth`), which has just `/fed/*` and `/health`. A dashboard explicitly enabled with both `--federation` and `--auth` also requires a token and stays redacted. Plain local listeners must stay private.
 
-Unauthenticated failures on bearer and federation routes share a fixed in-memory audit budget of 32 rows per server store per 60 seconds, including across cloned handles. Excess failures are refused without an audit write. The budget resets on restart. Authenticated operations retain their audit records. Invalid bearer and OAuth token candidates are checked without a SQLite write transaction; a valid candidate is checked again within the transaction that updates its last-use time.
+Unauthenticated failures on bearer and federation routes share a fixed in-memory audit budget of 32 rows per server store per 60 seconds, including across cloned handles; summary rows count toward that 32. Excess failures are refused and counted. After 60 seconds have passed since the first omitted refusal, or since the last summary, the next audit write records one summary of how many were omitted in the last 60 seconds, at most once per 60 seconds. The in-memory budget resets on restart. Authenticated operations retain their audit records. Invalid bearer and OAuth token candidates are checked without a SQLite write transaction; a valid candidate is checked again within the transaction that updates its last-use time.
 
 ## What still needs a live check
 

@@ -47,7 +47,7 @@ Apache-2.0; agent names unique per project; hooks are the fallback everywhere an
 
 ## Explicitly OUT of scope
 
-See the non-goals in [docs/VISION.md](docs/VISION.md) and the cut list in [docs/V0.1.0-SCOPE.md](docs/V0.1.0-SCOPE.md). In short: teams and hosted multi-user setups, a plugin platform, mesh federation, an adapter per multiplexer, auto-reap, end-to-end mail encryption and a TUI.
+See the non-goals in [docs/VISION.md](docs/VISION.md) and the cut list in [docs/V0.1.0-SCOPE.md](docs/V0.1.0-SCOPE.md). In short: teams and hosted multi-user setups, a plugin platform, mesh federation, an adapter per multiplexer, auto-reap, end-to-end message encryption and a TUI.
 
 ## Keep the README status current
 
