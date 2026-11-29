@@ -85,6 +85,12 @@ always use the common lease policy.
 
 ## Install and inspect
 
+The project currently distributes source through GitHub. The release workflow
+builds archives for macOS, Linux and Windows. Before publishing, fresh Apple
+Silicon, Linux x86_64 and Windows x86_64 runners verify the checksums and
+exercise the extracted binaries. After the first release, macOS and Linux users
+can also download the checksum-verifying installer. See [verification](docs/VERIFY.md).
+
 Build from this checkout:
 
 ```sh
