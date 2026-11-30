@@ -201,12 +201,19 @@ actor session must leave mail available to an authorized reader. A live
 transport test with synthetic bodies checks client behavior. The product
 also needs proof-bound mailbox selection and independent read-state checks.
 
-In a synthetic test on 30 November 2026, a fresh Claude Code 2.1.332
-parent and two children each invoked one shared MCP tool twice. Only the
-post-tool hook supplied the synthetic body. Each caller reported the same
-short receipt on both reads. All three receipts differed and matched that
-caller's delivery log. This checks hook routing. A client can still share
-context through child reports or transcripts.
+On 30 November 2026, Claude Code 2.1.332 and Codex CLI 0.172.0 each
+ran the same six-read test with a parent and two children. Only the
+post-tool hook supplied the synthetic message and a fresh receipt on
+each call. In both clients, each caller reported its own body twice and
+both receipts matched the hook log in order. The three distinct bodies
+and six distinct receipts per client let the verifier detect a swapped
+report or a caller repeating its first answer.
+
+These trials exercised the clients' hook delivery using a stub MCP server.
+The parent saw each child's synthetic body in the reports used for
+verification. Harnesses can also share context through transcripts.
+The product still needs to verify a successful inbox tool call and select
+the live actor's mailbox before returning real mail.
 
 #### Marker calls
 

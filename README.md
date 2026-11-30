@@ -33,9 +33,11 @@ provided it is still ready and unreserved.
 [Connect Claude Code or Codex](docs/HARNESS-INTEGRATION.md#discover-admitted-work).
 Trusted Codex hooks matched eight marker calls to their parent or child
 callers in three runs. [Hook test results](docs/HARNESS-INTEGRATION.md#stock-mcp-clients).
-The planned native inbox requires an explicit read by the receiving agent.
-Reading must leave its messages unread so the agent can retry. Private delivery
-through a trusted hook is still under test. [Inbox acceptance criteria](docs/HARNESS-INTEGRATION.md#explicit-native-inbox-reads).
+In separate Claude Code and Codex trials, a trusted hook routed two
+synthetic inbox reads to each of three callers. The parent saw the
+children's bodies in their test reports. Connecting the hook to each
+caller's real inbox remains open.
+[Inbox acceptance criteria and field results](docs/HARNESS-INTEGRATION.md#explicit-native-inbox-reads).
 The four adapter process tests passed on macOS and on the Linux VPS at
 `7e7c6da7`; the macOS local-safe suite passed 1,050 tests on that revision.
 Hosts choose how many adapters to keep live. See [connecting a harness](docs/HARNESS-INTEGRATION.md)
