@@ -132,6 +132,11 @@ from other participants. They do not approve a tool call or admit queue work.
 
 ### Discover admitted work
 
+This setup is for an MCP-only session. The candidate's guarded PreToolUse
+hook classifies this MCP call as an unknown tool and denies it. Both
+Claude and Codex hook runners returned that denial for a synthetic
+discovery call. Combining this route with guarded edits is still open.
+
 Use a binary built from this candidate branch. Choose an existing Another
 home initialized by that binary. Set `ANOTHER_HOME` to its absolute path
 in your shell before running the relevant setup command below. Each client
@@ -150,9 +155,12 @@ all eligible scopes on this node. The default limit is 20 and the maximum
 is 50. An empty list means there was no matching work when the call ran.
 
 Anyone with access to this connection can read these titles across scopes.
-Only ordinary ready work that has neither a reserved agent nor a skipped
-agent appears. Discovering an item leaves it available for a separate
-claim. This local read-only connection requires no hook or actor proof.
+The catalog shows ordinary ready work with no reservation or active skip.
+After a release or handoff sets a one-hour skip, other eligible agents
+can still claim the item. The anonymous catalog hides it until the skip
+ends. A fresh read can then find it if it is still ready and unreserved.
+Discovering an item leaves it available for a separate claim.
+This local read-only connection requires no hook or actor proof.
 
 On 30 November 2026, fresh Claude Code 2.1.332 and Codex CLI 0.172.0
 sessions each launched the candidate binary over stdio with per-session

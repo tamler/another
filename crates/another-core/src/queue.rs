@@ -1113,6 +1113,10 @@ fn skip_holds(conn: &Connection, row: &ItemRow, now: i64) -> Result<bool> {
 
 const GIVEN_UP_SQL: &str = "SELECT max(at) FROM queue_history
      WHERE item_id = ?1 AND kind IN ('queue.released', 'queue.handoff')";
+const READY_GIVEN_UP_SQL: &str = "(SELECT max(h.at) FROM queue_history h
+     WHERE h.item_id = queue_items.item_id
+       AND h.kind IN ('queue.released', 'queue.handoff'))";
+const READY_ORDER_SQL: &str = "ORDER BY priority, admitted_at, seq";
 
 /// When the item last came back to ready: its latest release or handoff.
 fn given_up_at(conn: &Connection, item_id: &str) -> Result<Option<i64>> {
@@ -1201,10 +1205,8 @@ fn ready_sql() -> String {
          WHERE state = 'ready' AND node_id = ?1
            AND (for_agent IS NULL OR for_agent = ?2)
            AND (skip_agent IS NULL OR skip_agent != ?2
-                OR (SELECT max(h.at) FROM queue_history h
-                    WHERE h.item_id = queue_items.item_id
-                      AND h.kind IN ('queue.released', 'queue.handoff')) <= ?3)
-         ORDER BY priority, admitted_at, seq LIMIT 1"
+                OR {READY_GIVEN_UP_SQL} <= ?3)
+         {READY_ORDER_SQL} LIMIT 1"
     )
 }
 
@@ -1220,7 +1222,7 @@ fn first_ready(
     Ok(conn
         .query_row(
             &ready_sql(),
-            params![node_id, agent_id, now - SKIP_MS],
+            params![node_id, agent_id, now.checked_sub(SKIP_MS)],
             row_from,
         )
         .optional()?)
@@ -2663,24 +2665,33 @@ impl Store {
             check_scope(scope)?;
         }
         self.read(|conn| {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT item_id, seq, title, scope, priority FROM queue_items
                  WHERE node_id = ?1 AND state = 'ready' AND kind = 'work'
-                   AND for_agent IS NULL AND skip_agent IS NULL
+                   AND for_agent IS NULL
+                   AND (skip_agent IS NULL OR {READY_GIVEN_UP_SQL} <= ?3)
                    AND (?2 IS NULL OR scope = ?2)
-                 ORDER BY priority, admitted_at, seq
-                 LIMIT ?3",
+                 {READY_ORDER_SQL} LIMIT ?4"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![
+                    self.node_id(),
+                    scope,
+                    self.now().checked_sub(SKIP_MS),
+                    limit
+                ],
+                |row| {
+                    let seq: i64 = row.get(1)?;
+                    Ok(ReadyWorkSummary {
+                        item_id: row.get(0)?,
+                        label: label(seq),
+                        title: row.get(2)?,
+                        scope: row.get(3)?,
+                        priority: QueuePriority::of_rank(row.get(4)?),
+                    })
+                },
             )?;
-            let rows = stmt.query_map(params![self.node_id(), scope, limit], |row| {
-                let seq: i64 = row.get(1)?;
-                Ok(ReadyWorkSummary {
-                    item_id: row.get(0)?,
-                    label: label(seq),
-                    title: row.get(2)?,
-                    scope: row.get(3)?,
-                    priority: QueuePriority::of_rank(row.get(4)?),
-                })
-            })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(Into::into)
         })
@@ -3299,6 +3310,77 @@ mod tests {
         assert_eq!(store.queue_item("Q1").unwrap().state, QueueState::Claimed);
         let swept = store.write(|tx| queue_sweep_tx(tx, None)).unwrap();
         assert_eq!(swept.released_claims, ["Q1"]);
+    }
+
+    #[test]
+    fn anonymous_ready_work_returns_after_release_skip_expires() {
+        let (clock, now) = crate::store::Clock::manual(1_800_000_000_000);
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
+        for name in ["ann", "bob"] {
+            store
+                .register_agent(crate::RegisterAgent {
+                    name: name.into(),
+                    program: Program::Claude,
+                    project: None,
+                    model: None,
+                    description: None,
+                })
+                .unwrap();
+        }
+
+        let released = store
+            .queue_propose(
+                &QueueCaller::Owner,
+                ProposeItem {
+                    title: "released work".into(),
+                    scope: Some("M6".into()),
+                    done_when: Some("test completes".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .queue_admit(&QueueCaller::Owner, &released.label, AdmitItem::default())
+            .unwrap();
+        assert_eq!(
+            store.queue_next("ann").unwrap().claimed.unwrap().label,
+            released.label
+        );
+        store
+            .queue_release(
+                &QueueCaller::agent("ann"),
+                &released.label,
+                ReleaseItem::default(),
+            )
+            .unwrap();
+
+        let reserved = store
+            .queue_propose(
+                &QueueCaller::Owner,
+                ProposeItem {
+                    title: "reserved work".into(),
+                    scope: Some("M6".into()),
+                    done_when: Some("test completes".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .queue_admit(
+                &QueueCaller::Owner,
+                &reserved.label,
+                AdmitItem {
+                    for_agent: Some("bob".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert!(store.ready_work(None, 50).unwrap().is_empty());
+        now.fetch_add(SKIP_MS, Ordering::SeqCst);
+        let ready = store.ready_work(None, 50).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].item_id, released.item_id);
     }
 
     /// Q10 T18. The statements [`Store::queue_offer`] adds to a session start and a prompt

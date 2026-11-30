@@ -25,6 +25,10 @@ through a temporary bridge. For stock clients on this candidate branch,
 fresh Claude Code and Codex sessions both found the same admitted item
 directly through `another serve --stdio --ready-work`. Neither client saw
 the unadmitted proposal. Native message exchange without the bridge remains open.
+This discovery route works in MCP-only sessions. The candidate's guarded
+PreToolUse hook currently refuses the MCP call.
+Released work becomes visible to these clients once its one-hour skip expires,
+provided it is still ready and unreserved.
 [Connect Claude Code or Codex](docs/HARNESS-INTEGRATION.md#discover-admitted-work).
 Trusted Codex hooks matched eight marker calls to their parent or child
 callers in three runs. [Hook test results](docs/HARNESS-INTEGRATION.md#stock-mcp-clients).
