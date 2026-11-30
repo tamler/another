@@ -21,6 +21,10 @@ The combined packaging and lease candidate built all five release targets.
 Fresh Apple Silicon, Linux x86_64 and Windows x86_64 runners verified their
 archives and exercised actor mail and file edits. [CI results](https://github.com/tamler/another/actions/runs/46289299963).
 
+The installed name-based Herdr integration also refused a wake while Claude
+Code waited for workspace trust. The message stayed unread and the prompt
+stayed open. [Field check](docs/WAKE.md#installed-build-field-check).
+
 Admitted pre-tag work on main: the Q31 security fixes (M9, tamler/another#281),
 the FLE-23 consolidations M-A time helpers (#287), M-B crypto helpers with
 constant-time digest compare (#283), M-C git-root/path/`shell_word` helpers
