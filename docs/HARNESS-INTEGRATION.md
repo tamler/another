@@ -77,6 +77,42 @@ rights can persist until their deadlines. A multiplexer must allocate separate
 pipes to its agents. Giving multiple agents one pipe gives them the same
 authority. The stdio adapter has no visibility into edits performed elsewhere.
 
+## Sizing a worker pool
+
+Each live stdio adapter holds a process, a private pipe pair and a SQLite
+connection. It blocks on input until the harness sends a request. Start one
+when an agent needs an address or has work to do. Keep it for that agent's
+session, close stdin at session end and wait for the child to exit. Restarting
+it for every poll creates new addresses and accumulates registration history.
+
+A harness with many queued jobs can limit the number of live agents and leave
+the remaining jobs queued. Include the parent process's pipe descriptors and
+the agent runtimes themselves in its budget. Poll less frequently when work
+is quiet, and stagger polls across agents. Creating several agents on one
+stdio connection gives them all the same actor identity.
+
+Three runs of release build `735b9a16` on a 64 GB M2 Max used a fresh home
+each time. The summed macOS physical footprint of the adapter processes was
+3.8 to 4.0 MiB for one, 30 to 31 MiB for eight and 122 to 124 MiB for 32. Each
+child held six file descriptors. Across three-second idle samples the CPU
+counters did not advance. With 32 agents, each reading eight short inbox or
+ready pages and sending one short message, the aggregate footprint after the
+burst was 127 to 129 MiB. All 32 actors closed on EOF in each run.
+
+On the x86_64 Linux VPS, the same revision used 9.7 MiB for one idle
+adapter, 20.1 MiB for eight and 50.8 MiB for 32, measured as summed
+proportional set size (PSS). Linux apportions shared pages among processes.
+Each child held six descriptors, and the idle CPU counters did not advance
+over five seconds. The same short read/send workload ended at 52.2 MiB PSS.
+All 32 processes exited and their actor scopes closed.
+
+These measurements cover the adapters with small messages and a fresh
+database. Larger inboxes and more frequent writes can increase memory and
+latency. The 2 MiB encoded response limit applies after serialization, so it
+is not a process memory ceiling. In a separate churn check, 128 sequential
+start/close cycles left zero open actors and grew the database and its
+sidecar files from 432 KiB to 848 KiB.
+
 ## Private integration contract
 
 For a host with its own backend, `another adapter enroll` and

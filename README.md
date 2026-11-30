@@ -24,7 +24,8 @@ Real Claude Code and Codex sessions exchanged messages in both directions
 through a temporary bridge. Stock setup without that bridge remains open.
 The four adapter process tests passed on macOS and on the Linux VPS at
 `7e7c6da7`; the macOS local-safe suite passed 1,050 tests on that revision.
-See [Connecting an agent harness](docs/HARNESS-INTEGRATION.md).
+Hosts choose how many adapters to keep live. See [connecting a harness](docs/HARNESS-INTEGRATION.md)
+and [sizing its worker pool](docs/HARNESS-INTEGRATION.md#sizing-a-worker-pool).
 
 The separate packaging and lease candidate built all five release targets.
 Fresh Apple Silicon, Linux x86_64 and Windows x86_64 runners verified their
