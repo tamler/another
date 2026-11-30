@@ -319,8 +319,26 @@ built-in `apply_patch` to create a sample JSON file. Its trusted
 generated a fresh receipt. The session reported that exact receipt. The
 probe kept only the shape of the tool response. In a second session the
 same patch targeted a directory. The edit exited 1, the probe recorded no
-second call, and Codex reported no receipt. The exact success response
-and delivery through a real Another mailbox still need verification.
+second call, and Codex reported no receipt.
+
+In a follow-up on macOS, two stock Codex CLI 0.172.0 sessions used the
+built-in patch tool on the same absolute path. The first created the file
+with `{"sample":1}` and the second updated it to `{"sample":2}`. Each
+version ended with a newline. The trusted hook received a string of this
+form, including a final newline (the path below is illustrative).
+
+```text
+Exit code: 0
+Wall time: 0 seconds
+Output:
+Success. Updated the following files:
+A /absolute/path/sample.json
+```
+
+The update response used `M` in place of `A` and named the same path.
+The verifier checked the file bytes after each operation, two distinct
+tool-call IDs and each session's exact hook receipt. Native Codex sending
+and receipt of real Another mail remain open.
 
 #### Marker calls
 
