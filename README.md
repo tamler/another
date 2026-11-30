@@ -46,8 +46,11 @@ for the marker path. An operator can also pair a guarded Claude sender with
 one live local recipient on Unix. A stock Claude session submitted a draft
 twice and the recipient received one message. A private plaintext draft
 remains on disk. [Set up the opt-in outbox](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-claude-session).
-Stock Codex echoed separate test-hook receipts after creating and updating a file. Native Codex
-sending and mailbox delivery remain open.
+The Unix candidate also accepts a guarded Codex sender's single-file
+patches through the paired outbox. Stock Codex 0.172.0 echoed separate
+test-hook receipts for file creation and update. A stock Codex send to a
+real recipient and native Codex inbox delivery still need field verification.
+[Codex sending instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-codex-session).
 [Inbox acceptance criteria and field results](docs/HARNESS-INTEGRATION.md#explicit-native-inbox-reads).
 The four adapter process tests passed on macOS and on the Linux VPS at
 `7e7c6da7`; the macOS local-safe suite passed 1,050 tests on that revision.

@@ -222,7 +222,7 @@ unacknowledged. The parent's final response included all three bodies.
 
 This trial covered successful Claude reads and mailbox selection for the
 three callers. Interrupted reads and recovery after a session closes were
-outside the live trial. Native Codex sending and mailbox delivery remain open.
+outside the live trial. Native Codex inbox reads remain open.
 
 On 30 November 2026, Claude Code 2.1.332 and Codex CLI 0.172.0 each
 ran the same six-read test with a parent and two children. Only the
@@ -304,6 +304,34 @@ with a private stdio recipient. Claude wrote a draft, submitted its digest
 and retried with a different attempt. Both receipts named the same message,
 and the recipient's inbox contained one copy with the expected body.
 
+#### Send from a guarded Codex session
+
+Use the same Unix outbox grant and absolute draft and submit paths as in
+the Claude setup above. For a Codex sender, the operator can use
+`another adapter status` to match its live actor to the session and child
+identifiers before granting access. The sender uses the built-in
+`apply_patch` tool with one absolute target per call.
+
+1. Create the absent draft with an `Add File` patch containing one added
+   JSON line. Use the draft receipt's SHA-256, which includes the final LF
+   written by Codex.
+2. Create the absent submit file the same way, using the draft ID, digest
+   and a fresh attempt. A confirmed send returns the message ID.
+3. For an existing file, use a single `Update File` hunk with a bare
+   `@@`, one removed line matching the whole current file and one added
+   replacement line. To retry an unconfirmed submit, keep the draft bytes,
+   ID and digest and change the attempt.
+
+The hook-level tests exercise sending and retry. A stock Codex send through
+the candidate to a real recipient still needs field verification.
+
+The candidate checks the granted path, the completed edit and the actual
+file bytes. It accepts the Codex 0.172.0 success text observed below,
+including the operation letter, absolute path and zero-second time field.
+Other response formats leave delivery unconfirmed. Check the original
+recipient before starting a new draft ID. The same plaintext retention,
+session lifetime and revocation rules apply to both clients.
+
 #### Codex hook names and native edits
 
 Codex CLI 0.172.0 shows the hook's `statusMessage` in its `/hooks` menu.
@@ -337,8 +365,8 @@ A /absolute/path/sample.json
 
 The update response used `M` in place of `A` and named the same path.
 The verifier checked the file bytes after each operation, two distinct
-tool-call IDs and each session's exact hook receipt. Native Codex sending
-and receipt of real Another mail remain open.
+tool-call IDs and each session's exact hook receipt. This sample used no
+mailbox. Codex inbox delivery remains open.
 
 #### Marker calls
 

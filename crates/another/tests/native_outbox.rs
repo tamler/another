@@ -66,9 +66,13 @@ impl Fixture {
         child.wait_with_output().unwrap()
     }
 
-    fn hook(&self, event: &str, mut payload: Value) -> Output {
+    fn hook(&self, event: &str, payload: Value) -> Output {
+        self.hook_as("claude", event, payload)
+    }
+
+    fn hook_as(&self, client: &str, event: &str, mut payload: Value) -> Output {
         payload["cwd"] = json!(self.project);
-        self.cli(["hook", "run", event, "--client", "claude"], Some(payload))
+        self.cli(["hook", "run", event, "--client", client], Some(payload))
     }
 
     fn write_pair(&self, session: &str, call: &str, path: &Path, content: &str) -> Output {
@@ -151,6 +155,71 @@ impl Fixture {
             .unwrap()
             .unread
     }
+}
+
+fn patch_add(path: &Path, content: &str) -> String {
+    format!(
+        "*** Begin Patch\n*** Add File: {}\n+{}*** End Patch\n",
+        path.display(),
+        content
+    )
+}
+
+fn patch_update(path: &Path, previous: &str, content: &str) -> String {
+    format!(
+        "*** Begin Patch\n*** Update File: {}\n@@\n-{}+{}*** End Patch\n",
+        path.display(),
+        previous,
+        content
+    )
+}
+
+fn codex_response(path: &Path, operation: char) -> String {
+    let kind = if operation == 'A' { "A" } else { "M" };
+    format!(
+        "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\n{kind} {}\n",
+        path.display()
+    )
+}
+
+fn codex_event(
+    f: &Fixture,
+    event: &str,
+    session: &str,
+    call: &str,
+    patch: &str,
+    response: Option<&str>,
+) -> Output {
+    let mut payload = json!({
+        "session_id":session,
+        "tool_use_id":call,
+        "hook_event_name":if event == "pre-edit" {"PreToolUse"} else {"PostToolUse"},
+        "tool_name":"apply_patch",
+        "tool_input":{"command":patch}
+    });
+    if let Some(response) = response {
+        payload["tool_response"] = json!(response);
+    }
+    f.hook_as("codex", event, payload)
+}
+
+fn assert_codex_admitted(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("permissionDecision\":\"deny\""),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+fn assert_codex_denied(output: &Output, reason: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("permissionDecision\":\"deny\""), "{stdout}");
+    assert!(stdout.contains(reason), "expected {reason:?} in {stdout}");
 }
 
 fn hook_context(output: &Output) -> String {
@@ -397,4 +466,269 @@ fn native_outbox_sends_only_explicit_successful_authorized_submissions() {
         1,
         "revocation prevents later delivery"
     );
+}
+
+#[test]
+fn codex_apply_patch_outbox_requires_verified_success_and_exact_patch_receipts() {
+    let f = Fixture::new();
+    let sender_session = "codex-outbox-sender-session";
+    let recipient_session = "codex-outbox-recipient-session";
+    let codex_registration = f.project.join("codex-registration.txt");
+    let codex_registration_content = "registered\n";
+    let registration_patch = patch_add(&codex_registration, codex_registration_content);
+    let registration_pre = codex_event(
+        &f,
+        "pre-edit",
+        sender_session,
+        "codex-register-pre",
+        &registration_patch,
+        None,
+    );
+    assert!(
+        registration_pre.status.success(),
+        "{}",
+        String::from_utf8_lossy(&registration_pre.stderr)
+    );
+    std::fs::write(&codex_registration, codex_registration_content).unwrap();
+    let registration_post = codex_event(
+        &f,
+        "post-tool",
+        sender_session,
+        "codex-register-pre",
+        &registration_patch,
+        Some(&codex_response(&codex_registration, 'A')),
+    );
+    assert!(registration_post.status.success());
+
+    let receiver_registration = f.project.join("receiver-registration.txt");
+    let receiver = f.write_pair(
+        recipient_session,
+        "receiver-register",
+        &receiver_registration,
+        "registered",
+    );
+    assert!(receiver.status.success());
+    let sender = f.actor(sender_session);
+    let recipient = f.actor(recipient_session);
+    let allow = f.cli(
+        [
+            "adapter".into(),
+            "outbox".into(),
+            "allow".into(),
+            "--from".into(),
+            sender,
+            "--to".into(),
+            recipient.clone(),
+        ],
+        None,
+    );
+    assert!(
+        allow.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allow.stderr)
+    );
+    let grant: Value = serde_json::from_slice(&allow.stdout).unwrap();
+    let draft_path = PathBuf::from(grant["draft"].as_str().unwrap());
+    let submit_path = PathBuf::from(grant["submit"].as_str().unwrap());
+
+    let draft = format!("{DRAFT}\n");
+    let draft_patch = patch_add(&draft_path, &draft);
+    let draft_pre = codex_event(
+        &f,
+        "pre-edit",
+        sender_session,
+        "codex-draft-add",
+        &draft_patch,
+        None,
+    );
+    assert!(draft_pre.status.success());
+    assert!(
+        !String::from_utf8_lossy(&draft_pre.stdout).contains("permissionDecision\":\"deny\""),
+        "{}",
+        String::from_utf8_lossy(&draft_pre.stdout)
+    );
+    std::fs::write(&draft_path, &draft).unwrap();
+    let draft_post = codex_event(
+        &f,
+        "post-tool",
+        sender_session,
+        "codex-draft-add",
+        &draft_patch,
+        Some(&codex_response(&draft_path, 'A')),
+    );
+    assert!(draft_post.status.success());
+    let draft_hash = another_core::crypto::sha256_hex(draft.as_bytes());
+    let draft_context = hook_context(&draft_post);
+    assert!(draft_context.contains(&draft_hash), "{draft_context}");
+    assert_eq!(f.unread(&recipient), 0);
+
+    let wrong_preimage = "not-the-existing-draft\n";
+    let existing_add = codex_event(
+        &f,
+        "pre-edit",
+        sender_session,
+        "codex-add-existing",
+        &draft_patch,
+        None,
+    );
+    assert_codex_denied(&existing_add, "outbox Add requires a new file");
+    let wrong_patch = patch_update(&draft_path, wrong_preimage, &draft);
+    let wrong_pre = codex_event(
+        &f,
+        "pre-edit",
+        sender_session,
+        "codex-wrong-preimage",
+        &wrong_patch,
+        None,
+    );
+    assert_codex_denied(
+        &wrong_pre,
+        "outbox Update must replace the exact previous line",
+    );
+    assert_eq!(f.unread(&recipient), 0);
+
+    let first_submit = format!("{}\n", submit("job-1", &draft_hash, "attempt-1"));
+    let add_submit = patch_add(&submit_path, &first_submit);
+    let unrelated = f.project.join("mixed-patch-side-effect.txt");
+    let mixed_patch = format!(
+        "*** Begin Patch\n*** Add File: {}\n+{}*** Add File: {}\n+side effect\n*** End Patch\n",
+        submit_path.display(),
+        first_submit,
+        unrelated.display()
+    );
+    let mixed_pre = codex_event(
+        &f,
+        "pre-edit",
+        sender_session,
+        "codex-submit-add",
+        &mixed_patch,
+        None,
+    );
+    assert_codex_denied(
+        &mixed_pre,
+        "Outbox edits require one canonical Add or whole-line Update",
+    );
+
+    let extra_key_pre = f.hook_as(
+        "codex",
+        "pre-edit",
+        json!({
+            "session_id":sender_session,
+            "tool_use_id":"codex-submit-add",
+            "hook_event_name":"PreToolUse",
+            "tool_name":"apply_patch",
+            "tool_input":{"command":add_submit,"path":submit_path}
+        }),
+    );
+    assert_codex_denied(
+        &extra_key_pre,
+        "Outbox edits require one canonical Add or whole-line Update",
+    );
+
+    let first_pre = codex_event(
+        &f,
+        "pre-edit",
+        sender_session,
+        "codex-submit-add",
+        &add_submit,
+        None,
+    );
+    assert_codex_admitted(&first_pre);
+    std::fs::write(&submit_path, &first_submit).unwrap();
+    let unknown_response = "Exit code: 0\nWall time: 0 seconds\nOutput:\nDone.\n";
+    let first_post = codex_event(
+        &f,
+        "post-tool",
+        sender_session,
+        "codex-submit-add",
+        &add_submit,
+        Some(unknown_response),
+    );
+    let first_context = hook_context(&first_post);
+    let first_receipt: Value = serde_json::from_str(&first_context).unwrap();
+    assert_eq!(first_receipt["outbox"], "no_receipt", "{first_context}");
+    assert_eq!(
+        f.unread(&recipient),
+        0,
+        "unverified first response must not send"
+    );
+
+    let retry_submit = format!("{}\n", submit("job-1", &draft_hash, "attempt-2"));
+    let retry_patch = patch_update(&submit_path, &first_submit, &retry_submit);
+    let retry_pre = codex_event(
+        &f,
+        "pre-edit",
+        sender_session,
+        "codex-submit-retry",
+        &retry_patch,
+        None,
+    );
+    assert_codex_admitted(&retry_pre);
+    std::fs::write(&submit_path, &retry_submit).unwrap();
+    let retry_post = codex_event(
+        &f,
+        "post-tool",
+        sender_session,
+        "codex-submit-retry",
+        &retry_patch,
+        Some(&codex_response(&submit_path, 'M')),
+    );
+    let retry_context = hook_context(&retry_post);
+    let retry_receipt: Value = serde_json::from_str(&retry_context).unwrap();
+    let message_id = retry_receipt["message_id"].as_str().unwrap();
+    assert_eq!(f.unread(&recipient), 1, "verified retry should send once");
+
+    let third_submit = format!("{}\n", submit("job-1", &draft_hash, "attempt-3"));
+    let third_patch = patch_update(&submit_path, &retry_submit, &third_submit);
+    let third_pre = codex_event(
+        &f,
+        "pre-edit",
+        sender_session,
+        "codex-submit-retry-again",
+        &third_patch,
+        None,
+    );
+    assert_codex_admitted(&third_pre);
+    std::fs::write(&submit_path, &third_submit).unwrap();
+    let third_post = codex_event(
+        &f,
+        "post-tool",
+        sender_session,
+        "codex-submit-retry-again",
+        &third_patch,
+        Some(&codex_response(&submit_path, 'M')),
+    );
+    let third_context = hook_context(&third_post);
+    let third_receipt: Value = serde_json::from_str(&third_context).unwrap();
+    assert_eq!(third_receipt["message_id"], message_id);
+    assert_eq!(
+        f.unread(&recipient),
+        1,
+        "same logical ID cannot duplicate mail"
+    );
+
+    let altered_submit = format!("{}\n", submit("job-1", &draft_hash, "attempt-altered"));
+    let admitted_patch = patch_update(&submit_path, &third_submit, &altered_submit);
+    let altered_pre = codex_event(
+        &f,
+        "pre-edit",
+        sender_session,
+        "codex-submit-altered",
+        &admitted_patch,
+        None,
+    );
+    assert_codex_admitted(&altered_pre);
+    std::fs::write(&submit_path, &altered_submit).unwrap();
+    let altered_post = codex_event(
+        &f,
+        "post-tool",
+        sender_session,
+        "codex-submit-altered",
+        &patch_update(&submit_path, &third_submit, &third_submit),
+        Some(&codex_response(&submit_path, 'M')),
+    );
+    let altered_context = hook_context(&altered_post);
+    let altered_receipt: Value = serde_json::from_str(&altered_context).unwrap();
+    assert_eq!(altered_receipt["outbox"], "no_receipt", "{altered_context}");
+    assert_eq!(f.unread(&recipient), 1);
 }

@@ -319,9 +319,17 @@ pub fn event(
     let mut mail_context = None;
     if event == HookEvent::PostTool {
         if let Some(call_id) = input.call_id.as_deref() {
-            let outcome = map_native_actor(profile(client), &input.raw, None)?
+            let mut outcome = map_native_actor(profile(client), &input.raw, None)?
                 .outcome
                 .unwrap_or(EditOutcome::Unknown);
+            if client == Client::Codex
+                && outcome == EditOutcome::Success
+                && outbox
+                    .as_ref()
+                    .is_some_and(|write| !write.confirmed(call_id, &input.raw))
+            {
+                outcome = EditOutcome::Unknown;
+            }
             // A read, shell or denied Pre has no admitted operation. It cannot renew.
             let admission = outbox_admission.as_deref().unwrap_or(call_id);
             let completed = match store.complete_actor_edit(proof, admission, outcome) {
@@ -329,18 +337,21 @@ pub fn event(
                 Err(another_core::Error::Forbidden(_)) => None,
                 Err(e) => return Err(e.into()),
             };
-            if client == Client::Claude
-                && outcome == EditOutcome::Success
-                && registered.actor.closed_at.is_none()
-            {
-                mail_context = match (&outbox, completed) {
-                    (Some(write), Some(receipt)) => {
+            if registered.actor.closed_at.is_none() {
+                mail_context = match (&outbox, completed, outcome) {
+                    (Some(write), Some(receipt), EditOutcome::Success) => {
                         let result = write
                             .post(store, proof, call_id, &receipt, &input.raw)
                             .unwrap_or_else(|_| write.missing_receipt());
                         Some(result.to_string())
                     }
-                    _ => crate::native_inbox::read(store, &env.another_home, proof, input)?,
+                    (Some(write), _, _) if client == Client::Codex => {
+                        Some(write.missing_receipt().to_string())
+                    }
+                    (_, _, EditOutcome::Success) if client == Client::Claude => {
+                        crate::native_inbox::read(store, &env.another_home, proof, input)?
+                    }
+                    _ => None,
                 };
             }
         }
@@ -401,6 +412,10 @@ pub fn event(
             }
             if let Some(write) = &outbox {
                 write.pre(store, proof)?;
+            } else if client == Client::Codex
+                && crate::native_outbox::targets_outbox(&env.another_home, &targets)
+            {
+                return Ok(deny(client, "Outbox edits require one canonical Add or whole-line Update of the granted draft or submit file."));
             }
             let admission = outbox_admission.as_deref().unwrap_or(call_id);
             store.begin_actor_edit(proof, admission, &targets, None)?;
