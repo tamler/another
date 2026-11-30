@@ -211,13 +211,19 @@ on both reads. The recipient's store record still had an unread count of
 one and empty read and acknowledgement timestamps. This trial covered a
 single native Claude recipient.
 
-Before enabling this route, verify that a parent and two children each
-receive their own distinct test message, can read it again, and receive
-no other actor's body from the hook. The tool call must complete
-successfully before the hook supplies mail. A missing callback or closed
-actor session must leave mail available to an authorized reader. A live
-transport test with synthetic bodies checks client behavior. The product
-also needs proof-bound mailbox selection and independent read-state checks.
+A second stock Claude session used one parent and two children. At each
+actor's first marker read, a test harness invoked the candidate's pre-tool
+hook, sent a distinct random body through the private stdio adapter and
+confirmed the delivery before allowing the read to continue. The harness
+forwarded the candidate's post-hook output unchanged. Each of six distinct calls
+returned exactly one message, addressed to the calling actor, with its
+expected message ID and body. All three deliveries remained unread and
+unacknowledged. The parent's final response included all three bodies.
+
+This trial covered successful Claude reads and mailbox selection for the
+three callers. Interrupted reads and recovery after a session closes were
+outside the live trial. Stock-client sending and Codex mailbox delivery
+remain open.
 
 On 30 November 2026, Claude Code 2.1.332 and Codex CLI 0.172.0 each
 ran the same six-read test with a parent and two children. Only the
