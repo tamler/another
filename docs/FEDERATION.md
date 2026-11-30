@@ -272,7 +272,15 @@ A private SQLite backup of the running production hub was copied into an isolate
 
 In a separate synthetic drill on 29 November, the installed pre-release `0.1.0` binaries paired fresh, disposable Mac hub and Linux VPS spoke homes over a temporary SSH reverse-forward. A private schema-13 SQLite snapshot passed integrity and foreign-key checks. After the spoke sent a synthetic message, the hub received it once. The test stopped its hub, restored the snapshot, and restarted the same endpoint. The spoke reported `hub_reset: true`, replayed one event, and received three hub events with no rejection or skip. The restored inbox contained the same message once. A new hub-to-spoke message then arrived once, and a repeated sync pulled zero events without duplicating it. The test used no production database, service or configuration.
 
-This synthetic drill establishes recovery for this two-node case. It does not verify recurring backups, recovery of the private production snapshot with a reconnecting spoke, broader multi-spoke or power-loss cases, or the upcoming PR #296 lease candidate.
+The 29 November restore used one synthetic spoke. Restoring the production snapshot with a reconnecting spoke, multi-spoke recovery and power-loss recovery remain unverified.
+
+### Lease candidate recovery drill
+
+On 30 November 2026, two disposable nodes on one Mac used the Apple Silicon binary from the [combined candidate build](https://github.com/tamler/another/actions/runs/46289299963) at `e457e442`. Its SHA-256 was `e5e5a4f61ab83af89bbcc5a4841ebf17058ae8a3800ad82360c5232e684e3248`. Its Rust source and lockfile matched PR #296 at `2314f367`. The nodes paired over loopback and registered actors through the private adapter contract.
+
+The actors exchanged one message in each direction before an online SQLite backup, one in each direction after the backup, and one in each direction after recovery. The backup passed SQLite's quick and foreign-key checks. After the hub stopped, its database was restored and the hub restarted at the same endpoint. The spoke resynced. The six returned message IDs each appeared once in the intended recipient's inbox after a repeated sync.
+
+The post-backup messages had reached their recipients before the restore. A hub-only write made after a snapshot can still be lost. Recurring production backups and recovery across physical hosts with the lease candidate remain unverified.
 
 ## Restarts, restores and offline spokes
 
