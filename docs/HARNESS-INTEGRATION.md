@@ -304,6 +304,24 @@ with a private stdio recipient. Claude wrote a draft, submitted its digest
 and retried with a different attempt. Both receipts named the same message,
 and the recipient's inbox contained one copy with the expected body.
 
+#### Codex hook names and native edits
+
+Codex CLI 0.172.0 shows the hook's `statusMessage` in its `/hooks` menu.
+Another's installed Codex hooks use an `Another:` prefix and describe the
+action, for example `Another: checking file holds before an edit`. The
+early project probes for `mcp__wire__marker` appeared as `Unnamed hook`.
+Give each diagnostic hook a label that identifies the test and what it
+observes, for example `Another test: return a receipt after a sample edit`.
+
+On 30 November a stock Codex session in a disposable project used its
+built-in `apply_patch` to create a sample JSON file. Its trusted
+`PostToolUse` hook observed a tool call ID and a string response, then
+generated a fresh receipt. The session reported that exact receipt. The
+probe kept only the shape of the tool response. In a second session the
+same patch targeted a directory. The edit exited 1, the probe recorded no
+second call, and Codex reported no receipt. The exact success response
+and delivery through a real Another mailbox still need verification.
+
 #### Marker calls
 
 Claude Code 2.1.332 and Codex CLI 0.172.0 each called the same local MCP

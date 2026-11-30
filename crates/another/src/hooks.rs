@@ -98,8 +98,7 @@ pub const EDIT_TOOLS: &str = "Edit|Write|MultiEdit|NotebookEdit";
 pub const CODEX_EDIT_TOOLS: &str = "apply_patch|Edit|Write";
 
 /// The `statusMessage` for each of our Codex hooks. Codex documents it as text shown while
-/// the hook runs; it gives each hook a clear label next to its command. Whether `/hooks`
-/// shows it too has not been checked against a live Codex.
+/// the hook runs. Codex CLI 0.172.0 also shows it as the label in `/hooks`.
 fn codex_status(event: HookEvent) -> &'static str {
     match event {
         HookEvent::SessionStart => "Another: registering this session",
