@@ -65,6 +65,9 @@ pub enum Command {
         /// Serve MCP on stdin/stdout instead of HTTP (for MCP client configs).
         #[arg(long)]
         stdio: bool,
+        /// Opt in to the bounded read-only admitted-work catalog (requires --stdio).
+        #[arg(long, requires = "stdio", conflicts_with = "unguarded_repair")]
+        ready_work: bool,
         /// HTTP bind address. Loopback unless --auth and --allow-remote-bind are both given.
         #[arg(long, default_value = crate::serve::DEFAULT_BIND)]
         bind: String,
@@ -1436,6 +1439,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     if let Command::Serve {
         stdio,
+        ready_work,
         bind,
         auth,
         allow_remote_bind,
@@ -1450,6 +1454,24 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         log_file: _,
     } = &cli.command
     {
+        if *ready_work {
+            let home = match home {
+                Some(home) => home.to_path_buf(),
+                None => another_core::default_home()?,
+            };
+            if !home.join(another_core::DB_FILE).is_file() {
+                anyhow::bail!(
+                    "--ready-work requires an existing Another database at {}",
+                    home.display()
+                );
+            }
+            let store = Store::open_read_only(&home, Duration::from_secs(5))?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(crate::serve::serve_stdio_ready_work(store))?;
+            return Ok(ExitCode::SUCCESS);
+        }
         let store = open(home)?;
         let every = Duration::from_secs((*sweep_secs).max(1));
         let oauth = match public_url {

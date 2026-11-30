@@ -299,6 +299,16 @@ pub struct QueueFilter {
     pub limit: u32,
 }
 
+/// A bounded, read-only view of work ready for an agent to discover.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct ReadyWorkSummary {
+    pub item_id: String,
+    pub label: String,
+    pub title: String,
+    pub scope: Option<String>,
+    pub priority: QueuePriority,
+}
+
 /// The approval record of an admitted item.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct QueueAdmitted {
@@ -2640,6 +2650,39 @@ impl Store {
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows.into_iter().map(|r| to_item(conn, r, false)).collect()
+        })
+    }
+
+    /// Discover ready, unassigned work on this node without claiming or changing it.
+    /// Scope filtering happens in SQLite before the validated bound is applied.
+    pub fn ready_work(&self, scope: Option<&str>, limit: u32) -> Result<Vec<ReadyWorkSummary>> {
+        if !(1..=50).contains(&limit) {
+            return Err(Error::Invalid("ready work limit must be 1 to 50".into()));
+        }
+        if let Some(scope) = scope {
+            check_scope(scope)?;
+        }
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT item_id, seq, title, scope, priority FROM queue_items
+                 WHERE node_id = ?1 AND state = 'ready' AND kind = 'work'
+                   AND for_agent IS NULL AND skip_agent IS NULL
+                   AND (?2 IS NULL OR scope = ?2)
+                 ORDER BY priority, admitted_at, seq
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![self.node_id(), scope, limit], |row| {
+                let seq: i64 = row.get(1)?;
+                Ok(ReadyWorkSummary {
+                    item_id: row.get(0)?,
+                    label: label(seq),
+                    title: row.get(2)?,
+                    scope: row.get(3)?,
+                    priority: QueuePriority::of_rank(row.get(4)?),
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
         })
     }
 

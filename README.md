@@ -21,7 +21,11 @@ This portable-handoff branch includes `another adapter stdio --label NAME` for
 harnesses that can dedicate a child process to each agent. It lets agents
 exchange messages and discover admitted work without a hook pack.
 Real Claude Code and Codex sessions exchanged messages in both directions
-through a temporary bridge. Stock setup without that bridge remains open.
+through a temporary bridge. For stock clients on this candidate branch,
+fresh Claude Code and Codex sessions both found the same admitted item
+directly through `another serve --stdio --ready-work`. Neither client saw
+the unadmitted proposal. Native message exchange without the bridge remains open.
+[Connect Claude Code or Codex](docs/HARNESS-INTEGRATION.md#discover-admitted-work).
 Trusted Codex hooks matched eight marker calls to their parent or child
 callers in three runs. [Hook test results](docs/HARNESS-INTEGRATION.md#stock-mcp-clients).
 The four adapter process tests passed on macOS and on the Linux VPS at

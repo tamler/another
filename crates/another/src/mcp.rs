@@ -24,7 +24,26 @@ use serde::{Deserialize, Serialize};
 pub struct AnotherMcp {
     store: Store,
     tool_router: ToolRouter<Self>,
-    legacy_repair: bool,
+    policy: McpPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum McpPolicy {
+    Guarded,
+    ReadyWork,
+    LegacyRepair,
+}
+
+impl McpPolicy {
+    fn allows(self, name: &str) -> bool {
+        match self {
+            Self::Guarded => matches!(name, "another_identity" | "another_lease"),
+            Self::ReadyWork => {
+                matches!(name, "another_identity" | "another_lease" | "another_ready")
+            }
+            Self::LegacyRepair => name != "another_ready",
+        }
+    }
 }
 
 type ToolResult<T> = Result<Json<T>, String>;
@@ -72,24 +91,38 @@ impl AnotherMcp {
     }
 
     pub fn with_policy(store: Store, legacy_repair: bool) -> Self {
+        Self::with_surface(
+            store,
+            if legacy_repair {
+                McpPolicy::LegacyRepair
+            } else {
+                McpPolicy::Guarded
+            },
+        )
+    }
+
+    /// Read-only catalog used only by the explicit local stdio ready-work mode.
+    pub(crate) fn ready_work_stdio(store: Store) -> Self {
+        Self::with_surface(store, McpPolicy::ReadyWork)
+    }
+
+    fn with_surface(store: Store, policy: McpPolicy) -> Self {
         let mut tool_router = Self::tool_router();
         // Name-selected mutation needs the explicit repair handle in core too.
-        let store = if legacy_repair {
+        let store = if policy == McpPolicy::LegacyRepair {
             store.unguarded_repair()
         } else {
             store
         };
-        if !legacy_repair {
-            for tool in tool_router.list_all() {
-                if !matches!(tool.name.as_ref(), "another_identity" | "another_lease") {
-                    tool_router.disable_route(tool.name);
-                }
+        for tool in tool_router.list_all() {
+            if !policy.allows(tool.name.as_ref()) {
+                tool_router.disable_route(tool.name);
             }
         }
         Self {
             store,
             tool_router,
-            legacy_repair,
+            policy,
         }
     }
 
@@ -503,6 +536,21 @@ pub struct QueueListOut {
     pub items: Vec<QueueItem>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadyWorkArgs {
+    /// Optional project scope to filter admitted work.
+    pub scope: Option<String>,
+    /// Maximum summaries to return (default 20; valid range 1..=50).
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReadyWorkOut {
+    pub items: Vec<another_core::ReadyWorkSummary>,
+}
+
 fn resource_ref(raw: &str) -> another_core::Result<ResourceRef> {
     ResourceRef::parse(raw)
 }
@@ -523,6 +571,22 @@ impl AnotherMcp {
         Err(tool_error(&another_core::Error::Forbidden(
             "NO_ACTOR: this MCP connection has no private per-actor binding".into(),
         )))
+    }
+
+    #[tool(
+        description = "List a bounded set of admitted, ready work summaries. Read-only and available only in local stdio --ready-work mode."
+    )]
+    async fn another_ready(
+        &self,
+        Parameters(args): Parameters<ReadyWorkArgs>,
+    ) -> ToolResult<ReadyWorkOut> {
+        let limit = args.limit.unwrap_or(20);
+        self.run(move |store| {
+            store
+                .ready_work(args.scope.as_deref(), limit)
+                .map(|items| ReadyWorkOut { items })
+        })
+        .await
     }
 
     #[tool(description = "Register a project by its absolute path (idempotent). Returns its slug.")]
@@ -1164,10 +1228,16 @@ impl ServerHandler for AnotherMcp {
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if !self.legacy_repair
-            && !matches!(request.name.as_ref(), "another_identity" | "another_lease")
-        {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(tool_error(&another_core::Error::Forbidden("NO_ACTOR: legacy MCP mutations require explicit operator repair mode; names are not actor proof".into())))]).into());
+        if !self.policy.allows(request.name.as_ref()) {
+            let reason = if request.name.as_ref() == "another_ready" {
+                "another_ready is available only with local stdio --ready-work"
+            } else {
+                "NO_ACTOR: legacy MCP mutations require explicit operator repair mode; names are not actor proof"
+            };
+            return Ok(CallToolResult::error(vec![ContentBlock::text(tool_error(
+                &another_core::Error::Forbidden(reason.into()),
+            ))])
+            .into());
         }
         let peer = context
             .extensions

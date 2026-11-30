@@ -212,6 +212,20 @@ pub async fn serve_stdio(store: Store, sweep_every: Duration) -> Result<()> {
     serve_stdio_with_policy(store, sweep_every, false).await
 }
 
+/// Serve the isolated ready-work catalog without sweeper or wake background tasks.
+pub async fn serve_stdio_ready_work(store: Store) -> Result<()> {
+    tracing::info!(
+        node_id = store.node_id(),
+        "serving read-only admitted work on stdio"
+    );
+    let service = AnotherMcp::ready_work_stdio(store)
+        .serve(rmcp::transport::stdio())
+        .await
+        .context("starting ready-work stdio MCP server")?;
+    service.waiting().await?;
+    Ok(())
+}
+
 pub async fn serve_stdio_with_policy(
     store: Store,
     sweep_every: Duration,

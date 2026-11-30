@@ -193,6 +193,12 @@ It does not satisfy the handoff check.
 
 ## Cutover, legacy repair and evidence
 
+An operator can expose a local catalog of admitted work to an MCP client
+with `serve --stdio --ready-work`. The unbound client can see IDs, labels,
+titles, scopes and priorities of ordinary ready items available to any
+agent on that node. Scope filters narrow the result. A connection with
+this visibility acquires no identity, lease or right to claim an item.
+
 Migration uses verified backup plus a transactional schema/catalog step.
 Unknown/newer schemas refuse. Quiesce participating writers; upgrade the binary,
 daemon and integrations together. Existing legacy current claims are disposed,

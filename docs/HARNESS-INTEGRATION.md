@@ -130,6 +130,40 @@ from other participants. They do not approve a tool call or admit queue work.
 
 ## Stock MCP clients
 
+### Discover admitted work
+
+Use a binary built from this candidate branch. Choose an existing Another
+home initialized by that binary. Set `ANOTHER_HOME` to its absolute path
+in your shell before running the relevant setup command below. Each client
+must be able to launch `another` on its PATH, or you can give the absolute
+path to the binary in its place.
+
+```sh
+claude mcp add another-ready -- another --home "$ANOTHER_HOME" serve --stdio --ready-work
+codex mcp add another-ready -- another --home "$ANOTHER_HOME" serve --stdio --ready-work
+```
+
+Start a fresh session and ask it to call `another_ready` for your queue
+scope, for example `M6`. The response contains an `items` array. Each item
+has its ID, queue label, title, scope and priority. Omit the scope to see
+all eligible scopes on this node. The default limit is 20 and the maximum
+is 50. An empty list means there was no matching work when the call ran.
+
+Anyone with access to this connection can read these titles across scopes.
+Only ordinary ready work that has neither a reserved agent nor a skipped
+agent appears. Discovering an item leaves it available for a separate
+claim. This local read-only connection requires no hook or actor proof.
+
+On 30 November 2026, fresh Claude Code 2.1.332 and Codex CLI 0.172.0
+sessions each launched the candidate binary over stdio with per-session
+MCP configuration. An isolated home contained one admitted task and one
+proposal in the same scope. Neither prompt contained their titles or IDs.
+Both tool responses contained the same five fields for the admitted task
+and omitted the proposal. Both clients reported the admitted task's ID
+and title. This trial covered discovery only.
+
+### Native hook evidence
+
 Claude Code 2.1.332 and Codex CLI 0.172.0 each called the same local MCP
 marker tool from a root and two child agents on 30 November 2026 (Manila).
 All calls used identical empty arguments. In Claude, all three MCP call IDs
