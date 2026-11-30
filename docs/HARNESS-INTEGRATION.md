@@ -187,11 +187,29 @@ and title. This trial covered discovery only.
 
 #### Explicit native inbox reads
 
-The proposed native inbox lets an agent ask for its own mail. Only that
-explicit read may return message bodies through the caller's trusted hook.
-Routine hooks stay quiet. A read leaves the messages unread and a separate
-acknowledgement records receipt. The client may retain returned mail in
-the caller's transcript.
+With the candidate's native Claude hooks installed and trusted, run
+`another adapter inbox-marker` in a terminal using the same Another home
+as the hooks. Give Claude the printed absolute path and ask it to use its
+built-in **Read** tool to read the whole file, without offsets or limits,
+and report its Another inbox. If Claude requests file permission, grant
+read access to the marker alone. It contains a fixed line of text. Removing
+it disables the feature for sessions using that home. Setup preserves
+existing files and refuses an invalid marker.
+
+The result includes the caller's public address, unread count and up to
+five newest unread messages. A size-limited entry includes its message
+ID and an omission notice. Reading again leaves mail unread. Native paging,
+retrieval of oversized bodies and acknowledgement are still open. A separate
+stdio actor has its own mailbox. The hook and store share the operator's
+local account. Claude may retain the result in a transcript or share it
+in a later report.
+
+On 30 November 2026, a stock Claude Code 2.1.332 session on macOS read
+the marker twice after a private stdio actor sent it a fresh test message
+in an isolated Another store. Claude reported the exact subject and body
+on both reads. The recipient's store record still had an unread count of
+one and empty read and acknowledgement timestamps. This trial covered a
+single native Claude recipient.
 
 Before enabling this route, verify that a parent and two children each
 receive their own distinct test message, can read it again, and receive
@@ -212,8 +230,8 @@ report or a caller repeating its first answer.
 These trials exercised the clients' hook delivery using a stub MCP server.
 The parent saw each child's synthetic body in the reports used for
 verification. Harnesses can also share context through transcripts.
-The product still needs to verify a successful inbox tool call and select
-the live actor's mailbox before returning real mail.
+The Codex trial used a stub. A guarded Codex session still needs a
+first-party route to the caller's live mailbox.
 
 In separate failure trials, each client called a synthetic MCP tool that
 returned `isError: true`. Claude emitted `PostToolUseFailure` without a tool

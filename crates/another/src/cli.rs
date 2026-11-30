@@ -467,6 +467,8 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum AdapterCmd {
+    /// Create the harmless file a Claude session can explicitly Read to check its own inbox.
+    InboxMarker,
     /// Enroll a local integration; write its grant privately and print only its location.
     Enroll,
     /// Run a bounded NDJSON adapter for one process-scoped actor.
@@ -1609,6 +1611,16 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         let envelope = match cmd {
+            AdapterCmd::InboxMarker => {
+                anyhow::ensure!(!cli.unguarded_repair, "inbox marker requires guarded hooks");
+                let path = crate::native_inbox::install(&another_home()?)?;
+                if json {
+                    println!("{}", serde_json::json!({"path":path}));
+                } else {
+                    println!("{}", path.display());
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             AdapterCmd::Enroll => unreachable!("handled above"),
             AdapterCmd::Stdio { .. } => unreachable!("handled above"),
             AdapterCmd::Event => {

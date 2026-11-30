@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use another::hooks::{self, Client, HookEnv, HookEvent, HookInput};
-use another_core::{Clock, Store, SubjectKind};
+use another_core::{Clock, InboxQuery, Program, RegisterAgent, SendMessage, Store, SubjectKind};
 use serde_json::{json, Value};
 
 struct Fixture {
@@ -45,6 +45,201 @@ impl Fixture {
     fn pre(&self, session: &str, child: Option<&str>, call: &str, file: &str) -> String {
         self.event(Client::Claude, HookEvent::PreEdit, json!({"session_id":session, "agent_id":child, "tool_use_id":call, "hook_event_name":"PreToolUse", "tool_name":"Write", "tool_input":{"file_path":file}}))
     }
+
+    fn inbox_marker(&self) -> std::path::PathBuf {
+        let directory = self.env.another_home.join("native-mail");
+        std::fs::create_dir_all(&directory).unwrap();
+        let marker = directory.join("inbox.txt");
+        std::fs::write(&marker, "another.native-inbox/1\n").unwrap();
+        marker.canonicalize().unwrap()
+    }
+
+    fn deliver(&self, recipient: &str, body: &str) -> String {
+        let repair = self.store.clone().unguarded_repair();
+        repair
+            .register_agent(RegisterAgent {
+                name: "native-inbox-test-sender".into(),
+                program: Program::Claude,
+                project: None,
+                model: None,
+                description: None,
+            })
+            .unwrap();
+        repair
+            .send_message(SendMessage {
+                from: "native-inbox-test-sender".into(),
+                to: vec![recipient.into()],
+                subject: "synthetic native inbox test".into(),
+                body: body.into(),
+                ack_required: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .message_id
+    }
+
+    fn read_post(
+        &self,
+        session: &str,
+        child: Option<&str>,
+        call: &str,
+        input: Value,
+        response: Value,
+    ) -> String {
+        self.event(
+            Client::Claude,
+            HookEvent::PostTool,
+            json!({
+                "session_id":session, "agent_id":child, "tool_use_id":call,
+                "hook_event_name":"PostToolUse", "tool_name":"Read",
+                "tool_input":input, "tool_response":response
+            }),
+        )
+    }
+
+    fn actors(&self) -> (another_core::ActorView, another_core::ActorView) {
+        let actors = self.store.contract_actors().unwrap();
+        let root = actors
+            .iter()
+            .find(|actor| actor.parent_actor_id.is_none())
+            .unwrap()
+            .clone();
+        let child = actors
+            .into_iter()
+            .find(|actor| actor.parent_actor_id.as_deref() == Some(&root.actor_id))
+            .unwrap();
+        (root, child)
+    }
+
+    fn unread(&self, agent: &str) -> u32 {
+        self.store
+            .inbox(
+                agent,
+                InboxQuery {
+                    unread_only: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unread
+    }
+}
+
+fn marker_response(path: &std::path::Path, content: &str) -> Value {
+    json!({"type":"text","file":{"filePath":path,"content":content,"startLine":1,"numLines":2,"totalLines":2}})
+}
+
+#[test]
+fn explicit_native_marker_read_returns_only_the_callers_proof_bound_mail() {
+    let f = Fixture::new();
+    let marker = f.inbox_marker();
+    f.pre("root", None, "root-setup", "held-root.txt");
+    f.pre("root", Some("child"), "child-setup", "held-child.txt");
+    let (root, child_actor) = f.actors();
+    f.deliver(&root.name, "root-only synthetic body");
+    let oversized_body = "large synthetic body ".repeat(160);
+    let oversized_id = f.deliver(&root.name, &oversized_body);
+    f.deliver(&child_actor.name, "child-only synthetic body");
+
+    let input = json!({"file_path":marker});
+    let response = marker_response(&marker, "another.native-inbox/1\n");
+    let root_first = f.read_post("root", None, "root-read-1", input.clone(), response.clone());
+    let root_second = f.read_post("root", None, "root-read-2", input.clone(), response.clone());
+    let child = f.read_post("root", Some("child"), "child-read-1", input, response);
+    assert!(
+        root_first.contains("root-only synthetic body"),
+        "{root_first}"
+    );
+    assert!(root_first.contains(&oversized_id), "{root_first}");
+    assert!(root_first.contains("hook size limit"), "{root_first}");
+    assert!(
+        !root_first.contains(&oversized_body),
+        "oversized body escaped the hook cap"
+    );
+    assert!(
+        root_second.contains("root-only synthetic body"),
+        "{root_second}"
+    );
+    assert!(child.contains("child-only synthetic body"), "{child}");
+    assert!(
+        !root_first.contains("child-only synthetic body"),
+        "{root_first}"
+    );
+    assert!(!child.contains("root-only synthetic body"), "{child}");
+    assert_eq!(f.unread(&root.name), 2);
+    assert_eq!(f.unread(&child_actor.name), 1);
+
+    let content = "another.native-inbox/1\n";
+    let result = f.read_post(
+        "root",
+        None,
+        "wrong",
+        json!({"file_path":"other.txt"}),
+        marker_response(std::path::Path::new("other.txt"), content),
+    );
+    assert!(!result.contains("root-only synthetic body"), "{result}");
+    let result = f.read_post(
+        "root",
+        None,
+        "alias",
+        json!({"file_path":marker}),
+        marker_response(std::path::Path::new("alias.txt"), content),
+    );
+    assert!(!result.contains("root-only synthetic body"), "{result}");
+    let result = f.read_post(
+        "root",
+        None,
+        "partial",
+        json!({"file_path":marker}),
+        marker_response(&marker, "another.native-inbox/"),
+    );
+    assert!(!result.contains("root-only synthetic body"), "{result}");
+    let result = f.read_post(
+        "root",
+        None,
+        "offset",
+        json!({"file_path":marker,"offset":1}),
+        marker_response(&marker, content),
+    );
+    assert!(!result.contains("root-only synthetic body"), "{result}");
+    let mut failed_response = marker_response(&marker, content);
+    failed_response["isError"] = json!(true);
+    let result = f.read_post(
+        "root",
+        None,
+        "failed",
+        json!({"file_path":marker}),
+        failed_response,
+    );
+    assert!(!result.contains("root-only synthetic body"), "{result}");
+
+    std::fs::remove_file(&marker).unwrap();
+    let absent = f.read_post(
+        "root",
+        None,
+        "absent",
+        json!({"file_path":marker}),
+        marker_response(&marker, content),
+    );
+    assert!(!absent.contains("root-only synthetic body"), "{absent}");
+    std::fs::write(&marker, "another.native-inbox/1\n").unwrap();
+    f.event(
+        Client::Claude,
+        HookEvent::SessionEnd,
+        json!({"session_id":"root","hook_event_name":"SessionEnd"}),
+    );
+    let closed_event = json!({"session_id":"root","tool_use_id":"closed","hook_event_name":"PostToolUse","tool_name":"Read","tool_input":{"file_path":marker},"tool_response":marker_response(&marker, content)});
+    let closed = hooks::run(
+        &f.store,
+        &f.env,
+        HookEvent::PostTool,
+        Client::Claude,
+        HookInput::parse(&closed_event.to_string()),
+    )
+    .expect_err("a closed root must refuse the late native read");
+    assert!(closed.to_string().contains("CLOSED_SESSION"), "{closed}");
+    assert_eq!(f.unread(&root.name), 2);
 }
 
 #[test]

@@ -37,8 +37,10 @@ Trusted Codex hooks matched eight marker calls to their parent or child
 callers in three runs. [Hook test results](docs/HARNESS-INTEGRATION.md#stock-mcp-clients).
 In separate Claude Code and Codex trials, a trusted hook routed two
 synthetic inbox reads to each of three callers. The parent saw the
-children's bodies in their test reports. Connecting the hook to each
-caller's real inbox remains open.
+children's bodies in their test reports. A stock Claude Code session on
+macOS has now read a real Another delivery twice through the candidate's
+guarded hook. The delivery stayed unread. Use `another adapter inbox-marker`
+for the marker path. Native sending and Codex mailbox delivery remain open.
 [Inbox acceptance criteria and field results](docs/HARNESS-INTEGRATION.md#explicit-native-inbox-reads).
 The four adapter process tests passed on macOS and on the Linux VPS at
 `7e7c6da7`; the macOS local-safe suite passed 1,050 tests on that revision.

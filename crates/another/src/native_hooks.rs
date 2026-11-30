@@ -311,6 +311,7 @@ pub fn event(
         store.end_actor_session(proof, id)?;
         return Ok(String::new());
     }
+    let mut inbox = None;
     if event == HookEvent::PostTool {
         if let Some(call_id) = input.call_id.as_deref() {
             let outcome = map_native_actor(profile(client), &input.raw, None)?
@@ -322,13 +323,22 @@ pub fn event(
                     return Err(e.into());
                 }
             }
+            if client == Client::Claude
+                && outcome == EditOutcome::Success
+                && registered.actor.closed_at.is_none()
+            {
+                inbox = crate::native_inbox::read(store, &env.another_home, proof, input)?;
+            }
         }
         // Ended epochs may record late outcomes, never activity/presence.
         if registered.actor.closed_at.is_some() {
             return Ok(String::new());
         }
     }
-    let reminder = store.actor_activity(proof)?;
+    let reminder = match (store.actor_activity(proof)?, inbox) {
+        (Some(reminder), Some(mail)) => Some(format!("{reminder}\n{mail}")),
+        (reminder, mail) => reminder.or(mail),
+    };
     if client == Client::Cursor && event == HookEvent::PostTool {
         if let Some(child) = another_core::cursor_task_child(&input.raw) {
             if let Some(parent) = input.session_id.as_deref() {
