@@ -47,9 +47,9 @@ one live local recipient on Unix. A stock Claude session submitted a draft
 twice and the recipient received one message. A private plaintext draft
 remains on disk. [Set up the opt-in outbox](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-claude-session).
 The Unix candidate also accepts a guarded Codex sender's single-file
-patches through the paired outbox. Stock Codex 0.172.0 echoed separate
-test-hook receipts for file creation and update. A stock Codex send to a
-real recipient and native Codex inbox delivery still need field verification.
+patches through the paired outbox. On macOS, stock Codex 0.172.0 sent
+to stock Claude Code 2.1.332. Both submit attempts returned one message ID,
+and Claude read the matching body. Native Codex inbox delivery remains open.
 [Codex sending instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-codex-session).
 [Inbox acceptance criteria and field results](docs/HARNESS-INTEGRATION.md#explicit-native-inbox-reads).
 The four adapter process tests passed on macOS and on the Linux VPS at

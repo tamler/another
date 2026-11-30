@@ -322,8 +322,16 @@ identifiers before granting access. The sender uses the built-in
    replacement line. To retry an unconfirmed submit, keep the draft bytes,
    ID and digest and change the attempt.
 
-The hook-level tests exercise sending and retry. A stock Codex send through
-the candidate to a real recipient still needs field verification.
+On macOS, stock Codex CLI 0.172.0 used the candidate hooks to send to a
+live private stdio recipient, then to a stock Claude Code 2.1.332 recipient in
+a separate trial. Each sender made three native patch calls in a workspace
+containing an isolated Another home. An operator-side controller paired the
+live addresses and supplied the two absolute paths. The first submit and
+its retry returned the same message ID. When Claude read its inbox marker,
+the trusted hook supplied the expected ID, subject and fresh body, which
+Claude reported. The store held one matching delivery, still unread and
+unacknowledged. The marker file contained no message body. These trials
+cover the Codex-to-recipient direction.
 
 The candidate checks the granted path, the completed edit and the actual
 file bytes. It accepts the Codex 0.172.0 success text observed below,
