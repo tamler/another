@@ -3,6 +3,7 @@
 mod adapter_stdio;
 mod bin_path;
 pub mod cli;
+mod codex_inbox;
 pub mod daemon;
 pub mod dashboard;
 pub mod doctor;
@@ -13,6 +14,7 @@ pub mod mcp;
 mod native_hooks;
 mod native_inbox;
 mod native_outbox;
+mod native_patch;
 pub mod needs;
 pub mod oauth_http;
 mod output;

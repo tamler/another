@@ -311,7 +311,16 @@ pub fn event(
         store.end_actor_session(proof, id)?;
         return Ok(String::new());
     }
-    let outbox = crate::native_outbox::WriteCall::recognize(&env.another_home, client, input);
+    let patch = crate::native_patch::CodexPatch::parse(client, input);
+    let inbox = crate::codex_inbox::ReadCall::recognize(
+        store,
+        &env.another_home,
+        proof,
+        patch,
+        input.call_id.as_deref(),
+    )?;
+    let outbox =
+        crate::native_outbox::WriteCall::recognize(&env.another_home, client, input, patch);
     let outbox_admission = match (&outbox, input.call_id.as_deref()) {
         (Some(write), Some(call)) => Some(write.admission_id(call)?),
         _ => None,
@@ -319,39 +328,71 @@ pub fn event(
     let mut mail_context = None;
     if event == HookEvent::PostTool {
         if let Some(call_id) = input.call_id.as_deref() {
+            // Finish an admitted edit even if the operator revoked its policy or the
+            // request directory disappeared between callbacks. Never disclose mail here.
+            let revoked = if inbox.is_none() {
+                patch
+                    .filter(|p| {
+                        Path::new(p.path).starts_with(
+                            crate::hooks::resolve_existing(&env.another_home)
+                                .join(crate::codex_inbox::DIRECTORY),
+                        )
+                    })
+                    .map(|p| crate::codex_inbox::admission_id(call_id, p))
+                    .transpose()?
+            } else {
+                None
+            };
             let mut outcome = map_native_actor(profile(client), &input.raw, None)?
                 .outcome
                 .unwrap_or(EditOutcome::Unknown);
             if client == Client::Codex
                 && outcome == EditOutcome::Success
-                && outbox
-                    .as_ref()
-                    .is_some_and(|write| !write.confirmed(call_id, &input.raw))
+                && (revoked.is_some()
+                    || inbox
+                        .as_ref()
+                        .is_some_and(|read| !read.confirmed(&input.raw))
+                    || outbox
+                        .as_ref()
+                        .is_some_and(|write| !write.confirmed(call_id, &input.raw)))
             {
                 outcome = EditOutcome::Unknown;
             }
             // A read, shell or denied Pre has no admitted operation. It cannot renew.
-            let admission = outbox_admission.as_deref().unwrap_or(call_id);
+            let admission = inbox
+                .as_ref()
+                .map(|r| r.admission.as_str())
+                .or(revoked.as_deref())
+                .or(outbox_admission.as_deref())
+                .unwrap_or(call_id);
             let completed = match store.complete_actor_edit(proof, admission, outcome) {
                 Ok(receipt) => Some(receipt).filter(|r| r.outcome == Some(EditOutcome::Success)),
                 Err(another_core::Error::Forbidden(_)) => None,
                 Err(e) => return Err(e.into()),
             };
             if registered.actor.closed_at.is_none() {
-                mail_context = match (&outbox, completed, outcome) {
-                    (Some(write), Some(receipt), EditOutcome::Success) => {
-                        let result = write
-                            .post(store, proof, call_id, &receipt, &input.raw)
-                            .unwrap_or_else(|_| write.missing_receipt());
-                        Some(result.to_string())
+                mail_context = if let Some(read) = &inbox {
+                    if completed.is_some() && outcome == EditOutcome::Success {
+                        read.post(store, proof)?
+                    } else {
+                        None
                     }
-                    (Some(write), _, _) if client == Client::Codex => {
-                        Some(write.missing_receipt().to_string())
+                } else {
+                    match (&outbox, completed, outcome) {
+                        (Some(write), Some(receipt), EditOutcome::Success) => {
+                            let result = write
+                                .post(store, proof, call_id, &receipt, &input.raw)
+                                .unwrap_or_else(|_| write.missing_receipt());
+                            Some(result.to_string())
+                        }
+                        (Some(write), _, _) if client == Client::Codex => {
+                            Some(write.missing_receipt().to_string())
+                        }
+                        (_, _, EditOutcome::Success) if client == Client::Claude => {
+                            crate::native_inbox::read(store, &env.another_home, proof, input)?
+                        }
+                        _ => None,
                     }
-                    (_, _, EditOutcome::Success) if client == Client::Claude => {
-                        crate::native_inbox::read(store, &env.another_home, proof, input)?
-                    }
-                    _ => None,
                 };
             }
         }
@@ -360,7 +401,19 @@ pub fn event(
             return Ok(String::new());
         }
     }
-    let reminder = match (store.actor_activity(proof)?, mail_context) {
+    let activity = store.actor_activity(proof)?;
+    let setup_event = match (client, event) {
+        (Client::Codex, HookEvent::SessionStart) => Some("SessionStart"),
+        (Client::Codex, HookEvent::ChildStart) => Some("SubagentStart"),
+        (Client::Codex, HookEvent::Prompt) => Some("UserPromptSubmit"),
+        _ => None,
+    };
+    if setup_event.is_some() {
+        mail_context = crate::codex_inbox::setup(store, &env.another_home, &registered)
+            .unwrap_or_else(|_| Some("Another inbox unavailable. Ask the operator to check the private request directory.".into()));
+    }
+    let setup_event = setup_event.filter(|_| mail_context.is_some());
+    let reminder = match (activity, mail_context) {
         (Some(reminder), Some(mail)) => Some(format!("{reminder}\n{mail}")),
         (reminder, mail) => reminder.or(mail),
     };
@@ -417,8 +470,21 @@ pub fn event(
             {
                 return Ok(deny(client, "Outbox edits require one canonical Add or whole-line Update of the granted draft or submit file."));
             }
-            let admission = outbox_admission.as_deref().unwrap_or(call_id);
-            store.begin_actor_edit(proof, admission, &targets, None)?;
+            let admission = if let Some(read) = &inbox {
+                read.pre(store, proof, &targets)?;
+                read.admission.as_str()
+            } else {
+                if crate::native_patch::targets_directory(
+                    &env.another_home,
+                    crate::codex_inbox::DIRECTORY,
+                    &targets,
+                ) {
+                    return Ok(deny(client, "Inbox reads require one canonical whole-line Update to your own request file."));
+                }
+                let admission = outbox_admission.as_deref().unwrap_or(call_id);
+                store.begin_actor_edit(proof, admission, &targets, None)?;
+                admission
+            };
             store.check_actor_edit(proof, admission)?;
         } else if !matches!(
             tool,
@@ -433,6 +499,7 @@ pub fn event(
     Ok(match (client, reminder) {
         (Client::Cursor, _) if event == HookEvent::Prompt => json!({"continue":true}).to_string(),
         (Client::Cursor, Some(text)) => json!({"additional_context":text}).to_string(),
+        (_, Some(text)) if setup_event.is_some() => json!({"hookSpecificOutput":{"hookEventName":setup_event,"additionalContext":text}}).to_string(),
         (_, Some(text)) if event.is_tool_event() => json!({"hookSpecificOutput":{"hookEventName":if event == HookEvent::PreEdit {"PreToolUse"} else {"PostToolUse"},"additionalContext":text}}).to_string(),
         (_, Some(text)) => text,
         _ => String::new(),

@@ -251,7 +251,7 @@ Mailbox access still requires the caller's live proof.
 On Unix, an operator can grant one live Claude actor permission to send to
 one live local actor. Use the candidate binary and the same Another home
 as the guarded hooks. Test the candidate in its own home. Builds supporting
-schema 15 or earlier refuse to open a home upgraded to schema 16.
+schema 16 or earlier refuse to open a home upgraded to this candidate's schema 17.
 See [upgrades and backups](DOCTOR.md#upgrades-and-backups).
 Get the sender's exact address from its inbox read.
 Get the recipient's address from its own inbox read or stdio greeting.
@@ -339,6 +339,39 @@ including the operation letter, absolute path and zero-second time field.
 Other response formats leave delivery unconfirmed. Check the original
 recipient before starting a new draft ID. The same plaintext retention,
 session lifetime and revocation rules apply to both clients.
+
+#### Receive in a guarded Codex session
+
+On Unix, run `another adapter codex-inbox enable` once for the selected
+Another home. Use `another adapter codex-inbox status` to inspect the
+setting and `another adapter codex-inbox disable` to turn it off.
+The default is disabled. The setting uses schema 17 and is local to the database. Restoring
+a full database backup also restores the setting in that backup.
+
+With the candidate hooks enabled, a Codex session or child receives its
+own Another address, request path and current request line in hook
+context. To read the inbox, ask that agent to check its mail. Its native
+`apply_patch` tool must replace the whole line at that path with
+`{"op":"inbox","attempt":"read1"}` using a fresh attempt ID each time.
+The sandbox must allow writes to the request directory. For example,
+with the default home, launch `codex --add-dir "$HOME/.another/native-codex-inbox"`
+to include the request directories for future children. This grants filesystem
+write access to the request tree. Another's guarded hooks check each caller's
+own path before returning mail. Keep the database and adapter credentials
+outside the sandbox's writable roots. The request file contains only the
+operation and attempt ID.
+
+The successful hook returns up to five recent unread entries for the
+authenticated caller. Entries over the hook's response budget carry the
+message ID and an omission notice. Reading leaves messages unread and
+unacknowledged. Disabling invalidates pending reads. Enabling again
+creates a new generation of request paths. A child can share what it
+read with its parent in a task report. A process with unrestricted
+access to the same OS account can access that account's Another data.
+
+Stock Codex native edits have been observed under three distinct Another
+actors in a parent-and-two-children session. Delivery of private inbox
+responses to those three stock callers is awaiting field verification.
 
 #### Codex hook names and native edits
 

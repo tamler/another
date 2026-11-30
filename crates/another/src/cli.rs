@@ -472,6 +472,9 @@ pub enum AdapterCmd {
     /// Manage operator-approved native inbox delivery grants.
     #[command(subcommand)]
     Outbox(OutboxCmd),
+    /// Manage the home-wide native Codex inbox hook policy.
+    #[command(subcommand)]
+    CodexInbox(CodexInboxCmd),
     /// Enroll a local integration; write its grant privately and print only its location.
     Enroll,
     /// Run a bounded NDJSON adapter for one process-scoped actor.
@@ -502,6 +505,16 @@ pub enum OutboxCmd {
         /// Grant ID returned by `adapter outbox allow`.
         grant_id: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CodexInboxCmd {
+    /// Enable private native Codex inbox reads for this Another home.
+    Enable,
+    /// Disable native Codex inbox reads and discard pending read pointers.
+    Disable,
+    /// Show the native Codex inbox policy state.
+    Status,
 }
 
 #[derive(Debug, Args)]
@@ -1647,6 +1660,35 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("{}", result);
             return Ok(ExitCode::SUCCESS);
         }
+        if let AdapterCmd::CodexInbox(action) = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "native Codex inbox policy refuses --unguarded-repair"
+            );
+            anyhow::ensure!(cfg!(unix), "native Codex inbox requires Unix");
+            let home = another_home()?;
+            let store = if matches!(action, CodexInboxCmd::Status) {
+                Store::open_quick(&home, Duration::from_millis(300))?
+            } else {
+                open(Some(&home))?
+            };
+            let state = match action {
+                CodexInboxCmd::Enable => {
+                    let generation = crate::codex_inbox::enable(&store, &home)?;
+                    serde_json::json!({"enabled": true, "generation": generation})
+                }
+                CodexInboxCmd::Disable => {
+                    store.disable_codex_inbox()?;
+                    serde_json::json!({"enabled": false, "generation": serde_json::Value::Null})
+                }
+                CodexInboxCmd::Status => {
+                    let generation = store.codex_inbox_generation()?;
+                    serde_json::json!({"enabled": generation.is_some(), "generation": generation})
+                }
+            };
+            println!("{state}");
+            return Ok(ExitCode::SUCCESS);
+        }
         let envelope = match cmd {
             AdapterCmd::InboxMarker => {
                 anyhow::ensure!(!cli.unguarded_repair, "inbox marker requires guarded hooks");
@@ -1659,6 +1701,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             AdapterCmd::Outbox(_) => unreachable!("handled above"),
+            AdapterCmd::CodexInbox(_) => unreachable!("handled above"),
             AdapterCmd::Enroll => unreachable!("handled above"),
             AdapterCmd::Stdio { .. } => unreachable!("handled above"),
             AdapterCmd::Event => {

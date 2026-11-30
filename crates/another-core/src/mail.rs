@@ -548,7 +548,7 @@ pub(crate) fn touch(tx: &Tx<'_>, agent_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn inbox_page(
+pub(crate) fn inbox_page(
     conn: &Connection,
     agent_id: &str,
     address: &str,

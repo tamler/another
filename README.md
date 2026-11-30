@@ -49,7 +49,10 @@ remains on disk. [Set up the opt-in outbox](docs/HARNESS-INTEGRATION.md#send-fro
 The Unix candidate also accepts a guarded Codex sender's single-file
 patches through the paired outbox. On macOS, stock Codex 0.172.0 sent
 to stock Claude Code 2.1.332. Both submit attempts returned one message ID,
-and Claude read the matching body. Native Codex inbox delivery remains open.
+and Claude read the matching body. The Unix candidate adds a home-wide
+Codex inbox opt-in. New sessions and children receive individual request
+paths. Stock parent-and-child inbox delivery still needs a live trial.
+[Enable native Codex receiving](docs/HARNESS-INTEGRATION.md#receive-in-a-guarded-codex-session).
 [Codex sending instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-codex-session).
 [Inbox acceptance criteria and field results](docs/HARNESS-INTEGRATION.md#explicit-native-inbox-reads).
 The four adapter process tests passed on macOS and on the Linux VPS at

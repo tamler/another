@@ -11,6 +11,7 @@ use crate::{checkout_ttl, Error, Result, DEFAULT_TTL_SECONDS};
 
 mod outbox;
 pub use outbox::OutboxSubmission;
+mod codex_inbox;
 
 /// `now` is the store clock of the calling transaction, never the process clock.
 pub(crate) fn acting_agent(
@@ -999,19 +1000,7 @@ impl Store {
         }
         self.write(|tx| {
             let actor = check_actor(tx, proof, tx.now, true)?;
-            let hash = fingerprint("edit.begin", &(targets, ttl_seconds))?;
-            if let Some(saved) = replay(tx, &actor, call_id, &hash)? { return Ok(saved); }
-            let mut refs = Vec::new();
-            for target in targets {
-                let lease = checkout_tx(tx, &actor, &CheckoutRight { subject_kind: SubjectKind::File, subject_key: target.clone(), ttl_seconds }, "edit_admission")?;
-                let reference = LeaseRef::from(&lease);
-                if !refs.contains(&reference) { refs.push(reference); }
-            }
-            let receipt = EditReceipt { call_id: call_id.into(), targets: refs, outcome: None, renewed: Vec::new() };
-            tx.execute("INSERT INTO actor_operations (actor_id, session_epoch, call_id, targets, admitted_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![actor.actor_id, actor.session_epoch, call_id, serde_json::to_string(&receipt.targets).map_err(|e| Error::Invalid(e.to_string()))?, tx.now])?;
-            save(tx, &actor, call_id, &hash, &receipt)?;
-            Ok(receipt)
+            begin_actor_edit_tx(tx, &actor, call_id, targets, ttl_seconds)
         })
     }
 
@@ -1188,6 +1177,48 @@ impl Store {
             })).collect()
         })
     }
+}
+
+fn begin_actor_edit_tx(
+    tx: &Tx<'_>,
+    actor: &ActorView,
+    call_id: &str,
+    targets: &[String],
+    ttl_seconds: Option<i64>,
+) -> Result<EditReceipt> {
+    let hash = fingerprint("edit.begin", &(targets, ttl_seconds))?;
+    if let Some(saved) = replay(tx, actor, call_id, &hash)? {
+        return Ok(saved);
+    }
+    let mut refs = Vec::new();
+    for target in targets {
+        let lease = checkout_tx(
+            tx,
+            actor,
+            &CheckoutRight {
+                subject_kind: SubjectKind::File,
+                subject_key: target.clone(),
+                ttl_seconds,
+            },
+            "edit_admission",
+        )?;
+        let reference = LeaseRef::from(&lease);
+        if !refs.contains(&reference) {
+            refs.push(reference);
+        }
+    }
+    let receipt = EditReceipt {
+        call_id: call_id.into(),
+        targets: refs,
+        outcome: None,
+        renewed: Vec::new(),
+    };
+    tx.execute(
+        "INSERT INTO actor_operations (actor_id, session_epoch, call_id, targets, admitted_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![actor.actor_id, actor.session_epoch, call_id, serde_json::to_string(&receipt.targets).map_err(|e| Error::Invalid(e.to_string()))?, tx.now],
+    )?;
+    save(tx, actor, call_id, &hash, &receipt)?;
+    Ok(receipt)
 }
 
 fn release_compatibility_tx(tx: &Tx<'_>, owner: &str, name: &str) -> Result<()> {
