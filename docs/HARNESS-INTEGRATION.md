@@ -215,6 +215,14 @@ verification. Harnesses can also share context through transcripts.
 The product still needs to verify a successful inbox tool call and select
 the live actor's mailbox before returning real mail.
 
+In separate failure trials, each client called a synthetic MCP tool that
+returned `isError: true`. Claude emitted `PostToolUseFailure` without a tool
+response. Codex reported the error and the probe recorded no body or receipt.
+For integrations that include a response on `PostToolUse`, Another records
+a boolean `isError: true` in either `tool_response` or `tool_output` as
+a failed execution. This classification describes the outcome of a call.
+Mailbox access still requires the caller's live proof.
+
 #### Marker calls
 
 Claude Code 2.1.332 and Codex CLI 0.172.0 each called the same local MCP

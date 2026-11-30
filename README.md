@@ -28,6 +28,8 @@ directly through `another serve --stdio --ready-work`. Neither client saw
 the unadmitted proposal. Native message exchange without the bridge remains open.
 This discovery route works in MCP-only sessions. The candidate's guarded
 PreToolUse hook currently refuses the MCP call.
+Native hook bookkeeping recognizes an explicit MCP error in either supported
+response field, even when another field reports success.
 Released work becomes visible to these clients once its one-hour skip expires,
 provided it is still ready and unreserved.
 [Connect Claude Code or Codex](docs/HARNESS-INTEGRATION.md#discover-admitted-work).

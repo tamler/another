@@ -117,3 +117,35 @@ fn codex_failed_execution_is_not_reported_as_success() {
     let binding = map_native_actor(NativeProfile::Codex0171, &json!({"session_id":"root", "hook_event_name":"PostToolUse", "tool_response":{"exit_code":1}}), None).unwrap();
     assert_eq!(binding.outcome, Some(EditOutcome::FailedExecution));
 }
+
+#[test]
+fn explicit_mcp_error_is_preserved_in_native_post_outcomes() {
+    for (fields, expected) in [
+        (
+            json!({"tool_response":{"isError":true,"success":true}}),
+            EditOutcome::FailedExecution,
+        ),
+        (
+            json!({"tool_output":{"isError":true,"is_error":false}}),
+            EditOutcome::FailedExecution,
+        ),
+        (
+            json!({"tool_response":{"isError":false},"tool_output":{"isError":true}}),
+            EditOutcome::FailedExecution,
+        ),
+        (
+            json!({"tool_response":{"isError":false,"exit_code":1}}),
+            EditOutcome::FailedExecution,
+        ),
+        (
+            json!({"tool_response":{"isError":false}}),
+            EditOutcome::Success,
+        ),
+    ] {
+        let mut event = fields;
+        event["session_id"] = json!("root");
+        event["hook_event_name"] = json!("PostToolUse");
+        let binding = map_native_actor(NativeProfile::Codex0171, &event, None).unwrap();
+        assert_eq!(binding.outcome, Some(expected), "{event}");
+    }
+}
