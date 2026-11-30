@@ -161,6 +161,9 @@ pub enum CompatibilityAction {
         lease: Option<LeaseRef>,
         note: Option<String>,
     },
+    Acknowledge {
+        message_id: String,
+    },
     ClaimRequest {
         request_id: String,
     },
@@ -171,10 +174,12 @@ impl Store {
     /// not log it: registration and actor requests contain private capabilities.
     pub fn agent_contract(&self, request: AgentEnvelope) -> Result<Value> {
         if request.major != 1
-            || request
-                .required_features
-                .iter()
-                .any(|f| !matches!(f.as_str(), "leases" | "session_end" | "exact_targets"))
+            || request.required_features.iter().any(|f| {
+                !matches!(
+                    f.as_str(),
+                    "leases" | "session_end" | "exact_targets" | "mail_ack"
+                )
+            })
         {
             return Err(Error::Invalid(
                 "INCOMPATIBLE_VERSION: expected another.agent/1 and supported required features"
@@ -333,6 +338,12 @@ impl Store {
                                     ..Default::default()
                                 }),
                             )?,
+                            CompatibilityAction::Acknowledge { message_id } => {
+                                compatibility_effect(
+                                    effect_may_have_committed,
+                                    scoped.acknowledge(&key, &[message_id], true),
+                                )?
+                            }
                             CompatibilityAction::ClaimRequest { request_id } => {
                                 compatibility_effect(
                                     effect_may_have_committed,

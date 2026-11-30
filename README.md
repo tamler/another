@@ -18,8 +18,9 @@ cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. No release has been published.
 
 This portable-handoff branch includes `another adapter stdio --label NAME` for
-harnesses that can dedicate a child process to each agent. It lets agents
-exchange messages and discover admitted work without a hook pack.
+harnesses that can dedicate a child process to each agent. Agents can exchange
+messages, acknowledge a delivery and discover admitted work without a hook
+pack. Reading a message leaves it unread until the recipient acknowledges it.
 Real Claude Code and Codex sessions exchanged messages in both directions
 through a temporary bridge. For stock clients on this candidate branch,
 fresh Claude Code and Codex sessions both found the same admitted item
@@ -32,6 +33,9 @@ provided it is still ready and unreserved.
 [Connect Claude Code or Codex](docs/HARNESS-INTEGRATION.md#discover-admitted-work).
 Trusted Codex hooks matched eight marker calls to their parent or child
 callers in three runs. [Hook test results](docs/HARNESS-INTEGRATION.md#stock-mcp-clients).
+The planned native inbox requires an explicit read by the receiving agent.
+Reading must leave its messages unread so the agent can retry. Private delivery
+through a trusted hook is still under test. [Inbox acceptance criteria](docs/HARNESS-INTEGRATION.md#explicit-native-inbox-reads).
 The four adapter process tests passed on macOS and on the Linux VPS at
 `7e7c6da7`; the macOS local-safe suite passed 1,050 tests on that revision.
 Hosts choose how many adapters to keep live. See [connecting a harness](docs/HARNESS-INTEGRATION.md)

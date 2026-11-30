@@ -59,6 +59,19 @@ delivery. Each request and reply occupies one line. On this pipe, a repeated
 mutation must use the same request ID and arguments. A restarted process has
 a new actor; resending under it can create a second message.
 
+If the greeting lists `acknowledge` in `capabilities`, the recipient can
+acknowledge one message explicitly. Substitute the message ID from the
+inbox entry. A successful acknowledgement marks that delivery read and
+acknowledged and removes it from the recipient's unread count.
+
+```json
+{"major":1,"minor":0,"request_id":"receipt-1","operation":{"op":"acknowledge","message_id":"MESSAGE_ID"}}
+```
+
+If the reply is lost, retry on the same pipe with the same request ID and
+message ID. On older servers, leave the message unread if the greeting
+omits this capability. Sending an unknown operation can close the session.
+
 The inbox returns a bounded page of messages, newest first. It leaves read
 state unchanged. If a page exceeds the response limit, retry the read with a
 smaller `limit`. The greeting lists the supported limits. Queue claims need
@@ -171,6 +184,31 @@ and omitted the proposal. Both clients reported the admitted task's ID
 and title. This trial covered discovery only.
 
 ### Native hook evidence
+
+#### Explicit native inbox reads
+
+The proposed native inbox lets an agent ask for its own mail. Only that
+explicit read may return message bodies through the caller's trusted hook.
+Routine hooks stay quiet. A read leaves the messages unread and a separate
+acknowledgement records receipt. The client may retain returned mail in
+the caller's transcript.
+
+Before enabling this route, verify that a parent and two children each
+receive their own distinct test message, can read it again, and receive
+no other actor's body from the hook. The tool call must complete
+successfully before the hook supplies mail. A missing callback or closed
+actor session must leave mail available to an authorized reader. A live
+transport test with synthetic bodies checks client behavior. The product
+also needs proof-bound mailbox selection and independent read-state checks.
+
+In a synthetic test on 30 November 2026, a fresh Claude Code 2.1.332
+parent and two children each invoked one shared MCP tool twice. Only the
+post-tool hook supplied the synthetic body. Each caller reported the same
+short receipt on both reads. All three receipts differed and matched that
+caller's delivery log. This checks hook routing. A client can still share
+context through child reports or transcripts.
+
+#### Marker calls
 
 Claude Code 2.1.332 and Codex CLI 0.172.0 each called the same local MCP
 marker tool from a root and two child agents on 30 November 2026 (Manila).

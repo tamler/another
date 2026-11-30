@@ -4,9 +4,11 @@ use std::sync::{
 };
 
 use another_core::{
-    ActorProof, CheckoutRight, Clock, EditOutcome, LeaseRef, RegisteredActor, Store, SubjectKind,
-    DEFAULT_TTL_SECONDS,
+    ActorProof, AgentEnvelope, AgentOperation, CheckoutRight, Clock, CompatibilityAction,
+    EditOutcome, InboxQuery, LeaseRef, Program, RegisterAgent, RegisteredActor, SendMessage, Store,
+    SubjectKind, DEFAULT_TTL_SECONDS,
 };
+use serde_json::Value;
 
 struct Fixture {
     store: Store,
@@ -329,6 +331,188 @@ fn child_end_releases_its_branch_only() {
             .end_actor_session(&f.root.proof, "root-end")
             .unwrap()
             .len(),
+        2
+    );
+}
+
+#[test]
+fn inbox_reads_leave_mail_unread_and_acknowledgement_is_actor_bound() {
+    let f = Fixture::new();
+    let repair = f.store.clone().unguarded_repair();
+    repair
+        .register_agent(RegisterAgent {
+            name: "synthetic-sender".into(),
+            program: Program::Claude,
+            project: None,
+            model: None,
+            description: None,
+        })
+        .unwrap();
+    let deliver = |actor: &RegisteredActor, body: &str| {
+        repair
+            .send_message(SendMessage {
+                from: "synthetic-sender".into(),
+                to: vec![actor.actor.name.clone()],
+                subject: "private inbox test".into(),
+                body: body.into(),
+                ack_required: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .message_id
+    };
+    let deliveries = [
+        deliver(&f.root, "root-only synthetic mail"),
+        deliver(&f.child, "child-only synthetic mail"),
+        deliver(&f.sibling, "sibling-only synthetic mail"),
+    ];
+
+    let read = |actor: &RegisteredActor| {
+        f.store
+            .actor_inbox(
+                &actor.proof,
+                InboxQuery {
+                    unread_only: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let read_all = |actor: &RegisteredActor| {
+        f.store
+            .actor_inbox(
+                &actor.proof,
+                InboxQuery {
+                    unread_only: false,
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let before_reads = f.store.events(500).unwrap().len();
+    for (index, (actor, expected_body)) in [
+        (&f.root, "root-only synthetic mail"),
+        (&f.child, "child-only synthetic mail"),
+        (&f.sibling, "sibling-only synthetic mail"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for _ in 0..2 {
+            let inbox = read(actor);
+            assert_eq!(inbox.messages.len(), 1);
+            assert_eq!(inbox.messages[0].message.body, expected_body);
+            assert_eq!(inbox.messages[0].message.message_id, deliveries[index]);
+            assert!(inbox.messages[0].read_at.is_none());
+            assert!(inbox.messages[0].acked_at.is_none());
+        }
+    }
+    assert_eq!(f.store.events(500).unwrap().len(), before_reads);
+
+    let acknowledge = |proof: &ActorProof, request_id: &str, message_id: &str| {
+        f.store.agent_contract(AgentEnvelope {
+            major: 1,
+            minor: 0,
+            request_id: request_id.into(),
+            required_features: vec!["mail_ack".into()],
+            operation: AgentOperation::Compatibility {
+                actor: proof.clone(),
+                action: CompatibilityAction::Acknowledge {
+                    message_id: message_id.into(),
+                },
+            },
+        })
+    };
+
+    let ack_event_count = || {
+        f.store
+            .events(500)
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == "delivery.acked")
+            .count()
+    };
+    let before_wrong_actor = ack_event_count();
+    let wrong_actor =
+        acknowledge(&f.sibling.proof, "sibling-cannot-ack-child", &deliveries[1]).unwrap_err();
+    assert!(
+        wrong_actor.to_string().contains("not delivered"),
+        "{wrong_actor}"
+    );
+    assert_eq!(ack_event_count(), before_wrong_actor);
+    assert!(read(&f.child).messages[0].acked_at.is_none());
+
+    let child_ack = acknowledge(&f.child.proof, "child-ack", &deliveries[1]).unwrap();
+    f.advance(1);
+    let replay = acknowledge(&f.child.proof, "child-ack", &deliveries[1]).unwrap();
+    assert_eq!(replay["request_id"], child_ack["request_id"]);
+    assert_eq!(
+        replay["result"]["projection"], child_ack["result"]["projection"],
+        "same request id must replay its stored receipt"
+    );
+    assert!(child_ack["result"]["projection"]["updated"]
+        .as_array()
+        .unwrap()
+        .contains(&Value::String(deliveries[1].clone())));
+    let reused_request = acknowledge(&f.child.proof, "child-ack", &deliveries[0]).unwrap_err();
+    assert!(
+        reused_request
+            .to_string()
+            .contains("request_id reused with different input"),
+        "{reused_request}"
+    );
+    let after_child_ack = f.store.events(500).unwrap();
+    assert_eq!(
+        after_child_ack
+            .iter()
+            .filter(|event| event.kind == "delivery.acked")
+            .count(),
+        1
+    );
+
+    let unread_on_close = deliver(&f.child, "unread at session close");
+    f.store
+        .end_actor_session(&f.child.proof, "child-mail-end")
+        .unwrap();
+    let closed_ack = acknowledge(&f.child.proof, "closed-child-ack", &unread_on_close).unwrap_err();
+    assert!(
+        closed_ack.to_string().contains("CLOSED_SESSION"),
+        "{closed_ack}"
+    );
+    assert_eq!(ack_event_count(), 1);
+    let closed_inbox = f
+        .store
+        .actor_inbox(
+            &f.child.proof,
+            InboxQuery {
+                unread_only: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{closed_inbox:?}").contains("CLOSED_SESSION"));
+    assert!(read(&f.root).messages[0].acked_at.is_none());
+    assert!(read(&f.sibling).messages[0].acked_at.is_none());
+
+    let root_ack = acknowledge(&f.root.proof, "root-ack", &deliveries[0]).unwrap();
+    assert_eq!(
+        root_ack["result"]["projection"]["updated"][0],
+        deliveries[0]
+    );
+    assert!(read_all(&f.root).messages[0].read_at.is_some());
+    assert!(read_all(&f.root).messages[0].acked_at.is_some());
+    assert!(read(&f.sibling).messages[0].read_at.is_none());
+    assert!(read(&f.sibling).messages[0].acked_at.is_none());
+    assert_eq!(
+        f.store
+            .events(500)
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == "delivery.acked")
+            .count(),
         2
     );
 }

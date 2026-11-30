@@ -220,6 +220,97 @@ fn two_processes_exchange_private_actor_messages_and_replay_writes() {
 }
 
 #[test]
+fn explicit_inbox_acknowledgement_is_proof_bound_and_replayable() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("another");
+    let store = Store::open(&home).unwrap();
+    let mut recipient = AdapterProcess::start(&home, "ack-recipient");
+    let hello = recipient.read_value();
+    assert_eq!(hello["major"], 1);
+    assert_eq!(hello["minor"], 0);
+    assert!(hello["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|capability| capability == "acknowledge"));
+
+    let repair = Store::open(&home).unwrap().unguarded_repair();
+    repair
+        .register_agent(RegisterAgent {
+            name: "synthetic-ack-sender".into(),
+            program: Program::Claude,
+            project: None,
+            model: None,
+            description: None,
+        })
+        .unwrap();
+    let message = repair
+        .send_message(SendMessage {
+            from: "synthetic-ack-sender".into(),
+            to: vec![hello["actor"]["name"].as_str().unwrap().into()],
+            subject: "synthetic acknowledgement".into(),
+            body: "private synthetic acknowledgement body".into(),
+            ack_required: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let first_read = recipient.request(request(
+        "ack-inbox-before",
+        json!({"op":"inbox","limit":10,"unread_only":true}),
+    ));
+    let repeated_read = recipient.request(request(
+        "ack-inbox-repeat",
+        json!({"op":"inbox","limit":10,"unread_only":true}),
+    ));
+    assert_eq!(first_read["ok"], true, "{first_read}");
+    assert_eq!(repeated_read["ok"], true, "{repeated_read}");
+    for inbox in [&first_read, &repeated_read] {
+        let item = &inbox["result"]["messages"][0];
+        assert_eq!(item["message_id"], message.message_id);
+        assert_eq!(item["body"], "private synthetic acknowledgement body");
+        assert!(item["read_at"].is_null());
+        assert!(item["acked_at"].is_null());
+    }
+
+    let acknowledgement = request(
+        "ack-message-once",
+        json!({"op":"acknowledge","message_id":message.message_id}),
+    );
+    let acknowledged = recipient.request(acknowledgement.clone());
+    let replayed = recipient.request(acknowledgement);
+    assert_eq!(acknowledged["ok"], true, "{acknowledged}");
+    assert_eq!(replayed["ok"], true, "{replayed}");
+    assert_eq!(
+        acknowledged["result"]["result"]["projection"], replayed["result"]["result"]["projection"],
+        "an identical request id returns its stored acknowledgement receipt"
+    );
+
+    let ack_events = || {
+        store
+            .events(500)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "delivery.acked")
+            .count()
+    };
+    assert_eq!(ack_events(), 1);
+    let after_ack = recipient.request(request(
+        "ack-inbox-after",
+        json!({"op":"inbox","limit":10,"unread_only":false}),
+    ));
+    assert_eq!(after_ack["ok"], true, "{after_ack}");
+    let item = &after_ack["result"]["messages"][0];
+    assert_eq!(item["message_id"], message.message_id);
+    assert!(item["read_at"].is_string());
+    assert!(item["acked_at"].is_string());
+    assert_eq!(ack_events(), 1);
+
+    recipient.close_stdin();
+    assert!(recipient.wait().success());
+}
+
+#[test]
 fn oversized_inbox_returns_recoverable_error_and_keeps_actor_open() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("another");

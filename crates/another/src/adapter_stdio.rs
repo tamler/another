@@ -46,6 +46,9 @@ enum Operation {
         subject: String,
         body: String,
     },
+    Acknowledge {
+        message_id: String,
+    },
     Next {
         ttl_seconds: Option<i64>,
     },
@@ -131,6 +134,7 @@ impl Session {
             "scope": "one process root; child actors are not inferred",
             "capabilities": [
                 "inbox",
+                "acknowledge",
                 "ready",
                 "send",
                 "queue_next",
@@ -198,6 +202,9 @@ impl Session {
                         ..Default::default()
                     },
                 )?)?)
+            }
+            Operation::Acknowledge { message_id } => {
+                self.compatibility(request_id, CompatibilityAction::Acknowledge { message_id })
             }
             Operation::Send { to, subject, body } => {
                 let target = self.store.agent(&to).map_err(|_| {

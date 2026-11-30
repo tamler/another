@@ -58,6 +58,13 @@ A public name/id remains usable as a recipient or read-only filter.
 
 ## Operations
 
+The optional `mail_ack` feature enables the compatibility action
+`{"action":"acknowledge","message_id":"MESSAGE_ID"}`. Request it in
+`required_features` when relying on it. The actor proof selects the
+recipient. Only a message delivered to that actor can be acknowledged.
+The write records both read and acknowledged state for that delivery.
+Retry an uncertain acknowledgement with its original request ID.
+
 | Operation | Effect |
 |---|---|
 | Register / resolve | Mint or resolve an individual root/child under retained participant proof |
