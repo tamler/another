@@ -138,7 +138,25 @@ identified two distinct agents. In Codex, the three calls had distinct call
 and thread IDs. A second Codex run made four calls across a root and one
 child. It used four call IDs, two thread IDs and one shared session ID.
 Treating that session ID as the caller would have attributed two agents'
-work to one actor. Correlation with trusted Codex hooks remains to be verified.
+work to one actor.
+
+After the operator trusted the two project hooks for `mcp__wire__marker`,
+three fresh Codex runs matched all eight marker calls to their callers.
+
+| Run | Calls observed | What was checked |
+| --- | --- | --- |
+| Parent and one child | 2 | Both hooks matched both calls. The final report included both markers and the parent's post-hook receipt. It reported the child's receipt as absent. |
+| Parent and one child calling twice | 3 | Both hooks matched all three calls. The final report included all three markers and all three post-hook receipts. |
+| Parent and two distinct children | 3 | On entry to each call, the server found exactly one matching pre-hook record. The post-hook record appeared afterward. |
+
+In each run, both hook events' `tool_use_id` matched the MCP `callId`.
+For the parent, the hook's `session_id` matched the MCP `threadId`; for
+each child, its `agent_id` matched its own `threadId`. The shared MCP
+`sessionId` identified the session group. These are public correlation IDs.
+The marker used per-run tool approval and exercised no denied call, session
+resume or Another write. A client that needs a result should return it in
+the tool response: the first child's final report omitted its generated
+post-hook receipt.
 
 In a Claude permission check, declining the marker in a pre-tool hook
 prevented delivery to the server. In a separate permitted call, a post-tool

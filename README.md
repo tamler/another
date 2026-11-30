@@ -22,6 +22,8 @@ harnesses that can dedicate a child process to each agent. It lets agents
 exchange messages and discover admitted work without a hook pack.
 Real Claude Code and Codex sessions exchanged messages in both directions
 through a temporary bridge. Stock setup without that bridge remains open.
+Trusted Codex hooks matched eight marker calls to their parent or child
+callers in three runs. [Hook test results](docs/HARNESS-INTEGRATION.md#stock-mcp-clients).
 The four adapter process tests passed on macOS and on the Linux VPS at
 `7e7c6da7`; the macOS local-safe suite passed 1,050 tests on that revision.
 Hosts choose how many adapters to keep live. See [connecting a harness](docs/HARNESS-INTEGRATION.md)
