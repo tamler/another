@@ -1190,7 +1190,8 @@ fn upgrade_drops_cross_checkout_blocks() {
     // from worktree B that the build of that schema recorded against the hold in A.
     let db = Connection::open(&db_path).unwrap();
     db.execute_batch(
-        "DROP TABLE lease_projections;
+        "DROP TABLE native_outbox_grants;
+        DROP TABLE lease_projections;
         DROP TABLE actor_operations;
         DROP TABLE contract_receipts;
         DROP TABLE right_leases;
