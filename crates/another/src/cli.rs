@@ -469,6 +469,9 @@ pub enum Command {
 pub enum AdapterCmd {
     /// Create the harmless file a Claude session can explicitly Read to check its own inbox.
     InboxMarker,
+    /// Manage operator-approved native inbox delivery grants.
+    #[command(subcommand)]
+    Outbox(OutboxCmd),
     /// Enroll a local integration; write its grant privately and print only its location.
     Enroll,
     /// Run a bounded NDJSON adapter for one process-scoped actor.
@@ -481,6 +484,24 @@ pub enum AdapterCmd {
     Event,
     /// Read actors, lease history and adapter coverage without updating them.
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OutboxCmd {
+    /// Allow one exact live actor to deliver native inbox messages to another.
+    Allow {
+        /// Exact canonical sender actor address.
+        #[arg(long)]
+        from: String,
+        /// Exact canonical recipient actor address.
+        #[arg(long)]
+        to: String,
+    },
+    /// Revoke a native inbox delivery grant by its ID.
+    Revoke {
+        /// Grant ID returned by `adapter outbox allow`.
+        grant_id: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1610,6 +1631,22 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             );
             return Ok(ExitCode::SUCCESS);
         }
+        if let AdapterCmd::Outbox(action) = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "native outbox grants refuse --unguarded-repair"
+            );
+            let home = another_home()?;
+            let store = open(Some(&home))?;
+            let result = match action {
+                OutboxCmd::Allow { from, to } => {
+                    crate::native_outbox::allow(&store, &home, from, to)?
+                }
+                OutboxCmd::Revoke { grant_id } => crate::native_outbox::revoke(&store, grant_id)?,
+            };
+            println!("{}", result);
+            return Ok(ExitCode::SUCCESS);
+        }
         let envelope = match cmd {
             AdapterCmd::InboxMarker => {
                 anyhow::ensure!(!cli.unguarded_repair, "inbox marker requires guarded hooks");
@@ -1621,6 +1658,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 return Ok(ExitCode::SUCCESS);
             }
+            AdapterCmd::Outbox(_) => unreachable!("handled above"),
             AdapterCmd::Enroll => unreachable!("handled above"),
             AdapterCmd::Stdio { .. } => unreachable!("handled above"),
             AdapterCmd::Event => {

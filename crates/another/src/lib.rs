@@ -12,6 +12,7 @@ mod legacy_repair;
 pub mod mcp;
 mod native_hooks;
 mod native_inbox;
+mod native_outbox;
 pub mod needs;
 pub mod oauth_http;
 mod output;

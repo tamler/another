@@ -311,23 +311,37 @@ pub fn event(
         store.end_actor_session(proof, id)?;
         return Ok(String::new());
     }
-    let mut inbox = None;
+    let outbox = crate::native_outbox::WriteCall::recognize(&env.another_home, client, input);
+    let outbox_admission = match (&outbox, input.call_id.as_deref()) {
+        (Some(write), Some(call)) => Some(write.admission_id(call)?),
+        _ => None,
+    };
+    let mut mail_context = None;
     if event == HookEvent::PostTool {
         if let Some(call_id) = input.call_id.as_deref() {
             let outcome = map_native_actor(profile(client), &input.raw, None)?
                 .outcome
                 .unwrap_or(EditOutcome::Unknown);
             // A read, shell or denied Pre has no admitted operation. It cannot renew.
-            if let Err(e) = store.complete_actor_edit(proof, call_id, outcome) {
-                if !matches!(e, another_core::Error::Forbidden(_)) {
-                    return Err(e.into());
-                }
-            }
+            let admission = outbox_admission.as_deref().unwrap_or(call_id);
+            let completed = match store.complete_actor_edit(proof, admission, outcome) {
+                Ok(receipt) => Some(receipt).filter(|r| r.outcome == Some(EditOutcome::Success)),
+                Err(another_core::Error::Forbidden(_)) => None,
+                Err(e) => return Err(e.into()),
+            };
             if client == Client::Claude
                 && outcome == EditOutcome::Success
                 && registered.actor.closed_at.is_none()
             {
-                inbox = crate::native_inbox::read(store, &env.another_home, proof, input)?;
+                mail_context = match (&outbox, completed) {
+                    (Some(write), Some(receipt)) => {
+                        let result = write
+                            .post(store, proof, call_id, &receipt, &input.raw)
+                            .unwrap_or_else(|_| write.missing_receipt());
+                        Some(result.to_string())
+                    }
+                    _ => crate::native_inbox::read(store, &env.another_home, proof, input)?,
+                };
             }
         }
         // Ended epochs may record late outcomes, never activity/presence.
@@ -335,7 +349,7 @@ pub fn event(
             return Ok(String::new());
         }
     }
-    let reminder = match (store.actor_activity(proof)?, inbox) {
+    let reminder = match (store.actor_activity(proof)?, mail_context) {
         (Some(reminder), Some(mail)) => Some(format!("{reminder}\n{mail}")),
         (reminder, mail) => reminder.or(mail),
     };
@@ -385,8 +399,12 @@ pub fn event(
                     }
                 }
             }
-            store.begin_actor_edit(proof, call_id, &targets, None)?;
-            store.check_actor_edit(proof, call_id)?;
+            if let Some(write) = &outbox {
+                write.pre(store, proof)?;
+            }
+            let admission = outbox_admission.as_deref().unwrap_or(call_id);
+            store.begin_actor_edit(proof, admission, &targets, None)?;
+            store.check_actor_edit(proof, admission)?;
         } else if !matches!(
             tool,
             "Read" | "read_file" | "Glob" | "Grep" | "Search" | "list_dir" | "Task" | "Agent"

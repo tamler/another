@@ -41,7 +41,7 @@ pub use activity::{
 };
 pub use actor_leases::{
     ActorProof, ActorView, CheckoutRight, EditOutcome, EditReceipt, LeaseRef, OperationView,
-    ParticipantProof, RegisteredActor, RightLease, SubjectKind, IDLE_REMINDER,
+    OutboxSubmission, ParticipantProof, RegisteredActor, RightLease, SubjectKind, IDLE_REMINDER,
 };
 pub use agent_contract::{AgentEnvelope, AgentOperation, CompatibilityAction};
 pub use board::{

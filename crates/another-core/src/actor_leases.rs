@@ -9,6 +9,9 @@ use crate::crypto::{request_nonce, sha256_hex};
 use crate::store::{new_id, Store, Tx};
 use crate::{checkout_ttl, Error, Result, DEFAULT_TTL_SECONDS};
 
+mod outbox;
+pub use outbox::OutboxSubmission;
+
 /// `now` is the store clock of the calling transaction, never the process clock.
 pub(crate) fn acting_agent(
     conn: &Connection,
@@ -541,6 +544,49 @@ fn load_lease(conn: &Connection, id: &str) -> Result<RightLease> {
     .ok_or_else(|| Error::NotFound("unknown lease".into()))
 }
 
+fn file_subject_key(key: &str) -> Result<String> {
+    let path = std::path::Path::new(key);
+    // The serving process's folder is not the caller's (a daemon or MCP server
+    // serves many callers), so a relative target is refused, never guessed. The
+    // caller makes it absolute from its own working folder.
+    if !path.is_absolute() {
+        return Err(Error::Invalid(
+            "exact absolute file target required; resolve relative paths from the caller's working folder".into(),
+        ));
+    }
+    let absolute = path.to_path_buf();
+    let canonical =
+        if std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink()) {
+            crate::repo::resolve_existing(
+                absolute
+                    .parent()
+                    .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
+            )
+            .join(
+                absolute
+                    .file_name()
+                    .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
+            )
+        } else {
+            crate::repo::resolve_existing(&absolute)
+        };
+    if canonical.is_dir() {
+        return Err(Error::Invalid("exact file target required".into()));
+    }
+    let existing_parent = canonical.ancestors().skip(1).find(|p| p.is_dir());
+    Ok(if existing_parent.is_some_and(crate::holds::folds_case) {
+        canonical.to_string_lossy().to_lowercase()
+    } else {
+        canonical.to_string_lossy().into_owned()
+    })
+}
+
+impl RightLease {
+    pub fn matches_file(&self, path: &str) -> Result<bool> {
+        Ok(self.subject_kind == SubjectKind::File && self.subject_key == file_subject_key(path)?)
+    }
+}
+
 fn checkout_tx(
     tx: &Tx<'_>,
     actor: &ActorView,
@@ -555,40 +601,7 @@ fn checkout_tx(
         return Err(Error::Invalid("invalid lease subject key".into()));
     }
     if input.subject_kind == SubjectKind::File {
-        let path = std::path::Path::new(&input.subject_key);
-        // The serving process's folder is not the caller's (a daemon or MCP server
-        // serves many callers), so a relative target is refused, never guessed. The
-        // caller makes it absolute from its own working folder.
-        if !path.is_absolute() {
-            return Err(Error::Invalid(
-                "exact absolute file target required; resolve relative paths from the caller's working folder".into(),
-            ));
-        }
-        let absolute = path.to_path_buf();
-        let canonical =
-            if std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink()) {
-                crate::repo::resolve_existing(
-                    absolute
-                        .parent()
-                        .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
-                )
-                .join(
-                    absolute
-                        .file_name()
-                        .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
-                )
-            } else {
-                crate::repo::resolve_existing(&absolute)
-            };
-        if canonical.is_dir() {
-            return Err(Error::Invalid("exact file target required".into()));
-        }
-        let existing_parent = canonical.ancestors().skip(1).find(|p| p.is_dir());
-        input.subject_key = if existing_parent.is_some_and(crate::holds::folds_case) {
-            canonical.to_string_lossy().to_lowercase()
-        } else {
-            canonical.to_string_lossy().into_owned()
-        };
+        input.subject_key = file_subject_key(&input.subject_key)?;
     }
     if input.subject_key.is_empty()
         || input.subject_key.len() > 8192

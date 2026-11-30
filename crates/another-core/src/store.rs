@@ -1667,6 +1667,18 @@ DELETE FROM queue_sessions;
 DELETE FROM hold_waits;
 DELETE FROM queue_settings WHERE key = 'grace_seconds';
 "#,
+    // Native outbox grants bind one sender and recipient to the actor epochs
+    // authorized for the delivery. These grants stay local, never event-built.
+    r#"
+CREATE TABLE native_outbox_grants (
+    grant_id        TEXT PRIMARY KEY,
+    sender_id       TEXT NOT NULL REFERENCES contract_actors(actor_id),
+    sender_epoch    INTEGER NOT NULL CHECK (sender_epoch > 0),
+    recipient_id    TEXT NOT NULL REFERENCES contract_actors(actor_id),
+    recipient_epoch INTEGER NOT NULL CHECK (recipient_epoch > 0),
+    UNIQUE (sender_id, sender_epoch, recipient_id, recipient_epoch)
+);
+"#,
 ];
 
 /// Switch to WAL. While several connections convert a new database at once, SQLite answers
@@ -2041,6 +2053,7 @@ const CATALOGS: &[&str] = &[
     "64dbec6f2d3fd1bbe217ca67bfa028fd5d918904278683eefa7032ed96e89c9e",
     "f65ca9ad576af350c6cfe28f6dd3a1d9a30b1cc10c6f55fb23ae753defd486d0",
     "ebf54c188d1644e018652cf19bbb1e741b035374d713e2f1580e9b386491fc7f",
+    "9addd023fb91e528e8a9bb2fd0acebf19919fa0cdc92f8b8efd95c1c3affbfac",
 ];
 
 /// The digest this build holds for schema `version`.
@@ -2488,6 +2501,7 @@ mod upgrade_tests {
              DROP TABLE actor_operations;
              DROP TABLE contract_receipts;
              DROP TABLE right_leases;
+             DROP TABLE native_outbox_grants;
              DROP TABLE contract_actors;
              DROP TABLE session_scopes;
              DROP TABLE contract_participants;

@@ -222,8 +222,7 @@ unacknowledged. The parent's final response included all three bodies.
 
 This trial covered successful Claude reads and mailbox selection for the
 three callers. Interrupted reads and recovery after a session closes were
-outside the live trial. Stock-client sending and Codex mailbox delivery
-remain open.
+outside the live trial. Native Codex sending and mailbox delivery remain open.
 
 On 30 November 2026, Claude Code 2.1.332 and Codex CLI 0.172.0 each
 ran the same six-read test with a parent and two children. Only the
@@ -246,6 +245,64 @@ For integrations that include a response on `PostToolUse`, Another records
 a boolean `isError: true` in either `tool_response` or `tool_output` as
 a failed execution. This classification describes the outcome of a call.
 Mailbox access still requires the caller's live proof.
+
+#### Send from a guarded Claude session
+
+On Unix, an operator can grant one live Claude actor permission to send to
+one live local actor. Use the candidate binary and the same Another home
+as the guarded hooks. Test the candidate in its own home. Builds supporting
+schema 15 or earlier refuse to open a home upgraded to schema 16.
+See [upgrades and backups](DOCTOR.md#upgrades-and-backups).
+Get the sender's exact address from its inbox read.
+Get the recipient's address from its own inbox read or stdio greeting.
+In a terminal, substitute those addresses in this command.
+
+```sh
+another adapter outbox allow --from SENDER_ADDRESS --to RECIPIENT_ADDRESS
+```
+
+The JSON result includes the grant ID and the absolute paths named
+`draft` and `submit`. Give those two paths to the sender. If the client
+needs additional file access, grant access only to their containing
+directory. It contains **plaintext**. Drafts can also appear in client
+transcripts and backups. Repeating the command for the same two live
+actors returns the existing grant. Allowing it again after revocation
+creates a new grant.
+
+1. Use Claude's built-in **Write** on the draft path. Write one JSON object,
+   for example `{"id":"review-42","subject":"Migration review","body":"Please review the migration."}`.
+   Another returns the draft ID and the SHA-256 of the exact bytes. This
+   step leaves the recipient's mailbox untouched.
+2. To send, use **Write** on the submit path. Use the ID and digest from
+   the draft receipt, for example
+   `{"op":"send","id":"review-42","sha256":"DIGEST_FROM_RECEIPT","attempt":"first"}`.
+   A successful hook response contains `"outbox":"sent"` and the message ID.
+   Reading either working file leaves the mailbox untouched.
+3. A missing send receipt or `no_receipt` means delivery is unconfirmed.
+   The message may already be in the recipient's inbox. Keep the same draft bytes, ID and
+   digest. Read the submit file if Claude requires it before overwriting,
+   then write the submission again with a fresh attempt value. A committed
+   send returns its original message ID while the same grant and both
+   sessions remain live. If either session has closed or the operator has
+   revoked the grant, check the original recipient's inbox before sending
+   under a new grant.
+
+Both files are limited to 16 KiB each. Use 1 to 64 ASCII letters, digits,
+hyphens or underscores for IDs and attempts. Each logical draft ID belongs
+to one sender session and recipient grant. Use a fresh ID for a different
+recipient or grant after checking the original delivery. Finish one draft before
+overwriting it with the next. Each grant uses the same two working files.
+Run `another adapter outbox revoke GRANT_ID` to stop future sends. Draft
+files persist after revocation, session end or a crash until the operator
+overwrites or removes them. This interface assumes a private local user
+account and a trusted native hook. A process with full shell access as the
+operator can also manage grants. Grant state uses database schema 16.
+
+A stock Claude Code 2.1.332 trial on macOS used the candidate hooks with
+an isolated Another home. A test controller paired the live Claude actor
+with a private stdio recipient. Claude wrote a draft, submitted its digest
+and retried with a different attempt. Both receipts named the same message,
+and the recipient's inbox contained one copy with the expected body.
 
 #### Marker calls
 
