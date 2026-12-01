@@ -389,7 +389,16 @@ pub fn event(
                             Some(write.missing_receipt().to_string())
                         }
                         (_, _, EditOutcome::Success) if client == Client::Claude => {
-                            crate::native_inbox::read(store, &env.another_home, proof, input)?
+                            match crate::native_inbox::read(store, &env.another_home, proof, input)?
+                            {
+                                Some(page) => Some(page),
+                                None => crate::native_ready::read(
+                                    store,
+                                    &env.another_home,
+                                    proof,
+                                    input,
+                                )?,
+                            }
                         }
                         _ => None,
                     }

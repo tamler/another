@@ -663,7 +663,8 @@ fn schema_v16_upgrade_preserves_data_and_leaves_codex_inbox_disabled() {
     let db_path = home.join(DB_FILE);
     let db = Connection::open(&db_path).unwrap();
     db.execute_batch(
-        "DROP TABLE native_codex_inbox_latest;
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
          DROP TABLE native_codex_inbox_policy;",
     )
     .unwrap();
@@ -1253,7 +1254,8 @@ fn upgrade_drops_cross_checkout_blocks() {
     // from worktree B that the build of that schema recorded against the hold in A.
     let db = Connection::open(&db_path).unwrap();
     db.execute_batch(
-        "DROP TABLE native_codex_inbox_latest;
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
         DROP TABLE native_codex_inbox_policy;
         DROP TABLE native_outbox_grants;
         DROP TABLE lease_projections;

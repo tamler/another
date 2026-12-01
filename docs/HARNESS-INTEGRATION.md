@@ -196,6 +196,53 @@ response or final answer contained either of the other titles.
 
 ### Native hook evidence
 
+#### Discover work in guarded Claude Code
+
+On Unix, use an isolated Another home with the candidate's Claude hook pack.
+Every participating Claude session using that home can read summaries from
+the one queue scope the operator enables. Choose a scope whose titles can
+be shared with all of those sessions.
+
+```sh
+another --home "$ANOTHER_HOME" adapter native-ready enable --scope M6
+```
+
+Give Claude the absolute `marker` path printed by the command and ask it
+to read the entire file with its built-in Read tool. The file contains a
+protocol identifier. After a successful read, the trusted hook checks the
+actor and the enabled scope, then returns up to five ready-work summaries.
+The queue filters match the read-only MCP catalog. Reading leaves the work
+available to claim. A partial read or an unchanged-file response supplies
+no page.
+
+```sh
+another --home "$ANOTHER_HOME" adapter native-ready status
+another --home "$ANOTHER_HOME" adapter native-ready disable
+```
+
+To change scopes, disable discovery, enable the new scope and give the
+session the new path. Repeating enable for the same scope returns the
+same path and repairs a missing marker. Disable revokes future database
+reads. A read already in progress can still deliver its result.
+
+The grant is local to this home. Restoring an older database can restore
+the grant it held at backup time. Check status
+after restoring. Schema 18 adds this grant. Older binaries refuse a
+database once it has upgraded to schema 18. Use matching binaries for
+all clients on the same home.
+
+On 1 December, one guarded Claude Code 2.1.333 session made four native
+Read calls in an isolated home. A recording wrapper ran the candidate's
+post-tool hook and passed its response back to Claude. It recorded the
+response type and hashes of the returned titles. Both reads of the first marker returned
+the allowed title through the hook. After revocation, the test restored
+only the content-free marker at its old path. Claude successfully read the
+file and the hook returned no page. After the operator enabled another
+scope, the hook returned that scope's title at the new path.
+The titles were random and absent from the prompts. Checking status before
+enable preserved the v17 database file byte for byte, and the v17 binary
+could still open it.
+
 #### Explicit native inbox reads
 
 With the candidate's native Claude hooks installed and trusted, run
@@ -221,6 +268,12 @@ in an isolated Another store. Claude reported the exact subject and body
 on both reads. The recipient's store record still had an unread count of
 one and empty read and acknowledgement timestamps. This trial covered a
 single native Claude recipient.
+
+In a separate 1 December trial, stock Codex addressed a synthetic message
+to a direct child that stock Claude had registered. The database confirmed
+delivery to that child's address. The controller found no reply from the
+child and stopped before asking Codex to read its inbox. Whether the child
+read that challenge remains unverified.
 
 A second stock Claude session used one parent and two children. At each
 actor's first marker read, a test harness invoked the candidate's pre-tool
@@ -262,7 +315,7 @@ Mailbox access still requires the caller's live proof.
 On Unix, an operator can grant one live Claude actor permission to send to
 one live local actor. Use the candidate binary and the same Another home
 as the guarded hooks. Test the candidate in its own home. Builds supporting
-schema 16 or earlier refuse to open a home upgraded to this candidate's schema 17.
+schema 17 or earlier refuse to open a home upgraded to this candidate's schema 18.
 See [upgrades and backups](DOCTOR.md#upgrades-and-backups).
 Get the sender's exact address from its inbox read.
 Get the recipient's address from its own inbox read or stdio greeting.

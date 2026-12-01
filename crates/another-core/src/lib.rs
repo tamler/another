@@ -19,6 +19,7 @@ mod identity;
 mod lease_policy;
 mod mail;
 mod native_actor;
+mod native_ready;
 mod oauth;
 mod queue;
 mod repo;
@@ -81,6 +82,7 @@ pub use mail::{
 pub use native_actor::{
     cursor_task_child, map_native_actor, NativeBinding, NativeProfile, CURSOR_COVERAGE,
 };
+pub use native_ready::NativeReadyGrant;
 pub use oauth::{
     canonical_resource, error_redirect, format_authority, not_plain_redirect, redirect_host,
     redirect_is_loopback, redirect_matches, shown_redirect_host, split_host_port, validate_cimd,

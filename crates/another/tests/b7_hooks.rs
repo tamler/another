@@ -130,6 +130,79 @@ fn marker_response(path: &std::path::Path, content: &str) -> Value {
     json!({"type":"text","file":{"filePath":path,"content":content,"startLine":1,"numLines":2,"totalLines":2}})
 }
 
+#[cfg(unix)]
+#[test]
+fn native_ready_marker_discloses_only_the_enabled_scope_until_revoked() {
+    use another_core::{AdmitItem, ProposeItem, QueueCaller, QueueKind};
+    use std::process::Command;
+
+    let f = Fixture::new();
+    for (scope, title) in [("alpha", "allowed task"), ("beta", "other scope task")] {
+        let item = f
+            .store
+            .queue_propose(
+                &QueueCaller::Owner,
+                ProposeItem {
+                    title: title.into(),
+                    body: "internal work notes".into(),
+                    scope: Some(scope.into()),
+                    done_when: Some("test complete".into()),
+                    kind: QueueKind::Work,
+                },
+            )
+            .unwrap();
+        f.store
+            .queue_admit(&QueueCaller::Owner, &item.label, AdmitItem::default())
+            .unwrap();
+    }
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("--home")
+            .arg(&f.env.another_home)
+            .args(["adapter", "native-ready"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let enable = run(&["enable", "--scope", "alpha"]);
+    assert!(
+        enable.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enable.stderr)
+    );
+    let grant: Value = serde_json::from_slice(&enable.stdout).unwrap();
+    let path = std::path::Path::new(grant["marker"].as_str().unwrap());
+    let content = std::fs::read_to_string(path).unwrap();
+    assert_eq!(content, "another.native-ready/1\n");
+    assert!(!run(&["enable", "--scope", "beta"]).status.success());
+
+    f.pre("root", None, "initial-edit", "sample.txt");
+    let full = marker_response(path, &content);
+    let read = |id, args, response| f.read_post("root", None, id, args, response);
+    for id in ["first", "second"] {
+        let page = read(id, json!({"file_path":path}), full.clone());
+        assert!(page.contains("allowed task"), "{page}");
+        assert!(!page.contains("other scope task"));
+        assert!(!page.contains("internal work notes"));
+    }
+    assert!(
+        !read("partial", json!({"file_path":path,"limit":1}), full.clone())
+            .contains("allowed task")
+    );
+    assert!(!read(
+        "unchanged",
+        json!({"file_path":path}),
+        json!({"type":"unchanged"})
+    )
+    .contains("allowed task"));
+    assert!(run(&["disable"]).status.success());
+    assert!(!read("retired", json!({"file_path":path}), full.clone()).contains("allowed task"));
+    assert!(run(&["enable", "--scope", "beta"]).status.success());
+    let stale = read("rotated", json!({"file_path":path}), full);
+    assert!(!stale.contains("other scope task"));
+    assert!(!stale.contains("allowed task"));
+}
+
 #[test]
 fn explicit_native_marker_read_returns_only_the_callers_proof_bound_mail() {
     let f = Fixture::new();

@@ -15,6 +15,7 @@ mod native_hooks;
 mod native_inbox;
 mod native_outbox;
 mod native_patch;
+mod native_ready;
 pub mod needs;
 pub mod oauth_http;
 mod output;

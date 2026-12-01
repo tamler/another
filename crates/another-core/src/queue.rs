@@ -2665,37 +2665,7 @@ impl Store {
         if let Some(scope) = scope {
             check_scope(scope)?;
         }
-        self.read(|conn| {
-            let sql = format!(
-                "SELECT item_id, seq, title, scope, priority FROM queue_items
-                 WHERE node_id = ?1 AND state = 'ready' AND kind = 'work'
-                   AND for_agent IS NULL
-                   AND (skip_agent IS NULL OR {READY_GIVEN_UP_SQL} <= ?3)
-                   AND (?2 IS NULL OR scope = ?2)
-                 {READY_ORDER_SQL} LIMIT ?4"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(
-                params![
-                    self.node_id(),
-                    scope,
-                    self.now().checked_sub(SKIP_MS),
-                    limit
-                ],
-                |row| {
-                    let seq: i64 = row.get(1)?;
-                    Ok(ReadyWorkSummary {
-                        item_id: row.get(0)?,
-                        label: label(seq),
-                        title: row.get(2)?,
-                        scope: row.get(3)?,
-                        priority: QueuePriority::of_rank(row.get(4)?),
-                    })
-                },
-            )?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(Into::into)
-        })
+        self.read(|conn| ready_work_in(conn, self.node_id(), self.now(), scope, limit))
     }
 
     /// Every claimed item of this node with its claimer and the session the claim is bound
@@ -2889,6 +2859,41 @@ impl Store {
     pub fn queue_audit(&self, since: Option<i64>) -> Result<QueueAudit> {
         self.read(|conn| audit(conn, self.node_id(), since))
     }
+}
+
+/// Read the shared bounded ready-work projection from an existing connection snapshot.
+/// Callers validate the public limit and any supplied scope before reaching this helper.
+pub(crate) fn ready_work_in(
+    conn: &Connection,
+    node_id: &str,
+    now: i64,
+    scope: Option<&str>,
+    limit: u32,
+) -> Result<Vec<ReadyWorkSummary>> {
+    let sql = format!(
+        "SELECT item_id, seq, title, scope, priority FROM queue_items
+         WHERE node_id = ?1 AND state = 'ready' AND kind = 'work'
+           AND for_agent IS NULL
+           AND (skip_agent IS NULL OR {READY_GIVEN_UP_SQL} <= ?3)
+           AND (?2 IS NULL OR scope = ?2)
+         {READY_ORDER_SQL} LIMIT ?4"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![node_id, scope, now.checked_sub(SKIP_MS), limit],
+        |row| {
+            let seq: i64 = row.get(1)?;
+            Ok(ReadyWorkSummary {
+                item_id: row.get(0)?,
+                label: label(seq),
+                title: row.get(2)?,
+                scope: row.get(3)?,
+                priority: QueuePriority::of_rank(row.get(4)?),
+            })
+        },
+    )?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 /// Release another agent's claim as an admitter, and mail the former claimer.

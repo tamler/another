@@ -29,6 +29,10 @@ the unadmitted proposal. Add `--ready-scope M6` when a client should see
 ready work from only the `M6` queue scope, even if it asks for another scope.
 This discovery route works in MCP-only sessions. The candidate's guarded
 PreToolUse hook currently refuses the MCP call.
+On Unix, a guarded Claude Code session can also discover admitted tasks
+through its built-in Read tool. The operator enables one queue scope for
+the Another home and gives Claude the printed marker path.
+[Discover work in guarded Claude Code](docs/HARNESS-INTEGRATION.md#discover-work-in-guarded-claude-code).
 Native hook bookkeeping recognizes an explicit MCP error in either supported
 response field, even when another field reports success.
 Released work becomes visible to these clients once its one-hour skip expires,

@@ -11,6 +11,7 @@ use another_core::{
     RequestStatus, RequestUpdate, ResourceFilter, ResourceKind, ResourceRef, SendMessage,
     SessionInfo, SessionPhase, Since, Store,
 };
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
@@ -478,6 +479,9 @@ pub enum AdapterCmd {
     /// Manage the home-wide native Codex inbox hook policy.
     #[command(subcommand)]
     CodexInbox(CodexInboxCmd),
+    /// Manage guarded Claude discovery of one queue scope for this home (Unix).
+    #[command(subcommand)]
+    NativeReady(NativeReadyCmd),
     /// Enroll a local integration; write its grant privately and print only its location.
     Enroll,
     /// Run a bounded NDJSON adapter for one process-scoped actor.
@@ -489,6 +493,19 @@ pub enum AdapterCmd {
     /// Read one proof-bearing another.agent/1 envelope from stdin. Never put proof in argv.
     Event,
     /// Read actors, lease history and adapter coverage without updating them.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NativeReadyCmd {
+    /// Allow participating Claude sessions to read summaries in this queue scope.
+    Enable {
+        #[arg(long, value_parser = parse_ready_scope)]
+        scope: String,
+    },
+    /// Revoke the scope for subsequent reads.
+    Disable,
+    /// Inspect the grant without creating a database or upgrading its schema.
     Status,
 }
 
@@ -1640,6 +1657,42 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
 
     if let Command::Adapter(cmd) = &cli.command {
+        if let AdapterCmd::NativeReady(action) = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "native ready discovery requires guarded participation"
+            );
+            anyhow::ensure!(cfg!(unix), "guarded native ready discovery requires Unix");
+            let home = another_home()?;
+            let state = match action {
+                NativeReadyCmd::Enable { scope } => {
+                    let grant = open(Some(&home))?.enable_native_ready(scope)?;
+                    let marker = crate::native_ready::install(&home, &grant.generation)?;
+                    serde_json::json!({"enabled":true,"scope":grant.scope,"marker":marker})
+                }
+                NativeReadyCmd::Disable => {
+                    let store = open(Some(&home))?;
+                    if let Some(grant) = store.disable_native_ready()? {
+                        crate::native_ready::remove(&home, &grant.generation).context(
+                            "discovery revoked, but its retired marker could not be removed",
+                        )?;
+                    }
+                    serde_json::json!({"enabled":false})
+                }
+                NativeReadyCmd::Status => {
+                    let busy = Duration::from_millis(300);
+                    let grant = match Store::inspect(&home, busy) {
+                        Err(another_core::Error::NotFound(_)) => None,
+                        Ok(db) if db.known && db.version < 18 => None,
+                        Ok(_) => Store::open_read_only(&home, busy)?.native_ready_grant()?,
+                        Err(error) => return Err(error.into()),
+                    };
+                    serde_json::json!({"enabled":grant.is_some(),"scope":grant.map(|g| g.scope)})
+                }
+            };
+            println!("{state}");
+            return Ok(ExitCode::SUCCESS);
+        }
         if let AdapterCmd::Stdio { label } = cmd {
             anyhow::ensure!(
                 !cli.unguarded_repair,
@@ -1714,6 +1767,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             AdapterCmd::Outbox(_) => unreachable!("handled above"),
             AdapterCmd::CodexInbox(_) => unreachable!("handled above"),
+            AdapterCmd::NativeReady(_) => unreachable!("handled above"),
             AdapterCmd::Enroll => unreachable!("handled above"),
             AdapterCmd::Stdio { .. } => unreachable!("handled above"),
             AdapterCmd::Event => {

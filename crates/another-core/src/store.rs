@@ -1696,6 +1696,15 @@ CREATE TABLE native_codex_inbox_latest (
     PRIMARY KEY (actor_id, session_epoch)
 );
 "#,
+    // Home-local native ready-work access policy. It is deliberately absent from event
+    // projections and federation; enabling it grants one fixed queue scope per home.
+    r#"
+CREATE TABLE native_ready_policy (
+    slot       INTEGER PRIMARY KEY,
+    scope      TEXT NOT NULL,
+    generation TEXT NOT NULL
+);
+"#,
 ];
 
 /// Switch to WAL. While several connections convert a new database at once, SQLite answers
@@ -2072,6 +2081,7 @@ const CATALOGS: &[&str] = &[
     "ebf54c188d1644e018652cf19bbb1e741b035374d713e2f1580e9b386491fc7f",
     "9addd023fb91e528e8a9bb2fd0acebf19919fa0cdc92f8b8efd95c1c3affbfac",
     "88ce6c494f0771177aa46de9bd83b48f231bab76cec60249a65e0288cab4c722",
+    "9f839203f0aabbb8ee9623ebfe95624d0de61efc587fc0cd51ad171548e82292",
 ];
 
 /// The digest this build holds for schema `version`.
@@ -2515,7 +2525,8 @@ mod upgrade_tests {
         // Take the home back to exactly main's v8 schema, keeping every v8 row.
         let db = Connection::open(home.join(DB_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE native_codex_inbox_latest;
+            "DROP TABLE native_ready_policy;
+             DROP TABLE native_codex_inbox_latest;
              DROP TABLE native_codex_inbox_policy;
              DROP TABLE lease_projections;
              DROP TABLE actor_operations;

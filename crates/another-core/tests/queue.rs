@@ -1973,7 +1973,8 @@ fn migration_adds_only_queue_tables() {
     }
     // The queue is schema v11. What later schemas added goes too, and comes back with them.
     db.execute_batch(
-        "DROP TABLE native_codex_inbox_latest;
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
          DROP TABLE native_codex_inbox_policy;
          DROP TABLE native_outbox_grants;
          DROP TABLE lease_projections;
