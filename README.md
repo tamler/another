@@ -288,6 +288,8 @@ are inert on this node, and ownership collisions appear in audit and sync output
 
 Hub backups are secret material: they contain the node's private signing key,
 mail and authentication records. Keep them owner-only and protect every copy.
+The operator's Mac hub has a nightly local backup job with seven-snapshot
+retention. [Schedule and verification](docs/FEDERATION.md#scheduled-mac-hub-backups).
 In a recovery drill with the packaged lease candidate, a Linux VPS detected
 that its Mac hub had been restored from an older backup. All six delivered
 messages appeared once in their recipients' inboxes. A seventh message written
