@@ -18,6 +18,8 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | `another-VERSION-x86_64-pc-windows-msvc.zip.sha256` | PowerShell `Get-FileHash -Algorithm SHA256`, written in the same format |
 | `install.sh` | The macOS and Linux installer, included once in the release assets |
 
+On macOS, archive creation omits AppleDouble `._` sidecar entries.
+
 For `.tar.gz` archives, `TARGET` is `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. Windows uses the `x86_64-pc-windows-msvc` ZIP. Each checksum file is one line in the format both `shasum` and `sha256sum` write and read: the hex digest, two spaces, the archive's file name. Use the checksum file for your archive. The workflow does not publish a combined `SHA256SUMS` file.
 
 The `install.sh` asset selects the matching macOS or Linux archive, checks its SHA-256 sidecar, then unpacks and installs the binary. It is not a Windows installer.

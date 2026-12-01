@@ -175,7 +175,8 @@ The project currently distributes source through GitHub. The release workflow
 builds archives for macOS arm64 and x86_64, Linux x86_64 and arm64, and Windows
 x86_64. Pull requests build the archives without publishing. A `v*` tag is
 required to create a GitHub Release. Fresh native runners verify archive
-checksums and smoke-test authenticated mail and file edits. After the first
+checksums and smoke-test authenticated mail and file edits. Each archive
+contains the executable, `LICENSE`, `NOTICE`, and `README.md`. After the first
 release, macOS and Linux users can also download the checksum-verifying
 installer. See [verification](docs/VERIFY.md).
 
