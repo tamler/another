@@ -2,7 +2,7 @@
 
 No GitHub Release of Another has been published as of 29 Nov 2026. This page describes what the release workflow will publish and how to check it, and records a run of those checks against a local fixture archive, labeled as such. Until a release exists, use the [source installation instructions](../README.md#install-and-inspect).
 
-Before a tagged release can publish, the workflow also consumes the built Linux x64, Windows x64, and macOS arm64 artifacts on fresh native runners. It verifies the artifact-specific sidecar and digest before extracting only the expected binary, then checks version output, initialization, two privately enrolled actors, authenticated mail delivery, and exact file-edit admission, conflict, write, and release behavior. Pull request artifacts use the `dev` name; tagged artifacts use the version without the leading `v`. This automated check complements the manual verification below; it does not replace checking the downloaded release assets yourself.
+Before a tagged release can publish, the workflow tests all five archives on fresh native runners covering macOS and Linux on arm64 and x86_64, plus Windows on x86_64. It verifies the artifact-specific sidecar and digest before extracting only the expected binary, then checks version output, initialization, two privately enrolled actors, authenticated mail delivery, and exact file-edit admission, conflict, write, and release behavior. Pull request artifacts use the `dev` name; tagged artifacts use the version without the leading `v`. This automated check complements the manual verification below; it does not replace checking the downloaded release assets yourself.
 
 ## What the workflow publishes
 
