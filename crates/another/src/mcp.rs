@@ -27,18 +27,18 @@ pub struct AnotherMcp {
     policy: McpPolicy,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum McpPolicy {
     Guarded,
-    ReadyWork,
+    ReadyWork { scope: Option<String> },
     LegacyRepair,
 }
 
 impl McpPolicy {
-    fn allows(self, name: &str) -> bool {
+    fn allows(&self, name: &str) -> bool {
         match self {
             Self::Guarded => matches!(name, "another_identity" | "another_lease"),
-            Self::ReadyWork => {
+            Self::ReadyWork { .. } => {
                 matches!(name, "another_identity" | "another_lease" | "another_ready")
             }
             Self::LegacyRepair => name != "another_ready",
@@ -102,8 +102,8 @@ impl AnotherMcp {
     }
 
     /// Read-only catalog used only by the explicit local stdio ready-work mode.
-    pub(crate) fn ready_work_stdio(store: Store) -> Self {
-        Self::with_surface(store, McpPolicy::ReadyWork)
+    pub(crate) fn ready_work_stdio(store: Store, scope: Option<String>) -> Self {
+        Self::with_surface(store, McpPolicy::ReadyWork { scope })
     }
 
     fn with_surface(store: Store, policy: McpPolicy) -> Self {
@@ -539,7 +539,7 @@ pub struct QueueListOut {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadyWorkArgs {
-    /// Optional project scope to filter admitted work.
+    /// Optional queue scope. A connection restricted by the operator uses its configured scope.
     pub scope: Option<String>,
     /// Maximum summaries to return (default 20; valid range 1..=50).
     #[schemars(range(min = 1, max = 50))]
@@ -581,9 +581,23 @@ impl AnotherMcp {
         Parameters(args): Parameters<ReadyWorkArgs>,
     ) -> ToolResult<ReadyWorkOut> {
         let limit = args.limit.unwrap_or(20);
+        let scope = match &self.policy {
+            McpPolicy::ReadyWork { scope: Some(fixed) } => {
+                if args
+                    .scope
+                    .as_ref()
+                    .is_some_and(|requested| requested != fixed)
+                {
+                    return Err("ready-work scope is fixed for this connection".into());
+                }
+                Some(fixed.clone())
+            }
+            McpPolicy::ReadyWork { scope: None } => args.scope,
+            _ => return Err("another_ready requires local stdio --ready-work".into()),
+        };
         self.run(move |store| {
             store
-                .ready_work(args.scope.as_deref(), limit)
+                .ready_work(scope.as_deref(), limit)
                 .map(|items| ReadyWorkOut { items })
         })
         .await

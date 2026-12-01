@@ -920,7 +920,8 @@ fn check_text(what: &str, text: &str, max: usize, multi_line: bool) -> Result<()
     Ok(())
 }
 
-fn check_scope(scope: &str) -> Result<()> {
+/// Validate a queue scope identifier without opening a database.
+pub fn check_scope(scope: &str) -> Result<()> {
     let ok = !scope.is_empty()
         && scope.chars().count() <= MAX_SCOPE_CHARS
         && scope

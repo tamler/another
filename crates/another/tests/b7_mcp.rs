@@ -263,6 +263,91 @@ fn ready_work_stdio_lists_only_bounded_unassigned_work() {
 }
 
 #[test]
+fn ready_work_scope_is_fixed_for_the_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("another-home");
+    let store = Store::open(&home).unwrap();
+    let operator_item = admitted(&store, "operator scoped task", "M6", QueueKind::Work, None);
+    admitted(&store, "other scoped task", "M5", QueueKind::Work, None);
+    drop(store);
+
+    let mut process = McpProcess::start(&home, &["--ready-work", "--ready-scope", "M6"]);
+    initialize(&mut process);
+
+    for (id, arguments) in [
+        (2, json!({})),
+        (3, json!({"scope":null})),
+        (4, json!({"scope":"M6"})),
+    ] {
+        let result = process.request(
+            id,
+            "tools/call",
+            json!({"name":"another_ready","arguments":arguments}),
+        );
+        assert!(result.get("error").is_none(), "{result}");
+        let items = result["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 1, "{result}");
+        assert_eq!(items[0]["item_id"], operator_item);
+        assert!(!result.to_string().contains("other scoped task"));
+    }
+
+    let mut uniform_error = None;
+    for (id, arguments) in [
+        (5, json!({"scope":"M5"})),
+        (6, json!({"scope":"unseen"})),
+        (7, json!({"scope":"m6"})),
+        (8, json!({"scope":""})),
+        (9, json!({"scope":"bad scope"})),
+        (10, json!({"scope":"M5","limit":0})),
+        (11, json!({"scope":"M5","limit":51})),
+    ] {
+        let result = process.request(
+            id,
+            "tools/call",
+            json!({"name":"another_ready","arguments":arguments}),
+        );
+        assert!(
+            result.get("error").is_some() || result["result"]["isError"] == true,
+            "wrong-scope request was accepted: {result}"
+        );
+        let error = result
+            .get("error")
+            .cloned()
+            .unwrap_or_else(|| result["result"].clone());
+        if let Some(expected) = &uniform_error {
+            assert_eq!(&error, expected, "wrong-scope error was not uniform");
+        } else {
+            assert!(
+                error
+                    .to_string()
+                    .contains("ready-work scope is fixed for this connection"),
+                "{result}"
+            );
+            uniform_error = Some(error);
+        }
+        assert!(!result.to_string().contains("other scoped task"));
+        assert!(!result.to_string().contains("operator scoped task"));
+    }
+
+    let mut empty_scope = McpProcess::start(&home, &["--ready-work", "--ready-scope", "empty"]);
+    initialize(&mut empty_scope);
+    let empty = empty_scope.request(
+        2,
+        "tools/call",
+        json!({"name":"another_ready","arguments":{}}),
+    );
+    assert!(empty.get("error").is_none(), "{empty}");
+    assert!(empty["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    empty_scope.close();
+    process.close();
+}
+
+#[test]
 fn ordinary_and_repair_mcp_do_not_expose_ready_work() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("another-home");
@@ -290,21 +375,32 @@ fn ordinary_and_repair_mcp_do_not_expose_ready_work() {
 
 #[test]
 fn ready_work_requires_stdio_and_an_existing_home() {
-    use std::{
-        path::Path,
-        process::{Command, Stdio},
-    };
+    use std::process::{Command, Stdio};
     let temp = tempfile::tempdir().unwrap();
     let missing = temp.path().join("missing-home");
-    let no_stdio = Command::new(env!("CARGO_BIN_EXE_another"))
-        .arg("--home")
-        .arg(&missing)
-        .args(["serve", "--ready-work"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert_eq!(no_stdio.code(), Some(2));
+    for args in [
+        vec!["serve", "--ready-work"],
+        vec!["serve", "--ready-work", "--ready-scope", "M6"],
+        vec!["serve", "--stdio", "--ready-scope", "M6"],
+        vec![
+            "serve",
+            "--stdio",
+            "--ready-work",
+            "--ready-scope",
+            "M6",
+            "--unguarded-repair",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("--home")
+            .arg(&missing)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        assert!(output.stdout.is_empty(), "args: {args:?}");
+        assert!(!missing.exists(), "args: {args:?}");
+    }
     let no_home = Command::new(env!("CARGO_BIN_EXE_another"))
         .arg("--home")
         .arg(&missing)
@@ -314,7 +410,29 @@ fn ready_work_requires_stdio_and_an_existing_home() {
         .status()
         .unwrap();
     assert!(!no_home.success());
-    assert!(!Path::new(&missing).exists());
+    assert!(!missing.exists());
+    for invalid_scope in ["", "bad scope"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("--home")
+            .arg(&missing)
+            .args([
+                "serve",
+                "--stdio",
+                "--ready-work",
+                "--ready-scope",
+                invalid_scope,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "scope: {invalid_scope:?}");
+        assert!(output.stdout.is_empty(), "scope: {invalid_scope:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("scope id"),
+            "scope: {invalid_scope:?}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!missing.exists(), "scope: {invalid_scope:?}");
+    }
     let repair_conflict = Command::new(env!("CARGO_BIN_EXE_another"))
         .arg("--home")
         .arg(&missing)

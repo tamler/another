@@ -90,11 +90,11 @@ pub use oauth::{
     ACCESS_TTL_SECS, CLIENT_REDIRECT_NOT_PLAIN, NOT_A_PLAIN_HOST, REDIRECT_URI_NOT_PLAIN,
 };
 pub use queue::{
-    queue_stamp, AdmitItem, AuditFinding, DoneItem, EditItem, FailedNotice, HeldClaim,
-    NewQueueDelegate, PointerKind, ProposeItem, QueueAdmitted, QueueAudit, QueueCaller, QueueClaim,
-    QueueClaimed, QueueDelegate, QueueEdited, QueueFilter, QueueGrace, QueueHistoryEntry,
-    QueueItem, QueueKind, QueueLimit, QueueLimits, QueueNeedsOwner, QueueNext, QueueOffer,
-    QueuePriority, QueueRefusal, QueueResult, QueueState, QueueSweepReport, QuietClaim,
+    check_scope as validate_queue_scope, queue_stamp, AdmitItem, AuditFinding, DoneItem, EditItem,
+    FailedNotice, HeldClaim, NewQueueDelegate, PointerKind, ProposeItem, QueueAdmitted, QueueAudit,
+    QueueCaller, QueueClaim, QueueClaimed, QueueDelegate, QueueEdited, QueueFilter, QueueGrace,
+    QueueHistoryEntry, QueueItem, QueueKind, QueueLimit, QueueLimits, QueueNeedsOwner, QueueNext,
+    QueueOffer, QueuePriority, QueueRefusal, QueueResult, QueueState, QueueSweepReport, QuietClaim,
     ReadyWorkSummary, ReleaseItem, SelfAdmitted, DEFAULT_QUEUE_GRACE_SECONDS, DEFAULT_QUEUE_LIMIT,
     MAX_QUEUE_GRACE_SECONDS, MAX_QUEUE_LIMIT, MIN_QUEUE_GRACE_SECONDS, QUEUE_SESSION_CLIENTS,
 };

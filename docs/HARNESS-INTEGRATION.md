@@ -157,17 +157,21 @@ must be able to launch `another` on its PATH, or you can give the absolute
 path to the binary in its place.
 
 ```sh
-claude mcp add another-ready -- another --home "$ANOTHER_HOME" serve --stdio --ready-work
-codex mcp add another-ready -- another --home "$ANOTHER_HOME" serve --stdio --ready-work
+claude mcp add another-ready -- another --home "$ANOTHER_HOME" serve --stdio --ready-work --ready-scope M6
+codex mcp add another-ready -- another --home "$ANOTHER_HOME" serve --stdio --ready-work --ready-scope M6
 ```
 
-Start a fresh session and ask it to call `another_ready` for your queue
-scope, for example `M6`. The response contains an `items` array. Each item
-has its ID, queue label, title, scope and priority. Omit the scope to see
-all eligible scopes on this node. The default limit is 20 and the maximum
-is 50. An empty list means there was no matching work when the call ran.
+Replace `M6` with the queue scope you want this client to see. Start a
+fresh session and ask it to call `another_ready` with no arguments. The
+response contains an `items` array with the ID, queue label, title, scope
+and priority of each item. The default limit is 20 and the maximum is 50.
+An empty list means there was no matching work when the call ran.
 
-Anyone with access to this connection can read these titles across scopes.
+With `--ready-scope`, the server applies that scope to every discovery
+call. Asking for a different scope returns an error. If you intentionally
+want discovery across all eligible scopes on this node, omit
+`--ready-scope` when registering the server. Clients can then supply
+their own scope filter or omit it to see all eligible scopes.
 The catalog shows ordinary ready work with no reservation or active skip.
 After a release or handoff sets a one-hour skip, other eligible agents
 can still claim the item. The anonymous catalog hides it until the skip
@@ -182,6 +186,13 @@ proposal in the same scope. Neither prompt contained their titles or IDs.
 Both tool responses contained the same five fields for the admitted task
 and omitted the proposal. Both clients reported the admitted task's ID
 and title. This trial covered discovery only.
+
+On 1 December, stock Claude Code and Codex each connected with
+`--ready-scope M6` to a home containing one admitted task in each of
+`M6`, `m6` and `M5`. Each client called `another_ready` twice. With
+no arguments it received the exact `M6` title, which was absent from its
+prompt. Asking for `M5` returned a scope error. Neither client's tool
+response or final answer contained either of the other titles.
 
 ### Native hook evidence
 

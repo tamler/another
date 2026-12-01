@@ -25,7 +25,8 @@ Real Claude Code and Codex sessions exchanged messages in both directions
 through a temporary bridge. For stock clients on this candidate branch,
 fresh Claude Code and Codex sessions both found the same admitted item
 directly through `another serve --stdio --ready-work`. Neither client saw
-the unadmitted proposal. Native message exchange without the bridge remains open.
+the unadmitted proposal. Add `--ready-scope M6` when a client should see
+ready work from only the `M6` queue scope, even if it asks for another scope.
 This discovery route works in MCP-only sessions. The candidate's guarded
 PreToolUse hook currently refuses the MCP call.
 Native hook bookkeeping recognizes an explicit MCP error in either supported

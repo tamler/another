@@ -68,6 +68,9 @@ pub enum Command {
         /// Opt in to the bounded read-only admitted-work catalog (requires --stdio).
         #[arg(long, requires = "stdio", conflicts_with = "unguarded_repair")]
         ready_work: bool,
+        /// Restrict ready-work discovery on this connection to one queue scope.
+        #[arg(long, requires = "ready_work", value_parser = parse_ready_scope)]
+        ready_scope: Option<String>,
         /// HTTP bind address. Loopback unless --auth and --allow-remote-bind are both given.
         #[arg(long, default_value = crate::serve::DEFAULT_BIND)]
         bind: String,
@@ -754,6 +757,11 @@ pub enum RemoteCmd {
         #[arg(long, default_value_t = 30)]
         sweep_secs: u64,
     },
+}
+
+fn parse_ready_scope(raw: &str) -> another_core::Result<String> {
+    another_core::validate_queue_scope(raw)?;
+    Ok(raw.to_owned())
 }
 
 pub(crate) fn parse_secs(raw: &str) -> anyhow::Result<i64> {
@@ -1476,6 +1484,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Command::Serve {
         stdio,
         ready_work,
+        ready_scope,
         bind,
         auth,
         allow_remote_bind,
@@ -1505,7 +1514,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(crate::serve::serve_stdio_ready_work(store))?;
+            rt.block_on(crate::serve::serve_stdio_ready_work_scoped(
+                store,
+                ready_scope.clone(),
+            ))?;
             return Ok(ExitCode::SUCCESS);
         }
         let store = open(home)?;
