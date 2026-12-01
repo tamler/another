@@ -157,6 +157,17 @@ impl Fixture {
         path: &Path,
         patch: &str,
     ) -> Option<(Option<i64>, Option<String>)> {
+        self.operation_state_with_prefix(session, native_call, path, patch, "inbox-patch/")
+    }
+
+    fn operation_state_with_prefix(
+        &self,
+        session: &str,
+        native_call: &str,
+        path: &Path,
+        patch: &str,
+        prefix: &str,
+    ) -> Option<(Option<i64>, Option<String>)> {
         let store = Store::open(&self.home).unwrap();
         let actor = store
             .contract_actors()
@@ -166,7 +177,7 @@ impl Fixture {
             .unwrap();
         let path = path.to_str().unwrap();
         let hash = sha256_hex(&serde_json::to_vec(&(native_call, path, patch)).unwrap());
-        let admission = format!("inbox-patch/{hash}");
+        let admission = format!("{prefix}{hash}");
         let db = Connection::open_with_flags(
             self.home.join("another.db"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -288,6 +299,10 @@ fn page(output: &Output) -> Value {
 
 fn request_bytes(op: &str, token: &str) -> String {
     format!("{{\"op\":\"{op}\",\"attempt\":\"{token}\"}}\n")
+}
+
+fn ready_request_bytes(token: &str, generation: &str) -> String {
+    format!("{{\"op\":\"ready\",\"attempt\":\"{token}\",\"generation\":\"{generation}\"}}\n")
 }
 
 fn patch_update(path: &Path, previous: &str, next: &str) -> String {
@@ -887,4 +902,356 @@ fn codex_native_inbox_is_opt_in_private_bounded_and_generation_scoped() {
     assert_ne!(new_root["request_path"], root_two_request["request_path"]);
     assert!(!String::from_utf8_lossy(&startup_preserves.stdout).contains(root_secret));
     assert_eq!(f.unread(&root_address), 1);
+}
+
+#[test]
+fn codex_inbox_and_ready_work_roundtrip_on_one_request_file() {
+    use another_core::{AdmitItem, ProposeItem, QueueCaller, QueueKind};
+
+    let f = Fixture::new();
+    let session = "codex-ready-roundtrip";
+    let inbox_secret = "PRIVATE_INBOX_ROUNDTRIP_BODY";
+
+    let store = Store::open(&f.home).unwrap();
+    for (scope, title, body, done_when) in [
+        (
+            "alpha",
+            "alpha admitted synthetic task",
+            "PRIVATE_QUEUE_WORK_NOTES_ALPHA",
+            "roundtrip verified",
+        ),
+        (
+            "beta",
+            "beta excluded synthetic task",
+            "PRIVATE_QUEUE_WORK_NOTES_BETA",
+            "must remain excluded",
+        ),
+    ] {
+        let item = store
+            .queue_propose(
+                &QueueCaller::Owner,
+                ProposeItem {
+                    title: title.into(),
+                    body: body.into(),
+                    scope: Some(scope.into()),
+                    done_when: Some(done_when.into()),
+                    kind: QueueKind::Work,
+                },
+            )
+            .unwrap();
+        store
+            .queue_admit(&QueueCaller::Owner, &item.label, AdmitItem::default())
+            .unwrap();
+    }
+
+    let claude_only_enable = f.cli(
+        ["adapter", "native-ready", "enable", "--scope", "alpha"],
+        None,
+    );
+    assert!(
+        claude_only_enable.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claude_only_enable.stderr)
+    );
+    let claude_only_marker =
+        PathBuf::from(json_output(&claude_only_enable)["marker"].as_str().unwrap());
+    let claude_only_generation = claude_only_marker.file_stem().unwrap().to_str().unwrap();
+
+    let inbox_enable = f.cli(["adapter", "codex-inbox", "enable"], None);
+    assert!(
+        inbox_enable.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inbox_enable.stderr)
+    );
+    let claude_only_started = f.start_root(session);
+    assert!(claude_only_started.status.success());
+    let claude_only_context = context(&claude_only_started);
+    assert!(!claude_only_context.contains(claude_only_generation));
+    assert!(!claude_only_context.contains("alpha admitted synthetic task"));
+    let claude_only_setup = request(&claude_only_started);
+    let request_path = PathBuf::from(claude_only_setup["request_path"].as_str().unwrap());
+    let actor = f.actor(session, None);
+    assert_eq!(claude_only_setup["agent"], actor);
+    f.send(&actor, "private synthetic inbox", inbox_secret);
+
+    let ready_enable = f.cli(
+        [
+            "adapter",
+            "native-ready",
+            "enable",
+            "--scope",
+            "alpha",
+            "--include-codex",
+        ],
+        None,
+    );
+    assert!(
+        ready_enable.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ready_enable.stderr)
+    );
+    let ready_enable_json = json_output(&ready_enable);
+    let marker_path = PathBuf::from(ready_enable_json["marker"].as_str().unwrap());
+    let generation = marker_path.file_stem().unwrap().to_str().unwrap();
+    assert_eq!(generation.len(), 32);
+    assert!(generation
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    assert_eq!(
+        std::fs::read_to_string(&marker_path).unwrap(),
+        "another.native-ready/1\n"
+    );
+
+    let started = f.start_root(session);
+    assert!(started.status.success());
+    let startup_context = context(&started);
+    assert!(startup_context.contains(generation), "startup should provide only the active generation needed for a ready request: {startup_context}");
+    assert!(!startup_context.contains("alpha admitted synthetic task"));
+    assert!(!startup_context.contains("PRIVATE_QUEUE_WORK_NOTES_ALPHA"));
+    let setup = request(&started);
+    assert_eq!(setup["agent"], actor);
+    assert_eq!(setup["request_path"], request_path.to_str().unwrap());
+
+    let idle = std::fs::read_to_string(&request_path).unwrap();
+    let inbox_one = request_bytes("inbox", &sha256_hex(b"ready-roundtrip-inbox-one"));
+    let (_, inbox_one_post, _) = update_request(
+        &f,
+        session,
+        "",
+        "ready-roundtrip-inbox-one",
+        &request_path,
+        &idle,
+        &inbox_one,
+    );
+    assert!(String::from_utf8_lossy(&inbox_one_post.stdout).contains(inbox_secret));
+    assert!(
+        !String::from_utf8_lossy(&inbox_one_post.stdout).contains("alpha admitted synthetic task")
+    );
+
+    let ready_one = ready_request_bytes(&sha256_hex(b"ready-roundtrip-ready-one"), generation);
+    let (_, ready_one_post, ready_one_patch) = update_request(
+        &f,
+        session,
+        "",
+        "ready-roundtrip-ready-one",
+        &request_path,
+        &inbox_one,
+        &ready_one,
+    );
+    let ready_output = String::from_utf8_lossy(&ready_one_post.stdout);
+    assert!(
+        ready_output.contains("alpha admitted synthetic task"),
+        "{ready_output}"
+    );
+    assert!(
+        !ready_output.contains("beta excluded synthetic task"),
+        "{ready_output}"
+    );
+    assert!(
+        !ready_output.contains("PRIVATE_QUEUE_WORK_NOTES_ALPHA"),
+        "{ready_output}"
+    );
+    assert!(!ready_output.contains(inbox_secret), "{ready_output}");
+    let repeated_ready_post = f.hook(
+        "post-tool",
+        json!({
+            "session_id":session,
+            "tool_use_id":"ready-roundtrip-ready-one",
+            "hook_event_name":"PostToolUse",
+            "tool_name":"apply_patch",
+            "tool_input":{"command":ready_one_patch},
+            "tool_response":patch_response(&request_path)
+        }),
+    );
+    assert!(!String::from_utf8_lossy(&repeated_ready_post.stdout)
+        .contains("alpha admitted synthetic task"));
+
+    let inbox_two = request_bytes("inbox", &sha256_hex(b"ready-roundtrip-inbox-two"));
+    let (_, inbox_two_post, _) = update_request(
+        &f,
+        session,
+        "",
+        "ready-roundtrip-inbox-two",
+        &request_path,
+        &ready_one,
+        &inbox_two,
+    );
+    assert!(String::from_utf8_lossy(&inbox_two_post.stdout).contains(inbox_secret));
+    assert!(
+        !String::from_utf8_lossy(&inbox_two_post.stdout).contains("alpha admitted synthetic task")
+    );
+
+    let ready_before_revoke =
+        ready_request_bytes(&sha256_hex(b"ready-roundtrip-before-revoke"), generation);
+    let (_, ready_before_revoke_post, _) = update_request(
+        &f,
+        session,
+        "",
+        "ready-roundtrip-before-revoke",
+        &request_path,
+        &inbox_two,
+        &ready_before_revoke,
+    );
+    assert!(String::from_utf8_lossy(&ready_before_revoke_post.stdout)
+        .contains("alpha admitted synthetic task"));
+
+    let pending_ready =
+        ready_request_bytes(&sha256_hex(b"ready-roundtrip-pending-revoke"), generation);
+    let pending_ready_patch = patch_update(&request_path, &ready_before_revoke, &pending_ready);
+    let pending_ready_pre = f.hook(
+        "pre-edit",
+        json!({
+            "session_id":session,
+            "tool_use_id":"ready-roundtrip-pending-revoke",
+            "hook_event_name":"PreToolUse",
+            "tool_name":"apply_patch",
+            "tool_input":{"command":pending_ready_patch}
+        }),
+    );
+    assert!(!String::from_utf8_lossy(&pending_ready_pre.stdout)
+        .contains("permissionDecision\":\"deny\""));
+    std::fs::write(&request_path, &pending_ready).unwrap();
+    assert_operation_is_pending(f.operation_state_with_prefix(
+        session,
+        "ready-roundtrip-pending-revoke",
+        &request_path,
+        &pending_ready_patch,
+        "ready-patch/",
+    ));
+
+    // Revoke after Pre; the successful Post callback must close the admitted ready edit as unknown.
+    let revoked = f.cli(["adapter", "native-ready", "disable"], None);
+    assert!(
+        revoked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revoked.stderr)
+    );
+    let revoked_post = f.hook(
+        "post-tool",
+        json!({
+            "session_id":session,
+            "tool_use_id":"ready-roundtrip-pending-revoke",
+            "hook_event_name":"PostToolUse",
+            "tool_name":"apply_patch",
+            "tool_input":{"command":pending_ready_patch},
+            "tool_response":patch_response(&request_path)
+        }),
+    );
+    let revoked_output = String::from_utf8_lossy(&revoked_post.stdout);
+    assert!(
+        !revoked_output.contains("alpha admitted synthetic task"),
+        "{revoked_output}"
+    );
+    assert!(
+        !revoked_output.contains("beta excluded synthetic task"),
+        "{revoked_output}"
+    );
+    assert_operation_is_unknown(f.operation_state_with_prefix(
+        session,
+        "ready-roundtrip-pending-revoke",
+        &request_path,
+        &pending_ready_patch,
+        "ready-patch/",
+    ));
+
+    let mail_only = request_bytes("inbox", "mail-after-revocation");
+    let (_, mail_post, _) = update_request(
+        &f,
+        session,
+        "",
+        "mail-after-revocation",
+        &request_path,
+        &pending_ready,
+        &mail_only,
+    );
+    let mail_output = String::from_utf8_lossy(&mail_post.stdout);
+    assert!(mail_output.contains(inbox_secret));
+    assert!(!mail_output.contains("alpha admitted synthetic task"));
+    assert!(!mail_output.contains("beta excluded synthetic task"));
+
+    let rotated = f.cli(
+        [
+            "adapter",
+            "native-ready",
+            "enable",
+            "--scope",
+            "beta",
+            "--include-codex",
+        ],
+        None,
+    );
+    assert!(
+        rotated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    let rotated_marker = PathBuf::from(json_output(&rotated)["marker"].as_str().unwrap());
+    let rotated_generation = rotated_marker.file_stem().unwrap().to_str().unwrap();
+    assert_ne!(generation, rotated_generation);
+    let restarted = f.start_root(session);
+    assert_eq!(
+        request(&restarted)["request_path"],
+        request_path.to_str().unwrap()
+    );
+    assert!(context(&restarted).contains(rotated_generation));
+    assert!(!context(&restarted).contains("alpha admitted synthetic task"));
+
+    let stale_request =
+        ready_request_bytes(&sha256_hex(b"ready-roundtrip-stale-generation"), generation);
+    let stale_patch = patch_update(&request_path, &mail_only, &stale_request);
+    let stale_pre = f.hook(
+        "pre-edit",
+        json!({
+            "session_id":session,
+            "tool_use_id":"ready-roundtrip-stale-generation",
+            "hook_event_name":"PreToolUse",
+            "tool_name":"apply_patch",
+            "tool_input":{"command":stale_patch}
+        }),
+    );
+    assert!(String::from_utf8_lossy(&stale_pre.stdout).contains("permissionDecision\":\"deny\""));
+    assert_eq!(std::fs::read_to_string(&request_path).unwrap(), mail_only);
+
+    let beta_request = ready_request_bytes(
+        &sha256_hex(b"ready-roundtrip-beta-generation"),
+        rotated_generation,
+    );
+    let (_, beta_post, _) = update_request(
+        &f,
+        session,
+        "",
+        "ready-roundtrip-beta-generation",
+        &request_path,
+        &mail_only,
+        &beta_request,
+    );
+    let beta_output = String::from_utf8_lossy(&beta_post.stdout);
+    assert!(
+        beta_output.contains("beta excluded synthetic task"),
+        "{beta_output}"
+    );
+    assert!(
+        !beta_output.contains("alpha admitted synthetic task"),
+        "{beta_output}"
+    );
+    assert!(
+        !beta_output.contains("PRIVATE_QUEUE_WORK_NOTES_BETA"),
+        "{beta_output}"
+    );
+    assert!(!beta_output.contains(inbox_secret), "{beta_output}");
+
+    let inbox_after_revoke =
+        request_bytes("inbox", &sha256_hex(b"ready-roundtrip-inbox-after-revoke"));
+    let (_, inbox_after_revoke_post, _) = update_request(
+        &f,
+        session,
+        "",
+        "inbox-after-revoke",
+        &request_path,
+        &beta_request,
+        &inbox_after_revoke,
+    );
+    assert!(String::from_utf8_lossy(&inbox_after_revoke_post.stdout).contains(inbox_secret));
+    assert!(!String::from_utf8_lossy(&inbox_after_revoke_post.stdout)
+        .contains("alpha admitted synthetic task"));
 }

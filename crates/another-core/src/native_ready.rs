@@ -11,6 +11,7 @@ use crate::{
 };
 
 const POLICY_SLOT: i64 = 1;
+const CODEX_POLICY_SLOT: i64 = 2;
 const NATIVE_READY_PAGE_LIMIT: u32 = 6;
 
 /// The operator's home-wide scope grant for native ready-work reads.
@@ -20,7 +21,7 @@ pub struct NativeReadyGrant {
     pub generation: String,
 }
 
-fn read_grant(conn: &rusqlite::Connection) -> Result<Option<NativeReadyGrant>> {
+pub(crate) fn read_grant(conn: &rusqlite::Connection) -> Result<Option<NativeReadyGrant>> {
     Ok(conn
         .query_row(
             "SELECT scope, generation FROM native_ready_policy WHERE slot = ?1",
@@ -35,29 +36,76 @@ fn read_grant(conn: &rusqlite::Connection) -> Result<Option<NativeReadyGrant>> {
         .optional()?)
 }
 
+pub(crate) fn read_codex_grant(conn: &rusqlite::Connection) -> Result<Option<NativeReadyGrant>> {
+    Ok(conn
+        .query_row(
+            "SELECT p.scope, p.generation
+             FROM native_ready_policy AS p
+             JOIN native_ready_policy AS c
+               ON c.slot = ?2
+              AND c.scope = p.scope
+              AND c.generation = p.generation
+             WHERE p.slot = ?1",
+            params![POLICY_SLOT, CODEX_POLICY_SLOT],
+            |row| {
+                Ok(NativeReadyGrant {
+                    scope: row.get(0)?,
+                    generation: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn ensure_native_ready_scope(tx: &crate::store::Tx<'_>, scope: &str) -> Result<NativeReadyGrant> {
+    if let Some(grant) = read_grant(tx)? {
+        if grant.scope == scope {
+            return Ok(grant);
+        }
+        return Err(Error::Conflict(
+            "native ready-work is already enabled for another scope".into(),
+        ));
+    }
+    let grant = NativeReadyGrant {
+        scope: scope.to_owned(),
+        generation: request_nonce()?,
+    };
+    tx.execute(
+        "INSERT INTO native_ready_policy(slot, scope, generation) VALUES (?1, ?2, ?3)",
+        params![POLICY_SLOT, grant.scope, grant.generation],
+    )?;
+    Ok(grant)
+}
+
 impl Store {
     /// Enable native ready-work reads for one validated scope. Repeating the same scope
     /// retains its generation; requesting a different scope requires disabling first.
     pub fn enable_native_ready(&self, scope: &str) -> Result<NativeReadyGrant> {
         check_scope(scope)?;
+        self.write(|tx| ensure_native_ready_scope(tx, scope))
+    }
+
+    /// Explicitly opt Codex into the currently active native ready-work grant. The grant
+    /// must still match the operator-approved scope and generation; this never creates or
+    /// restores the primary grant.
+    pub fn allow_codex_native_ready(&self, expected: &NativeReadyGrant) -> Result<()> {
         self.write(|tx| {
-            if let Some(grant) = read_grant(tx)? {
-                if grant.scope == scope {
-                    return Ok(grant);
-                }
+            let Some(grant) = read_grant(tx)? else {
                 return Err(Error::Conflict(
-                    "native ready-work is already enabled for another scope".into(),
+                    "native ready-work grant changed before Codex opt-in".into(),
+                ));
+            };
+            if grant.scope != expected.scope || grant.generation != expected.generation {
+                return Err(Error::Conflict(
+                    "native ready-work grant changed before Codex opt-in".into(),
                 ));
             }
-            let grant = NativeReadyGrant {
-                scope: scope.to_owned(),
-                generation: request_nonce()?,
-            };
             tx.execute(
-                "INSERT INTO native_ready_policy(slot, scope, generation) VALUES (?1, ?2, ?3)",
-                params![POLICY_SLOT, grant.scope, grant.generation],
+                "INSERT INTO native_ready_policy(slot, scope, generation) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(slot) DO UPDATE SET scope=excluded.scope, generation=excluded.generation",
+                params![CODEX_POLICY_SLOT, expected.scope, expected.generation],
             )?;
-            Ok(grant)
+            Ok(())
         })
     }
 
@@ -65,24 +113,23 @@ impl Store {
     /// transaction, if one was active.
     pub fn disable_native_ready(&self) -> Result<Option<NativeReadyGrant>> {
         self.write(|tx| {
-            Ok(tx
-                .query_row(
-                    "DELETE FROM native_ready_policy WHERE slot = ?1 RETURNING scope, generation",
-                    [POLICY_SLOT],
-                    |row| {
-                        Ok(NativeReadyGrant {
-                            scope: row.get(0)?,
-                            generation: row.get(1)?,
-                        })
-                    },
-                )
-                .optional()?)
+            let grant = read_grant(tx)?;
+            tx.execute(
+                "DELETE FROM native_ready_policy WHERE slot IN (?1, ?2)",
+                params![POLICY_SLOT, CODEX_POLICY_SLOT],
+            )?;
+            Ok(grant)
         })
     }
 
     /// Return the current local native ready-work grant, if enabled.
     pub fn native_ready_grant(&self) -> Result<Option<NativeReadyGrant>> {
         self.read(read_grant)
+    }
+
+    /// Return the Codex opt-in only while it exactly matches the active primary scope grant.
+    pub fn codex_native_ready_grant(&self) -> Result<Option<NativeReadyGrant>> {
+        self.read(read_codex_grant)
     }
 
     /// Read at most six scope-filtered ready work summaries for a live actor. The grant,

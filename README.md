@@ -33,6 +33,10 @@ On Unix, a guarded Claude Code session can also discover admitted tasks
 through its built-in Read tool. The operator enables one queue scope for
 the Another home and gives Claude the printed marker path.
 [Discover work in guarded Claude Code](docs/HARNESS-INTEGRATION.md#discover-work-in-guarded-claude-code).
+Guarded Codex uses its own request file for discovery. Enable its native
+inbox and add `--include-codex` when granting the queue scope. The Codex
+path has automated coverage and awaits a stock-client field check.
+[Discover work in guarded Codex](docs/HARNESS-INTEGRATION.md#discover-work-in-guarded-codex).
 Native hook bookkeeping recognizes an explicit MCP error in either supported
 response field, even when another field reports success.
 Released work becomes visible to these clients once its one-hour skip expires,

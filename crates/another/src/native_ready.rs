@@ -79,7 +79,7 @@ pub(crate) fn remove(home: &Path, generation: &str) -> Result<()> {
     Ok(())
 }
 
-fn page(scope: String, rows: Vec<ReadyWorkSummary>) -> Result<String> {
+pub(crate) fn page(scope: String, rows: Vec<ReadyWorkSummary>) -> Result<String> {
     let has_more = rows.len() > 5;
     let mut rows = rows
         .into_iter()

@@ -488,7 +488,7 @@ pub fn event(
                     crate::codex_inbox::DIRECTORY,
                     &targets,
                 ) {
-                    return Ok(deny(client, "Inbox reads require one canonical whole-line Update to your own request file."));
+                    return Ok(deny(client, "Inbox reads require one canonical whole-line Update to your own request file. For ready work, use the same file and the generation from the current setup."));
                 }
                 let admission = outbox_admission.as_deref().unwrap_or(call_id);
                 store.begin_actor_edit(proof, admission, &targets, None)?;

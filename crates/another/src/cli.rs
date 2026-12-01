@@ -479,7 +479,7 @@ pub enum AdapterCmd {
     /// Manage the home-wide native Codex inbox hook policy.
     #[command(subcommand)]
     CodexInbox(CodexInboxCmd),
-    /// Manage guarded Claude discovery of one queue scope for this home (Unix).
+    /// Manage guarded native discovery of one queue scope for this home (Unix).
     #[command(subcommand)]
     NativeReady(NativeReadyCmd),
     /// Enroll a local integration; write its grant privately and print only its location.
@@ -498,10 +498,13 @@ pub enum AdapterCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum NativeReadyCmd {
-    /// Allow participating Claude sessions to read summaries in this queue scope.
+    /// Allow participating native sessions to request summaries in this queue scope.
     Enable {
         #[arg(long, value_parser = parse_ready_scope)]
         scope: String,
+        /// Also share this scope with guarded Codex sessions using the native inbox.
+        #[arg(long)]
+        include_codex: bool,
     },
     /// Revoke the scope for subsequent reads.
     Disable,
@@ -1665,9 +1668,16 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             anyhow::ensure!(cfg!(unix), "guarded native ready discovery requires Unix");
             let home = another_home()?;
             let state = match action {
-                NativeReadyCmd::Enable { scope } => {
-                    let grant = open(Some(&home))?.enable_native_ready(scope)?;
+                NativeReadyCmd::Enable {
+                    scope,
+                    include_codex,
+                } => {
+                    let store = open(Some(&home))?;
+                    let grant = store.enable_native_ready(scope)?;
                     let marker = crate::native_ready::install(&home, &grant.generation)?;
+                    if *include_codex {
+                        store.allow_codex_native_ready(&grant)?;
+                    }
                     serde_json::json!({"enabled":true,"scope":grant.scope,"marker":marker})
                 }
                 NativeReadyCmd::Disable => {
@@ -1681,13 +1691,23 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 NativeReadyCmd::Status => {
                     let busy = Duration::from_millis(300);
-                    let grant = match Store::inspect(&home, busy) {
-                        Err(another_core::Error::NotFound(_)) => None,
-                        Ok(db) if db.known && db.version < 18 => None,
-                        Ok(_) => Store::open_read_only(&home, busy)?.native_ready_grant()?,
+                    let (grant, codex_grant) = match Store::inspect(&home, busy) {
+                        Err(another_core::Error::NotFound(_)) => (None, None),
+                        Ok(db) if db.known && db.version < 18 => (None, None),
+                        Ok(_) => {
+                            let store = Store::open_read_only(&home, busy)?;
+                            (
+                                store.native_ready_grant()?,
+                                store.codex_native_ready_grant()?,
+                            )
+                        }
                         Err(error) => return Err(error.into()),
                     };
-                    serde_json::json!({"enabled":grant.is_some(),"scope":grant.map(|g| g.scope)})
+                    let include_codex = grant
+                        .as_ref()
+                        .zip(codex_grant.as_ref())
+                        .is_some_and(|(g, c)| g.generation == c.generation && g.scope == c.scope);
+                    serde_json::json!({"enabled":grant.is_some(),"scope":grant.map(|g| g.scope),"include_codex":include_codex})
                 }
             };
             println!("{state}");

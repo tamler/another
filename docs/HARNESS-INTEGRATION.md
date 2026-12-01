@@ -200,8 +200,9 @@ response or final answer contained either of the other titles.
 
 On Unix, use an isolated Another home with the candidate's Claude hook pack.
 Every participating Claude session using that home can read summaries from
-the one queue scope the operator enables. Choose a scope whose titles can
-be shared with all of those sessions.
+the one queue scope the operator enables. To share that scope with Codex
+too, enable its native inbox and pass `--include-codex` on the scope grant.
+Choose a scope whose titles can be shared with all of those sessions.
 
 ```sh
 another --home "$ANOTHER_HOME" adapter native-ready enable --scope M6
@@ -406,6 +407,9 @@ session lifetime and revocation rules apply to both clients.
 
 #### Receive in a guarded Codex session
 
+For queue discovery on the same request file, see the setup below.
+[Discover work in guarded Codex](#discover-work-in-guarded-codex).
+
 On Unix, run `another adapter codex-inbox enable` once for the selected
 Another home. Use `another adapter codex-inbox status` to inspect the
 setting and `another adapter codex-inbox disable` to turn it off.
@@ -448,6 +452,44 @@ children for that parent. A separate root-only
 trial returned its exact synthetic ID, subject and body. Previous tests
 observed three actors making native edits with an edit-only hook matcher.
 Private inbox delivery to stock Codex children remains unverified.
+
+#### Discover work in guarded Codex
+
+With the candidate's Unix hooks enabled, run both commands against the
+same Another home used by the hooks.
+
+```sh
+another --home "$ANOTHER_HOME" adapter codex-inbox enable
+another --home "$ANOTHER_HOME" adapter native-ready enable --scope M6 --include-codex
+```
+
+Ask the session to discover ready work. Its setup message supplies its
+private `request_path`, the current line and the active generation. Its
+native `apply_patch` replaces the whole line with a new request like this,
+using the generation from setup and a fresh attempt ID.
+
+```json
+{"op":"ready","attempt":"lookup1","generation":"GENERATION_FROM_SETUP"}
+```
+
+The request directory needs the same sandbox access as for inbox reads.
+The hook returns up to five admitted task summaries from the operator's
+scope. Ordinary inbox reads continue to work on the same file. Disabling
+`native-ready` revokes discovery for both clients. The Codex inbox stays
+available until its own opt-in is disabled.
+
+Upgrading a home with a Claude-only grant keeps that grant Claude-only.
+To extend it, rerun enable for its existing scope with `--include-codex`.
+Repeating enable without the flag preserves any existing Codex access.
+To return to Claude-only discovery, disable the grant, enable the scope
+without the flag and give Claude its new marker path.
+Before using an earlier schema-18 build that only recognizes inbox
+requests, finish with a successful inbox read so it can parse the current
+request line. Use a separate home for builds that require an older schema.
+
+Automated checks exercise scope changes, stale requests and inbox reads
+after revocation. Stock Codex same-session discovery still needs a field
+check against this build.
 
 #### Codex hook names and native edits
 

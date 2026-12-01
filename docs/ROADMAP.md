@@ -35,6 +35,8 @@ On 1 December, stock Claude Code and Codex each
 retrieved the allowed title and received an error when requesting another scope.
 In a separate guarded session, stock Claude read the allowed task twice, received
 no title after revocation and read a different task after the operator changed scopes.
+The candidate implements the same scoped query for Codex's guarded
+request file. Live verification in stock Codex is pending.
 
 The [29 November Mac and VPS field check](FEDERATION.md#mac-and-linux-vps-field-check) verified message delivery in both directions on installed builds. In a separate two-node restore that day, the spoke detected the rollback and replayed its message. The [lease candidate recovery drill](FEDERATION.md#lease-candidate-recovery-drill) restored an online backup of a disposable hub on one Mac. The spoke resynced, and all six messages appeared exactly once in their recipients' inboxes. The private production snapshot was inspected offline. Recurring production backups remain unverified.
 
