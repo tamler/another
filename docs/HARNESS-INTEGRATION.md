@@ -20,20 +20,21 @@ implemented here. [MCP architecture](https://modelcontextprotocol.io/docs/learn/
 
 ## Try the dedicated process interface
 
-With a build containing `adapter stdio`, make a temporary test home. On
-macOS or Linux, run this in the first terminal:
+On macOS or Linux, first [build the candidate in a disposable directory](../README.md#install-and-inspect).
+In that same terminal, print the reviewer command and start the writer:
 
 ```sh
-export ANOTHER_HOME="$(mktemp -d)"
-another init
-printf '%s\n' "$ANOTHER_HOME"
-another adapter stdio --label writer
+printf '"%s/tools/bin/another" --home "%s/state" adapter stdio --label reviewer\n' "$another_trial" "$another_trial"
+"$another_trial/tools/bin/another" --home "$another_trial/state" adapter stdio --label writer
 ```
 
-In the second terminal, set `ANOTHER_HOME` to the printed directory and
-start `another adapter stdio --label reviewer`. On Windows, create an empty
-temporary directory and set `$env:ANOTHER_HOME` to its full path in both
-PowerShell windows before running the same Another commands. Each process prints
+Copy the printed reviewer command into a second terminal. It includes the
+same executable and data directory, so you can run it from any directory.
+
+On Windows, use the full path to a candidate `another.exe` in both
+PowerShell windows. Give both commands the same empty temporary directory
+with `--home`, run `init` there once, then run `adapter stdio --label writer`
+in one window and `adapter stdio --label reviewer` in the other. Each process prints
 a JSON greeting containing its public `actor.name`, capabilities and limits.
 The label helps you recognize the session. Use the full name from the
 greeting to address it.
@@ -53,9 +54,21 @@ work the owner has admitted:
 {"major":1,"minor":0,"request_id":"poll-2","operation":{"op":"ready"}}
 ```
 
-Use the same send operation with the writer's address to reply. A successful
-send returns a message ID. Match it against the recipient's inbox to verify
-delivery. Each request and reply occupies one line. On this pipe, a repeated
+In the reviewer terminal, replace `WRITER_ADDRESS` with the writer's
+`actor.name` and send a reply:
+
+```json
+{"major":1,"minor":0,"request_id":"response-1","operation":{"op":"send","to":"WRITER_ADDRESS","subject":"Review complete","body":"I checked the migration result."}}
+```
+
+In the writer terminal, read the reply:
+
+```json
+{"major":1,"minor":0,"request_id":"inbox-1","operation":{"op":"inbox"}}
+```
+
+Each send returns a message ID. Match it against the recipient's inbox
+entry in each direction. Each request and reply occupies one line. On this pipe, a repeated
 mutation must use the same request ID and arguments. A restarted process has
 a new actor; resending under it can create a second message.
 
@@ -71,6 +84,10 @@ acknowledged and removes it from the recipient's unread count.
 If the reply is lost, retry on the same pipe with the same request ID and
 message ID. On older servers, leave the message unread if the greeting
 omits this capability. Sending an unknown operation can close the session.
+
+When finished on macOS or Linux, press Ctrl-D on an empty line in each
+terminal to close the two adapters. You can now remove the trial directory
+printed during setup, including its build files and synthetic mailboxes.
 
 The inbox returns a bounded page of messages, newest first. It leaves read
 state unchanged. If a page exceeds the response limit, retry the read with a

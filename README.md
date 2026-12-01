@@ -155,22 +155,32 @@ This checkout is the SPEC-B7 candidate. Its separate runtime and acceptance
 notes are in the [candidate guide source](site/guides/claude-code-codex/index.html)
 and [candidate actor contract](docs/AGENT-CONTRACT.md).
 
-Build from this checkout:
+To try the candidate on macOS or Linux, run this from the root of this
+checkout. Cargo installs the executable alongside a fresh Another home in
+a temporary directory. Keep this terminal open for the handoff.
 
 ```sh
-cargo install --locked --path crates/another
-another init
-another adapter status
+another_trial=$(mktemp -d /tmp/another-trial.XXXXXXXX) &&
+  cargo install --locked --debug --path crates/another \
+    --root "$another_trial/tools" --target-dir "$another_trial/build" &&
+  "$another_trial/tools/bin/another" --home "$another_trial/state" init &&
+  "$another_trial/tools/bin/another" --home "$another_trial/state" adapter status &&
+  printf 'Trial directory: %s\n' "$another_trial"
 ```
 
-Install reference hooks only when you intend to configure that client:
+Before starting an adapter, you can preview what the candidate would
+change in your Claude and Codex user configuration:
 
 ```sh
-another hook install --client claude
-another hook install --client codex
-another hook status
+"$another_trial/tools/bin/another" --home "$another_trial/state" hook install --client claude,codex --dry-run
 ```
 
+Next, [exchange a message and reply between two agents](docs/HARNESS-INTEGRATION.md#try-the-dedicated-process-interface)
+using the printed directory. This trial needs two terminals and no hook installation.
+
+An actual hook install edits user-wide client settings and records paths
+to its wrapper and executable. Use a persistent candidate installation
+and a dedicated Another home if you choose to install hooks.
 For Codex, review and trust new or changed hooks in `/hooks`. Configuration
 presence does not prove trust or execution. Another cannot grant trust and does
 not recommend `--dangerously-bypass-hook-trust`.
