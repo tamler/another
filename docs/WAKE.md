@@ -10,7 +10,31 @@ On 30 November 2026, an untagged macOS build reporting `another 0.1.0` exercised
 
 With unread mail and the unique Herdr agent name as the wake target, Another woke a disposable Codex CLI 0.172.0 agent in Herdr 0.9.5. It reported `outcome: started`, `delivered: yes` and `started: yes`. Herdr later reported `done`. That session looked for the message in its global Another home. In a separate session that inherited the sender's test `ANOTHER_HOME`, Codex read and acknowledged the exact message. The inbox then showed zero unread messages and the event log recorded `delivery.acked`.
 
-Herdr reported a separate Claude Code session as `blocked` while it waited at its first-run workspace trust prompt. With one unread message for that agent, the installed build returned `refused_blocked`, `delivered: no` and `started: no`. The prompt remained open and the message stayed unread and unacknowledged. A conversational question that returned the agent to its prompt appeared as `done` in Herdr. A delivered wake that fails to start work remains unverified in a live session.
+Herdr reported a separate Claude Code session as `blocked` while it waited at its first-run workspace trust prompt. With one unread message for that agent, the installed build returned `refused_blocked`, `delivered: no` and `started: no`. The prompt remained open and the message stayed unread and unacknowledged. A conversational question that returned the agent to its prompt appeared as `done` in Herdr. A delivered wake that fails to start work remains unverified in a stock Herdr agent session.
+
+### tmux command transport field check
+
+On 1 December 2026, the installed name-based CLI ran the tmux commands from
+this guide against private sockets on macOS (tmux 3.7c) and Linux (tmux
+3.4). Each trial used a new Another home, one unread message, and a manual
+wake. Both binaries reported `another 0.1.0`. The macOS binary matched
+the digest above. The Linux binary's SHA-256 was
+`d1eb497cee226af8c2ff2e0ace933b9f9fd5e43fbb528c1fd387f046ea0996f4`.
+
+| Observation on both hosts | Wake outcome | Stuck sessions in `another needs` |
+|---|---|---|
+| The example's presence check saw a pane. The receiver recorded the submitted line once. | `unconfirmed` | 0 |
+| The receiver recorded the line once and remained idle through the two-second confirmation window. | `not_started` | 1 |
+| The receiver recorded the line once and began its test job. | `started` | 0 |
+| The target pane did not exist. The receiver recorded no line. | `undelivered` | 0 |
+
+For the two activity checks, the fixture's status command read the pane's
+foreground process. It could distinguish its own idle reader from the
+`sleep` job that the receiver started. An integration for an agent CLI
+needs a status signal that can distinguish that agent's idle and working
+states. In the idle case, `another transport status` recorded the session
+as `stuck`. All eight inboxes still held their original unread delivery.
+Guarded actor wakes on the SPEC-B7 candidate remain unverified.
 
 ## Transport operations
 

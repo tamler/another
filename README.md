@@ -90,6 +90,11 @@ The installed name-based Herdr integration also refused a wake while Claude
 Code waited for workspace trust. The message stayed unread and the prompt
 stayed open. [Field check](docs/WAKE.md#installed-build-field-check).
 
+The installed tmux transport on macOS and Linux reported delivery with
+unknown start status when it could see only the pane. With a receiver that
+reported idle after delivery, `another needs` showed one stuck session.
+[tmux field results](docs/WAKE.md#tmux-command-transport-field-check).
+
 Admitted pre-tag work on main: the Q31 security fixes (M9, tamler/another#281),
 the FLE-23 consolidations M-A time helpers (#287), M-B crypto helpers with
 constant-time digest compare (#283), M-C git-root/path/`shell_word` helpers
