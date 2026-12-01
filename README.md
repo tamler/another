@@ -60,8 +60,10 @@ The Unix candidate also accepts a guarded Codex sender's single-file
 patches through the paired outbox. On macOS, stock Codex 0.172.0 sent
 to stock Claude Code 2.1.332. Both submit attempts returned one message ID,
 and Claude read the matching body. In a separate stock Codex app-server
-trial, the host declined a request to create an outbox draft. The draft
-file remained absent. The Unix candidate adds a home-wide
+trial, the host declined a request to create an outbox draft and the file
+remained absent. In the stock Codex terminal, an operator approved the
+draft edit. Its bytes matched and the recipient's inbox stayed empty.
+The Unix candidate adds a home-wide
 Codex inbox opt-in. New sessions and children receive individual request
 paths. In a separate operator-paired trial, stock Claude replied and the
 original stock Codex session read that exact reply. In the child trial,

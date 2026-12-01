@@ -428,8 +428,15 @@ the new grant's draft produced `item/fileChange/requestApproval`. The
 host declined it, Codex reported `declined`, and the draft file remained
 absent. The test ended before submission. It used the schema-17 candidate
 binary with SHA-256 `dbfa9079b90a58668574b5b99e656376a874898a1fc90503cf078133f8d92b27`.
-The interactive terminal prompt and an operator-approved edit still need
-a field check. [Codex app-server approvals](https://learn.chatgpt.com/docs/app-server#approvals).
+[Codex app-server approvals](https://learn.chatgpt.com/docs/app-server#approvals).
+
+In a separate run that day with the same candidate binary on macOS, an
+operator started stock Codex 0.172.0 in the terminal. After the session
+was paired with a private recipient, the operator saw the draft-edit
+approval prompt and approved it. The resulting `draft.json` matched the
+requested bytes, including the final newline. Another recorded one
+completed edit with a successful outcome. No `submit.json` was created.
+The recipient's inbox was empty before and after the edit.
 
 The candidate checks the granted path, the completed edit and the actual
 file bytes. It accepts the Codex 0.172.0 success text observed below,
