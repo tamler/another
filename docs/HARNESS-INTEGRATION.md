@@ -369,9 +369,21 @@ creates a new generation of request paths. A child can share what it
 read with its parent in a task report. A process with unrestricted
 access to the same OS account can access that account's Another data.
 
-Stock Codex native edits have been observed under three distinct Another
-actors in a parent-and-two-children session. Delivery of private inbox
-responses to those three stock callers is awaiting field verification.
+On 1 December 2026 on macOS, an operator-side controller paired two live
+stock clients in an isolated Another home using a build of `69109718`.
+Codex sent a fresh challenge. Claude read it using its inbox marker,
+prepended `ACK:` to the body and sent the reply through its paired outbox.
+The original Codex session read the reply with its own native request
+file. Both reported IDs and bodies matched independent database reads.
+Both delivery records retained null `read_at` and `acked_at`.
+
+The parent-and-two-children trial stopped earlier. With all six listed
+project hooks trusted, the parent reported a PreToolUse refusal for
+`spawn_agent` with `NO_CALL_CONTEXT`. The database showed zero registered
+children for that parent. A separate root-only
+trial returned its exact synthetic ID, subject and body. Previous tests
+observed three actors making native edits with an edit-only hook matcher.
+Private inbox delivery to stock Codex children remains unverified.
 
 #### Codex hook names and native edits
 
@@ -407,7 +419,7 @@ A /absolute/path/sample.json
 The update response used `M` in place of `A` and named the same path.
 The verifier checked the file bytes after each operation, two distinct
 tool-call IDs and each session's exact hook receipt. This sample used no
-mailbox. Codex inbox delivery remains open.
+mailbox. The later roundtrip above exercised the Codex inbox.
 
 #### Marker calls
 

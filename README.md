@@ -51,7 +51,10 @@ patches through the paired outbox. On macOS, stock Codex 0.172.0 sent
 to stock Claude Code 2.1.332. Both submit attempts returned one message ID,
 and Claude read the matching body. The Unix candidate adds a home-wide
 Codex inbox opt-in. New sessions and children receive individual request
-paths. Stock parent-and-child inbox delivery still needs a live trial.
+paths. In a separate operator-paired trial, stock Claude replied and the
+original stock Codex session read that exact reply. In the child trial,
+the parent reported a pre-tool denial for `spawn_agent`. Neither child
+registered, so private inbox delivery to stock Codex children remains unverified.
 [Enable native Codex receiving](docs/HARNESS-INTEGRATION.md#receive-in-a-guarded-codex-session).
 [Codex sending instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-codex-session).
 [Inbox acceptance criteria and field results](docs/HARNESS-INTEGRATION.md#explicit-native-inbox-reads).
