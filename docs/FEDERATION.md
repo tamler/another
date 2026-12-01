@@ -280,7 +280,11 @@ On 30 November 2026, two disposable nodes on one Mac used the Apple Silicon bina
 
 The actors exchanged one message in each direction before an online SQLite backup, one in each direction after the backup, and one in each direction after recovery. The backup passed SQLite's quick and foreign-key checks. After the hub stopped, its database was restored and the hub restarted at the same endpoint. The spoke resynced. The six returned message IDs each appeared once in the intended recipient's inbox after a repeated sync.
 
-The post-backup messages had reached their recipients before the restore. A hub-only write made after a snapshot can still be lost. Recurring production backups and recovery across physical hosts with the lease candidate remain unverified.
+On 1 December 2026, a Mac hub and a Linux VPS spoke ran the Apple Silicon and x86_64 Linux archives from the same build in disposable homes. Both archives passed their checksum checks. The Linux binary on the VPS had SHA-256 `4883b7bb545816591cc8a7b6f7ca32f4444211fe01b19b2445bf396d79c4d563`. The two nodes paired over a loopback SSH tunnel and each registered one actor. A clean restart at the same address reported `hub_reset: false` and moved zero events.
+
+An online SQLite backup passed integrity and foreign-key checks. After more mail arrived, the test stopped the hub and restored that backup. Before sync, the hub's inbox contained only the pre-backup delivery. The VPS then reported `hub_reset: true`, pushed two events and pulled seven. The actors exchanged one more message each. Two further syncs moved zero events. All six messages sent in those three exchanges appeared exactly once in their intended inboxes with matching IDs and bodies.
+
+Comparing the hub database files by message ID showed what the backup lost. The hub-originated message delivered to the VPS after the backup survived in the VPS inbox, but its row was missing from the restored hub. One additional hub message was sent after the backup and never synced. Its ID was absent from both the restored hub database and the VPS inbox. This drill used a clean stop, one spoke and a synthetic database. Recurring production backups, production service recovery and recovery after power loss remain unverified.
 
 ## Restarts, restores and offline spokes
 

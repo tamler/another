@@ -288,9 +288,10 @@ are inert on this node, and ownership collisions appear in audit and sync output
 
 Hub backups are secret material: they contain the node's private signing key,
 mail and authentication records. Keep them owner-only and protect every copy.
-The packaged lease candidate recovered a disposable hub from an online backup.
-After the spoke resynced, each recipient still had exactly one copy of each
-expected message. [Recovery drill](docs/FEDERATION.md#lease-candidate-recovery-drill).
+In a recovery drill with the packaged lease candidate, a Linux VPS detected
+that its Mac hub had been restored from an older backup. All six delivered
+messages appeared once in their recipients' inboxes. A seventh message written
+only to the hub after the backup was lost. [Recovery drill](docs/FEDERATION.md#lease-candidate-recovery-drill).
 Unauthenticated refusal audits have a deliberate write budget during floods;
 individual refusals can be omitted after that budget is exhausted.
 
