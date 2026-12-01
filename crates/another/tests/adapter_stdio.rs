@@ -154,13 +154,13 @@ fn two_processes_exchange_private_actor_messages_and_replay_writes() {
     let replayed = claude.request(send_to_codex);
     assert_eq!(project(&replayed)["message_id"], message_id);
     let codex_inbox = codex.request(request("inbox-codex-1", json!({"op":"inbox"})));
-    assert!(codex_inbox["result"]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|message| message["message_id"] == message_id && message["body"] == "hello codex"));
+    let received = codex_inbox["result"]["messages"].as_array().unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0]["message_id"], message_id);
+    assert_eq!(received[0]["from"], claude_hello["actor"]["name"]);
+    assert_eq!(received[0]["body"], "hello codex");
 
-    let reverse_send = claude.request(request(
+    let reverse_send = codex.request(request(
         "send-codex-1",
         json!({
             "op":"send",
@@ -171,11 +171,19 @@ fn two_processes_exchange_private_actor_messages_and_replay_writes() {
     ));
     assert_eq!(reverse_send["ok"], true, "{reverse_send}");
     let claude_inbox = claude.request(request("inbox-claude-2", json!({"op":"inbox"})));
-    assert!(claude_inbox["result"]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|message| message["body"] == "hello claude"));
+    let replies = claude_inbox["result"]["messages"].as_array().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0]["message_id"],
+        project(&reverse_send)["message_id"]
+    );
+    assert_eq!(replies[0]["from"], codex_hello["actor"]["name"]);
+    assert_eq!(replies[0]["body"], "hello claude");
+    let codex_after_reply = codex.request(request("inbox-codex-2", json!({"op":"inbox"})));
+    assert_eq!(
+        codex_after_reply["result"]["messages"],
+        codex_inbox["result"]["messages"]
+    );
 
     let wrong_recipient = claude.request(request(
         "send-guess-1",
