@@ -394,6 +394,11 @@ the Claude setup above. For a Codex sender, the operator can use
 identifiers before granting access. The sender uses the built-in
 `apply_patch` tool with one absolute target per call.
 
+If your client asks for file-change approval, compare the proposed edit
+with the grant. Writing `draft.json` prepares a message. Writing
+`submit.json` asks Another to send it. Decline if you cannot verify the
+target or contents. A missing send receipt leaves delivery unconfirmed.
+
 1. Create the absent draft with an `Add File` patch containing one added
    JSON line. Use the draft receipt's SHA-256, which includes the final LF
    written by Codex.
@@ -414,6 +419,17 @@ the trusted hook supplied the expected ID, subject and fresh body, which
 Claude reported. The store held one matching delivery, still unread and
 unacknowledged. The marker file contained no message body. These trials
 cover the Codex-to-recipient direction.
+
+On 1 December 2026, a macOS test host paired a running stock Codex
+0.172.0 session with a private recipient. Its workspace-write sandbox
+had no additional writable directories and excluded temporary directories.
+The host used on-request approval with a user reviewer. The first edit to
+the new grant's draft produced `item/fileChange/requestApproval`. The
+host declined it, Codex reported `declined`, and the draft file remained
+absent. The test ended before submission. It used the schema-17 candidate
+binary with SHA-256 `dbfa9079b90a58668574b5b99e656376a874898a1fc90503cf078133f8d92b27`.
+The interactive terminal prompt and an operator-approved edit still need
+a field check. [Codex app-server approvals](https://learn.chatgpt.com/docs/app-server#approvals).
 
 The candidate checks the granted path, the completed edit and the actual
 file bytes. It accepts the Codex 0.172.0 success text observed below,
