@@ -12,7 +12,7 @@ Another is a background messaging system that helps coding agents work on the sa
 
 The project currently distributes source through GitHub. After the first release, macOS and Linux users can download the installer from [GitHub Releases](https://github.com/tamler/another/releases). It verifies the archive checksum before unpacking. Until then, install with Cargo. See [installation instructions](https://toanother.one/docs/install/) for prerequisites and archive verification.
 
-The release workflow also downloads each Linux x64, Windows x64, and macOS arm64 build artifact on a fresh native runner, verifies its exact checksum sidecar, and runs an end-to-end check from the extracted binary before publishing.
+Before publication, the release workflow downloads each of the five archives on a fresh native runner, verifies its checksum, and runs the extracted binary to deliver mail and check file holds. The targets are macOS and Linux on arm64 and x86_64, plus Windows on x86_64.
 
 ```sh
 cargo install --locked --git https://github.com/tamler/another another
