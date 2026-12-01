@@ -34,8 +34,9 @@ through its built-in Read tool. The operator enables one queue scope for
 the Another home and gives Claude the printed marker path.
 [Discover work in guarded Claude Code](docs/HARNESS-INTEGRATION.md#discover-work-in-guarded-claude-code).
 Guarded Codex uses its own request file for discovery. Enable its native
-inbox and add `--include-codex` when granting the queue scope. The Codex
-path has automated coverage and awaits a stock-client field check.
+inbox and add `--include-codex` when granting the queue scope. On macOS,
+one stock Codex session read its inbox, found the admitted task twice and
+read its inbox again. Both lookups showed one task from the granted scope.
 [Discover work in guarded Codex](docs/HARNESS-INTEGRATION.md#discover-work-in-guarded-codex).
 Native hook bookkeeping recognizes an explicit MCP error in either supported
 response field, even when another field reports success.

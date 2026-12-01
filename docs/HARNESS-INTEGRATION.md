@@ -300,8 +300,8 @@ report or a caller repeating its first answer.
 These trials exercised the clients' hook delivery using a stub MCP server.
 The parent saw each child's synthetic body in the reports used for
 verification. Harnesses can also share context through transcripts.
-The Codex trial used a stub. A guarded Codex session still needs a
-first-party route to the caller's live mailbox.
+For the subsequent 1 December trial using a guarded Codex session and a real
+Another mailbox, see [Receive in a guarded Codex session](#receive-in-a-guarded-codex-session).
 
 In separate failure trials, each client called a synthetic MCP tool that
 returned `isError: true`. Claude emitted `PostToolUseFailure` without a tool
@@ -453,6 +453,11 @@ trial returned its exact synthetic ID, subject and body. Previous tests
 observed three actors making native edits with an edit-only hook matcher.
 Private inbox delivery to stock Codex children remains unverified.
 
+In a separate diagnostic on 1 December, the trusted project hook forwarded
+a stock Codex spawn request to the candidate. The candidate returned a denial.
+The test wrapper independently denied that call. This run exercised no
+child mailbox.
+
 #### Discover work in guarded Codex
 
 With the candidate's Unix hooks enabled, run both commands against the
@@ -487,9 +492,16 @@ Before using an earlier schema-18 build that only recognizes inbox
 requests, finish with a successful inbox read so it can parse the current
 request line. Use a separate home for builds that require an older schema.
 
-Automated checks exercise scope changes, stale requests and inbox reads
-after revocation. Stock Codex same-session discovery still needs a field
-check against this build.
+On 1 December 2026, one stock Codex 0.172.0 session on macOS used five
+trusted project hooks in an isolated Another home. Its first native patch
+requested its inbox and returned zero unread messages. The next two each
+returned the randomly titled task from `M6`. Neither response included
+the titles seeded in `m6` or `M5`.
+A fourth patch again returned zero unread messages. The post-tool wrapper
+recorded the two counts and two matching title hashes in that order.
+Two earlier attempts timed out before completing all four requests.
+Automated checks also cover scope changes, stale requests and inbox reads
+after revocation.
 
 #### Codex hook names and native edits
 
