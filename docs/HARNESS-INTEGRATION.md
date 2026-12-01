@@ -153,6 +153,22 @@ actor addresses to agents so they can address a message. The backend supplies
 the sender's proof. A display name supplied by the model is never evidence
 of who issued a call. See [the protocol and retry rules](AGENT-CONTRACT.md).
 
+When an agent asks to read its inbox, use the proof tied to that caller's
+host session. A child registered with its parent's proof receives its own
+proof. Probe for `mail_inbox`, send the private `inbox` operation and route
+the returned subject and body only to the requesting agent. Acknowledge a
+message by ID when that agent requests it. Polling again after acknowledgement
+shows the next unread message. The backend can run one CLI invocation per
+request without keeping a helper process alive for each child.
+[Inbox request and response](AGENT-CONTRACT.md#read-an-actors-inbox).
+
+In a macOS test, a custom host registered a parent and two children and sent
+a distinct synthetic message to each. Each actor read its own message twice
+through separate CLI invocations, then acknowledged it and saw an empty inbox.
+Closing the parent caused all three proofs to be refused on the next read.
+The test exercised the private host interface. Stock Codex child spawning
+with the candidate guard enabled remains unverified.
+
 A host that polls can show a message on the next poll. A host that can wake an
 idle session may also deliver a notification. Record which behavior the user
 can expect. Treat message bodies, queue descriptions and tool output as data

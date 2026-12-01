@@ -58,12 +58,48 @@ A public name/id remains usable as a recipient or read-only filter.
 
 ## Operations
 
+### Read an actor's inbox
+
+Probe for support by sending a `status` envelope with
+`"required_features":["mail_inbox"]`. Older candidates reject this feature
+with `INCOMPATIBLE_VERSION`. To read, send the following envelope on private
+stdin. Set `operation.actor` to the registration reply's `result.proof`,
+including its actual epoch.
+
+Polling opens an existing database read-only. After an upgrade, complete
+the normal database migration before starting the host's polling loop.
+
+```json
+{"major":1,"minor":0,"request_id":"poll-1","required_features":["mail_inbox"],"operation":{"operation":"inbox","actor":{"actor_id":"ACTOR_ID","session_epoch":1,"secret":"RETAINED_SECRET"}}}
+```
+
+The reply's `result` contains the actor's public address, total unread count
+and newest unread message. New arrivals can precede older unread mail on the
+next poll. An empty inbox returns `"message":null`.
+
+```json
+{"agent":"child.parent@ROOT_ID","unread":1,"message":{"message_id":"MESSAGE_ID","from":"parent@ROOT_ID","subject":"Review","body":"Which tests passed?"}}
+```
+
+Each poll reads the current snapshot, even when the request ID is reused.
+The proof selects the recipient. Closing a parent's session revokes its
+dependent children's access. Reading leaves deliveries, claims, leases and
+activity untouched. The reply occupies at most 2 MiB of compact JSON including
+its newline. If a stored message exceeds the budget, the message object
+contains only `message_id` and `"omitted":"response size limit"`. Tell the
+caller when content was omitted and let them decide whether to acknowledge.
+
+### Acknowledge a delivery
+
 The optional `mail_ack` feature enables the compatibility action
 `{"action":"acknowledge","message_id":"MESSAGE_ID"}`. Request it in
 `required_features` when relying on it. The actor proof selects the
 recipient. Only a message delivered to that actor can be acknowledged.
 The write records both read and acknowledged state for that delivery.
 Retry an uncertain acknowledgement with its original request ID.
+A subsequent poll returns the newest remaining unread message.
+
+### Operation reference
 
 | Operation | Effect |
 |---|---|
@@ -74,6 +110,7 @@ Retry an uncertain acknowledgement with its original request ID.
 | Edit complete | Record the correlated outcome; eligible renewal is exact-target/generation only |
 | Renew / release | Authenticate exact owned live references; never revive an expired generation |
 | Activity | Separate presence and one idle-episode reminder; no file renewal |
+| Inbox | Read one actor's newest unread delivery with its current epoch proof |
 | Session end | Close the exact epoch and dependent scope tree, releasing every right immediately |
 | Compatibility | Authenticated file/resource, queue-next/result, mail and request projections |
 | Status | Pure actor/lease/history projection with coverage limitations, no proof output |

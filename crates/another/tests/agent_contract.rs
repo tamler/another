@@ -4,9 +4,24 @@ use std::process::{Command, Stdio};
 use another_core::{
     AgentEnvelope, AgentOperation, CheckoutRight, Clock, RegisteredActor, Store, SubjectKind,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn event(home: &std::path::Path, request: &AgentEnvelope) -> (bool, Value) {
+    let (success, stdout, stderr) = event_json(home, serde_json::to_value(request).unwrap());
+    assert!(stderr.is_empty(), "adapter event wrote unexpected stderr");
+    (
+        success,
+        serde_json::from_slice(&stdout).unwrap_or_else(|error| {
+            panic!(
+                "adapter event returned invalid JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            )
+        }),
+    )
+}
+
+fn event_json(home: &std::path::Path, request: Value) -> (bool, Vec<u8>, Vec<u8>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
         .args(["--json", "adapter", "event"])
         .env("ANOTHER_HOME", home)
@@ -16,13 +31,157 @@ fn event(home: &std::path::Path, request: &AgentEnvelope) -> (bool, Value) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let raw = serde_json::to_vec(request).unwrap();
+    let raw = serde_json::to_vec(&request).unwrap();
     child.stdin.take().unwrap().write_all(&raw).unwrap();
     let output = child.wait_with_output().unwrap();
-    (
-        output.status.success(),
-        serde_json::from_slice(&output.stdout).unwrap(),
-    )
+    (output.status.success(), output.stdout, output.stderr)
+}
+
+fn inbox_request(request_id: &str, actor: &another_core::ActorProof) -> Value {
+    json!({
+        "major": 1,
+        "minor": 0,
+        "request_id": request_id,
+        "required_features": ["mail_inbox"],
+        "operation": {"operation": "inbox", "actor": actor}
+    })
+}
+
+#[test]
+fn private_host_inbox_is_actor_scoped_readable_until_ack_and_revocable() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_with_clock(dir.path(), Clock::System).unwrap();
+    let grant = store.enroll_participant().unwrap();
+    let parent = store.register_actor(&grant, "root", "codex", None).unwrap();
+    let child_a = store
+        .register_actor(&grant, "child-a", "child-a", Some(&parent.proof))
+        .unwrap();
+    let child_b = store
+        .register_actor(&grant, "child-b", "child-b", Some(&parent.proof))
+        .unwrap();
+    let sender = store
+        .register_actor(&grant, "sender", "claude", None)
+        .unwrap();
+
+    let call = |request: Value| {
+        let (ok, stdout, stderr) = event_json(dir.path(), request);
+        assert!(stderr.is_empty(), "private event wrote to stderr");
+        (ok, serde_json::from_slice::<Value>(&stdout).unwrap())
+    };
+    let poll =
+        |request_id: &str, proof: &another_core::ActorProof| call(inbox_request(request_id, proof));
+    let send = |to: &str, subject: &str, body: &str, request_id: &str| {
+        call(json!({
+            "major": 1, "minor": 0, "request_id": request_id,
+            "required_features": ["mail_ack"],
+            "operation": {
+                "operation": "compatibility", "actor": sender.proof,
+                "action": {
+                    "action": "send", "to": [to], "subject": subject,
+                    "body": body, "create_request": false, "due_in_seconds": null
+                }
+            }
+        }))
+    };
+    let (ok, sent_a) = send(&child_a.actor.name, "A only", "body A secret", "send-a");
+    assert!(ok, "private send failed");
+    let id_a = sent_a["result"]["projection"]["message_id"]
+        .as_str()
+        .unwrap();
+    let (ok, sent_b) = send(&child_b.actor.name, "B only", "body B secret", "send-b");
+    assert!(ok, "private send failed");
+    let id_b = sent_b["result"]["projection"]["message_id"]
+        .as_str()
+        .unwrap();
+
+    let (ok, probe) = call(json!({
+        "major": 1, "minor": 0, "request_id": "feature-probe",
+        "required_features": ["mail_inbox"], "operation": {"operation": "status"}
+    }));
+    assert!(ok);
+    assert!(probe["result"]["actors"].is_array());
+
+    let request_id = "same-inbox-request";
+    let (ok, page) = poll(request_id, &child_a.proof);
+    assert!(ok);
+    assert_eq!(page["result"]["unread"], 1);
+    assert_eq!(page["result"]["message"]["message_id"], id_a);
+    assert_eq!(page["result"]["message"]["body"], "body A secret");
+    assert!(!page.to_string().contains("body B secret"));
+    let (ok, repeated) = poll(request_id, &child_a.proof);
+    assert!(ok);
+    assert_eq!(repeated["result"]["unread"], 1);
+
+    let (ok, sent_a2) = send(&child_a.actor.name, "A newer", "body A newer", "send-a2");
+    assert!(ok, "private send failed");
+    let id_a2 = sent_a2["result"]["projection"]["message_id"]
+        .as_str()
+        .unwrap();
+    let (ok, newest) = poll(request_id, &child_a.proof);
+    assert!(ok);
+    assert_eq!(newest["result"]["unread"], 2);
+    assert_eq!(newest["result"]["message"]["message_id"], id_a2);
+
+    let (ok, _) = call(json!({
+        "major": 1, "minor": 0, "request_id": "ack-a",
+        "required_features": ["mail_ack"],
+        "operation": {
+            "operation": "compatibility", "actor": child_a.proof,
+            "action": {"action": "acknowledge", "message_id": id_a2}
+        }
+    }));
+    assert!(ok, "private acknowledge failed");
+    let (ok, after_ack) = poll(request_id, &child_a.proof);
+    assert!(ok);
+    assert_eq!(after_ack["result"]["unread"], 1);
+    assert_eq!(after_ack["result"]["message"]["message_id"], id_a);
+    let (ok, _) = call(json!({
+        "major": 1, "minor": 0, "request_id": "ack-a-old",
+        "required_features": ["mail_ack"],
+        "operation": {
+            "operation": "compatibility", "actor": child_a.proof,
+            "action": {"action": "acknowledge", "message_id": id_a}
+        }
+    }));
+    assert!(ok, "private acknowledge failed");
+    let (ok, empty) = poll(request_id, &child_a.proof);
+    assert!(ok);
+    assert_eq!(empty["result"]["unread"], 0);
+    assert!(empty["result"]["message"].is_null());
+
+    let (ok, page_b) = poll("child-b-inbox", &child_b.proof);
+    assert!(ok);
+    assert_eq!(page_b["result"]["message"]["message_id"], id_b);
+    assert_eq!(page_b["result"]["message"]["body"], "body B secret");
+    assert!(!page_b.to_string().contains("body A secret"));
+    let (ok, page_parent) = poll("parent-inbox", &parent.proof);
+    assert!(ok);
+    assert_eq!(page_parent["result"]["unread"], 0);
+
+    let mut forged = child_a.proof.clone();
+    forged.secret = child_b.proof.secret.clone();
+    let (ok, denied) = poll("forged-child", &forged);
+    assert!(!ok);
+    assert!(!denied.to_string().contains("body B secret"));
+    assert!(!denied.to_string().contains(&forged.secret));
+    let (ok, malformed, stderr) = event_json(
+        dir.path(),
+        json!({
+            "major": 1, "minor": 0, "request_id": "malformed-proof",
+            "required_features": ["mail_inbox"],
+            "operation": {"operation": child_a.proof.secret, "actor": child_a.proof}
+        }),
+    );
+    assert!(!ok);
+    assert!(!String::from_utf8_lossy(&malformed).contains(&child_a.proof.secret));
+    assert!(!String::from_utf8_lossy(&stderr).contains(&child_a.proof.secret));
+
+    store
+        .end_actor_session(&parent.proof, "close-parent")
+        .unwrap();
+    let (ok, closed) = poll("closed-child", &child_b.proof);
+    assert!(!ok);
+    assert!(!closed.to_string().contains("body B secret"));
 }
 
 #[test]

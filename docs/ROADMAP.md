@@ -29,6 +29,11 @@ This is what is on `main` today. Where a done condition from the 17 Nov plan is 
 
 **Portable handoff candidate ([draft PR #328](https://github.com/tamler/another/pull/328)).** Stock Codex sent a message to stock Claude Code on macOS. Retrying returned the same ID, and Claude reported the matching body. In a separate operator-paired trial on 1 December, Codex sent a fresh challenge, Claude replied and the original Codex session read the reply. Both clients also discovered an admitted task in separate read-only MCP sessions. Automated tests cover individual request paths for a parent and two children after a Unix home-wide opt-in. In the stock child trial, the parent reported a guarded pre-tool refusal for its spawn call. Neither child registered. Inbox delivery to stock Codex children remains open. [Setup and field evidence](HARNESS-INTEGRATION.md#stock-mcp-clients).
 
+Custom hosts can now use private, on-demand inbox calls for individually
+registered agents. On macOS, a parent and two children each received their
+own message twice, acknowledged it, and lost access when the parent closed.
+[Private host setup and field results](HARNESS-INTEGRATION.md#private-integration-contract).
+
 In the portable handoff candidate, operators can restrict a client's read-only
 MCP catalog to one queue scope with `serve --stdio --ready-work --ready-scope SCOPE`.
 On 1 December, stock Claude Code and Codex each

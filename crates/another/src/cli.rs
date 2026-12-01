@@ -1796,7 +1796,15 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     .take(1024 * 1024 + 1)
                     .read_to_string(&mut raw)?;
                 anyhow::ensure!(raw.len() <= 1024 * 1024, "contract envelope exceeds 1 MiB");
-                let mut envelope = serde_json::from_str::<another_core::AgentEnvelope>(&raw)?;
+                // Serde errors can quote input values from this private channel.
+                let mut envelope = serde_json::from_str::<another_core::AgentEnvelope>(&raw)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "invalid contract envelope at line {}, column {}",
+                            e.line(),
+                            e.column()
+                        )
+                    })?;
                 // This process runs in its caller's working folder; core never guesses one.
                 absolutize_file_targets(&mut envelope, &std::env::current_dir()?);
                 envelope
@@ -1809,10 +1817,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 operation: another_core::AgentOperation::Status,
             },
         };
-        let store = if matches!(envelope.operation, another_core::AgentOperation::Status) {
-            Store::open_quick(&another_home()?, Duration::from_millis(300))?
-        } else {
-            open(home)?
+        let store = match envelope.operation {
+            another_core::AgentOperation::Inbox { .. } => {
+                Store::open_read_only(&another_home()?, Duration::from_millis(300))?
+            }
+            another_core::AgentOperation::Status => {
+                Store::open_quick(&another_home()?, Duration::from_millis(300))?
+            }
+            _ => open(home)?,
         };
         let response = store.agent_contract(envelope)?;
         println!("{response}");

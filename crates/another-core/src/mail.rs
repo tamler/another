@@ -676,8 +676,12 @@ impl Store {
             )));
         }
         self.read(|conn| {
-            let actor = crate::actor_leases::actor_for_read(conn, proof, self.now())?;
-            inbox_page(conn, &actor.actor_id, &actor.name, query)
+            // Bind authorization, unread count and message selection to one snapshot.
+            let snapshot = conn.unchecked_transaction()?;
+            let actor = crate::actor_leases::actor_for_read(&snapshot, proof, self.now())?;
+            let page = inbox_page(&snapshot, &actor.actor_id, &actor.name, query)?;
+            snapshot.commit()?;
+            Ok(page)
         })
     }
 

@@ -21,6 +21,11 @@ This portable-handoff branch includes `another adapter stdio --label NAME` for
 harnesses that can dedicate a child process to each agent. Agents can exchange
 messages, acknowledge a delivery and discover admitted work without a hook
 pack. Reading a message leaves it unread until the recipient acknowledges it.
+A host that launches several agents can also use the private event interface
+to read each registered child's inbox on demand. The host retains each child's
+proof and routes the newest unread message to that child. Older mail becomes
+visible as newer messages are acknowledged.
+[Integrate a host with its own backend](docs/HARNESS-INTEGRATION.md#private-integration-contract).
 Real Claude Code and Codex sessions exchanged messages in both directions
 through a temporary bridge. For stock clients on this candidate branch,
 fresh Claude Code and Codex sessions both found the same admitted item
