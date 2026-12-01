@@ -16,6 +16,86 @@ Free and open source, always. Apache-2.0; Rust MSRV 1.88.
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. No release has been published.
+Runtime and CI reports below are scoped to their named revisions. A fresh-client
+walkthrough of this integration remains pending.
+
+This portable-handoff branch includes `another adapter stdio --label NAME` for
+harnesses that can dedicate a child process to each agent. Agents can exchange
+messages, acknowledge a delivery and discover admitted work without a hook
+pack. Reading a message leaves it unread until the recipient acknowledges it.
+A host that launches several agents can also use the private event interface
+to read each registered child's inbox on demand. The host retains each child's
+proof and routes the newest unread message to that child. Older mail becomes
+visible as newer messages are acknowledged.
+[Integrate a host with its own backend](docs/HARNESS-INTEGRATION.md#private-integration-contract).
+Real Claude Code and Codex sessions exchanged messages in both directions
+through a temporary bridge. For stock clients on this candidate branch,
+fresh Claude Code and Codex sessions both found the same admitted item
+directly through `another serve --stdio --ready-work`. Neither client saw
+the unadmitted proposal. Add `--ready-scope M6` when a client should see
+ready work from only the `M6` queue scope, even if it asks for another scope.
+This discovery route works in MCP-only sessions. The candidate's guarded
+PreToolUse hook currently refuses the MCP call.
+On Unix, a guarded Claude Code session can also discover admitted tasks
+through its built-in Read tool. The operator enables one queue scope for
+the Another home and gives Claude the printed marker path.
+[Discover work in guarded Claude Code](docs/HARNESS-INTEGRATION.md#discover-work-in-guarded-claude-code).
+Guarded Codex uses its own request file for discovery. Enable its native
+inbox and add `--include-codex` when granting the queue scope. On macOS,
+one stock Codex session read its inbox, found the admitted task twice and
+read its inbox again. Both lookups showed one task from the granted scope.
+[Discover work in guarded Codex](docs/HARNESS-INTEGRATION.md#discover-work-in-guarded-codex).
+Native hook bookkeeping recognizes an explicit MCP error in either supported
+response field, even when another field reports success.
+Released work becomes visible to these clients once its one-hour skip expires,
+provided it is still ready and unreserved.
+[Connect Claude Code or Codex](docs/HARNESS-INTEGRATION.md#discover-admitted-work).
+Trusted Codex hooks matched eight marker calls to their parent or child
+callers in three runs. [Hook test results](docs/HARNESS-INTEGRATION.md#stock-mcp-clients).
+In separate Claude Code and Codex trials, a trusted hook routed two
+synthetic inbox reads to each of three callers. The parent saw the
+children's bodies in their test reports. In a stock Claude Code trial
+on macOS, a harness invoked the candidate hooks and delivered random test
+messages to three real Another mailboxes. The parent and two children
+each read their own message twice. All three deliveries stayed unread.
+Use `another adapter inbox-marker`
+for the marker path. An operator can also pair a guarded Claude sender with
+one live local recipient on Unix. A stock Claude session submitted a draft
+twice and the recipient received one message. A private plaintext draft
+remains on disk. [Set up the opt-in outbox](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-claude-session).
+The Unix candidate also accepts a guarded Codex sender's single-file
+patches through the paired outbox. On macOS, stock Codex 0.172.0 sent
+to stock Claude Code 2.1.332. Both submit attempts returned one message ID,
+and Claude read the matching body. In a separate stock Codex app-server
+trial, the host declined a request to create an outbox draft and the file
+remained absent. In the stock Codex terminal, an operator approved the
+draft edit. Its bytes matched and the recipient's inbox stayed empty.
+The Unix candidate adds a home-wide
+Codex inbox opt-in. New sessions and children receive individual request
+paths. In a separate operator-paired trial, stock Claude replied and the
+original stock Codex session read that exact reply. In the child trial,
+the parent reported a pre-tool denial for `spawn_agent`. Neither child
+registered, so private inbox delivery to stock Codex children remains unverified.
+[Enable native Codex receiving](docs/HARNESS-INTEGRATION.md#receive-in-a-guarded-codex-session).
+[Codex sending instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-codex-session).
+[Inbox acceptance criteria and field results](docs/HARNESS-INTEGRATION.md#explicit-native-inbox-reads).
+The four adapter process tests passed on macOS and on the Linux VPS at
+`7e7c6da7`; the macOS local-safe suite passed 1,050 tests on that revision.
+Hosts choose how many adapters to keep live. See [connecting a harness](docs/HARNESS-INTEGRATION.md)
+and [sizing its worker pool](docs/HARNESS-INTEGRATION.md#sizing-a-worker-pool).
+
+Fresh native runners tested all five archives for the packaging candidate
+and the combined lease and packaging candidate. [Packaging run at 3347caab](https://github.com/tamler/another/actions/runs/46678052266).
+[Combined run at 831b60d9](https://github.com/tamler/another/actions/runs/46678091852).
+
+The installed name-based Herdr integration also refused a wake while Claude
+Code waited for workspace trust. The message stayed unread and the prompt
+stayed open. [Field check](docs/WAKE.md#installed-build-field-check).
+
+The installed tmux transport on macOS and Linux reported delivery with
+unknown start status when it could see only the pane. With a receiver that
+reported idle after delivery, `another needs` showed one stuck session.
+[tmux field results](docs/WAKE.md#tmux-command-transport-field-check).
 
 Admitted pre-tag work on main: the Q31 security fixes (M9, tamler/another#281),
 the FLE-23 consolidations M-A time helpers (#287), M-B crypto helpers with
@@ -85,29 +165,52 @@ always use the common lease policy.
 
 ## Install and inspect
 
+The `cargo install --locked --git https://github.com/tamler/another another`
+command installs public `main`; follow its [public quickstart](https://toanother.one/docs/getting-started/).
+This checkout is the SPEC-B7 candidate. Its separate runtime and acceptance
+notes are in the [candidate guide source](site/guides/claude-code-codex/index.html)
+and [candidate actor contract](docs/AGENT-CONTRACT.md).
+
 The project currently distributes source through GitHub. The release workflow
 builds archives for macOS arm64 and x86_64, Linux x86_64 and arm64, and Windows
-x86_64. Before publication, a fresh native runner verifies each archive's checksum
-and uses its binary to deliver authenticated mail, reject a conflicting edit,
-and admit the edit after release. After the first release, macOS and Linux users
-can also download the checksum-verifying installer. See [verification](docs/VERIFY.md).
+x86_64. Pull requests build the archives without publishing. A `v*` tag is
+required to create a GitHub Release. Fresh native runners verify archive
+checksums and smoke-test authenticated mail and file edits. After the first
+release, macOS and Linux users can also download the checksum-verifying
+installer. See [verification](docs/VERIFY.md).
 
-Build from this checkout:
-
-```sh
-cargo install --locked --path crates/another
-another init
-another adapter status
-```
-
-Install reference hooks only when you intend to configure that client:
+To try the candidate on macOS or Linux, run this from the root of this
+checkout. Cargo installs the executable alongside a fresh Another home in
+a temporary directory. Keep this terminal open for the handoff.
 
 ```sh
-another hook install --client claude
-another hook install --client codex
-another hook status
+another_trial=$(mktemp -d /tmp/another-trial.XXXXXXXX) &&
+  cargo install --locked --debug --path crates/another \
+    --root "$another_trial/tools" --target-dir "$another_trial/build" &&
+  "$another_trial/tools/bin/another" --home "$another_trial/state" init &&
+  "$another_trial/tools/bin/another" --home "$another_trial/state" adapter status &&
+  printf 'Trial directory: %s\n' "$another_trial"
 ```
 
+Before starting an adapter, you can preview what the candidate would
+change in your Claude and Codex user configuration:
+
+```sh
+"$another_trial/tools/bin/another" --home "$another_trial/state" hook install --client claude,codex --dry-run
+```
+
+Next, [exchange a message and reply between two agents](docs/HARNESS-INTEGRATION.md#try-the-dedicated-process-interface)
+using the printed directory. This trial needs two terminals and no hook installation.
+
+For stock Claude Code and Codex on Unix, the operator pairs two live root
+sessions and grants each sender access to its own draft and submit paths.
+Use the [Claude sender instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-claude-session)
+and the [Codex sender instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-codex-session)
+for the two directions.
+
+An actual hook install edits user-wide client settings and records paths
+to its wrapper and executable. Use a persistent candidate installation
+and a dedicated Another home if you choose to install hooks.
 For Codex, review and trust new or changed hooks in `/hooks`. Configuration
 presence does not prove trust or execution. Another cannot grant trust and does
 not recommend `--dangerously-bypass-hook-trust`.
@@ -195,6 +298,12 @@ are inert on this node, and ownership collisions appear in audit and sync output
 
 Hub backups are secret material: they contain the node's private signing key,
 mail and authentication records. Keep them owner-only and protect every copy.
+The operator's Mac hub has a nightly local backup job with seven-snapshot
+retention. [Schedule and verification](docs/FEDERATION.md#scheduled-mac-hub-backups).
+In a recovery drill with the packaged lease candidate, a Linux VPS detected
+that its Mac hub had been restored from an older backup. All six delivered
+messages appeared once in their recipients' inboxes. A seventh message written
+only to the hub after the backup was lost. [Recovery drill](docs/FEDERATION.md#lease-candidate-recovery-drill).
 Unauthenticated refusal audits have a deliberate write budget during floods;
 individual refusals can be omitted after that budget is exhausted.
 

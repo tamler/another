@@ -1,9 +1,120 @@
 use another::mcp::AnotherMcp;
-use another_core::{Clock, Store};
+use another_core::{
+    AdmitItem, Clock, Program, ProposeItem, QueueCaller, QueueKind, QueuePriority, RegisterAgent,
+    Store,
+};
 use rmcp::{
     model::{CallToolRequestParams, ClientConfig},
     ServiceExt,
 };
+use serde_json::json;
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::Path,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
+
+fn admitted(
+    store: &Store,
+    title: &str,
+    scope: &str,
+    kind: QueueKind,
+    for_agent: Option<&str>,
+) -> String {
+    let item = store
+        .queue_propose(
+            &QueueCaller::Owner,
+            ProposeItem {
+                title: title.into(),
+                body: "private fixture body must not be returned".into(),
+                scope: Some(scope.into()),
+                done_when: Some("the test completes".into()),
+                kind,
+            },
+        )
+        .unwrap();
+    store
+        .queue_admit(
+            &QueueCaller::Owner,
+            &item.label,
+            AdmitItem {
+                priority: Some(QueuePriority::High),
+                for_agent: for_agent.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .item_id
+}
+
+struct McpProcess {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+}
+
+impl McpProcess {
+    fn start(home: &Path, extra_args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("--home")
+            .arg(home)
+            .args(["serve", "--stdio"])
+            .args(extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Self {
+            input: child.stdin.take(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+        }
+    }
+
+    fn request(&mut self, id: u32, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let input = self.input.as_mut().unwrap();
+        serde_json::to_writer(
+            &mut *input,
+            &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )
+        .unwrap();
+        input.write_all(b"\n").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        assert!(!line.is_empty(), "MCP server closed stdout");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn initialized(&mut self) {
+        let input = self.input.as_mut().unwrap();
+        serde_json::to_writer(
+            &mut *input,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .unwrap();
+        input.write_all(b"\n").unwrap();
+        input.flush().unwrap();
+    }
+
+    fn close(&mut self) {
+        drop(self.input.take());
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for McpProcess {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn initialize(process: &mut McpProcess) {
+    let result = process.request(1, "initialize", json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"another-test","version":"1"}}));
+    assert!(result.get("result").is_some(), "{result}");
+    process.initialized();
+}
 
 #[tokio::test]
 async fn default_mcp_has_two_tools_and_no_name_only_mutation() {
@@ -28,4 +139,308 @@ async fn default_mcp_has_two_tools_and_no_name_only_mutation() {
     assert_eq!(store.events(500).unwrap().len(), before);
     client.cancel().await.unwrap();
     server.cancel().await.unwrap();
+}
+
+#[test]
+fn ready_work_stdio_lists_only_bounded_unassigned_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("another-home");
+    let store = Store::open(&home).unwrap();
+    store
+        .register_agent(RegisterAgent {
+            name: "codex".into(),
+            program: Program::Codex,
+            project: None,
+            model: None,
+            description: None,
+        })
+        .unwrap();
+    let visible = admitted(
+        &store,
+        "visible synthetic task",
+        "M6",
+        QueueKind::Work,
+        None,
+    );
+    let other_scope = admitted(&store, "other scope", "M5", QueueKind::Work, None);
+    admitted(
+        &store,
+        "reserved task",
+        "M6",
+        QueueKind::Work,
+        Some("codex"),
+    );
+    admitted(&store, "security task", "M6", QueueKind::Security, None);
+    store
+        .queue_propose(
+            &QueueCaller::Owner,
+            ProposeItem {
+                title: "unadmitted task".into(),
+                body: "proposal".into(),
+                scope: Some("M6".into()),
+                done_when: Some("test".into()),
+                kind: QueueKind::Work,
+            },
+        )
+        .unwrap();
+    let expected_events = store.events(500).unwrap().len();
+    drop(store);
+
+    let mut process = McpProcess::start(&home, &["--ready-work"]);
+    initialize(&mut process);
+    let tools = process.request(2, "tools/list", json!({}));
+    let names: Vec<_> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["another_identity", "another_lease", "another_ready"]
+    );
+
+    let result = process.request(
+        3,
+        "tools/call",
+        json!({"name":"another_ready","arguments":{"scope":"M6","limit":1}}),
+    );
+    assert!(result.get("error").is_none(), "{result}");
+    let output = &result["result"]["structuredContent"];
+    let items = output["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["item_id"], visible);
+    assert_eq!(items[0]["title"], "visible synthetic task");
+    assert_eq!(items[0]["scope"], "M6");
+    assert_eq!(items[0]["priority"], "high");
+    assert!(items[0]["label"].as_str().unwrap().starts_with("Q"));
+    assert_eq!(items[0].as_object().unwrap().len(), 5);
+    assert!(!output.to_string().contains("private fixture body"));
+
+    let all = process.request(
+        4,
+        "tools/call",
+        json!({"name":"another_ready","arguments":{"scope":"M6","limit":50}}),
+    );
+    let serialized = all["result"]["structuredContent"].to_string();
+    assert!(!serialized.contains("reserved task"));
+    assert!(!serialized.contains("security task"));
+    assert!(!serialized.contains("unadmitted task"));
+    let unfiltered = process.request(
+        9,
+        "tools/call",
+        json!({"name":"another_ready","arguments":{"limit":50}}),
+    );
+    let mut all_ids: Vec<_> = unfiltered["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["item_id"].as_str().unwrap())
+        .collect();
+    all_ids.sort();
+    let mut expected_ids = vec![visible.as_str(), other_scope.as_str()];
+    expected_ids.sort();
+    assert_eq!(all_ids, expected_ids);
+    for (id, arguments) in [
+        (5, json!({"limit":0})),
+        (6, json!({"limit":51})),
+        (7, json!({"scope":"bad scope"})),
+        (8, json!({"unexpected":true})),
+    ] {
+        let invalid = process.request(
+            id,
+            "tools/call",
+            json!({"name":"another_ready","arguments":arguments}),
+        );
+        assert!(
+            invalid.get("error").is_some() || invalid["result"]["isError"] == true,
+            "invalid arguments were accepted: {invalid}"
+        );
+    }
+    process.close();
+    let after = Store::open(&home).unwrap().events(500).unwrap().len();
+    assert_eq!(after, expected_events);
+}
+
+#[test]
+fn ready_work_scope_is_fixed_for_the_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("another-home");
+    let store = Store::open(&home).unwrap();
+    let operator_item = admitted(&store, "operator scoped task", "M6", QueueKind::Work, None);
+    admitted(&store, "other scoped task", "M5", QueueKind::Work, None);
+    drop(store);
+
+    let mut process = McpProcess::start(&home, &["--ready-work", "--ready-scope", "M6"]);
+    initialize(&mut process);
+
+    for (id, arguments) in [
+        (2, json!({})),
+        (3, json!({"scope":null})),
+        (4, json!({"scope":"M6"})),
+    ] {
+        let result = process.request(
+            id,
+            "tools/call",
+            json!({"name":"another_ready","arguments":arguments}),
+        );
+        assert!(result.get("error").is_none(), "{result}");
+        let items = result["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 1, "{result}");
+        assert_eq!(items[0]["item_id"], operator_item);
+        assert!(!result.to_string().contains("other scoped task"));
+    }
+
+    let mut uniform_error = None;
+    for (id, arguments) in [
+        (5, json!({"scope":"M5"})),
+        (6, json!({"scope":"unseen"})),
+        (7, json!({"scope":"m6"})),
+        (8, json!({"scope":""})),
+        (9, json!({"scope":"bad scope"})),
+        (10, json!({"scope":"M5","limit":0})),
+        (11, json!({"scope":"M5","limit":51})),
+    ] {
+        let result = process.request(
+            id,
+            "tools/call",
+            json!({"name":"another_ready","arguments":arguments}),
+        );
+        assert!(
+            result.get("error").is_some() || result["result"]["isError"] == true,
+            "wrong-scope request was accepted: {result}"
+        );
+        let error = result
+            .get("error")
+            .cloned()
+            .unwrap_or_else(|| result["result"].clone());
+        if let Some(expected) = &uniform_error {
+            assert_eq!(&error, expected, "wrong-scope error was not uniform");
+        } else {
+            assert!(
+                error
+                    .to_string()
+                    .contains("ready-work scope is fixed for this connection"),
+                "{result}"
+            );
+            uniform_error = Some(error);
+        }
+        assert!(!result.to_string().contains("other scoped task"));
+        assert!(!result.to_string().contains("operator scoped task"));
+    }
+
+    let mut empty_scope = McpProcess::start(&home, &["--ready-work", "--ready-scope", "empty"]);
+    initialize(&mut empty_scope);
+    let empty = empty_scope.request(
+        2,
+        "tools/call",
+        json!({"name":"another_ready","arguments":{}}),
+    );
+    assert!(empty.get("error").is_none(), "{empty}");
+    assert!(empty["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    empty_scope.close();
+    process.close();
+}
+
+#[test]
+fn ordinary_and_repair_mcp_do_not_expose_ready_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("another-home");
+    Store::open(&home).unwrap();
+    for extra in [&[][..], &["--unguarded-repair"][..]] {
+        let mut process = McpProcess::start(&home, extra);
+        initialize(&mut process);
+        let tools = process.request(2, "tools/list", json!({}));
+        let names: Vec<_> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(!names.contains(&"another_ready"));
+        let result = process.request(
+            3,
+            "tools/call",
+            json!({"name":"another_ready","arguments":{}}),
+        );
+        assert!(result.to_string().contains("local stdio --ready-work"));
+        process.close();
+    }
+}
+
+#[test]
+fn ready_work_requires_stdio_and_an_existing_home() {
+    use std::process::{Command, Stdio};
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing-home");
+    for args in [
+        vec!["serve", "--ready-work"],
+        vec!["serve", "--ready-work", "--ready-scope", "M6"],
+        vec!["serve", "--stdio", "--ready-scope", "M6"],
+        vec![
+            "serve",
+            "--stdio",
+            "--ready-work",
+            "--ready-scope",
+            "M6",
+            "--unguarded-repair",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("--home")
+            .arg(&missing)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        assert!(output.stdout.is_empty(), "args: {args:?}");
+        assert!(!missing.exists(), "args: {args:?}");
+    }
+    let no_home = Command::new(env!("CARGO_BIN_EXE_another"))
+        .arg("--home")
+        .arg(&missing)
+        .args(["serve", "--stdio", "--ready-work"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!no_home.success());
+    assert!(!missing.exists());
+    for invalid_scope in ["", "bad scope"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("--home")
+            .arg(&missing)
+            .args([
+                "serve",
+                "--stdio",
+                "--ready-work",
+                "--ready-scope",
+                invalid_scope,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "scope: {invalid_scope:?}");
+        assert!(output.stdout.is_empty(), "scope: {invalid_scope:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("scope id"),
+            "scope: {invalid_scope:?}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!missing.exists(), "scope: {invalid_scope:?}");
+    }
+    let repair_conflict = Command::new(env!("CARGO_BIN_EXE_another"))
+        .arg("--home")
+        .arg(&missing)
+        .args(["serve", "--stdio", "--ready-work", "--unguarded-repair"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(repair_conflict.code(), Some(2));
+    assert!(!missing.exists());
 }

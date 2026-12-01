@@ -133,17 +133,18 @@ pub fn map_native_actor(
             },
         )
     } else if matches!(event, "PostToolUse" | "postToolUse") {
-        let response = payload
-            .get("tool_response")
-            .or_else(|| payload.get("tool_output"));
-        let failed = response.is_some_and(|r| {
-            r.get("is_error").and_then(Value::as_bool) == Some(true)
-                || r.get("success").and_then(Value::as_bool) == Some(false)
-                || field(r, &["status"]).is_some_and(|s| matches!(s, "failed" | "error"))
-                || r.get("exit_code")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|code| code != 0)
-        });
+        let failed = ["tool_response", "tool_output"]
+            .iter()
+            .filter_map(|key| payload.get(key))
+            .any(|r| {
+                r.get("isError").and_then(Value::as_bool) == Some(true)
+                    || r.get("is_error").and_then(Value::as_bool) == Some(true)
+                    || r.get("success").and_then(Value::as_bool) == Some(false)
+                    || field(r, &["status"]).is_some_and(|s| matches!(s, "failed" | "error"))
+                    || r.get("exit_code")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|code| code != 0)
+            });
         Some(if failed {
             EditOutcome::FailedExecution
         } else {

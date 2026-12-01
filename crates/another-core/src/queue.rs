@@ -299,6 +299,16 @@ pub struct QueueFilter {
     pub limit: u32,
 }
 
+/// A bounded, read-only view of work ready for an agent to discover.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct ReadyWorkSummary {
+    pub item_id: String,
+    pub label: String,
+    pub title: String,
+    pub scope: Option<String>,
+    pub priority: QueuePriority,
+}
+
 /// The approval record of an admitted item.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct QueueAdmitted {
@@ -910,7 +920,8 @@ fn check_text(what: &str, text: &str, max: usize, multi_line: bool) -> Result<()
     Ok(())
 }
 
-fn check_scope(scope: &str) -> Result<()> {
+/// Validate a queue scope identifier without opening a database.
+pub fn check_scope(scope: &str) -> Result<()> {
     let ok = !scope.is_empty()
         && scope.chars().count() <= MAX_SCOPE_CHARS
         && scope
@@ -1103,6 +1114,10 @@ fn skip_holds(conn: &Connection, row: &ItemRow, now: i64) -> Result<bool> {
 
 const GIVEN_UP_SQL: &str = "SELECT max(at) FROM queue_history
      WHERE item_id = ?1 AND kind IN ('queue.released', 'queue.handoff')";
+const READY_GIVEN_UP_SQL: &str = "(SELECT max(h.at) FROM queue_history h
+     WHERE h.item_id = queue_items.item_id
+       AND h.kind IN ('queue.released', 'queue.handoff'))";
+const READY_ORDER_SQL: &str = "ORDER BY priority, admitted_at, seq";
 
 /// When the item last came back to ready: its latest release or handoff.
 fn given_up_at(conn: &Connection, item_id: &str) -> Result<Option<i64>> {
@@ -1191,10 +1206,8 @@ fn ready_sql() -> String {
          WHERE state = 'ready' AND node_id = ?1
            AND (for_agent IS NULL OR for_agent = ?2)
            AND (skip_agent IS NULL OR skip_agent != ?2
-                OR (SELECT max(h.at) FROM queue_history h
-                    WHERE h.item_id = queue_items.item_id
-                      AND h.kind IN ('queue.released', 'queue.handoff')) <= ?3)
-         ORDER BY priority, admitted_at, seq LIMIT 1"
+                OR {READY_GIVEN_UP_SQL} <= ?3)
+         {READY_ORDER_SQL} LIMIT 1"
     )
 }
 
@@ -1210,7 +1223,7 @@ fn first_ready(
     Ok(conn
         .query_row(
             &ready_sql(),
-            params![node_id, agent_id, now - SKIP_MS],
+            params![node_id, agent_id, now.checked_sub(SKIP_MS)],
             row_from,
         )
         .optional()?)
@@ -2643,6 +2656,18 @@ impl Store {
         })
     }
 
+    /// Discover ready, unassigned work on this node without claiming or changing it.
+    /// Scope filtering happens in SQLite before the validated bound is applied.
+    pub fn ready_work(&self, scope: Option<&str>, limit: u32) -> Result<Vec<ReadyWorkSummary>> {
+        if !(1..=50).contains(&limit) {
+            return Err(Error::Invalid("ready work limit must be 1 to 50".into()));
+        }
+        if let Some(scope) = scope {
+            check_scope(scope)?;
+        }
+        self.read(|conn| ready_work_in(conn, self.node_id(), self.now(), scope, limit))
+    }
+
     /// Every claimed item of this node with its claimer and the session the claim is bound
     /// to, oldest claim first. No limit: [`Store::queue_list`] stops at 100 rows. Read only.
     pub fn queue_claims(&self) -> Result<Vec<QueueClaimed>> {
@@ -2834,6 +2859,41 @@ impl Store {
     pub fn queue_audit(&self, since: Option<i64>) -> Result<QueueAudit> {
         self.read(|conn| audit(conn, self.node_id(), since))
     }
+}
+
+/// Read the shared bounded ready-work projection from an existing connection snapshot.
+/// Callers validate the public limit and any supplied scope before reaching this helper.
+pub(crate) fn ready_work_in(
+    conn: &Connection,
+    node_id: &str,
+    now: i64,
+    scope: Option<&str>,
+    limit: u32,
+) -> Result<Vec<ReadyWorkSummary>> {
+    let sql = format!(
+        "SELECT item_id, seq, title, scope, priority FROM queue_items
+         WHERE node_id = ?1 AND state = 'ready' AND kind = 'work'
+           AND for_agent IS NULL
+           AND (skip_agent IS NULL OR {READY_GIVEN_UP_SQL} <= ?3)
+           AND (?2 IS NULL OR scope = ?2)
+         {READY_ORDER_SQL} LIMIT ?4"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![node_id, scope, now.checked_sub(SKIP_MS), limit],
+        |row| {
+            let seq: i64 = row.get(1)?;
+            Ok(ReadyWorkSummary {
+                item_id: row.get(0)?,
+                label: label(seq),
+                title: row.get(2)?,
+                scope: row.get(3)?,
+                priority: QueuePriority::of_rank(row.get(4)?),
+            })
+        },
+    )?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 /// Release another agent's claim as an admitter, and mail the former claimer.
@@ -3256,6 +3316,77 @@ mod tests {
         assert_eq!(store.queue_item("Q1").unwrap().state, QueueState::Claimed);
         let swept = store.write(|tx| queue_sweep_tx(tx, None)).unwrap();
         assert_eq!(swept.released_claims, ["Q1"]);
+    }
+
+    #[test]
+    fn anonymous_ready_work_returns_after_release_skip_expires() {
+        let (clock, now) = crate::store::Clock::manual(1_800_000_000_000);
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
+        for name in ["ann", "bob"] {
+            store
+                .register_agent(crate::RegisterAgent {
+                    name: name.into(),
+                    program: Program::Claude,
+                    project: None,
+                    model: None,
+                    description: None,
+                })
+                .unwrap();
+        }
+
+        let released = store
+            .queue_propose(
+                &QueueCaller::Owner,
+                ProposeItem {
+                    title: "released work".into(),
+                    scope: Some("M6".into()),
+                    done_when: Some("test completes".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .queue_admit(&QueueCaller::Owner, &released.label, AdmitItem::default())
+            .unwrap();
+        assert_eq!(
+            store.queue_next("ann").unwrap().claimed.unwrap().label,
+            released.label
+        );
+        store
+            .queue_release(
+                &QueueCaller::agent("ann"),
+                &released.label,
+                ReleaseItem::default(),
+            )
+            .unwrap();
+
+        let reserved = store
+            .queue_propose(
+                &QueueCaller::Owner,
+                ProposeItem {
+                    title: "reserved work".into(),
+                    scope: Some("M6".into()),
+                    done_when: Some("test completes".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .queue_admit(
+                &QueueCaller::Owner,
+                &reserved.label,
+                AdmitItem {
+                    for_agent: Some("bob".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert!(store.ready_work(None, 50).unwrap().is_empty());
+        now.fetch_add(SKIP_MS, Ordering::SeqCst);
+        let ready = store.ready_work(None, 50).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].item_id, released.item_id);
     }
 
     /// Q10 T18. The statements [`Store::queue_offer`] adds to a session start and a prompt

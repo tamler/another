@@ -11,6 +11,7 @@ use another_core::{
     RequestStatus, RequestUpdate, ResourceFilter, ResourceKind, ResourceRef, SendMessage,
     SessionInfo, SessionPhase, Since, Store,
 };
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
@@ -65,6 +66,12 @@ pub enum Command {
         /// Serve MCP on stdin/stdout instead of HTTP (for MCP client configs).
         #[arg(long)]
         stdio: bool,
+        /// Opt in to the bounded read-only admitted-work catalog (requires --stdio).
+        #[arg(long, requires = "stdio", conflicts_with = "unguarded_repair")]
+        ready_work: bool,
+        /// Restrict ready-work discovery on this connection to one queue scope.
+        #[arg(long, requires = "ready_work", value_parser = parse_ready_scope)]
+        ready_scope: Option<String>,
         /// HTTP bind address. Loopback unless --auth and --allow-remote-bind are both given.
         #[arg(long, default_value = crate::serve::DEFAULT_BIND)]
         bind: String,
@@ -464,11 +471,72 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum AdapterCmd {
+    /// Create the harmless file a Claude session can explicitly Read to check its own inbox.
+    InboxMarker,
+    /// Manage operator-approved native inbox delivery grants.
+    #[command(subcommand)]
+    Outbox(OutboxCmd),
+    /// Manage the home-wide native Codex inbox hook policy.
+    #[command(subcommand)]
+    CodexInbox(CodexInboxCmd),
+    /// Manage guarded native discovery of one queue scope for this home (Unix).
+    #[command(subcommand)]
+    NativeReady(NativeReadyCmd),
     /// Enroll a local integration; write its grant privately and print only its location.
     Enroll,
+    /// Run a bounded NDJSON adapter for one process-scoped actor.
+    Stdio {
+        /// Public actor label shown to other local agents.
+        #[arg(long)]
+        label: String,
+    },
     /// Read one proof-bearing another.agent/1 envelope from stdin. Never put proof in argv.
     Event,
     /// Read actors, lease history and adapter coverage without updating them.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NativeReadyCmd {
+    /// Allow participating native sessions to request summaries in this queue scope.
+    Enable {
+        #[arg(long, value_parser = parse_ready_scope)]
+        scope: String,
+        /// Also share this scope with guarded Codex sessions using the native inbox.
+        #[arg(long)]
+        include_codex: bool,
+    },
+    /// Revoke the scope for subsequent reads.
+    Disable,
+    /// Inspect the grant without creating a database or upgrading its schema.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OutboxCmd {
+    /// Allow one exact live actor to deliver native inbox messages to another.
+    Allow {
+        /// Exact canonical sender actor address.
+        #[arg(long)]
+        from: String,
+        /// Exact canonical recipient actor address.
+        #[arg(long)]
+        to: String,
+    },
+    /// Revoke a native inbox delivery grant by its ID.
+    Revoke {
+        /// Grant ID returned by `adapter outbox allow`.
+        grant_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CodexInboxCmd {
+    /// Enable private native Codex inbox reads for this Another home.
+    Enable,
+    /// Disable native Codex inbox reads and discard pending read pointers.
+    Disable,
+    /// Show the native Codex inbox policy state.
     Status,
 }
 
@@ -709,6 +777,11 @@ pub enum RemoteCmd {
         #[arg(long, default_value_t = 30)]
         sweep_secs: u64,
     },
+}
+
+fn parse_ready_scope(raw: &str) -> another_core::Result<String> {
+    another_core::validate_queue_scope(raw)?;
+    Ok(raw.to_owned())
 }
 
 pub(crate) fn parse_secs(raw: &str) -> anyhow::Result<i64> {
@@ -1430,6 +1503,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     if let Command::Serve {
         stdio,
+        ready_work,
+        ready_scope,
         bind,
         auth,
         allow_remote_bind,
@@ -1444,6 +1519,27 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         log_file: _,
     } = &cli.command
     {
+        if *ready_work {
+            let home = match home {
+                Some(home) => home.to_path_buf(),
+                None => another_core::default_home()?,
+            };
+            if !home.join(another_core::DB_FILE).is_file() {
+                anyhow::bail!(
+                    "--ready-work requires an existing Another database at {}",
+                    home.display()
+                );
+            }
+            let store = Store::open_read_only(&home, Duration::from_secs(5))?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(crate::serve::serve_stdio_ready_work_scoped(
+                store,
+                ready_scope.clone(),
+            ))?;
+            return Ok(ExitCode::SUCCESS);
+        }
         let store = open(home)?;
         let every = Duration::from_secs((*sweep_secs).max(1));
         let oauth = match public_url {
@@ -1564,6 +1660,67 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
 
     if let Command::Adapter(cmd) = &cli.command {
+        if let AdapterCmd::NativeReady(action) = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "native ready discovery requires guarded participation"
+            );
+            anyhow::ensure!(cfg!(unix), "guarded native ready discovery requires Unix");
+            let home = another_home()?;
+            let state = match action {
+                NativeReadyCmd::Enable {
+                    scope,
+                    include_codex,
+                } => {
+                    let store = open(Some(&home))?;
+                    let grant = store.enable_native_ready(scope)?;
+                    let marker = crate::native_ready::install(&home, &grant.generation)?;
+                    if *include_codex {
+                        store.allow_codex_native_ready(&grant)?;
+                    }
+                    serde_json::json!({"enabled":true,"scope":grant.scope,"marker":marker})
+                }
+                NativeReadyCmd::Disable => {
+                    let store = open(Some(&home))?;
+                    if let Some(grant) = store.disable_native_ready()? {
+                        crate::native_ready::remove(&home, &grant.generation).context(
+                            "discovery revoked, but its retired marker could not be removed",
+                        )?;
+                    }
+                    serde_json::json!({"enabled":false})
+                }
+                NativeReadyCmd::Status => {
+                    let busy = Duration::from_millis(300);
+                    let (grant, codex_grant) = match Store::inspect(&home, busy) {
+                        Err(another_core::Error::NotFound(_)) => (None, None),
+                        Ok(db) if db.known && db.version < 18 => (None, None),
+                        Ok(_) => {
+                            let store = Store::open_read_only(&home, busy)?;
+                            (
+                                store.native_ready_grant()?,
+                                store.codex_native_ready_grant()?,
+                            )
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    let include_codex = grant
+                        .as_ref()
+                        .zip(codex_grant.as_ref())
+                        .is_some_and(|(g, c)| g.generation == c.generation && g.scope == c.scope);
+                    serde_json::json!({"enabled":grant.is_some(),"scope":grant.map(|g| g.scope),"include_codex":include_codex})
+                }
+            };
+            println!("{state}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let AdapterCmd::Stdio { label } = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "stdio adapter refuses --unguarded-repair"
+            );
+            crate::adapter_stdio::run(open(home)?, label)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         if matches!(cmd, AdapterCmd::Enroll) {
             let home = another_home()?;
             println!(
@@ -1572,15 +1729,82 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             );
             return Ok(ExitCode::SUCCESS);
         }
+        if let AdapterCmd::Outbox(action) = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "native outbox grants refuse --unguarded-repair"
+            );
+            let home = another_home()?;
+            let store = open(Some(&home))?;
+            let result = match action {
+                OutboxCmd::Allow { from, to } => {
+                    crate::native_outbox::allow(&store, &home, from, to)?
+                }
+                OutboxCmd::Revoke { grant_id } => crate::native_outbox::revoke(&store, grant_id)?,
+            };
+            println!("{}", result);
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let AdapterCmd::CodexInbox(action) = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "native Codex inbox policy refuses --unguarded-repair"
+            );
+            anyhow::ensure!(cfg!(unix), "native Codex inbox requires Unix");
+            let home = another_home()?;
+            let store = if matches!(action, CodexInboxCmd::Status) {
+                Store::open_quick(&home, Duration::from_millis(300))?
+            } else {
+                open(Some(&home))?
+            };
+            let state = match action {
+                CodexInboxCmd::Enable => {
+                    let generation = crate::codex_inbox::enable(&store, &home)?;
+                    serde_json::json!({"enabled": true, "generation": generation})
+                }
+                CodexInboxCmd::Disable => {
+                    store.disable_codex_inbox()?;
+                    serde_json::json!({"enabled": false, "generation": serde_json::Value::Null})
+                }
+                CodexInboxCmd::Status => {
+                    let generation = store.codex_inbox_generation()?;
+                    serde_json::json!({"enabled": generation.is_some(), "generation": generation})
+                }
+            };
+            println!("{state}");
+            return Ok(ExitCode::SUCCESS);
+        }
         let envelope = match cmd {
+            AdapterCmd::InboxMarker => {
+                anyhow::ensure!(!cli.unguarded_repair, "inbox marker requires guarded hooks");
+                let path = crate::native_inbox::install(&another_home()?)?;
+                if json {
+                    println!("{}", serde_json::json!({"path":path}));
+                } else {
+                    println!("{}", path.display());
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            AdapterCmd::Outbox(_) => unreachable!("handled above"),
+            AdapterCmd::CodexInbox(_) => unreachable!("handled above"),
+            AdapterCmd::NativeReady(_) => unreachable!("handled above"),
             AdapterCmd::Enroll => unreachable!("handled above"),
+            AdapterCmd::Stdio { .. } => unreachable!("handled above"),
             AdapterCmd::Event => {
                 let mut raw = String::new();
                 std::io::stdin()
                     .take(1024 * 1024 + 1)
                     .read_to_string(&mut raw)?;
                 anyhow::ensure!(raw.len() <= 1024 * 1024, "contract envelope exceeds 1 MiB");
-                let mut envelope = serde_json::from_str::<another_core::AgentEnvelope>(&raw)?;
+                // Serde errors can quote input values from this private channel.
+                let mut envelope = serde_json::from_str::<another_core::AgentEnvelope>(&raw)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "invalid contract envelope at line {}, column {}",
+                            e.line(),
+                            e.column()
+                        )
+                    })?;
                 // This process runs in its caller's working folder; core never guesses one.
                 absolutize_file_targets(&mut envelope, &std::env::current_dir()?);
                 envelope
@@ -1593,10 +1817,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 operation: another_core::AgentOperation::Status,
             },
         };
-        let store = if matches!(envelope.operation, another_core::AgentOperation::Status) {
-            Store::open_quick(&another_home()?, Duration::from_millis(300))?
-        } else {
-            open(home)?
+        let store = match envelope.operation {
+            another_core::AgentOperation::Inbox { .. } => {
+                Store::open_read_only(&another_home()?, Duration::from_millis(300))?
+            }
+            another_core::AgentOperation::Status => {
+                Store::open_quick(&another_home()?, Duration::from_millis(300))?
+            }
+            _ => open(home)?,
         };
         let response = store.agent_contract(envelope)?;
         println!("{response}");

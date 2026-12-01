@@ -9,6 +9,10 @@ use crate::crypto::{request_nonce, sha256_hex};
 use crate::store::{new_id, Store, Tx};
 use crate::{checkout_ttl, Error, Result, DEFAULT_TTL_SECONDS};
 
+mod outbox;
+pub use outbox::OutboxSubmission;
+mod codex_inbox;
+
 /// `now` is the store clock of the calling transaction, never the process clock.
 pub(crate) fn acting_agent(
     conn: &Connection,
@@ -474,6 +478,10 @@ fn check_actor(conn: &Connection, proof: &ActorProof, now: i64, live: bool) -> R
     Ok(actor)
 }
 
+pub(crate) fn actor_for_read(conn: &Connection, proof: &ActorProof, now: i64) -> Result<ActorView> {
+    check_actor(conn, proof, now, true)
+}
+
 fn valid_label(label: &str) -> Result<()> {
     if label.is_empty() || label.len() > 256 || label.chars().any(char::is_control) {
         return Err(Error::Invalid(
@@ -537,6 +545,49 @@ fn load_lease(conn: &Connection, id: &str) -> Result<RightLease> {
     .ok_or_else(|| Error::NotFound("unknown lease".into()))
 }
 
+fn file_subject_key(key: &str) -> Result<String> {
+    let path = std::path::Path::new(key);
+    // The serving process's folder is not the caller's (a daemon or MCP server
+    // serves many callers), so a relative target is refused, never guessed. The
+    // caller makes it absolute from its own working folder.
+    if !path.is_absolute() {
+        return Err(Error::Invalid(
+            "exact absolute file target required; resolve relative paths from the caller's working folder".into(),
+        ));
+    }
+    let absolute = path.to_path_buf();
+    let canonical =
+        if std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink()) {
+            crate::repo::resolve_existing(
+                absolute
+                    .parent()
+                    .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
+            )
+            .join(
+                absolute
+                    .file_name()
+                    .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
+            )
+        } else {
+            crate::repo::resolve_existing(&absolute)
+        };
+    if canonical.is_dir() {
+        return Err(Error::Invalid("exact file target required".into()));
+    }
+    let existing_parent = canonical.ancestors().skip(1).find(|p| p.is_dir());
+    Ok(if existing_parent.is_some_and(crate::holds::folds_case) {
+        canonical.to_string_lossy().to_lowercase()
+    } else {
+        canonical.to_string_lossy().into_owned()
+    })
+}
+
+impl RightLease {
+    pub fn matches_file(&self, path: &str) -> Result<bool> {
+        Ok(self.subject_kind == SubjectKind::File && self.subject_key == file_subject_key(path)?)
+    }
+}
+
 fn checkout_tx(
     tx: &Tx<'_>,
     actor: &ActorView,
@@ -551,40 +602,7 @@ fn checkout_tx(
         return Err(Error::Invalid("invalid lease subject key".into()));
     }
     if input.subject_kind == SubjectKind::File {
-        let path = std::path::Path::new(&input.subject_key);
-        // The serving process's folder is not the caller's (a daemon or MCP server
-        // serves many callers), so a relative target is refused, never guessed. The
-        // caller makes it absolute from its own working folder.
-        if !path.is_absolute() {
-            return Err(Error::Invalid(
-                "exact absolute file target required; resolve relative paths from the caller's working folder".into(),
-            ));
-        }
-        let absolute = path.to_path_buf();
-        let canonical =
-            if std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink()) {
-                crate::repo::resolve_existing(
-                    absolute
-                        .parent()
-                        .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
-                )
-                .join(
-                    absolute
-                        .file_name()
-                        .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
-                )
-            } else {
-                crate::repo::resolve_existing(&absolute)
-            };
-        if canonical.is_dir() {
-            return Err(Error::Invalid("exact file target required".into()));
-        }
-        let existing_parent = canonical.ancestors().skip(1).find(|p| p.is_dir());
-        input.subject_key = if existing_parent.is_some_and(crate::holds::folds_case) {
-            canonical.to_string_lossy().to_lowercase()
-        } else {
-            canonical.to_string_lossy().into_owned()
-        };
+        input.subject_key = file_subject_key(&input.subject_key)?;
     }
     if input.subject_key.is_empty()
         || input.subject_key.len() > 8192
@@ -982,19 +1000,7 @@ impl Store {
         }
         self.write(|tx| {
             let actor = check_actor(tx, proof, tx.now, true)?;
-            let hash = fingerprint("edit.begin", &(targets, ttl_seconds))?;
-            if let Some(saved) = replay(tx, &actor, call_id, &hash)? { return Ok(saved); }
-            let mut refs = Vec::new();
-            for target in targets {
-                let lease = checkout_tx(tx, &actor, &CheckoutRight { subject_kind: SubjectKind::File, subject_key: target.clone(), ttl_seconds }, "edit_admission")?;
-                let reference = LeaseRef::from(&lease);
-                if !refs.contains(&reference) { refs.push(reference); }
-            }
-            let receipt = EditReceipt { call_id: call_id.into(), targets: refs, outcome: None, renewed: Vec::new() };
-            tx.execute("INSERT INTO actor_operations (actor_id, session_epoch, call_id, targets, admitted_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![actor.actor_id, actor.session_epoch, call_id, serde_json::to_string(&receipt.targets).map_err(|e| Error::Invalid(e.to_string()))?, tx.now])?;
-            save(tx, &actor, call_id, &hash, &receipt)?;
-            Ok(receipt)
+            begin_actor_edit_tx(tx, &actor, call_id, targets, ttl_seconds)
         })
     }
 
@@ -1100,6 +1106,23 @@ impl Store {
         })
     }
 
+    /// Whether a public id names a closed or retired contract actor. `None` means it
+    /// is not a contract actor, so legacy mail addressing keeps its offline behavior.
+    pub fn contract_actor_closed(&self, actor_id: &str) -> Result<Option<bool>> {
+        self.read(|conn| {
+            let state: Option<(Option<i64>, Option<i64>)> = conn
+                .query_row(
+                    "SELECT s.closed_at, a.retired_at FROM contract_actors a
+                     JOIN session_scopes s ON s.scope_id = a.session_scope_id
+                     WHERE a.actor_id = ?1",
+                    [actor_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            Ok(state.map(|(closed_at, retired_at)| closed_at.is_some() || retired_at.is_some()))
+        })
+    }
+
     /// Pure projection: status neither acknowledges reminders nor touches leases.
     pub fn contract_actors(&self) -> Result<Vec<ActorView>> {
         let now = self.now();
@@ -1154,6 +1177,48 @@ impl Store {
             })).collect()
         })
     }
+}
+
+fn begin_actor_edit_tx(
+    tx: &Tx<'_>,
+    actor: &ActorView,
+    call_id: &str,
+    targets: &[String],
+    ttl_seconds: Option<i64>,
+) -> Result<EditReceipt> {
+    let hash = fingerprint("edit.begin", &(targets, ttl_seconds))?;
+    if let Some(saved) = replay(tx, actor, call_id, &hash)? {
+        return Ok(saved);
+    }
+    let mut refs = Vec::new();
+    for target in targets {
+        let lease = checkout_tx(
+            tx,
+            actor,
+            &CheckoutRight {
+                subject_kind: SubjectKind::File,
+                subject_key: target.clone(),
+                ttl_seconds,
+            },
+            "edit_admission",
+        )?;
+        let reference = LeaseRef::from(&lease);
+        if !refs.contains(&reference) {
+            refs.push(reference);
+        }
+    }
+    let receipt = EditReceipt {
+        call_id: call_id.into(),
+        targets: refs,
+        outcome: None,
+        renewed: Vec::new(),
+    };
+    tx.execute(
+        "INSERT INTO actor_operations (actor_id, session_epoch, call_id, targets, admitted_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![actor.actor_id, actor.session_epoch, call_id, serde_json::to_string(&receipt.targets).map_err(|e| Error::Invalid(e.to_string()))?, tx.now],
+    )?;
+    save(tx, actor, call_id, &hash, &receipt)?;
+    Ok(receipt)
 }
 
 fn release_compatibility_tx(tx: &Tx<'_>, owner: &str, name: &str) -> Result<()> {

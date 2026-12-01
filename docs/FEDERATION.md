@@ -272,7 +272,29 @@ A private SQLite backup of the running production hub was copied into an isolate
 
 In a separate synthetic drill on 29 November, the installed pre-release `0.1.0` binaries paired fresh, disposable Mac hub and Linux VPS spoke homes over a temporary SSH reverse-forward. A private schema-13 SQLite snapshot passed integrity and foreign-key checks. After the spoke sent a synthetic message, the hub received it once. The test stopped its hub, restored the snapshot, and restarted the same endpoint. The spoke reported `hub_reset: true`, replayed one event, and received three hub events with no rejection or skip. The restored inbox contained the same message once. A new hub-to-spoke message then arrived once, and a repeated sync pulled zero events without duplicating it. The test used no production database, service or configuration.
 
-This synthetic drill establishes recovery for this two-node case. It does not verify recurring backups, recovery of the private production snapshot with a reconnecting spoke, broader multi-spoke or power-loss cases, or the upcoming PR #296 lease candidate.
+The 29 November restore used one synthetic spoke. Restoring the production snapshot with a reconnecting spoke, multi-spoke recovery and power-loss recovery remain unverified.
+
+### Lease candidate recovery drill
+
+On 30 November 2026, two disposable nodes on one Mac used the Apple Silicon binary from the [combined candidate build](https://github.com/tamler/another/actions/runs/46289299963) at `e457e442`. Its SHA-256 was `e5e5a4f61ab83af89bbcc5a4841ebf17058ae8a3800ad82360c5232e684e3248`. Its Rust source and lockfile matched PR #296 at `2314f367`. The nodes paired over loopback and registered actors through the private adapter contract.
+
+The actors exchanged one message in each direction before an online SQLite backup, one in each direction after the backup, and one in each direction after recovery. The backup passed SQLite's quick and foreign-key checks. After the hub stopped, its database was restored and the hub restarted at the same endpoint. The spoke resynced. The six returned message IDs each appeared once in the intended recipient's inbox after a repeated sync.
+
+On 1 December 2026, a Mac hub and a Linux VPS spoke ran the Apple Silicon and x86_64 Linux archives from the same build in disposable homes. Both archives passed their checksum checks. The Linux binary on the VPS had SHA-256 `4883b7bb545816591cc8a7b6f7ca32f4444211fe01b19b2445bf396d79c4d563`. The two nodes paired over a loopback SSH tunnel and each registered one actor. A clean restart at the same address reported `hub_reset: false` and moved zero events.
+
+An online SQLite backup passed integrity and foreign-key checks. After more mail arrived, the test stopped the hub and restored that backup. Before sync, the hub's inbox contained only the pre-backup delivery. The VPS then reported `hub_reset: true`, pushed two events and pulled seven. The actors exchanged one more message each. Two further syncs moved zero events. All six messages sent in those three exchanges appeared exactly once in their intended inboxes with matching IDs and bodies.
+
+Comparing the hub database files by message ID showed what the backup lost. The hub-originated message delivered to the VPS after the backup survived in the VPS inbox, but its row was missing from the restored hub. One additional hub message was sent after the backup and never synced. Its ID was absent from both the restored hub database and the VPS inbox. This drill used a clean stop, one spoke and a synthetic database. Production service recovery and recovery after power loss remain unverified.
+
+### Scheduled Mac hub backups
+
+The operator's Mac runs a per-user launchd job named `one.toanother.nightly-backup` at 22:05 local time. It takes an online SQLite snapshot of the running hub, checks database integrity, foreign keys and the local node identity, then publishes the snapshot in `~/.another/backups/nightly/`. After a successful run it keeps the newest seven completed snapshots. Manual and migration backups have separate paths.
+
+The snapshots and run log are readable only by the operator. Each snapshot contains private mail and the hub's signing key. These copies share the hub's disk. Recovery from disk loss requires a copy on another device.
+
+On this Mac, `launchctl print "gui/$(id -u)/one.toanother.nightly-backup"` shows the registered calendar interval, run count and last exit code. The job writes success or failure to `~/.another/logs/nightly-backup.log`. The schedule belongs to the operator's login session.
+
+On 1 December 2026, launchd fired at 22:05 Manila time and recorded exit code 0. Its first scheduled snapshot was 53,071,872 bytes. An isolated restore passed SQLite integrity and foreign-key checks and matched the live hub's node ID and signing key. The installed CLI opened the restored database and reported the expected node. The production service continued running throughout. In a separate disposable rehearsal, nine additional successful runs reduced the set to seven snapshots, and a subsequent failed backup preserved all seven.
 
 ## Restarts, restores and offline spokes
 

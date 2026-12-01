@@ -19,6 +19,7 @@ mod identity;
 mod lease_policy;
 mod mail;
 mod native_actor;
+mod native_ready;
 mod oauth;
 mod queue;
 mod repo;
@@ -41,7 +42,7 @@ pub use activity::{
 };
 pub use actor_leases::{
     ActorProof, ActorView, CheckoutRight, EditOutcome, EditReceipt, LeaseRef, OperationView,
-    ParticipantProof, RegisteredActor, RightLease, SubjectKind, IDLE_REMINDER,
+    OutboxSubmission, ParticipantProof, RegisteredActor, RightLease, SubjectKind, IDLE_REMINDER,
 };
 pub use agent_contract::{AgentEnvelope, AgentOperation, CompatibilityAction};
 pub use board::{
@@ -74,13 +75,14 @@ pub use identity::{
 };
 pub use lease_policy::{checkout_ttl, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS, MIN_TTL_SECONDS};
 pub use mail::{
-    display_line, is_unsafe_text_char, reply_subject, single_line, AckOutcome, Importance, Inbox,
-    InboxItem, InboxQuery, Message, NewRequest, Reply, SendMessage, Thread, ThreadSummary,
-    UnreadAfter, UnreadItem, MAX_SUBJECT_CHARS,
+    display_line, is_unsafe_text_char, reply_subject, single_line, AckOutcome, ActorInbox,
+    Importance, Inbox, InboxItem, InboxQuery, Message, NewRequest, Reply, SendMessage, Thread,
+    ThreadSummary, UnreadAfter, UnreadItem, MAX_SUBJECT_CHARS,
 };
 pub use native_actor::{
     cursor_task_child, map_native_actor, NativeBinding, NativeProfile, CURSOR_COVERAGE,
 };
+pub use native_ready::NativeReadyGrant;
 pub use oauth::{
     canonical_resource, error_redirect, format_authority, not_plain_redirect, redirect_host,
     redirect_is_loopback, redirect_matches, shown_redirect_host, split_host_port, validate_cimd,
@@ -90,12 +92,12 @@ pub use oauth::{
     ACCESS_TTL_SECS, CLIENT_REDIRECT_NOT_PLAIN, NOT_A_PLAIN_HOST, REDIRECT_URI_NOT_PLAIN,
 };
 pub use queue::{
-    queue_stamp, AdmitItem, AuditFinding, DoneItem, EditItem, FailedNotice, HeldClaim,
-    NewQueueDelegate, PointerKind, ProposeItem, QueueAdmitted, QueueAudit, QueueCaller, QueueClaim,
-    QueueClaimed, QueueDelegate, QueueEdited, QueueFilter, QueueGrace, QueueHistoryEntry,
-    QueueItem, QueueKind, QueueLimit, QueueLimits, QueueNeedsOwner, QueueNext, QueueOffer,
-    QueuePriority, QueueRefusal, QueueResult, QueueState, QueueSweepReport, QuietClaim,
-    ReleaseItem, SelfAdmitted, DEFAULT_QUEUE_GRACE_SECONDS, DEFAULT_QUEUE_LIMIT,
+    check_scope as validate_queue_scope, queue_stamp, AdmitItem, AuditFinding, DoneItem, EditItem,
+    FailedNotice, HeldClaim, NewQueueDelegate, PointerKind, ProposeItem, QueueAdmitted, QueueAudit,
+    QueueCaller, QueueClaim, QueueClaimed, QueueDelegate, QueueEdited, QueueFilter, QueueGrace,
+    QueueHistoryEntry, QueueItem, QueueKind, QueueLimit, QueueLimits, QueueNeedsOwner, QueueNext,
+    QueueOffer, QueuePriority, QueueRefusal, QueueResult, QueueState, QueueSweepReport, QuietClaim,
+    ReadyWorkSummary, ReleaseItem, SelfAdmitted, DEFAULT_QUEUE_GRACE_SECONDS, DEFAULT_QUEUE_LIMIT,
     MAX_QUEUE_GRACE_SECONDS, MAX_QUEUE_LIMIT, MIN_QUEUE_GRACE_SECONDS, QUEUE_SESSION_CLIENTS,
 };
 pub use repo::{git_root, link_for as repo_link_for, normalize_remote, resolve_existing, RepoLink};

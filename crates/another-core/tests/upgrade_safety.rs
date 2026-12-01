@@ -642,6 +642,70 @@ fn a_home_with_no_record_is_adopted_not_refused() {
     assert!(origin(&home).adopted.is_none());
 }
 
+#[test]
+fn schema_v16_upgrade_preserves_data_and_leaves_codex_inbox_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let store = Store::open(&home).unwrap();
+    let participant = store.enroll_participant().unwrap();
+    let sender = store
+        .register_actor(&participant, "migration-sender", "sender", None)
+        .unwrap();
+    let recipient = store
+        .register_actor(&participant, "migration-recipient", "recipient", None)
+        .unwrap();
+    let grant = store
+        .allow_native_outbox(&sender.actor.name, &recipient.actor.name, |_| Ok(()))
+        .unwrap();
+    let node_id = store.node_id().to_owned();
+    drop(store);
+
+    let db_path = home.join(DB_FILE);
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
+         DROP TABLE native_codex_inbox_policy;",
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", 16).unwrap();
+    drop(db);
+
+    let store = Store::open(&home).unwrap();
+    assert_eq!(version(&db_path), current());
+    let db = Connection::open(&db_path).unwrap();
+    let node_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM nodes WHERE node_id = ?1",
+            [&node_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let grant_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM native_outbox_grants WHERE grant_id = ?1",
+            [&grant],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let policy_count: i64 = db
+        .query_row("SELECT count(*) FROM native_codex_inbox_policy", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let latest_count: i64 = db
+        .query_row("SELECT count(*) FROM native_codex_inbox_latest", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(node_count, 1, "existing node data survives the migration");
+    assert_eq!(grant_count, 1, "existing v16 grants survive the migration");
+    assert_eq!(policy_count, 0, "fresh Codex inbox policy remains disabled");
+    assert_eq!(latest_count, 0, "no native inbox receipt is seeded");
+    drop(db);
+    drop(store);
+}
+
 /// O2: a home made by a development build and later taken over by a release build.
 #[test]
 fn a_debug_build_does_not_migrate_a_home_a_release_build_has_touched() {
@@ -1190,7 +1254,11 @@ fn upgrade_drops_cross_checkout_blocks() {
     // from worktree B that the build of that schema recorded against the hold in A.
     let db = Connection::open(&db_path).unwrap();
     db.execute_batch(
-        "DROP TABLE lease_projections;
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
+        DROP TABLE native_codex_inbox_policy;
+        DROP TABLE native_outbox_grants;
+        DROP TABLE lease_projections;
         DROP TABLE actor_operations;
         DROP TABLE contract_receipts;
         DROP TABLE right_leases;

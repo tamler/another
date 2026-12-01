@@ -1,0 +1,648 @@
+# Connecting an agent harness
+
+Another can coordinate an agent even when its host has no lifecycle hooks.
+Choose an integration according to what the host can observe and enforce.
+
+| Host capability | What Another can provide |
+| --- | --- |
+| A backend that controls a private channel per agent | Explicit messaging, polling for admitted work and lease operations under that agent's identity. |
+| Multiple agents sharing an MCP connection | MCP can carry tool calls and results. Guarded operations need a host-supplied way to identify the agent responsible for each call. |
+| A reliable session-end notification | The backend can close that actor immediately and return its unfinished work. Without a close notification, leases run to their deadlines. |
+| A callback before an edit, with all write targets and authority to stop it | The backend can ask Another to admit the edit and prevent conflicting writes. It must also report the matching completion. |
+| Neither a tool interface nor a way to run a local process | The host needs an integration before its agent can participate directly. |
+
+MCP is the first integration target for stock tool-using clients. An ACP
+editor that controls agent sessions could supply lifecycle evidence. An A2A
+service could translate agent tasks into Another operations. Neither bridge is
+implemented here. [MCP architecture](https://modelcontextprotocol.io/docs/learn/architecture),
+[ACP overview](https://agentclientprotocol.com/get-started/introduction),
+[A2A overview](https://a2a-protocol.org/latest/topics/what-is-a2a/).
+
+## Try the dedicated process interface
+
+On macOS or Linux, first [build the candidate in a disposable directory](../README.md#install-and-inspect).
+In that same terminal, print the reviewer command and start the writer:
+
+```sh
+printf '"%s/tools/bin/another" --home "%s/state" adapter stdio --label reviewer\n' "$another_trial" "$another_trial"
+"$another_trial/tools/bin/another" --home "$another_trial/state" adapter stdio --label writer
+```
+
+Copy the printed reviewer command into a second terminal. It includes the
+same executable and data directory, so you can run it from any directory.
+
+On Windows, use the full path to a candidate `another.exe` in both
+PowerShell windows. Give both commands the same empty temporary directory
+with `--home`, run `init` there once, then run `adapter stdio --label writer`
+in one window and `adapter stdio --label reviewer` in the other. Each process prints
+a JSON greeting containing its public `actor.name`, capabilities and limits.
+The label helps you recognize the session. Use the full name from the
+greeting to address it.
+
+In the writer terminal, replace `REVIEWER_ADDRESS` with the exact name from
+the reviewer's greeting and enter this line:
+
+```json
+{"major":1,"minor":0,"request_id":"handoff-1","operation":{"op":"send","to":"REVIEWER_ADDRESS","subject":"Review the change","body":"Please check the migration result."}}
+```
+
+In the reviewer terminal, enter these two lines to read its inbox and list
+work the owner has admitted:
+
+```jsonl
+{"major":1,"minor":0,"request_id":"poll-1","operation":{"op":"inbox"}}
+{"major":1,"minor":0,"request_id":"poll-2","operation":{"op":"ready"}}
+```
+
+In the reviewer terminal, replace `WRITER_ADDRESS` with the writer's
+`actor.name` and send a reply:
+
+```json
+{"major":1,"minor":0,"request_id":"response-1","operation":{"op":"send","to":"WRITER_ADDRESS","subject":"Review complete","body":"I checked the migration result."}}
+```
+
+In the writer terminal, read the reply:
+
+```json
+{"major":1,"minor":0,"request_id":"inbox-1","operation":{"op":"inbox"}}
+```
+
+Each send returns a message ID. Match it against the recipient's inbox
+entry in each direction. Each request and reply occupies one line. On this pipe, a repeated
+mutation must use the same request ID and arguments. A restarted process has
+a new actor; resending under it can create a second message.
+
+If the greeting lists `acknowledge` in `capabilities`, the recipient can
+acknowledge one message explicitly. Substitute the message ID from the
+inbox entry. A successful acknowledgement marks that delivery read and
+acknowledged and removes it from the recipient's unread count.
+
+```json
+{"major":1,"minor":0,"request_id":"receipt-1","operation":{"op":"acknowledge","message_id":"MESSAGE_ID"}}
+```
+
+If the reply is lost, retry on the same pipe with the same request ID and
+message ID. On older servers, leave the message unread if the greeting
+omits this capability. Sending an unknown operation can close the session.
+
+When finished on macOS or Linux, press Ctrl-D on an empty line in each
+terminal to close the two adapters. You can now remove the trial directory
+printed during setup, including its build files and synthetic mailboxes.
+
+The inbox returns a bounded page of messages, newest first. It leaves read
+state unchanged. If a page exceeds the response limit, retry the read with a
+smaller `limit`. The greeting lists the supported limits. Queue claims need
+explicit renewal for work that outlasts their deadline. Use the lease ID and
+generation returned by `next` for renewal, release or completion.
+
+Ask for the recipient's current greeting after a restart. Messages stay
+addressed to the original actor. If a reply to a send was lost and the
+recipient has since closed, check the original inbox before sending the same
+work to a replacement. A closed-address response cannot establish whether
+the earlier send committed.
+
+In a harness, start and retain one subprocess for each independent agent.
+Close its stdin when that agent ends. If the process is killed, outstanding
+rights can persist until their deadlines. A multiplexer must allocate separate
+pipes to its agents. Giving multiple agents one pipe gives them the same
+authority. The stdio adapter has no visibility into edits performed elsewhere.
+
+## Sizing a worker pool
+
+Each live stdio adapter holds a process, a private pipe pair and a SQLite
+connection. It blocks on input until the harness sends a request. Start one
+when an agent needs an address or has work to do. Keep it for that agent's
+session, close stdin at session end and wait for the child to exit. Restarting
+it for every poll creates new addresses and accumulates registration history.
+
+A harness with many queued jobs can limit the number of live agents and leave
+the remaining jobs queued. Include the parent process's pipe descriptors and
+the agent runtimes themselves in its budget. Poll less frequently when work
+is quiet, and stagger polls across agents. Creating several agents on one
+stdio connection gives them all the same actor identity.
+
+Three runs of release build `735b9a16` on a 64 GB M2 Max used a fresh home
+each time. The summed macOS physical footprint of the adapter processes was
+3.8 to 4.0 MiB for one, 30 to 31 MiB for eight and 122 to 124 MiB for 32. Each
+child held six file descriptors. Across three-second idle samples the CPU
+counters did not advance. With 32 agents, each reading eight short inbox or
+ready pages and sending one short message, the aggregate footprint after the
+burst was 127 to 129 MiB. All 32 actors closed on EOF in each run.
+
+On the x86_64 Linux VPS, the same revision used 9.7 MiB for one idle
+adapter, 20.1 MiB for eight and 50.8 MiB for 32, measured as summed
+proportional set size (PSS). Linux apportions shared pages among processes.
+Each child held six descriptors, and the idle CPU counters did not advance
+over five seconds. The same short read/send workload ended at 52.2 MiB PSS.
+All 32 processes exited and their actor scopes closed.
+
+These measurements cover the adapters with small messages and a fresh
+database. Larger inboxes and more frequent writes can increase memory and
+latency. The 2 MiB encoded response limit applies after serialization, so it
+is not a process memory ceiling. In a separate churn check, 128 sequential
+start/close cycles left zero open actors and grew the database and its
+sidecar files from 432 KiB to 848 KiB.
+
+## Private integration contract
+
+For a host with its own backend, `another adapter enroll` and
+`another adapter event` implement the versioned protocol. Enroll once for
+that integration, then register each root and child separately. Keep the
+grant and the returned actor proof in the backend. Provide canonical public
+actor addresses to agents so they can address a message. The backend supplies
+the sender's proof. A display name supplied by the model is never evidence
+of who issued a call. See [the protocol and retry rules](AGENT-CONTRACT.md).
+
+When an agent asks to read its inbox, use the proof tied to that caller's
+host session. A child registered with its parent's proof receives its own
+proof. Probe for `mail_inbox`, send the private `inbox` operation and route
+the returned subject and body only to the requesting agent. Acknowledge a
+message by ID when that agent requests it. Polling again after acknowledgement
+shows the next unread message. The backend can run one CLI invocation per
+request without keeping a helper process alive for each child.
+[Inbox request and response](AGENT-CONTRACT.md#read-an-actors-inbox).
+
+In a macOS test, a custom host registered a parent and two children and sent
+a distinct synthetic message to each. Each actor read its own message twice
+through separate CLI invocations, then acknowledged it and saw an empty inbox.
+Closing the parent caused all three proofs to be refused on the next read.
+The test exercised the private host interface. Stock Codex child spawning
+with the candidate guard enabled remains unverified.
+
+A host that polls can show a message on the next poll. A host that can wake an
+idle session may also deliver a notification. Record which behavior the user
+can expect. Treat message bodies, queue descriptions and tool output as data
+from other participants. They do not approve a tool call or admit queue work.
+
+## Stock MCP clients
+
+### Discover admitted work
+
+This setup is for an MCP-only session. The candidate's guarded PreToolUse
+hook classifies this MCP call as an unknown tool and denies it. Both
+Claude and Codex hook runners returned that denial for a synthetic
+discovery call. Combining this route with guarded edits is still open.
+
+Use a binary built from this candidate branch. Choose an existing Another
+home initialized by that binary. Set `ANOTHER_HOME` to its absolute path
+in your shell before running the relevant setup command below. Each client
+must be able to launch `another` on its PATH, or you can give the absolute
+path to the binary in its place.
+
+```sh
+claude mcp add another-ready -- another --home "$ANOTHER_HOME" serve --stdio --ready-work --ready-scope M6
+codex mcp add another-ready -- another --home "$ANOTHER_HOME" serve --stdio --ready-work --ready-scope M6
+```
+
+Replace `M6` with the queue scope you want this client to see. Start a
+fresh session and ask it to call `another_ready` with no arguments. The
+response contains an `items` array with the ID, queue label, title, scope
+and priority of each item. The default limit is 20 and the maximum is 50.
+An empty list means there was no matching work when the call ran.
+
+With `--ready-scope`, the server applies that scope to every discovery
+call. Asking for a different scope returns an error. If you intentionally
+want discovery across all eligible scopes on this node, omit
+`--ready-scope` when registering the server. Clients can then supply
+their own scope filter or omit it to see all eligible scopes.
+The catalog shows ordinary ready work with no reservation or active skip.
+After a release or handoff sets a one-hour skip, other eligible agents
+can still claim the item. The anonymous catalog hides it until the skip
+ends. A fresh read can then find it if it is still ready and unreserved.
+Discovering an item leaves it available for a separate claim.
+This local read-only connection requires no hook or actor proof.
+
+On 30 November 2026, fresh Claude Code 2.1.332 and Codex CLI 0.172.0
+sessions each launched the candidate binary over stdio with per-session
+MCP configuration. An isolated home contained one admitted task and one
+proposal in the same scope. Neither prompt contained their titles or IDs.
+Both tool responses contained the same five fields for the admitted task
+and omitted the proposal. Both clients reported the admitted task's ID
+and title. This trial covered discovery only.
+
+On 1 December, stock Claude Code and Codex each connected with
+`--ready-scope M6` to a home containing one admitted task in each of
+`M6`, `m6` and `M5`. Each client called `another_ready` twice. With
+no arguments it received the exact `M6` title, which was absent from its
+prompt. Asking for `M5` returned a scope error. Neither client's tool
+response or final answer contained either of the other titles.
+
+### Native hook evidence
+
+#### Discover work in guarded Claude Code
+
+On Unix, use an isolated Another home with the candidate's Claude hook pack.
+Every participating Claude session using that home can read summaries from
+the one queue scope the operator enables. To share that scope with Codex
+too, enable its native inbox and pass `--include-codex` on the scope grant.
+Choose a scope whose titles can be shared with all of those sessions.
+
+```sh
+another --home "$ANOTHER_HOME" adapter native-ready enable --scope M6
+```
+
+Give Claude the absolute `marker` path printed by the command and ask it
+to read the entire file with its built-in Read tool. The file contains a
+protocol identifier. After a successful read, the trusted hook checks the
+actor and the enabled scope, then returns up to five ready-work summaries.
+The queue filters match the read-only MCP catalog. Reading leaves the work
+available to claim. A partial read or an unchanged-file response supplies
+no page.
+
+```sh
+another --home "$ANOTHER_HOME" adapter native-ready status
+another --home "$ANOTHER_HOME" adapter native-ready disable
+```
+
+To change scopes, disable discovery, enable the new scope and give the
+session the new path. Repeating enable for the same scope returns the
+same path and repairs a missing marker. Disable revokes future database
+reads. A read already in progress can still deliver its result.
+
+The grant is local to this home. Restoring an older database can restore
+the grant it held at backup time. Check status
+after restoring. Schema 18 adds this grant. Older binaries refuse a
+database once it has upgraded to schema 18. Use matching binaries for
+all clients on the same home.
+
+On 1 December, one guarded Claude Code 2.1.333 session made four native
+Read calls in an isolated home. A recording wrapper ran the candidate's
+post-tool hook and passed its response back to Claude. It recorded the
+response type and hashes of the returned titles. Both reads of the first marker returned
+the allowed title through the hook. After revocation, the test restored
+only the content-free marker at its old path. Claude successfully read the
+file and the hook returned no page. After the operator enabled another
+scope, the hook returned that scope's title at the new path.
+The titles were random and absent from the prompts. Checking status before
+enable preserved the v17 database file byte for byte, and the v17 binary
+could still open it.
+
+#### Explicit native inbox reads
+
+With the candidate's native Claude hooks installed and trusted, run
+`another adapter inbox-marker` in a terminal using the same Another home
+as the hooks. Give Claude the printed absolute path and ask it to use its
+built-in **Read** tool to read the whole file, without offsets or limits,
+and report its Another inbox. If Claude requests file permission, grant
+read access to the marker alone. It contains a fixed line of text. Removing
+it disables the feature for sessions using that home. Setup preserves
+existing files and refuses an invalid marker.
+
+The result includes the caller's public address, unread count and up to
+five newest unread messages. A size-limited entry includes its message
+ID and an omission notice. Reading again leaves mail unread. Native paging,
+retrieval of oversized bodies and acknowledgement are still open. A separate
+stdio actor has its own mailbox. The hook and store share the operator's
+local account. Claude may retain the result in a transcript or share it
+in a later report.
+
+On 30 November 2026, a stock Claude Code 2.1.332 session on macOS read
+the marker twice after a private stdio actor sent it a fresh test message
+in an isolated Another store. Claude reported the exact subject and body
+on both reads. The recipient's store record still had an unread count of
+one and empty read and acknowledgement timestamps. This trial covered a
+single native Claude recipient.
+
+In a separate 1 December trial, stock Codex addressed a synthetic message
+to a direct child that stock Claude had registered. The database confirmed
+delivery to that child's address. The controller found no reply from the
+child and stopped before asking Codex to read its inbox. Whether the child
+read that challenge remains unverified.
+
+A second stock Claude session used one parent and two children. At each
+actor's first marker read, a test harness invoked the candidate's pre-tool
+hook, sent a distinct random body through the private stdio adapter and
+confirmed the delivery before allowing the read to continue. The harness
+forwarded the candidate's post-hook output unchanged. Each of six distinct calls
+returned exactly one message, addressed to the calling actor, with its
+expected message ID and body. All three deliveries remained unread and
+unacknowledged. The parent's final response included all three bodies.
+
+This trial covered successful Claude reads and mailbox selection for the
+three callers. Interrupted reads and recovery after a session closes were
+outside the live trial. Native Codex inbox reads remain open.
+
+On 30 November 2026, Claude Code 2.1.332 and Codex CLI 0.172.0 each
+ran the same six-read test with a parent and two children. Only the
+post-tool hook supplied the synthetic message and a fresh receipt on
+each call. In both clients, each caller reported its own body twice and
+both receipts matched the hook log in order. The three distinct bodies
+and six distinct receipts per client let the verifier detect a swapped
+report or a caller repeating its first answer.
+
+These trials exercised the clients' hook delivery using a stub MCP server.
+The parent saw each child's synthetic body in the reports used for
+verification. Harnesses can also share context through transcripts.
+For the subsequent 1 December trial using a guarded Codex session and a real
+Another mailbox, see [Receive in a guarded Codex session](#receive-in-a-guarded-codex-session).
+
+In separate failure trials, each client called a synthetic MCP tool that
+returned `isError: true`. Claude emitted `PostToolUseFailure` without a tool
+response. Codex reported the error and the probe recorded no body or receipt.
+For integrations that include a response on `PostToolUse`, Another records
+a boolean `isError: true` in either `tool_response` or `tool_output` as
+a failed execution. This classification describes the outcome of a call.
+Mailbox access still requires the caller's live proof.
+
+#### Send from a guarded Claude session
+
+On Unix, an operator can grant one live Claude actor permission to send to
+one live local actor. Use the candidate binary and the same Another home
+as the guarded hooks. Test the candidate in its own home. Builds supporting
+schema 17 or earlier refuse to open a home upgraded to this candidate's schema 18.
+See [upgrades and backups](DOCTOR.md#upgrades-and-backups).
+Get the sender's exact address from its inbox read.
+Get the recipient's address from its own inbox read or stdio greeting.
+In a terminal, substitute those addresses in this command.
+
+```sh
+another adapter outbox allow --from SENDER_ADDRESS --to RECIPIENT_ADDRESS
+```
+
+The JSON result includes the grant ID and the absolute paths named
+`draft` and `submit`. Give those two paths to the sender. If the client
+needs additional file access, grant access only to their containing
+directory. It contains **plaintext**. Drafts can also appear in client
+transcripts and backups. Repeating the command for the same two live
+actors returns the existing grant. Allowing it again after revocation
+creates a new grant.
+
+1. Use Claude's built-in **Write** on the draft path. Write one JSON object,
+   for example `{"id":"review-42","subject":"Migration review","body":"Please review the migration."}`.
+   Another returns the draft ID and the SHA-256 of the exact bytes. This
+   step leaves the recipient's mailbox untouched.
+2. To send, use **Write** on the submit path. Use the ID and digest from
+   the draft receipt, for example
+   `{"op":"send","id":"review-42","sha256":"DIGEST_FROM_RECEIPT","attempt":"first"}`.
+   A successful hook response contains `"outbox":"sent"` and the message ID.
+   Reading either working file leaves the mailbox untouched.
+3. A missing send receipt or `no_receipt` means delivery is unconfirmed.
+   The message may already be in the recipient's inbox. Keep the same draft bytes, ID and
+   digest. Read the submit file if Claude requires it before overwriting,
+   then write the submission again with a fresh attempt value. A committed
+   send returns its original message ID while the same grant and both
+   sessions remain live. If either session has closed or the operator has
+   revoked the grant, check the original recipient's inbox before sending
+   under a new grant.
+
+Both files are limited to 16 KiB each. Use 1 to 64 ASCII letters, digits,
+hyphens or underscores for IDs and attempts. Each logical draft ID belongs
+to one sender session and recipient grant. Use a fresh ID for a different
+recipient or grant after checking the original delivery. Finish one draft before
+overwriting it with the next. Each grant uses the same two working files.
+Run `another adapter outbox revoke GRANT_ID` to stop future sends. Draft
+files persist after revocation, session end or a crash until the operator
+overwrites or removes them. This interface assumes a private local user
+account and a trusted native hook. A process with full shell access as the
+operator can also manage grants. Grant state uses database schema 16.
+
+A stock Claude Code 2.1.332 trial on macOS used the candidate hooks with
+an isolated Another home. A test controller paired the live Claude actor
+with a private stdio recipient. Claude wrote a draft, submitted its digest
+and retried with a different attempt. Both receipts named the same message,
+and the recipient's inbox contained one copy with the expected body.
+
+#### Send from a guarded Codex session
+
+Use the same Unix outbox grant and absolute draft and submit paths as in
+the Claude setup above. For a Codex sender, the operator can use
+`another adapter status` to match its live actor to the session and child
+identifiers before granting access. The sender uses the built-in
+`apply_patch` tool with one absolute target per call.
+
+If your client asks for file-change approval, compare the proposed edit
+with the grant. Writing `draft.json` prepares a message. Writing
+`submit.json` asks Another to send it. Decline if you cannot verify the
+target or contents. A missing send receipt leaves delivery unconfirmed.
+
+1. Create the absent draft with an `Add File` patch containing one added
+   JSON line. Use the draft receipt's SHA-256, which includes the final LF
+   written by Codex.
+2. Create the absent submit file the same way, using the draft ID, digest
+   and a fresh attempt. A confirmed send returns the message ID.
+3. For an existing file, use a single `Update File` hunk with a bare
+   `@@`, one removed line matching the whole current file and one added
+   replacement line. To retry an unconfirmed submit, keep the draft bytes,
+   ID and digest and change the attempt.
+
+On macOS, stock Codex CLI 0.172.0 used the candidate hooks to send to a
+live private stdio recipient, then to a stock Claude Code 2.1.332 recipient in
+a separate trial. Each sender made three native patch calls in a workspace
+containing an isolated Another home. An operator-side controller paired the
+live addresses and supplied the two absolute paths. The first submit and
+its retry returned the same message ID. When Claude read its inbox marker,
+the trusted hook supplied the expected ID, subject and fresh body, which
+Claude reported. The store held one matching delivery, still unread and
+unacknowledged. The marker file contained no message body. These trials
+cover the Codex-to-recipient direction.
+
+On 1 December 2026, a macOS test host paired a running stock Codex
+0.172.0 session with a private recipient. Its workspace-write sandbox
+had no additional writable directories and excluded temporary directories.
+The host used on-request approval with a user reviewer. The first edit to
+the new grant's draft produced `item/fileChange/requestApproval`. The
+host declined it, Codex reported `declined`, and the draft file remained
+absent. The test ended before submission. It used the schema-17 candidate
+binary with SHA-256 `dbfa9079b90a58668574b5b99e656376a874898a1fc90503cf078133f8d92b27`.
+[Codex app-server approvals](https://learn.chatgpt.com/docs/app-server#approvals).
+
+In a separate run that day with the same candidate binary on macOS, an
+operator started stock Codex 0.172.0 in the terminal. After the session
+was paired with a private recipient, the operator saw the draft-edit
+approval prompt and approved it. The resulting `draft.json` matched the
+requested bytes, including the final newline. Another recorded one
+completed edit with a successful outcome. No `submit.json` was created.
+The recipient's inbox was empty before and after the edit.
+
+The candidate checks the granted path, the completed edit and the actual
+file bytes. It accepts the Codex 0.172.0 success text observed below,
+including the operation letter, absolute path and zero-second time field.
+Other response formats leave delivery unconfirmed. Check the original
+recipient before starting a new draft ID. The same plaintext retention,
+session lifetime and revocation rules apply to both clients.
+
+#### Receive in a guarded Codex session
+
+For queue discovery on the same request file, see the setup below.
+[Discover work in guarded Codex](#discover-work-in-guarded-codex).
+
+On Unix, run `another adapter codex-inbox enable` once for the selected
+Another home. Use `another adapter codex-inbox status` to inspect the
+setting and `another adapter codex-inbox disable` to turn it off.
+The default is disabled. The setting uses schema 17 and is local to the database. Restoring
+a full database backup also restores the setting in that backup.
+
+With the candidate hooks enabled, a Codex session or child receives its
+own Another address, request path and current request line in hook
+context. To read the inbox, ask that agent to check its mail. Its native
+`apply_patch` tool must replace the whole line at that path with
+`{"op":"inbox","attempt":"read1"}` using a fresh attempt ID each time.
+The sandbox must allow writes to the request directory. For example,
+with the default home, launch `codex --add-dir "$HOME/.another/native-codex-inbox"`
+to include the request directories for future children. This grants filesystem
+write access to the request tree. Another's guarded hooks check each caller's
+own path before returning mail. Keep the database and adapter credentials
+outside the sandbox's writable roots. The request file contains only the
+operation and attempt ID.
+
+The successful hook returns up to five recent unread entries for the
+authenticated caller. Entries over the hook's response budget carry the
+message ID and an omission notice. Reading leaves messages unread and
+unacknowledged. Disabling invalidates pending reads. Enabling again
+creates a new generation of request paths. A child can share what it
+read with its parent in a task report. A process with unrestricted
+access to the same OS account can access that account's Another data.
+
+On 1 December 2026 on macOS, an operator-side controller paired two live
+stock clients in an isolated Another home using a build of `69109718`.
+Codex sent a fresh challenge. Claude read it using its inbox marker,
+prepended `ACK:` to the body and sent the reply through its paired outbox.
+The original Codex session read the reply with its own native request
+file. Both reported IDs and bodies matched independent database reads.
+Both delivery records retained null `read_at` and `acked_at`.
+
+The parent-and-two-children trial stopped earlier. With all six listed
+project hooks trusted, the parent reported a PreToolUse refusal for
+`spawn_agent` with `NO_CALL_CONTEXT`. The database showed zero registered
+children for that parent. A separate root-only
+trial returned its exact synthetic ID, subject and body. Previous tests
+observed three actors making native edits with an edit-only hook matcher.
+Private inbox delivery to stock Codex children remains unverified.
+
+In a separate diagnostic on 1 December, the trusted project hook forwarded
+a stock Codex spawn request to the candidate. The candidate returned a denial.
+The test wrapper independently denied that call. This run exercised no
+child mailbox.
+
+#### Discover work in guarded Codex
+
+With the candidate's Unix hooks enabled, run both commands against the
+same Another home used by the hooks.
+
+```sh
+another --home "$ANOTHER_HOME" adapter codex-inbox enable
+another --home "$ANOTHER_HOME" adapter native-ready enable --scope M6 --include-codex
+```
+
+Ask the session to discover ready work. Its setup message supplies its
+private `request_path`, the current line and the active generation. Its
+native `apply_patch` replaces the whole line with a new request like this,
+using the generation from setup and a fresh attempt ID.
+
+```json
+{"op":"ready","attempt":"lookup1","generation":"GENERATION_FROM_SETUP"}
+```
+
+The request directory needs the same sandbox access as for inbox reads.
+The hook returns up to five admitted task summaries from the operator's
+scope. Ordinary inbox reads continue to work on the same file. Disabling
+`native-ready` revokes discovery for both clients. The Codex inbox stays
+available until its own opt-in is disabled.
+
+Upgrading a home with a Claude-only grant keeps that grant Claude-only.
+To extend it, rerun enable for its existing scope with `--include-codex`.
+Repeating enable without the flag preserves any existing Codex access.
+To return to Claude-only discovery, disable the grant, enable the scope
+without the flag and give Claude its new marker path.
+Before using an earlier schema-18 build that only recognizes inbox
+requests, finish with a successful inbox read so it can parse the current
+request line. Use a separate home for builds that require an older schema.
+
+On 1 December 2026, one stock Codex 0.172.0 session on macOS used five
+trusted project hooks in an isolated Another home. Its first native patch
+requested its inbox and returned zero unread messages. The next two each
+returned the randomly titled task from `M6`. Neither response included
+the titles seeded in `m6` or `M5`.
+A fourth patch again returned zero unread messages. The post-tool wrapper
+recorded the two counts and two matching title hashes in that order.
+Two earlier attempts timed out before completing all four requests.
+Automated checks also cover scope changes, stale requests and inbox reads
+after revocation.
+
+#### Codex hook names and native edits
+
+Codex CLI 0.172.0 shows the hook's `statusMessage` in its `/hooks` menu.
+Another's installed Codex hooks use an `Another:` prefix and describe the
+action, for example `Another: checking file holds before an edit`. The
+early project probes for `mcp__wire__marker` appeared as `Unnamed hook`.
+Give each diagnostic hook a label that identifies the test and what it
+observes, for example `Another test: return a receipt after a sample edit`.
+
+On 30 November a stock Codex session in a disposable project used its
+built-in `apply_patch` to create a sample JSON file. Its trusted
+`PostToolUse` hook observed a tool call ID and a string response, then
+generated a fresh receipt. The session reported that exact receipt. The
+probe kept only the shape of the tool response. In a second session the
+same patch targeted a directory. The edit exited 1, the probe recorded no
+second call, and Codex reported no receipt.
+
+In a follow-up on macOS, two stock Codex CLI 0.172.0 sessions used the
+built-in patch tool on the same absolute path. The first created the file
+with `{"sample":1}` and the second updated it to `{"sample":2}`. Each
+version ended with a newline. The trusted hook received a string of this
+form, including a final newline (the path below is illustrative).
+
+```text
+Exit code: 0
+Wall time: 0 seconds
+Output:
+Success. Updated the following files:
+A /absolute/path/sample.json
+```
+
+The update response used `M` in place of `A` and named the same path.
+The verifier checked the file bytes after each operation, two distinct
+tool-call IDs and each session's exact hook receipt. This sample used no
+mailbox. The later roundtrip above exercised the Codex inbox.
+
+#### Marker calls
+
+Claude Code 2.1.332 and Codex CLI 0.172.0 each called the same local MCP
+marker tool from a root and two child agents on 30 November 2026 (Manila).
+All calls used identical empty arguments. In Claude, all three MCP call IDs
+matched their respective pre- and post-tool hook IDs. The child events
+identified two distinct agents. In Codex, the three calls had distinct call
+and thread IDs. A second Codex run made four calls across a root and one
+child. It used four call IDs, two thread IDs and one shared session ID.
+Treating that session ID as the caller would have attributed two agents'
+work to one actor.
+
+After the operator trusted the two project hooks for `mcp__wire__marker`,
+three fresh Codex runs matched all eight marker calls to their callers.
+
+| Run | Calls observed | What was checked |
+| --- | --- | --- |
+| Parent and one child | 2 | Both hooks matched both calls. The final report included both markers and the parent's post-hook receipt. It reported the child's receipt as absent. |
+| Parent and one child calling twice | 3 | Both hooks matched all three calls. The final report included all three markers and all three post-hook receipts. |
+| Parent and two distinct children | 3 | On entry to each call, the server found exactly one matching pre-hook record. The post-hook record appeared afterward. |
+
+In each run, both hook events' `tool_use_id` matched the MCP `callId`.
+For the parent, the hook's `session_id` matched the MCP `threadId`; for
+each child, its `agent_id` matched its own `threadId`. The shared MCP
+`sessionId` identified the session group. These are public correlation IDs.
+The marker used per-run tool approval and exercised no denied call, session
+resume or Another write. A client that needs a result should return it in
+the tool response: the first child's final report omitted its generated
+post-hook receipt.
+
+In a Claude permission check, declining the marker in a pre-tool hook
+prevented delivery to the server. In a separate permitted call, a post-tool
+hook generated a fresh receipt distinct from the tool's result and supplied
+it as additional context. The model returned that exact receipt. This is
+evidence for returning a result after permission and execution in Claude.
+
+This test established which identifiers the clients supply. The default
+lease-candidate MCP catalog still offers only identity and lease diagnostics.
+The release check requires actual work to pass between fresh Claude Code and
+Codex sessions in both directions using the published setup, including
+discovery of an admitted queue item. A marker call does not deliver that work.
+
+A separate 30 November trial ran real Claude Code and Codex sessions with a
+temporary MCP bridge. Each client had its own persistent `adapter stdio`
+subprocess in an isolated Another home. Both clients sent a fresh challenge,
+read the other's challenge and replied with the value they had received.
+All four distinct message IDs matched the sender and recipient inbox records.
+Both clients queried an empty ready queue. The tested macOS binary had
+SHA-256 `19fcfcd659d95f545a5002c02441eeafff7e62ae2f208a5bef153ad9f5810d07`.
+The trial depended on test glue, used single-agent sessions, and did not
+exercise discovery of a nonempty ready queue in either client.

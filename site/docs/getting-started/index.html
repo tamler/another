@@ -45,9 +45,14 @@ another init</code></pre>
       <p>The local database lives in <code>~/.another</code>, or the directory set in <code>ANOTHER_HOME</code>. No account or hosted service is needed. See <a href="/docs/install/">installation options</a>, with prerequisites for <a href="/docs/install/macos/">macOS</a>, <a href="/docs/install/linux/">Linux</a> and <a href="/docs/install/windows/">experimental native Windows</a>.</p>
     </section>
     <section class="guide-section" aria-labelledby="messages-title">
-      <h2 id="messages-title">2. Check messaging support</h2>
-      <p>Messaging and request projections require a private, proof-bearing client integration. The shell commands <code>another send --from …</code> and <code>another inbox --agent …</code> use names as selectors only; they do not authorize a participating agent. The default MCP catalogue currently exposes identity and lease tools, not message sending.</p>
-      <p>Do not use historical name-based shell examples as agent instructions. They require explicit <code>--unguarded-repair</code> operator mode, intended only for legacy repair and unsuitable alongside participating actors. Review <a href="https://github.com/tamler/another/blob/main/docs/AGENT-CONTRACT.md">actor contract and coverage</a> for supported operations before connecting an integration.</p>
+      <h2 id="messages-title">2. Send a message</h2>
+      <p>Try a shell exchange in the same repository. Alice and Bob are demo identities; hooks use client-based names by default.</p>
+      <pre class="code-block shell" tabindex="0" aria-label="First message exchange"><code>another agent register alice --program claude --project .
+another agent register bob --program codex --project .
+another send --from alice --to bob --subject "Review the parser" --body "Please check the error paths."
+another inbox --agent bob --unread</code></pre>
+      <p>Bob should see Alice's unread message. See <a href="/docs/#messages">recorded fixture output</a>. Names are unique per project; use <code>name@project</code> if a bare name is ambiguous.</p>
+      <p>Once the clients are connected, ask an agent to list its messages and reply. Claiming a request gives it an owner. Acknowledging a message records receipt. See the <a href="https://github.com/tamler/another/blob/main/README.md">CLI and MCP reference</a> for those distinct operations.</p>
     </section>
     <section class="guide-section" aria-labelledby="hooks-title">
       <h2 id="hooks-title">3. Preview session hooks</h2>
@@ -56,7 +61,7 @@ another hook install --client claude,codex</code></pre>
       <p>Read the dry-run plan before running the second command. It installs user-global hooks for Claude Code and Codex. Existing hooks are preserved and changed configs are backed up. Choose just the clients you use.</p>
       <p>For Codex, review and trust Another's new or changed hooks yourself in <code>/hooks</code>. In Codex's default trust flow, automatic message notices, heartbeats and edit holds do not run there until you do. Codex also offers <code>--dangerously-bypass-hook-trust</code>, which runs enabled hooks without persisted trust for that one invocation; Another does not recommend it. <code>another hook status</code> checks configuration presence, not trust or execution. Another cannot grant trust. See <a href="https://github.com/tamler/another/blob/main/docs/HOOKS.md#codex-trust-and-coverage">Codex trust and coverage</a>.</p>
       <p>Start new agent sessions in your repository after installation.</p>
-      <p>Hooks register client identities and provide the coverage described in <a href="https://github.com/tamler/another/blob/main/docs/AGENT-CONTRACT.md">actor contract and coverage</a>. For supported native pre-edit hooks, denied admission stops the edit; unsupported private actor carriage fails closed. See <a href="https://github.com/tamler/another/blob/main/docs/HOOKS.md">client behavior, identity overrides and uninstall</a>.</p>
+      <p>Hooks register client identities, supply a short digest of unread messages and the work queue, and add a one-line notice after the next tool call when a message arrives mid-task. For Claude Code, Codex and Grok CLI they also run before each file edit: the edit takes a hold on that file, or is stopped when another agent holds it. Bodies stay out of the digest. <a href="https://github.com/tamler/another/blob/main/docs/HOOKS.md">Client behavior, identity overrides and uninstall</a>.</p>
     </section>
     <section class="guide-section" aria-labelledby="mcp-title">
       <h2 id="mcp-title">4. Connect the MCP server</h2>
@@ -69,7 +74,7 @@ another hook install --client claude,codex</code></pre>
     }
   }
 }</code></pre>
-      <p>Restart or reconnect the client as its MCP settings require. Ensure <code>another</code> is on that client's <code>PATH</code>. The default MCP catalogue exposes identity and lease operations. Message sending, inbox and request projections require a supported private integration; check <a href="https://github.com/tamler/another/blob/main/docs/AGENT-CONTRACT.md">current coverage</a>. <a href="/docs/#connections">Client configuration details</a>.</p>
+      <p>Restart or reconnect the client as its MCP settings require. Ensure <code>another</code> is on that client's <code>PATH</code>. Hooks announce waiting messages. MCP tools let agents read and send messages, acknowledge receipt and claim requests. <a href="/docs/#connections">Client configuration details</a>.</p>
     </section>
     <section class="guide-section" aria-labelledby="next-title">
       <h2 id="next-title">Then add only what you need</h2>

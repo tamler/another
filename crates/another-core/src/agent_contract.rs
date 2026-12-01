@@ -52,6 +52,9 @@ pub struct AgentEnvelope {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentOperation {
+    Inbox {
+        actor: ActorProof,
+    },
     Check {
         actor: ActorProof,
         lease: LeaseRef,
@@ -161,6 +164,9 @@ pub enum CompatibilityAction {
         lease: Option<LeaseRef>,
         note: Option<String>,
     },
+    Acknowledge {
+        message_id: String,
+    },
     ClaimRequest {
         request_id: String,
     },
@@ -171,10 +177,12 @@ impl Store {
     /// not log it: registration and actor requests contain private capabilities.
     pub fn agent_contract(&self, request: AgentEnvelope) -> Result<Value> {
         if request.major != 1
-            || request
-                .required_features
-                .iter()
-                .any(|f| !matches!(f.as_str(), "leases" | "session_end" | "exact_targets"))
+            || request.required_features.iter().any(|f| {
+                !matches!(
+                    f.as_str(),
+                    "leases" | "session_end" | "exact_targets" | "mail_ack" | "mail_inbox"
+                )
+            })
         {
             return Err(Error::Invalid(
                 "INCOMPATIBLE_VERSION: expected another.agent/1 and supported required features"
@@ -202,7 +210,23 @@ impl Store {
             }
             _ => None,
         };
+        let inbox_read = matches!(request.operation, AgentOperation::Inbox { .. });
         let result = match request.operation {
+            AgentOperation::Inbox { actor } => {
+                let inbox = self.actor_inbox(
+                    &actor,
+                    crate::InboxQuery {
+                        limit: 1,
+                        unread_only: true,
+                        ..Default::default()
+                    },
+                )?;
+                let message = inbox.messages.into_iter().next().map(|entry| {
+                    let m = entry.message;
+                    json!({"message_id": m.message_id, "from": m.from, "subject": m.subject, "body": m.body})
+                });
+                json!({"agent": inbox.agent, "unread": inbox.unread, "message": message})
+            }
             AgentOperation::Check { actor, lease } => {
                 serde_json::to_value(self.check_right(&actor, &lease)?)?
             }
@@ -333,6 +357,12 @@ impl Store {
                                     ..Default::default()
                                 }),
                             )?,
+                            CompatibilityAction::Acknowledge { message_id } => {
+                                compatibility_effect(
+                                    effect_may_have_committed,
+                                    scoped.acknowledge(&key, &[message_id], true),
+                                )?
+                            }
                             CompatibilityAction::ClaimRequest { request_id } => {
                                 compatibility_effect(
                                     effect_may_have_committed,
@@ -425,10 +455,29 @@ impl Store {
                 json!({"actors": self.contract_actors()?, "leases": self.right_leases()?, "operations": self.actor_operations()?, "cursor": crate::CURSOR_COVERAGE})
             }
         };
-        Ok(
-            json!({"contract": "another.agent/1", "major": 1, "minor": 0, "request_id": request.request_id, "authority_now": self.now(), "reminder": reminder, "result": result}),
-        )
+        let mut reply = json!({"contract": "another.agent/1", "major": 1, "minor": 0, "request_id": request.request_id, "authority_now": self.now(), "reminder": reminder, "result": result});
+        if inbox_read {
+            bound_inbox_reply(&mut reply)?;
+        }
+        Ok(reply)
     }
+}
+
+fn bound_inbox_reply(reply: &mut Value) -> Result<()> {
+    // Include the newline emitted by the private event transport. Keep the id
+    // usable even if an older store has a message larger than today's send limit.
+    const LIMIT: usize = 2 * 1024 * 1024;
+    if serde_json::to_vec(reply)?.len() >= LIMIT {
+        let message = &mut reply["result"]["message"];
+        let id = message["message_id"].take();
+        *message = json!({"message_id": id, "omitted": "response size limit"});
+        if serde_json::to_vec(reply)?.len() >= LIMIT {
+            return Err(Error::Invalid(
+                "inbox metadata exceeds response limit".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -437,6 +486,25 @@ mod compatibility_receipt_tests {
 
     use super::*;
     use crate::{Clock, RegisteredActor};
+
+    #[test]
+    fn inbox_wire_limit_counts_escaping_and_the_final_newline() {
+        const LIMIT: usize = 2 * 1024 * 1024;
+        let mut reply = json!({"result":{"message":{"message_id":"id","body":""}}});
+        let capacity = LIMIT - serde_json::to_vec(&reply).unwrap().len() - 1;
+        reply["result"]["message"]["body"] = Value::String("a".repeat(capacity));
+        bound_inbox_reply(&mut reply).unwrap();
+        assert_eq!(serde_json::to_vec(&reply).unwrap().len() + 1, LIMIT);
+
+        // A newline needs two bytes on the wire in place of the last 'a'.
+        let body = format!("{}\n", "a".repeat(capacity - 1));
+        reply["result"]["message"]["body"] = Value::String(body);
+        bound_inbox_reply(&mut reply).unwrap();
+        assert_eq!(
+            reply["result"]["message"],
+            json!({"message_id":"id","omitted":"response size limit"})
+        );
+    }
 
     fn setup() -> (
         Store,

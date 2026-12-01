@@ -1667,6 +1667,44 @@ DELETE FROM queue_sessions;
 DELETE FROM hold_waits;
 DELETE FROM queue_settings WHERE key = 'grace_seconds';
 "#,
+    // Native outbox grants bind one sender and recipient to the actor epochs
+    // authorized for the delivery. These grants stay local, never event-built.
+    r#"
+CREATE TABLE native_outbox_grants (
+    grant_id        TEXT PRIMARY KEY,
+    sender_id       TEXT NOT NULL REFERENCES contract_actors(actor_id),
+    sender_epoch    INTEGER NOT NULL CHECK (sender_epoch > 0),
+    recipient_id    TEXT NOT NULL REFERENCES contract_actors(actor_id),
+    recipient_epoch INTEGER NOT NULL CHECK (recipient_epoch > 0),
+    UNIQUE (sender_id, sender_epoch, recipient_id, recipient_epoch)
+);
+"#,
+    // Local Codex inbox-hook policy and one pending native call per live actor epoch.
+    // These records are private delivery coordination state and never federate.
+    r#"
+CREATE TABLE native_codex_inbox_policy (
+    slot       INTEGER PRIMARY KEY CHECK (slot = 1),
+    generation TEXT NOT NULL
+);
+CREATE TABLE native_codex_inbox_latest (
+    actor_id     TEXT NOT NULL REFERENCES contract_actors(actor_id),
+    session_epoch INTEGER NOT NULL CHECK (session_epoch > 0),
+    generation   TEXT NOT NULL,
+    native_call  TEXT NOT NULL,
+    admission_id TEXT NOT NULL,
+    consumed     INTEGER NOT NULL CHECK (consumed IN (0, 1)),
+    PRIMARY KEY (actor_id, session_epoch)
+);
+"#,
+    // Home-local native ready-work access policy. It is deliberately absent from event
+    // projections and federation; enabling it grants one fixed queue scope per home.
+    r#"
+CREATE TABLE native_ready_policy (
+    slot       INTEGER PRIMARY KEY,
+    scope      TEXT NOT NULL,
+    generation TEXT NOT NULL
+);
+"#,
 ];
 
 /// Switch to WAL. While several connections convert a new database at once, SQLite answers
@@ -2041,6 +2079,9 @@ const CATALOGS: &[&str] = &[
     "64dbec6f2d3fd1bbe217ca67bfa028fd5d918904278683eefa7032ed96e89c9e",
     "f65ca9ad576af350c6cfe28f6dd3a1d9a30b1cc10c6f55fb23ae753defd486d0",
     "ebf54c188d1644e018652cf19bbb1e741b035374d713e2f1580e9b386491fc7f",
+    "9addd023fb91e528e8a9bb2fd0acebf19919fa0cdc92f8b8efd95c1c3affbfac",
+    "88ce6c494f0771177aa46de9bd83b48f231bab76cec60249a65e0288cab4c722",
+    "9f839203f0aabbb8ee9623ebfe95624d0de61efc587fc0cd51ad171548e82292",
 ];
 
 /// The digest this build holds for schema `version`.
@@ -2484,10 +2525,14 @@ mod upgrade_tests {
         // Take the home back to exactly main's v8 schema, keeping every v8 row.
         let db = Connection::open(home.join(DB_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE lease_projections;
+            "DROP TABLE native_ready_policy;
+             DROP TABLE native_codex_inbox_latest;
+             DROP TABLE native_codex_inbox_policy;
+             DROP TABLE lease_projections;
              DROP TABLE actor_operations;
              DROP TABLE contract_receipts;
              DROP TABLE right_leases;
+             DROP TABLE native_outbox_grants;
              DROP TABLE contract_actors;
              DROP TABLE session_scopes;
              DROP TABLE contract_participants;
