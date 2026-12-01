@@ -192,6 +192,12 @@ change in your Claude and Codex user configuration:
 Next, [exchange a message and reply between two agents](docs/HARNESS-INTEGRATION.md#try-the-dedicated-process-interface)
 using the printed directory. This trial needs two terminals and no hook installation.
 
+For stock Claude Code and Codex on Unix, the operator pairs two live root
+sessions and grants each sender access to its own draft and submit paths.
+Use the [Claude sender instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-claude-session)
+and the [Codex sender instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-codex-session)
+for the two directions.
+
 An actual hook install edits user-wide client settings and records paths
 to its wrapper and executable. Use a persistent candidate installation
 and a dedicated Another home if you choose to install hooks.
