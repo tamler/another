@@ -4,18 +4,27 @@
 
 **Several agents, one project, one machine.**
 
-[![ci](https://github.com/tamler/another/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tamler/another/actions/workflows/ci.yml) [![license Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-informational)](Cargo.toml) [![platforms macOS and Linux](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-informational)](https://toanother.one/docs/install/) [![no GitHub Release yet](https://img.shields.io/badge/GitHub%20Release-none%20yet-lightgrey)](https://github.com/tamler/another/releases)
+[![ci](https://github.com/tamler/another/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tamler/another/actions/workflows/ci.yml) [![license Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-informational)](Cargo.toml) [macOS, Linux and experimental Windows downloads](https://github.com/tamler/another/releases)
 
 Another is a local-first coordination service for coding agents. It records
 individual actors, admitted file edits, work claims, mail and shared resources.
 It does not launch agents, stop filesystem writes, or reap processes automatically.
 Free and open source, always. Apache-2.0; Rust MSRV 1.88.
 
+## Try the candidate
+
+Each tester archive includes a guided exchange between two local test agents.
+Extract it and run `node try-another.mjs` from the extracted folder (Node.js
+18 or newer). The exercise uses temporary mailboxes and leaves existing
+Claude Code and Codex settings alone. The guide also covers a handoff
+between your own two clients and where to send feedback. In a downloaded
+archive, open `START-HERE.md`. [Downloads](https://github.com/tamler/another/releases) · [Tester instructions](docs/START-HERE.md).
+
 ## Status
 
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
-for the v0.1.0 single-node queue release. No release has been published.
+for the v0.1.0 single-node queue release. The stable release is pending.
 On 2 December, fresh Codex CLI and Claude Code sessions on macOS used the
 guide at `774e77ae` to exchange a challenge and reply. Both found the same
 admitted task. [Walkthrough results](docs/HARNESS-INTEGRATION.md#account-wide-hook-walkthrough).
@@ -174,13 +183,15 @@ This checkout is the SPEC-B7 candidate. Its separate runtime and acceptance
 notes are in the [candidate guide source](site/guides/claude-code-codex/index.html)
 and [candidate actor contract](docs/AGENT-CONTRACT.md).
 
-The project currently distributes source through GitHub. The release workflow
+The public quickstart builds from GitHub source. The release workflow
 builds archives for macOS arm64 and x86_64, Linux x86_64 and arm64, and Windows
 x86_64. Pull requests that change the release workflow or its archive test
 build these archives. Manual runs also build them. A `v*` tag is
-required to create a GitHub Release. Fresh native runners verify archive
+required for the automatic stable-release publication. Tester prereleases
+use the verified archives from a candidate CI run. Fresh native runners verify archive
 checksums and smoke-test authenticated mail and file edits. Each archive
-contains the executable, `LICENSE`, `NOTICE`, and `README.md`. After the first
+contains the executable, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`
+and `try-another.mjs`. After the first
 release, macOS and Linux users can also download the checksum-verifying
 installer. See [verification](docs/VERIFY.md).
 

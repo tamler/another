@@ -1,8 +1,8 @@
 # Verify a release archive
 
-No GitHub Release of Another has been published as of 29 Nov 2026. This page describes what the release workflow will publish and how to check it, and records a run of those checks against a local fixture archive, labeled as such. Until a release exists, use the [source installation instructions](../README.md#install-and-inspect).
+For a tester prerelease, download your platform archive and matching checksum from the same GitHub release page. Those archives retain the `dev` filenames from the verified candidate workflow run. The prerelease includes a standalone `START-HERE.md` so you can read the instructions before downloading a binary. The prerelease notes identify the commit and run. The macOS/Linux installer targets versioned stable assets. [Tester guide](START-HERE.md) · [Source installation](../README.md#install-and-inspect).
 
-Before a tagged release can publish, the workflow tests all five archives on fresh native runners covering macOS and Linux on arm64 and x86_64, plus Windows on x86_64. It verifies the artifact-specific sidecar and digest before extracting only the expected binary, then checks version output, initialization, two privately enrolled actors, authenticated mail delivery, and exact file-edit admission, conflict, write, and release behavior. Pull request artifacts use the `dev` name; tagged artifacts use the version without the leading `v`. This automated check complements the manual verification below; it does not replace checking the downloaded release assets yourself.
+Before a tagged release can publish, the workflow tests all five archives on fresh native runners covering macOS and Linux on arm64 and x86_64, plus Windows on x86_64. It verifies the archive's checksum and contents, then extracts the expected binary and tester script. It checks version output, initialization, authenticated mail delivery, exact file-edit admission, conflict, write and release behavior. It also runs the packaged tester handoff and checks that it fails if the executable is missing. Pull request artifacts use the `dev` name. Tagged artifacts use the version without the leading `v`.
 
 ## What the workflow publishes
 
@@ -12,9 +12,9 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 
 | File | Written by |
 |---|---|
-| `another-VERSION-TARGET.tar.gz` | `tar -czf` of a folder named `another-VERSION-TARGET` holding the `another` binary, `LICENSE`, `NOTICE`, and `README.md` |
+| `another-VERSION-TARGET.tar.gz` | `tar -czf` of a folder named `another-VERSION-TARGET` holding `another`, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md` and `try-another.mjs` |
 | `another-VERSION-TARGET.tar.gz.sha256` | `shasum -a 256 another-VERSION-TARGET.tar.gz` |
-| `another-VERSION-x86_64-pc-windows-msvc.zip` | PowerShell `Compress-Archive` of a folder with `another.exe`, `LICENSE`, `NOTICE`, and `README.md` |
+| `another-VERSION-x86_64-pc-windows-msvc.zip` | PowerShell `Compress-Archive` of the same files with `another.exe` for Windows |
 | `another-VERSION-x86_64-pc-windows-msvc.zip.sha256` | PowerShell `Get-FileHash -Algorithm SHA256`, written in the same format |
 | `install.sh` | The macOS and Linux installer, included once in the release assets |
 

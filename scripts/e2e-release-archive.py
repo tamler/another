@@ -254,7 +254,8 @@ def safe_member(name: str, root: str, filename: str) -> bool:
 
 def extract_verified(archive: Path, target: str, filename: str, destination: Path) -> Path:
     root = archive.name.removesuffix(".tar.gz").removesuffix(".zip")
-    expected = {f"{root}/{item}" for item in (filename, "LICENSE", "NOTICE", "README.md")}
+    demo = "try-another.mjs"
+    expected = {f"{root}/{item}" for item in (filename, "LICENSE", "NOTICE", "README.md", "START-HERE.md", demo)}
     binary_path = destination / filename
 
     if archive.suffix == ".zip":
@@ -278,8 +279,9 @@ def extract_verified(archive: Path, target: str, filename: str, destination: Pat
                 files.add(entry.filename)
             if files != expected:
                 fail(f"unexpected archive entries: {sorted(files)}")
-            with bundle.open(f"{root}/{filename}") as source, binary_path.open("wb") as sink:
-                shutil.copyfileobj(source, sink)
+            for name in (filename, demo):
+                with bundle.open(f"{root}/{name}") as source, (destination / name).open("wb") as sink:
+                    shutil.copyfileobj(source, sink)
     else:
         with tarfile.open(archive, "r:gz") as bundle:
             files = set()
@@ -297,15 +299,16 @@ def extract_verified(archive: Path, target: str, filename: str, destination: Pat
                 files.add(entry.name)
             if files != expected:
                 fail(f"unexpected archive entries: {sorted(files)}")
-            source = bundle.extractfile(f"{root}/{filename}")
-            if source is None:
-                fail("verified archive is missing its binary")
-            with source, binary_path.open("wb") as sink:
-                shutil.copyfileobj(source, sink)
+            for name in (filename, demo):
+                source = bundle.extractfile(f"{root}/{name}")
+                if source is None:
+                    fail(f"verified archive is missing {name}")
+                with source, (destination / name).open("wb") as sink:
+                    shutil.copyfileobj(source, sink)
 
     if target != "x86_64-pc-windows-msvc":
         binary_path.chmod(binary_path.stat().st_mode | stat.S_IXUSR)
-    print("PASS: archive contents; extracted only binary")
+    print("PASS: archive contents; extracted binary and tester script")
     return binary_path
 
 
@@ -403,6 +406,24 @@ def main() -> None:
         project.mkdir()
         subprocess.run(["git", "init", "--quiet", str(project)], check=True)
         exercise(binary, home, project, crate_version)
+        demo = scratch / "try-another.mjs"
+        trial_temp = scratch / "temporary tester files"
+        trial_temp.mkdir()
+        env = dict(os.environ, TMPDIR=str(trial_temp), TMP=str(trial_temp), TEMP=str(trial_temp))
+        command = ["node", str(demo)]
+        success = "Handoff verified. Both agents received the expected message."
+        result = subprocess.run(command, cwd=project, env=env, capture_output=True, text=True, timeout=60)
+        if result.returncode or success not in result.stdout.splitlines():
+            fail(f"packaged tester handoff failed: {result.stderr.strip()} {result.stdout.strip()}")
+        if any(trial_temp.iterdir()):
+            fail("tester handoff left temporary data after a successful run")
+        binary.unlink()
+        result = subprocess.run(command, cwd=project, env=env, capture_output=True, text=True, timeout=60)
+        if result.returncode != 1 or success in result.stdout or not result.stderr.strip():
+            fail("tester handoff did not report a clean failure without its packaged binary")
+        if any(trial_temp.iterdir()):
+            fail("tester handoff left temporary data after an unsuccessful run")
+        print("PASS: tester handoff and missing-binary failure")
     print("PASS: packaged archive consumption")
 
 
