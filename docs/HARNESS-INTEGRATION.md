@@ -501,6 +501,23 @@ The original Codex session read the reply with its own native request
 file. Both reported IDs and bodies matched independent database reads.
 Both delivery records retained null `read_at` and `acked_at`.
 
+#### Account-wide hook walkthrough
+
+On 2 December 2026, fresh root sessions of Codex CLI 0.172.0 and Claude Code
+2.1.333 ran on the same Mac using the user-level hooks from the published
+setup at `774e77ae`. Codex listed six enabled, trusted hooks from the seven
+configured entries. Its hook listing omitted `PostToolUseFailure`.
+The operator had admitted a synthetic task in scope M6. Claude read its ready-work marker. Codex
+edited its own request file. Both reported the same task label, title and
+scope, and the item stayed ready.
+
+Each sender received its own outbox grant. Codex sent a fresh challenge,
+Claude read it and replied, and the original Codex session read the reply.
+Both message IDs, bodies, senders and recipients matched independent reads
+of the isolated database. Both deliveries remained unread and unacknowledged.
+The grants were revoked and the original user hook files and permissions
+were restored. Stock Codex child delivery remains open.
+
 The parent-and-two-children trial stopped earlier. With all six listed
 project hooks trusted, the parent reported a PreToolUse refusal for
 `spawn_agent` with `NO_CALL_CONTEXT`. The database showed zero registered

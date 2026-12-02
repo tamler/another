@@ -16,8 +16,11 @@ Free and open source, always. Apache-2.0; Rust MSRV 1.88.
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. No release has been published.
-Runtime and CI reports below are scoped to their named revisions. A fresh-client
-walkthrough of this integration remains pending.
+On 2 December, fresh Codex CLI and Claude Code sessions on macOS used the
+guide at `774e77ae` to exchange a challenge and reply. Both found the same
+admitted task. [Walkthrough results](docs/HARNESS-INTEGRATION.md#account-wide-hook-walkthrough).
+The [five-platform archive checks](https://github.com/tamler/another/actions/runs/46697089737)
+used the combined packaging and handoff commit `5fb47117`.
 
 This portable-handoff branch includes `another adapter stdio --label NAME` for
 harnesses that can dedicate a child process to each agent. Agents can exchange
