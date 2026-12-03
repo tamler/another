@@ -17,7 +17,7 @@ Claude Code and Codex settings alone. The guide also covers a handoff
 between your own two clients and where to send feedback. In a downloaded
 archive, open `START-HERE.md`. [Downloads](https://github.com/tamler/another/releases) · [Tester instructions](docs/START-HERE.md).
 
-> The Quickstart, MCP tools, CLI reference, Concepts and Safety defaults below describe the public build from `main`. This checkout contains the SPEC-B7 candidate.
+> The Quickstart command `cargo install --locked --git https://github.com/tamler/another another` installs the build from `main`, not the SPEC-B7 candidate binary in the tester archive. Quickstart, Try the work queue in a test database, Connect real agent sessions, MCP tools, CLI at a glance, Concepts and Safety defaults describe `main`. To run the archive binary, see [Try the candidate](#try-the-candidate) and the [tester instructions](docs/START-HERE.md). For the candidate's supported interfaces, see the [agent contract](docs/AGENT-CONTRACT.md).
 
 ## Quickstart
 
