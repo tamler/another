@@ -285,19 +285,41 @@ fn self_explaining_errors_get_no_hint() {
 #[test]
 fn a_queue_command_without_an_actor_names_the_owner_flag() {
     let fx = Fx::new();
-    let out = Command::new(env!("CARGO_BIN_EXE_another"))
-        .args(["queue", "propose", "--title", "trial", "--agent", "lead"])
-        .current_dir(&fx.shop)
-        .env("ANOTHER_HOME", &fx.home)
-        .env_remove("ANOTHER_AGENT")
-        .env_remove("ANOTHER_LOG")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run another");
-    let err = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{err}");
-    assert!(err.contains("NO_ACTOR"), "{err}");
-    assert!(err.contains("--owner"), "{err}");
+    let refuse = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("queue")
+            .args(args)
+            .args(["--agent", "lead"])
+            .current_dir(&fx.shop)
+            .env("ANOTHER_HOME", &fx.home)
+            .env_remove("ANOTHER_AGENT")
+            .env_remove("ANOTHER_LOG")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run another");
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains("NO_ACTOR"), "{args:?}: {err}");
+        err
+    };
+    // These accept --owner and ask the owner to type yes.
+    for args in [
+        &["propose", "--title", "trial"][..],
+        &["admit", "Q1"],
+        &["release", "Q1", "--reason", "stale"],
+    ] {
+        let err = refuse(args);
+        assert!(err.contains("--owner"), "{args:?}: {err}");
+    }
+    // These reject --owner, so the refusal must not suggest it.
+    for args in [
+        &["next"][..],
+        &["note", "Q1", "--body", "progress"],
+        &["done", "Q1", "--summary", "finished", "--commit", "abcdef1"],
+    ] {
+        let err = refuse(args);
+        assert!(!err.contains("--owner"), "{args:?}: {err}");
+    }
 }
 
 /// A write that fails because the disk is full (here, a file size limit of zero) says
