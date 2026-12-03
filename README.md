@@ -6,10 +6,7 @@
 
 [![ci](https://github.com/tamler/another/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tamler/another/actions/workflows/ci.yml) [![license Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-informational)](Cargo.toml) [macOS, Linux and experimental Windows downloads](https://github.com/tamler/another/releases)
 
-Another is a local-first coordination service for coding agents. It records
-individual actors, admitted file edits, work claims, mail and shared resources.
-It does not launch agents, stop filesystem writes, or reap processes automatically.
-Free and open source, always. Apache-2.0; Rust MSRV 1.88.
+Another is a background messaging system that helps coding agents work on the same project on the same machine at the same time. It helps reduce editing conflicts, exchange updates and reuse registered resources. Free and open source, always. [Measured resource use](docs/RESOURCE-MEASUREMENTS.md) records a sample on one Mac and its limits.
 
 ## Try the candidate
 
@@ -20,160 +17,82 @@ Claude Code and Codex settings alone. The guide also covers a handoff
 between your own two clients and where to send feedback. In a downloaded
 archive, open `START-HERE.md`. [Downloads](https://github.com/tamler/another/releases) · [Tester instructions](docs/START-HERE.md).
 
+> The Quickstart, MCP tools, CLI reference, Concepts and Safety defaults below describe the public build from `main`. This checkout contains the SPEC-B7 candidate.
+
+## Quickstart
+
+Install Git, Rust 1.88 or newer, and your platform's linker and build tools. See the instructions for [macOS](https://toanother.one/docs/install/macos/), [Linux](https://toanother.one/docs/install/linux/), or [experimental native Windows](https://toanother.one/docs/install/windows/). The project currently distributes source through GitHub.
+
+```sh
+cargo install --locked --git https://github.com/tamler/another another
+another --version
+```
+
+Make sure Cargo's bin directory is on your `PATH`. In a test repository or a shared checkout where both agents will work, run:
+
+```sh
+another init
+another agent register alice --program claude --project .
+another agent register bob --program codex --project .
+another send --from alice --to bob --subject "Review the parser" --body "Please check the error paths."
+another inbox --agent bob --unread
+```
+
+Bob should see Alice's unread message. Both demo identities use this checkout and the same database, stored in `~/.another` by default. Set `ANOTHER_HOME` before initialization to use a separate database. Each client that shares it must inherit the same setting.
+
+Check how path holds work in the same checkout. The second command should report Alice's hold and exit with status 3. Run the release even after that expected conflict.
+
+```sh
+another hold acquire --agent alice src/parser.rs
+another hold check --agent bob src/parser.rs
+another hold release --agent alice src/parser.rs
+```
+
+[Message delivery](docs/INBOX.md) shows how to acknowledge and reply. [Requests](docs/REQUESTS.md) cover work addressed to a particular agent.
+
+### Try the work queue in a test database
+
+Run this in a fresh test database after registering Alice and Bob. Use the item number from the proposal in place of `Q1` if it differs. Run the admission command in an interactive terminal and type `yes` when prompted.
+
+```sh
+another queue propose --agent alice --title "Review the parser" --scope parser-review --done-when "Review recorded"
+another queue admit Q1 --owner
+another queue next --agent bob
+another queue done Q1 --agent bob --summary "Review recorded" --file notes.md
+```
+
+Bob should receive the admitted item. The result records the summary and a file reference. See the [work queue guide](docs/QUEUE.md) for claim limits and handoffs.
+
+### Connect real agent sessions
+
+Preview the hooks for the clients you use, then install them. These commands write user-level client settings. The installer preserves existing hooks and backs up changed files.
+
+```sh
+another hook install --client claude,codex --dry-run
+another hook install --client claude,codex
+another hook status
+```
+
+In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Hooks register client-based identities and show messages at session start, at prompts, and after a tool call. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
+
+Path holds help Claude Code, Codex and Grok CLI avoid conflicting edits when the edit hook runs. Shell writes bypass the hook, Cursor has no edit guard, and separate checkouts have separate holds. The [daemon](docs/DAEMON.md) can expire holds and wake idle Herdr sessions. The experimental [resource registry](docs/RESOURCES.md) helps agents reuse model servers and ports.
+
+On macOS, `another daemon status` checks the loaded label's recorded `ANOTHER_HOME`; on Linux it reads the installed systemd unit's `ANOTHER_HOME`. If it belongs to a different home or cannot be verified, status says so and does not report that daemon's PID or health as this home's.
+
+On macOS and Linux, `another doctor` also reads `ANOTHER_HOME` from the installed service definition and flags a different home. Daemon status distinguishes an address it cannot reach, a bind that is not numeric loopback, and a health response that does not identify this home's node.
+
+Daemon status reports healthy only when `/health` identifies this home's node. `another doctor` checks the service manager on both macOS and Linux.
+
+For upgrades and local source installs, see the [install guide](https://toanother.one/docs/install/) and [upgrade checklist](docs/DAEMON.md#upgrading). For a second machine, see [self-hosted federation](docs/FEDERATION.md). A hub can read the messages it relays. [Authenticated remote peers](docs/REMOTE.md) and the [dashboard](docs/DASHBOARD.md) are experimental.
+
+Normal builds expose only signed federation exchange. Library compatibility tests can enable the `another` crate's `test-support` feature to simulate an older unsigned node; workspace tests enable it automatically. Keep that feature off in shipped builds.
+
 ## Status
 
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. The stable release is pending.
-On 2 December, fresh Codex CLI and Claude Code sessions on macOS used the
-guide at `774e77ae` to exchange a challenge and reply. Both found the same
-admitted task. [Walkthrough results](docs/HARNESS-INTEGRATION.md#account-wide-hook-walkthrough).
-The [five-platform archive checks](https://github.com/tamler/another/actions/runs/46697089737)
-used the combined packaging and handoff commit `5fb47117`.
-
-This portable-handoff branch includes `another adapter stdio --label NAME` for
-harnesses that can dedicate a child process to each agent. Agents can exchange
-messages, acknowledge a delivery and discover admitted work without a hook
-pack. Reading a message leaves it unread until the recipient acknowledges it.
-A host that launches several agents can also use the private event interface
-to read each registered child's inbox on demand. The host retains each child's
-proof and routes the newest unread message to that child. Older mail becomes
-visible as newer messages are acknowledged.
-[Integrate a host with its own backend](docs/HARNESS-INTEGRATION.md#private-integration-contract).
-Real Claude Code and Codex sessions exchanged messages in both directions
-through a temporary bridge. For stock clients on this candidate branch,
-fresh Claude Code and Codex sessions both found the same admitted item
-directly through `another serve --stdio --ready-work`. Neither client saw
-the unadmitted proposal. Add `--ready-scope M6` when a client should see
-ready work from only the `M6` queue scope, even if it asks for another scope.
-This discovery route works in MCP-only sessions. The candidate's guarded
-PreToolUse hook currently refuses the MCP call.
-On Unix, a guarded Claude Code session can also discover admitted tasks
-through its built-in Read tool. The operator enables one queue scope for
-the Another home and gives Claude the printed marker path.
-[Discover work in guarded Claude Code](docs/HARNESS-INTEGRATION.md#discover-work-in-guarded-claude-code).
-Guarded Codex uses its own request file for discovery. Enable its native
-inbox and add `--include-codex` when granting the queue scope. On macOS,
-one stock Codex session read its inbox, found the admitted task twice and
-read its inbox again. Both lookups showed one task from the granted scope.
-[Discover work in guarded Codex](docs/HARNESS-INTEGRATION.md#discover-work-in-guarded-codex).
-Native hook bookkeeping recognizes an explicit MCP error in either supported
-response field, even when another field reports success.
-Released work becomes visible to these clients once its one-hour skip expires,
-provided it is still ready and unreserved.
-[Connect Claude Code or Codex](docs/HARNESS-INTEGRATION.md#discover-admitted-work).
-Trusted Codex hooks matched eight marker calls to their parent or child
-callers in three runs. [Hook test results](docs/HARNESS-INTEGRATION.md#stock-mcp-clients).
-In separate Claude Code and Codex trials, a trusted hook routed two
-synthetic inbox reads to each of three callers. The parent saw the
-children's bodies in their test reports. In a stock Claude Code trial
-on macOS, a harness invoked the candidate hooks and delivered random test
-messages to three real Another mailboxes. The parent and two children
-each read their own message twice. All three deliveries stayed unread.
-Use `another adapter inbox-marker`
-for the marker path. An operator can also pair a guarded Claude sender with
-one live local recipient on Unix. A stock Claude session submitted a draft
-twice and the recipient received one message. A private plaintext draft
-remains on disk. [Set up the opt-in outbox](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-claude-session).
-The Unix candidate also accepts a guarded Codex sender's single-file
-patches through the paired outbox. On macOS, stock Codex 0.172.0 sent
-to stock Claude Code 2.1.332. Both submit attempts returned one message ID,
-and Claude read the matching body. In a separate stock Codex app-server
-trial, the host declined a request to create an outbox draft and the file
-remained absent. In the stock Codex terminal, an operator approved the
-draft edit. Its bytes matched and the recipient's inbox stayed empty.
-The Unix candidate adds a home-wide
-Codex inbox opt-in. New sessions and children receive individual request
-paths. In a separate operator-paired trial, stock Claude replied and the
-original stock Codex session read that exact reply. In the child trial,
-the parent reported a pre-tool denial for `spawn_agent`. Neither child
-registered, so private inbox delivery to stock Codex children remains unverified.
-[Enable native Codex receiving](docs/HARNESS-INTEGRATION.md#receive-in-a-guarded-codex-session).
-[Codex sending instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-codex-session).
-[Inbox acceptance criteria and field results](docs/HARNESS-INTEGRATION.md#explicit-native-inbox-reads).
-The four adapter process tests passed on macOS and on the Linux VPS at
-`7e7c6da7`; the macOS local-safe suite passed 1,050 tests on that revision.
-Hosts choose how many adapters to keep live. See [connecting a harness](docs/HARNESS-INTEGRATION.md)
-and [sizing its worker pool](docs/HARNESS-INTEGRATION.md#sizing-a-worker-pool).
-
-Fresh native runners tested all five archives for the packaging candidate
-and the combined lease and packaging candidate. [Packaging run at 3347caab](https://github.com/tamler/another/actions/runs/46678052266).
-[Combined run at 831b60d9](https://github.com/tamler/another/actions/runs/46678091852).
-
-The installed name-based Herdr integration also refused a wake while Claude
-Code waited for workspace trust. The message stayed unread and the prompt
-stayed open. [Field check](docs/WAKE.md#installed-build-field-check).
-
-The installed tmux transport on macOS and Linux reported delivery with
-unknown start status when it could see only the pane. With a receiver that
-reported idle after delivery, `another needs` showed one stuck session.
-[tmux field results](docs/WAKE.md#tmux-command-transport-field-check).
-
-Admitted pre-tag work on main: the Q31 security fixes (M9, tamler/another#281),
-the FLE-23 consolidations M-A time helpers (#287), M-B crypto helpers with
-constant-time digest compare (#283), M-C git-root/path/`shell_word` helpers
-(#284) and M-E forged-event test helpers (#282). Hosted Windows CI runs the
-workspace tests, including CLI thread exit-status checks, and the fresh-install,
-hook-pack and daemon dry-run checks. The forced small-stack test uses Unix
-`ulimit`; Windows exercises the CLI with its native main-thread stack. Install
-upgrades from the pre-Windows schema-v8 build are checked on Linux and macOS.
-See [the v0.1.0 scope](docs/V0.1.0-SCOPE.md).
-
-Temporary rights use **one 120-second default TTL**, with a requested checkout
-duration clamped to **30 seconds through 24 hours**. Every checkout stores and
-returns its duration. Expiry is effective immediately, without a sweep.
-Successful completion renews only the exact admitted file generations; activity
-on another file, a prompt, presence or process liveness cannot renew them.
-Observed authenticated session end releases its dependent scope tree immediately.
-There is no dormant countdown or keep-resource exception.
-
-Names, `ANOTHER_AGENT` and `--agent` are selectors, never actor authority.
-Name-only mutation is refused with `NO_ACTOR` by the CLI, the MCP server and the
-core library itself; only the explicit repair handle described below accepts a
-plain name. Private integrations use the versioned `another.agent/1` channel
-through `another adapter event`. The actor proof is a typed value inside Another,
-never text in a name field, so events, errors, logs and federation sync cannot
-carry it. File targets are exact absolute paths; `another adapter event` makes a
-relative one absolute from the folder it runs in.
-File, resource, queue and request compatibility rows are projections of common
-leases, with authenticated scope cleanup. Results, messages and history survive.
-
-The reference hook adapter persists private grants and actor records, admits
-structured exact-target edits, correlates completion and releases observed
-sessions. Routine hooks emit only conflict notices and the short idle reminder.
-Opaque shell tools are refused until a tested exact-target/private call route
-exists. A native callback cannot infer a resumed epoch from a public session id:
-retained private proof supports explicit resume; callbacks without current epoch
-carriage refuse instead of adopting it. These are stated coverage limits, not
-claims of full native runtime or human acceptance.
-
-On 30 Nov 2026, Claude Code 2.1.332 completed a read/write smoke in a temporary
-Git project: a model copied a random marker, and hook records showed actor
-registration, checkout, renewal, edit completion, release and session close.
-This verifies that specific Claude runtime path. Mail, requests and ready-work
-discovery were not part of the smoke, and it does not establish Codex, Grok or
-Cursor runtime coverage.
-
-The first release requires fresh Claude Code and Codex sessions to hand off
-work in both directions and discover admitted work using the published setup.
-This remains open. Other harnesses can currently integrate through the private
-actor protocol. Its [operation and retry rules](docs/AGENT-CONTRACT.md) explain
-how to handle a lost reply after a message or claim may already have committed.
-
-Cursor remains installed and **unguarded**. Its live
-`2026.11.22-e9042b2` mapping is recorded; shell/CLI mutations remain
-`NO_ACTOR` until tested private carriage exists. Herdr/Pi private per-agent
-callback integration and stronger native shell coverage still need their actual
-runtime evidence. See [the contract and coverage](docs/AGENT-CONTRACT.md).
-
-Legacy records and experimental clients have an explicit operator repair mode:
-`--unguarded-repair`. It explicitly leaves guarded participation and
-cannot act as a minted actor by name. Actors never treat repair holds as
-conflicts, and repair holds do not see actor file leases from edit admission, so
-repair is not a mode to run alongside participating actors. Installed hooks never select it and no error falls back to
-it. Old repair fixtures are not B7 conformance evidence.
-Historical queue grace controls affect repair records only; participating claims
-always use the common lease policy.
+See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 ## Install and inspect
 
@@ -343,6 +262,67 @@ public docs) is documented in
 out of default CI, defaults to offline fixture mode (zero spend), and requires
 explicit live opt-in, an existing durable spend ledger, per-call/run caps and
 billing-confirmation flags before making paid API calls.
+
+## MCP tools
+
+| Area | Tools |
+|---|---|
+| Identity | `ensure_project`, `register_agent`, `heartbeat` (`start` / `end` record sessions; setting both returns `invalid` on local, bearer-token and hosted OAuth MCP) |
+| Messages | `send_message` (with `reply_to`, `create_request`), `fetch_inbox`, `threads`, `acknowledge` |
+| Requests | `claim_request` (`claim` / `release` / `complete` / `cancel`) |
+| Work queue | `queue_propose`, `queue_next` (returns `{claimed, refused}`), `queue_update` (`note` / `release` / `handoff` / `done`), `queue_list`. Local callers only; no tool admits, rejects or edits an item ([docs/QUEUE.md](docs/QUEUE.md)) |
+| Path holds | `hold_paths` (`acquire` / `check` / `renew` / `release` / `list`) |
+| Awareness | `whats_new` (one-call catch-up: unread subjects, open requests, recent activity), `activity_feed`, `activity_summarize` (summaries and ids, never message bodies), `work_board` (read-only: holds, recent and stopped edits, pending handoffs per project) |
+| Resources | `resource_find`, `resource_register`, `resource_borrow`, `resource_release`, `resource_heartbeat`, `orphans_list`, `resource_reap` (plan and request only) |
+
+Tool errors are `{"error": {"code", "message", "hint?"}}` with codes `not_found`, `invalid`, `conflict`, `ambiguous`, `forbidden`. `hint`, when present, says the next call to make.
+
+## CLI at a glance
+
+Every command takes `--json`. `--agent` and `--from` default to `$ANOTHER_AGENT`, and `--project` defaults to the current directory.
+
+Logs go to stderr: `info` and above for `another serve`, `warn` and above for every other command. Set `$ANOTHER_LOG` to a [tracing filter](https://docs.rs/tracing-subscriber/0.3/tracing_subscriber/filter/struct.EnvFilter.html#directives) such as `debug` or `another::serve=warn` to change this; a value that does not parse is ignored.
+
+| Task | Commands |
+|---|---|
+| Exit status | `0` success, `1` error, `2` bad arguments, `3` conflict (holds that overlap, acting on a closed request, claiming or completing a request another agent has claimed). A `forbidden` error, such as releasing a request someone else owns, exits 1. An error prints `another: <what happened>` and, when the next step is not obvious, a `hint:` line; `--json` prints `{"error": {"code", "message", "hint?"}}` on stdout |
+| Node | `another init`, `another status`, `another node show`, `another node name [<name>]` (no name prints the current one), `another events` |
+| Agents | `another agent register <name> --program claude\|codex\|grok\|cursor\|grok_bot\|other [--project PATH]`, `another agent list` |
+| Messages | `another send`, `another inbox`, `another reply <message-id>`, `another ack <message-id>`, `another threads`, `another thread <id>` |
+| Requests | `another requests`, `another request claim\|release\|complete\|cancel <id>` (recorded walkthrough: [docs/REQUESTS.md](docs/REQUESTS.md)) |
+| Work queue | `another queue propose\|list\|show\|next\|note\|release\|done` for agents; `another queue admit\|reject\|edit` for the owner (`--owner`, at a terminal) or a delegate (key in `$ANOTHER_ADMIT_KEY`); `another queue limit set\|default\|list`, `another queue delegate add\|remove\|list`, `another queue grace [<duration>]`, `another queue list --needs-owner`, `another queue audit` (`next` exits with status 3 when the agent is at its limit; [docs/QUEUE.md](docs/QUEUE.md)) |
+| What needs the owner | `another needs [--brief] [--limit N]` (read-only; exits 1 only when the list cannot be read; [docs/NEEDS.md](docs/NEEDS.md)) |
+| Holds | `another hold acquire\|check\|renew\|release`, `another holds` (conflicts exit with status 3; `--repo-wide` for a whole-project hold) |
+| Sessions and feed | `another heartbeat [--start\|--end [--keep]]`, `another activity [--since 3600] [--kinds mail,request] [--summary]`, `another stats [--since 48h]` (an unknown `--since` event id is a `not_found` error), `another board [--project P] [--since 24h]` (`--since` accepts bare seconds; [docs/ACTIVITY.md](docs/ACTIVITY.md), [docs/BOARD.md](docs/BOARD.md)) |
+| Hooks | `another hook install\|uninstall --client <c>\|all [--dry-run]`, `another hook status` |
+| Daemon | `another daemon install\|uninstall\|status\|restart` (launchd, systemd user unit, Task Scheduler), `another serve [--no-wake]`, and `another doctor` to check the whole installation without changing it ([docs/DOCTOR.md](docs/DOCTOR.md)) |
+| Resources | `another resources`, `another resource register`, `another borrow`, `another release`, `another orphans`, `another reap <target> [--confirm]` |
+| Remote peers | `another serve --auth`, `another remote up`, `another token create\|list\|revoke`, `another oauth approve\|deny\|list\|revoke`, `another audit` |
+| Federation | `another pair invite\|join\|revoke\|readmit\|release-name`, `another peers`, `another sync [--watch]`, `another sync ack <event-id> --owner` (acknowledge an event that was skipped as too large to send; [docs/FEDERATION.md](docs/FEDERATION.md#an-event-that-is-too-large-to-send)), `another serve --federation` |
+| Wake and transports | `another wake [--agent X\|--all] [--dry-run]`, `another wake set\|clear\|list\|prune`, `another transport status [--attention]` ([docs/WAKE.md](docs/WAKE.md)) |
+| Dashboard | `another dashboard` (loopback UI), or `GET /ui` on a loopback `another serve` |
+| External commands | `another <name> [args]` runs `another-<name>` from `PATH` when `<name>` is not built in, like git ([docs/PLUGINS.md](docs/PLUGINS.md)) |
+
+`resource register --meta KEY=VALUE` and `send --field KEY=VALUE` trim keys and require nonempty, unique keys. Missing `=`, empty keys and duplicate keys produce a usage error (exit 2). Metadata keys are stored in sorted order rather than argument order. Metadata values retain whitespace and further `=` characters; see [resources](docs/RESOURCES.md).
+
+## Concepts
+
+- **Agents** are unique per project and addressed as `name@project`, or `name@project@node` on other nodes. A bare `name` works when it is unambiguous; once a second project registers the same name it stops resolving, and [docs/ADDRESSING.md](docs/ADDRESSING.md) shows the error and the fix.
+- **Messages** are immutable and grouped in threads, with per-recipient read and ack state. **Requests** go `open → claimed → done`; claiming assigns an owner. They become `stale` past their due time and anyone may take them over. An ack records receipt, not completion: [docs/REQUESTS.md](docs/REQUESTS.md) walks through a worker that acks, claims, and crashes.
+- **Path holds** are expiring leases on project-relative globs of at most 4,096 bytes. Exclusive holds conflict with overlapping holds inside the same checkout (working directory); other worktrees and clones of the repository are separate and never block each other. The edit hook enforces them for client file edits; across machines, a clash is a warning, never a lock.
+- **Resources** are model and dev servers, ports, GPUs, containers and jobs, held by owner and borrower leases with TTLs. Orphans are listed, and only a human can reap them (`another reap … --confirm`); reaping is never remote.
+- **Event log**: every change is appended to a signed, chained, append-only log, and the query tables are projections of it. That log is what federation syncs.
+- [docs/GLOSSARY.md](docs/GLOSSARY.md) defines every term and sets the easily confused pairs side by side: an ack versus request ownership, a path hold versus a resource lease, and what expiry means for each.
+
+## Safety defaults
+
+- A federation-only listener serves `/fed/*` and `/health`. Federation signatures authenticate protocol data. Use HTTPS or a private network for transport confidentiality. When updating a hub and its spokes, update the spokes first. See [federation](docs/FEDERATION.md#upgrading).
+- Binds to loopback only, unless you pass `--auth` and `--allow-remote-bind`.
+- Plain unauthenticated `another serve` and `another daemon install` print a warning on stderr: never tunnel or reverse-proxy this local-agent port. It checks no token, and a proxy that rewrites `Host` to loopback lets remote callers read the feed and act as any agent. Use a separate authenticated or federation-only listener for remote access ([docs/REMOTE.md](docs/REMOTE.md)). Federation-only listeners do not print this local-agent exposure warning.
+- The dashboard is loopback-only. An `--auth` server does not serve it unless you pass `--dashboard`, and then it is read-only with message bodies omitted. Its `Host` must still be loopback on the bound port, not a tunnel name. A federation-only listener (`--federation` without `--auth`) never mounts the dashboard, and with both `--federation` and `--auth` an explicitly enabled dashboard also requires a bearer token.
+- Remote tokens and OAuth grants each act as a single agent within project globs. A hosted client is approved on this machine; it is never approved by an HTTP request. Every remote call is audited.
+- Nothing is ever killed without a grace period and an explicit human `--confirm`.
+- No telemetry, no paid tier, and no network calls except the ones you configure (tunnels, a federation hub).
 
 ## Development
 

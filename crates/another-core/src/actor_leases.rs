@@ -83,6 +83,12 @@ pub(crate) fn validate_projection(
         .optional()?;
     if let Some(id) = id {
         let lease = load_lease(tx, &id)?;
+        // The mapping outlives its lease. Once that lease is released or expired the
+        // subject is no longer held, so a caller naming no lease acts on it unheld. A
+        // reference to the ended lease is still refused below.
+        if expected.is_none() && (lease.released_at.is_some() || lease.expires_at <= tx.now) {
+            return Ok(());
+        }
         if expected != Some(&LeaseRef::from(&lease)) {
             return Err(Error::Forbidden(
                 "STALE_GENERATION: exact current lease reference is required".into(),
@@ -546,6 +552,21 @@ fn load_lease(conn: &Connection, id: &str) -> Result<RightLease> {
 }
 
 fn file_subject_key(key: &str) -> Result<String> {
+    let (link, target) = file_subject_spellings(key)?;
+    Ok(link.unwrap_or(target))
+}
+
+/// Every key a file subject is checked under (D55): its physical target, and, when the
+/// named file is itself a link, the link entry too. Holds resolve a link to its target,
+/// so the target key is what a hold, a checkout and an edit of either spelling share.
+fn file_subject_keys(key: &str) -> Result<Vec<String>> {
+    let (link, target) = file_subject_spellings(key)?;
+    Ok(std::iter::once(target).chain(link).collect())
+}
+
+/// The link entry's key (`None` when the named file is not a link) and the physical
+/// target's key.
+fn file_subject_spellings(key: &str) -> Result<(Option<String>, String)> {
     let path = std::path::Path::new(key);
     // The serving process's folder is not the caller's (a daemon or MCP server
     // serves many callers), so a relative target is refused, never guessed. The
@@ -556,21 +577,26 @@ fn file_subject_key(key: &str) -> Result<String> {
         ));
     }
     let absolute = path.to_path_buf();
-    let canonical =
-        if std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink()) {
-            crate::repo::resolve_existing(
-                absolute
-                    .parent()
-                    .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
-            )
-            .join(
-                absolute
-                    .file_name()
-                    .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
-            )
-        } else {
-            crate::repo::resolve_existing(&absolute)
-        };
+    let target = file_key(crate::repo::resolve_existing(&absolute))?;
+    if !std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok((None, target));
+    }
+    let link = file_key(
+        crate::repo::resolve_existing(
+            absolute
+                .parent()
+                .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
+        )
+        .join(
+            absolute
+                .file_name()
+                .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
+        ),
+    )?;
+    Ok(((link != target).then_some(link), target))
+}
+
+fn file_key(canonical: std::path::PathBuf) -> Result<String> {
     if canonical.is_dir() {
         return Err(Error::Invalid("exact file target required".into()));
     }
@@ -884,6 +910,13 @@ impl Store {
                     Some(p) => format!("{label}.{}", p.name),
                     None => format!("{label}@{root}"),
                 };
+                // A child's address is its label under its parent's, so a repeated label
+                // under one parent, or dotted labels across depths, can spell a taken name.
+                if tx.query_row("SELECT 1 FROM contract_actors WHERE name = ?1", [&name], |_| Ok(())).optional()?.is_some() {
+                    return Err(Error::Conflict(format!(
+                        "actor name {name} is taken; register this child with a different label"
+                    )));
+                }
                 tx.execute("INSERT INTO session_scopes (scope_id, parent_scope_id, parent_epoch, epoch, opened_at) VALUES (?1, ?2, ?3, 1, ?4)",
                     params![scope, parent.as_ref().map(|p| &p.session_scope_id), parent.as_ref().map(|p| p.session_epoch), tx.now])?;
                 tx.execute("INSERT INTO contract_actors (actor_id, name, participant_id, native_key, parent_actor_id, session_scope_id, proof_hash, last_actor_activity_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -941,6 +974,14 @@ impl Store {
             let actor = check_actor(tx, proof, tx.now, true)?;
             if let Some(saved) = replay(tx, &actor, request, &hash)? {
                 return Ok(saved);
+            }
+            // One checkout is one lease: a link is checked out as its physical target,
+            // the key a hold or an edit of either spelling also takes (D55).
+            let mut input = input.clone();
+            if input.subject_kind == SubjectKind::File {
+                if let Some(target) = file_subject_keys(&input.subject_key)?.into_iter().next() {
+                    input.subject_key = target;
+                }
             }
             let lease = checkout_tx(tx, &actor, &input, "checkout")?;
             save(tx, &actor, request, &hash, &lease)?;
@@ -1191,20 +1232,23 @@ fn begin_actor_edit_tx(
         return Ok(saved);
     }
     let mut refs = Vec::new();
+    // A target that is a link is admitted as the link and as its target (D55).
     for target in targets {
-        let lease = checkout_tx(
-            tx,
-            actor,
-            &CheckoutRight {
-                subject_kind: SubjectKind::File,
-                subject_key: target.clone(),
-                ttl_seconds,
-            },
-            "edit_admission",
-        )?;
-        let reference = LeaseRef::from(&lease);
-        if !refs.contains(&reference) {
-            refs.push(reference);
+        for key in file_subject_keys(target)? {
+            let lease = checkout_tx(
+                tx,
+                actor,
+                &CheckoutRight {
+                    subject_kind: SubjectKind::File,
+                    subject_key: key,
+                    ttl_seconds,
+                },
+                "edit_admission",
+            )?;
+            let reference = LeaseRef::from(&lease);
+            if !refs.contains(&reference) {
+                refs.push(reference);
+            }
         }
     }
     let receipt = EditReceipt {

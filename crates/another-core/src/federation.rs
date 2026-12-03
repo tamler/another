@@ -493,6 +493,11 @@ fn classify(kind: &str, payload: &Value, origin: &str) -> Share {
         "token" | "peer" | "oauth" | "queue" | "push" | "transport" => return Share::Never,
         _ => {}
     }
+    // The actor contract's private records (SPEC-B7) name local paths, outbox grants and
+    // participant ids. An actor's `agent.registered` directory entry still federates.
+    if crate::activity::is_local_only(kind) {
+        return Share::Never;
+    }
     match kind {
         "node.created" | "node.renamed" | "project.ensured" | "agent.registered" => {
             Share::Directory
