@@ -1,6 +1,10 @@
 # Path holds
 
-A hold says "I am changing these files". It is a lease on a path or glob inside a project, with a TTL (default 30 minutes, 1 minute to 4 hours). Holds do not lock files on disk. An exclusive hold conflicts with any overlapping hold of another agent in the same checkout; a shared hold conflicts only with exclusive ones. Agents in other worktrees or clones of the repository are never blocked by it (see [Holds and checkouts](#holds-and-checkouts)).
+Participating holds are exact file leases owned by contract-minted actors. The default TTL is 120 seconds; requested bounds are 30 seconds through 24 hours, retained for the generation. Presence never renews files. Exact operations renew only their admitted files; session end releases all session and dependent rights immediately. The command, glob and wait examples below describe explicit `--unguarded-repair` operator compatibility only, never participating authority. Default name-only mutations refuse `NO_ACTOR`. Cursor remains installed and unguarded.
+
+Holds do not lock files on disk. An exclusive hold conflicts with overlapping holds inside the same checkout. Worktrees and clones do not block each other (see [Holds and checkouts](#holds-and-checkouts)). Operator repair also supports shared and glob holds.
+
+Federated holds are owned by their origin node. A foreign hold row cannot cover a local agent or project, and a collision is reported in the audit and sync output. Legacy rows with inconsistent hold, agent and project ownership stay stored but are inert; `another doctor` reports them. No other node's hold blocks a local edit.
 
 ```bash
 another hold acquire --agent claude@shop src/api/routes.rs
@@ -10,7 +14,7 @@ another hold acquire --agent claude@shop src/api/routes.rs
 another holds --project .
 ```
 
-Conflicts are all-or-nothing: if any requested path overlaps another agent's live hold, nothing is granted and the command exits with status 3. Session hooks renew an agent's holds and release them at session end.
+Conflicts are all-or-nothing: if any requested path overlaps another agent's live hold, nothing is granted and the command exits with status 3. Presence hooks do not renew holds. Session end releases them immediately.
 
 ## The edit guard
 
@@ -20,13 +24,13 @@ Automatic holds name files only. File targets are literal, even when a new or ex
 
 Manual holds also keep literal intent for bracketed or braced names anywhere in the pattern. A pattern is compared with a literal path one component at a time. A component matches when it is the same text, when it matches as a glob, or when it matches with `[`, `]`, `{` and `}` read as plain characters while `*` and `?` stay wildcards; `**` spans any number of components. An alternation is spelled out as the comparison reaches it, one alternative at a time however many the pattern chains, so `src/{a/b,c}` names the directories `src/a/b` and `src/c`, and `src/{a/b,c}/[id]/page.tsx` keeps `[id]` literal below either; the braces read as plain characters still count, so `app/{group}` also names a directory called `{group}`. A comparison that would take too many steps counts as an overlap rather than as free. An escape such as `[*]` or `[?]` is one plain character, so `packages/*/app/[*]` names the directory `*` under each app and covers `packages/web/app/*/page.tsx`. A pattern whose last component is a plain, bracketed or braced name (no `*` or `?` outside a character class) and that ends above a file names a directory, and that hold covers the file; `src/*` names the entries directly in `src` and nothing deeper, so use `src/**` for everything below. Thus `app/[id]`, `app/[id]/**`, `app/[id]/*.tsx`, `packages/*/app/[id]/page.tsx`, `app/{shop,blog}/[id]/page.tsx`, `src/{a/b,c}` and `app/[id]/**/[slug]/*.tsx` protect the matching literal files whichever hold comes first. The original glob interpretation still counts too, so `app/[ab]/page.tsx` also meets `app/a/page.tsx`.
 
-A stopped edit automatically waits for the file. Do not keep retrying: repeat attempts get a short backoff, and Another sends one message after every conflicting hold clears. The file is not reserved by that ping. See [Waiting for a held file](HOOKS.md#waiting-for-a-held-file) for timing and delivery.
+A stopped edit automatically waits for the file. Do not keep retrying: repeat attempts get a short backoff, and Another sends one inbox ping after every conflicting hold clears. The file is not reserved by that ping. See [Waiting for a held file](HOOKS.md#waiting-for-a-held-file) for timing and delivery.
 
 To ask an owner to release a hold, use `another hold request-release --agent AGENT HOLD_ID` with an ID from `another holds` or a deny notice. The command reuses your outstanding request for that exact hold; it closes automatically when the hold is released or expires, including session end. A new hold is a new request. Unlinked free-text requests stay manual. This command is local CLI only; it does not add a remote release capability.
 
 ## Releasing a file when you are done
 
-A hold taken by the edit guard lasts while its session keeps working, so a file edited once stays held. When you are done with a file, say so, and another agent in the same checkout can pick it up at once:
+A file expires on its own deadline unless an admitted operation renews that exact file. Explicit release frees it immediately. The following examples belong to operator repair:
 
 ```bash
 another hold release --agent claude@shop src/api/routes.rs
@@ -69,6 +73,8 @@ A hold blocks only inside the checkout it was taken in. A checkout is one workin
 - a file in neither is not held.
 
 A hold applies to a file exactly when the file's checkout is the hold's checkout and the hold's pattern, read from the top of that checkout, matches the file's path from there. Other checkouts are told nothing: the edit guard, `hold acquire` and `hold check` say nothing about holds elsewhere. `another holds` still lists every hold with its project, for anyone who looks, and marks the ones that were taken in another checkout than the one the command is run in:
+
+The explicit operator repair hook compares resolved paths to recognize a checkout, then keeps its registered project spelling as the hold key. If both a symlink spelling and its resolved path are registered, it prefers the resolved-path row used by earlier repair versions. This avoids creating another project just because the filesystem reports a different spelling.
 
 ```text
 exclusive codex@w1         w1:src/a.rs  until 2026-11-17T13:00:30.288Z  (editing (taken by the edit hook))  [01M7MQSGWGDZMF8TB8BGYKW8QZ]

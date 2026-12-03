@@ -2,6 +2,8 @@
 
 `another doctor` checks an installation in one read-only pass. It prints one line per check and, under anything that is not `ok`, the command that fixes it.
 
+The `peers` check also warns about unreleased holds whose node differs from their agent's or project's node, or whose agent, project or referenced node row is missing. It names the count and up to five hold ids and their nodes, marking missing references. Legacy foreign-node rows are inert since this build: they neither cover nor block edits, and local commands do not adopt, renew or release them. Rows are not removed or repaired. A normal legacy row ends when it expires or its node releases it; an orphan may have no surviving node to release it. There is no repair command.
+
 ```text
 $ another doctor
 ok    binary    another 0.1.0 at /Users/me/.local/bin/another (the one on PATH)
@@ -100,6 +102,8 @@ SQLite's `.recover` command (in the `sqlite3` shell) can often salvage the rows.
 
 A normal command brings an older database to its own schema. Three rules keep that safe.
 
+SPEC-B7 preview builds assigned schema version 14 before the released-main federation nonce migration took that version. The integrated sequence keeps main's version 14 and appends the lease migration as version 15. A disposable database created by a pre-integration SPEC-B7 build has a different version-14 catalog and is refused by the integrated build. Continue using its matching preview build or reinitialize the home if it contains only disposable test data; do not copy its database over another home.
+
 - **A backup first.** Before any migration, the database is copied to `backups/another-v<schema>-<UTC time>.db` in the home and the copy is checked. If the copy fails, nothing is migrated. After a migration succeeds, three backups are kept: the one just taken and the two newest before it, by the time in their names. Older ones are deleted. Only files with exactly that name are ever deleted, so anything else you keep in `backups` stays. A backup whose name is dated in the future (the clock was wrong once, or you copied it in) is left alone and does not count as one of the three; delete it yourself when you no longer want it. A migration that fails is rolled back, and the backup it took is removed again, since the database it copied is still there. `backups` must be a directory: a symbolic link there is not followed, and the migration stops.
 - **Only a schema the build knows.** A build refuses a database whose schema is newer than its own, and one whose tables are not what it has for that version (a different build changed them; the message names the tables). It says so and leaves the database file as it was. Every normal command reads the tables itself. Tool hooks and `another board` make the same check but skip the catalog queries when `build.json` shows the tables were already checked and the schema has not changed since. When a normal command refuses the tables, it removes that note, so hooks and `board` refuse them from then on too.
 - **A development build keeps to its own homes.** A development build is one compiled without optimisations (`cargo build`, `cargo run`, `cargo test`), or a release-profile binary that is still in the Cargo build directory it was built in (`target/release/another` after `cargo build --release`; it is recognised by Cargo's lock file `.cargo-lock` beside the binary, whatever the directory is called). It refuses to migrate a home unless only development builds have ever created, migrated or run a normal command on it. Give it its own home with `ANOTHER_HOME=$(mktemp -d)`. `--dev-migrate` overrides this for one run; a backup is still taken first, and the next migration needs the flag again. `another --dev-migrate doctor` reports what a run with the flag would do.
@@ -108,7 +112,9 @@ An installed build migrates with no flag, whatever its path: `cargo install`, a 
 
 `build.json` in the home records which build created the database, the first release build to use it (`adopted`) and which build last migrated it, each with its version and its binary's path. The paths are for you to read; they decide nothing. Release use is recorded when a release build creates the home, migrates it or runs a normal command on it; `another doctor`, `another board` and tool hooks write nothing, so they do not count. From then on development builds need the flag for that home. A normal command may also note in `build.json` that the tables were checked. A build from before this record that migrates the home rewrites `build.json` without these notes.
 
-While a build refuses a home, hooks still exit 0 and print nothing, so the session is not interrupted; messages are not announced and edits are not guarded until it is fixed. The reason is written once to `logs/hooks.log` in the home, and any normal command or `another doctor` prints it.
+While a build refuses a home, non-admission hooks still exit 0 and print nothing, so background notices do not interrupt the session. Supported native pre-edit admission hooks deny the edit instead of proceeding unguarded. Messages are not announced until the home is fixed. The reason is written once to `logs/hooks.log` in the home, and any normal command or `another doctor` prints it.
+
+v19 only drops a CHECK on `queue_items` (a keyed delegate may admit a security or data-loss item, D115). The backup taken before that upgrade is a complete home at its old schema, v18 for a home the previous build used. To roll back, restore that `another-v18-*.db` backup as below and run a v18 build. A v19 build will migrate it again; a v18 build refuses a v19 database.
 
 To restore a backup:
 

@@ -1,5 +1,7 @@
 # Agent messages: read, acknowledge, reply
 
+**Operator repair examples:** The name-based shell walkthrough below is historical compatibility documentation. In this candidate, these mutations require the explicit global `--unguarded-repair` flag and must not run alongside participating actors. A plain agent name is not actor authority. See [AGENT-CONTRACT.md](AGENT-CONTRACT.md) for current private integration coverage.
+
 Use `another inbox` to list an agent's messages. Fetching, marking read, acknowledging and replying are separate actions.
 
 | Fact | Recorded by | What the inbox shows |

@@ -25,7 +25,11 @@ fn text(b: &[u8]) -> String {
 }
 
 fn command(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_another"));
+    let mut cmd = {
+        let mut legacy_fixture_command = Command::new(env!("CARGO_BIN_EXE_another"));
+        legacy_fixture_command.arg("--unguarded-repair");
+        legacy_fixture_command
+    };
     cmd.args(args)
         .env("ANOTHER_HOME", home)
         .env_remove("ANOTHER_AGENT")
@@ -62,7 +66,7 @@ impl Fx {
     fn new() -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
-        let store = Store::open(&home).unwrap();
+        let store = Store::open(&home).unwrap().unguarded_repair();
         for name in ["ann", "bob", "cy", "arch"] {
             register(&store, name);
         }
@@ -188,7 +192,10 @@ impl Fx {
 async fn in_process(store: Store) -> Client {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let server = AnotherMcp::new(store).serve(server_io).await.unwrap();
+        let server = AnotherMcp::legacy_repair(store)
+            .serve(server_io)
+            .await
+            .unwrap();
         let _ = server.waiting().await;
     });
     ClientConfig::default().serve(client_io).await.unwrap()
@@ -405,7 +412,7 @@ fn the_owners_yes_applies_only_to_what_was_shown() {
 fn fifty_processes_racing_for_next_never_share_an_item() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let store = Store::open(&home).unwrap();
+    let store = Store::open(&home).unwrap().unguarded_repair();
     let names: Vec<String> = (0..50).map(|i| format!("w{i:02}")).collect();
     for name in &names {
         register(&store, name);
@@ -523,7 +530,7 @@ async fn no_cli_or_mcp_path_claims_a_proposed_item() {
     );
 
     // The MCP tools.
-    let client = in_process(Store::open(&fx.home).unwrap()).await;
+    let client = in_process(Store::open(&fx.home).unwrap().unguarded_repair()).await;
     let next = call_ok(&client, "queue_next", json!({ "agent": "bob" })).await;
     assert_eq!(next, json!({ "claimed": null, "refused": null }));
     for target in [q, id] {
@@ -1238,14 +1245,18 @@ async fn cli_and_mcp_shapes() {
             "quiet_claims",
             "nobody_can_take",
             "failed_notices",
-            "self_admitted"
+            "self_admitted",
+            "admitted_by_delegate"
         ]
     );
     assert_eq!(keys(&v["self_admitted"]), ["recent", "total"]);
+    assert_eq!(keys(&v["admitted_by_delegate"]), ["recent", "total"]);
     assert_eq!(v["awaiting"][0]["label"], "Q2");
     let human = text(&fx.run(&["queue", "list", "--needs-owner"], &[]).stdout);
     assert!(
-        human.contains("Awaiting a decision") && human.contains("Q2"),
+        human.contains("Awaiting a decision")
+            && human.contains("Q2")
+            && human.contains("Admitted by delegate"),
         "{human}"
     );
     let (code, v) = fx.json(&["queue", "audit"], &[]);
@@ -1302,7 +1313,7 @@ async fn cli_and_mcp_shapes() {
     }
 
     // The MCP tools: the three results of queue_next are results, not tool errors.
-    let client = in_process(Store::open(&fx.home).unwrap()).await;
+    let client = in_process(Store::open(&fx.home).unwrap().unguarded_repair()).await;
     let made = call_ok(
         &client,
         "queue_propose",
@@ -1481,8 +1492,6 @@ fn a_delegate_key_is_refused_for_every_owner_only_action() {
     refused.push(s(&["queue", "delegate", "remove", "arch"]));
     refused.push(s(&["queue", "grace", "3h"]));
     for (proposed, ready, claimed) in &fast {
-        refused.push(s(&["queue", "admit", proposed]));
-        refused.push(s(&["queue", "admit", proposed, "--priority", "normal"]));
         refused.push(s(&["queue", "reject", proposed, "--reason", "no"]));
         refused.push(s(&["queue", "reject", ready, "--reason", "no"]));
         for target in [proposed, ready] {
@@ -1501,10 +1510,10 @@ fn a_delegate_key_is_refused_for_every_owner_only_action() {
         assert_eq!(fx.fails(&args, &keyed), (1, "forbidden".into()), "{args:?}");
     }
     assert_eq!(fx.snapshot(), before, "a refused action changes nothing");
-    let said = fx.message(&["queue", "admit", &fast[0].0], &keyed);
+    let said = fx.message(&["queue", "reject", &fast[0].0, "--reason", "no"], &keyed);
     assert_eq!(
         said,
-        "security and data-loss items are decided by the owner personally"
+        "only the owner may reject, edit, or release a claim on a security or data-loss item"
     );
     // The same through the library, where no command line stands between.
     let arch = QueueCaller::Agent {
@@ -1517,12 +1526,7 @@ fn a_delegate_key_is_refused_for_every_owner_only_action() {
     forbidden(fx.store.queue_delegate_add(&arch, "bob").map(|_| ()));
     forbidden(fx.store.queue_delegate_remove(&arch, "arch").map(|_| ()));
     forbidden(fx.store.queue_set_grace(&arch, 7200).map(|_| ()));
-    for (proposed, ready, claimed) in &fast {
-        forbidden(
-            fx.store
-                .queue_admit(&arch, proposed, AdmitItem::default())
-                .map(|_| ()),
-        );
+    for (_, ready, claimed) in &fast {
         forbidden(fx.store.queue_reject(&arch, ready, "no").map(|_| ()));
         let lower = EditItem {
             kind: Some(QueueKind::Work),
@@ -1536,6 +1540,32 @@ fn a_delegate_key_is_refused_for_every_owner_only_action() {
         forbidden(fx.store.queue_release(&arch, claimed, back).map(|_| ()));
     }
     assert_eq!(fx.snapshot(), before);
+    // A keyed delegate may admit a security or data-loss item, with a reason.
+    let (code, v) = fx.json(&["queue", "admit", &fast[0].0], &keyed);
+    assert_eq!(code, 1, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Pass --reason"),
+        "{v}"
+    );
+    for (proposed, _, _) in &fast {
+        let (code, v) = fx.json(
+            &["queue", "admit", proposed, "--reason", "cleared to start"],
+            &keyed,
+        );
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["admitted"]["authority"], "delegate");
+    }
+    let (code, list) = fx.json(&["queue", "list", "--needs-owner"], &keyed);
+    assert_eq!(code, 0, "{list}");
+    assert_eq!(list["admitted_by_delegate"]["total"], 2);
+    let human = text(&fx.run(&["queue", "list", "--needs-owner"], &keyed).stdout);
+    assert!(
+        human.contains("Admitted by delegate") && human.contains(&fast[0].0),
+        "{human}"
+    );
     // The claimer still finishes its own fast-lane item.
     fx.store
         .queue_done(
@@ -1593,8 +1623,7 @@ fn queue_commands_follow_the_upgrade_rules() {
     std::fs::write(
         &record,
         format!(
-            r#"{{"created":{{"version":"0.1.0","build":"release","schema":{},"at":"2026-11-01T00:00:00.000Z"}}}}"#,
-            before_queue
+            r#"{{"created":{{"version":"0.1.0","build":"release","schema":{before_queue},"at":"2026-11-01T00:00:00.000Z"}}}}"#
         ),
     )
     .unwrap();
@@ -1618,7 +1647,7 @@ fn queue_commands_follow_the_upgrade_rules() {
         for needle in [
             "this development build of another",
             "will not migrate the database",
-            &format!("v{} to v{current}", before_queue),
+            &format!("v{before_queue} to v{current}"),
             "--dev-migrate",
         ] {
             assert!(
@@ -1824,13 +1853,14 @@ async fn only_the_claiming_sessions_end_hook_releases_through_the_binary() {
     );
     let state = fx.home.join("hooks").join("state");
     let stamps = std::fs::read_dir(&state)
-        .unwrap()
+        .into_iter()
+        .flatten()
         .filter(|e| {
             let path = e.as_ref().unwrap().path();
             path.is_file() && path.extension().is_some_and(|x| x == "beat")
         })
         .count();
-    assert_eq!(stamps, 3, "one stamp for each session, all in {state:?}");
+    assert_eq!(stamps, 0, "presence does not need file renewal stamps");
     assert!(!fx.home.join("escape").exists());
     assert!(!fx.home.parent().unwrap().join("escape").exists());
 

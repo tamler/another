@@ -1,0 +1,688 @@
+use std::sync::{
+    atomic::{AtomicI64, Ordering},
+    Arc,
+};
+
+use another::hooks::{self, Client, HookEnv, HookEvent, HookInput};
+use another_core::{Clock, InboxQuery, Program, RegisterAgent, SendMessage, Store, SubjectKind};
+use serde_json::{json, Value};
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    store: Store,
+    env: HookEnv,
+    now: Arc<AtomicI64>,
+}
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (clock, now) = Clock::manual(1_800_000_000_000);
+        let home = dir.path().join("state");
+        let store = Store::open_with_clock(&home, clock).unwrap();
+        let env = HookEnv {
+            home: dir.path().join("user"),
+            another_home: home,
+            exe: std::env::current_exe().unwrap(),
+        };
+        Self {
+            dir,
+            store,
+            env,
+            now,
+        }
+    }
+    fn event(&self, client: Client, event: HookEvent, mut payload: Value) -> String {
+        payload["cwd"] = json!(self.dir.path());
+        hooks::run(
+            &self.store,
+            &self.env,
+            event,
+            client,
+            HookInput::parse(&payload.to_string()),
+        )
+        .unwrap()
+    }
+    fn pre(&self, session: &str, child: Option<&str>, call: &str, file: &str) -> String {
+        self.event(Client::Claude, HookEvent::PreEdit, json!({"session_id":session, "agent_id":child, "tool_use_id":call, "hook_event_name":"PreToolUse", "tool_name":"Write", "tool_input":{"file_path":file}}))
+    }
+
+    fn inbox_marker(&self) -> std::path::PathBuf {
+        let directory = self.env.another_home.join("native-mail");
+        std::fs::create_dir_all(&directory).unwrap();
+        let marker = directory.join("inbox.txt");
+        std::fs::write(&marker, "another.native-inbox/1\n").unwrap();
+        marker.canonicalize().unwrap()
+    }
+
+    fn deliver(&self, recipient: &str, body: &str) -> String {
+        let repair = self.store.clone().unguarded_repair();
+        repair
+            .register_agent(RegisterAgent {
+                name: "native-inbox-test-sender".into(),
+                program: Program::Claude,
+                project: None,
+                model: None,
+                description: None,
+            })
+            .unwrap();
+        repair
+            .send_message(SendMessage {
+                from: "native-inbox-test-sender".into(),
+                to: vec![recipient.into()],
+                subject: "synthetic native inbox test".into(),
+                body: body.into(),
+                ack_required: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .message_id
+    }
+
+    fn read_post(
+        &self,
+        session: &str,
+        child: Option<&str>,
+        call: &str,
+        input: Value,
+        response: Value,
+    ) -> String {
+        self.event(
+            Client::Claude,
+            HookEvent::PostTool,
+            json!({
+                "session_id":session, "agent_id":child, "tool_use_id":call,
+                "hook_event_name":"PostToolUse", "tool_name":"Read",
+                "tool_input":input, "tool_response":response
+            }),
+        )
+    }
+
+    fn actors(&self) -> (another_core::ActorView, another_core::ActorView) {
+        let actors = self.store.contract_actors().unwrap();
+        let root = actors
+            .iter()
+            .find(|actor| actor.parent_actor_id.is_none())
+            .unwrap()
+            .clone();
+        let child = actors
+            .into_iter()
+            .find(|actor| actor.parent_actor_id.as_deref() == Some(&root.actor_id))
+            .unwrap();
+        (root, child)
+    }
+
+    fn unread(&self, agent: &str) -> u32 {
+        self.store
+            .inbox(
+                agent,
+                InboxQuery {
+                    unread_only: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unread
+    }
+}
+
+fn marker_response(path: &std::path::Path, content: &str) -> Value {
+    json!({"type":"text","file":{"filePath":path,"content":content,"startLine":1,"numLines":2,"totalLines":2}})
+}
+
+#[cfg(unix)]
+#[test]
+fn native_ready_marker_discloses_only_the_enabled_scope_until_revoked() {
+    use another_core::{AdmitItem, ProposeItem, QueueCaller, QueueKind};
+    use std::process::Command;
+
+    let f = Fixture::new();
+    for (scope, title) in [("alpha", "allowed task"), ("beta", "other scope task")] {
+        let item = f
+            .store
+            .queue_propose(
+                &QueueCaller::Owner,
+                ProposeItem {
+                    title: title.into(),
+                    body: "internal work notes".into(),
+                    scope: Some(scope.into()),
+                    done_when: Some("test complete".into()),
+                    kind: QueueKind::Work,
+                },
+            )
+            .unwrap();
+        f.store
+            .queue_admit(&QueueCaller::Owner, &item.label, AdmitItem::default())
+            .unwrap();
+    }
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("--home")
+            .arg(&f.env.another_home)
+            .args(["adapter", "native-ready"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let enable = run(&["enable", "--scope", "alpha"]);
+    assert!(
+        enable.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enable.stderr)
+    );
+    let grant: Value = serde_json::from_slice(&enable.stdout).unwrap();
+    let path = std::path::Path::new(grant["marker"].as_str().unwrap());
+    let content = std::fs::read_to_string(path).unwrap();
+    assert_eq!(content, "another.native-ready/1\n");
+    assert!(!run(&["enable", "--scope", "beta"]).status.success());
+
+    f.pre("root", None, "initial-edit", "sample.txt");
+    let full = marker_response(path, &content);
+    let read = |id, args, response| f.read_post("root", None, id, args, response);
+    for id in ["first", "second"] {
+        let page = read(id, json!({"file_path":path}), full.clone());
+        assert!(page.contains("allowed task"), "{page}");
+        assert!(!page.contains("other scope task"));
+        assert!(!page.contains("internal work notes"));
+    }
+    assert!(
+        !read("partial", json!({"file_path":path,"limit":1}), full.clone())
+            .contains("allowed task")
+    );
+    assert!(!read(
+        "unchanged",
+        json!({"file_path":path}),
+        json!({"type":"unchanged"})
+    )
+    .contains("allowed task"));
+    assert!(run(&["disable"]).status.success());
+    assert!(!read("retired", json!({"file_path":path}), full.clone()).contains("allowed task"));
+    assert!(run(&["enable", "--scope", "beta"]).status.success());
+    let stale = read("rotated", json!({"file_path":path}), full);
+    assert!(!stale.contains("other scope task"));
+    assert!(!stale.contains("allowed task"));
+}
+
+#[test]
+fn explicit_native_marker_read_returns_only_the_callers_proof_bound_mail() {
+    let f = Fixture::new();
+    let marker = f.inbox_marker();
+    f.pre("root", None, "root-setup", "held-root.txt");
+    f.pre("root", Some("child"), "child-setup", "held-child.txt");
+    let (root, child_actor) = f.actors();
+    f.deliver(&root.name, "root-only synthetic body");
+    let oversized_body = "large synthetic body ".repeat(160);
+    let oversized_id = f.deliver(&root.name, &oversized_body);
+    f.deliver(&child_actor.name, "child-only synthetic body");
+
+    let input = json!({"file_path":marker});
+    let response = marker_response(&marker, "another.native-inbox/1\n");
+    let root_first = f.read_post("root", None, "root-read-1", input.clone(), response.clone());
+    let root_second = f.read_post("root", None, "root-read-2", input.clone(), response.clone());
+    let child = f.read_post("root", Some("child"), "child-read-1", input, response);
+    assert!(
+        root_first.contains("root-only synthetic body"),
+        "{root_first}"
+    );
+    assert!(root_first.contains(&oversized_id), "{root_first}");
+    assert!(root_first.contains("hook size limit"), "{root_first}");
+    assert!(
+        !root_first.contains(&oversized_body),
+        "oversized body escaped the hook cap"
+    );
+    assert!(
+        root_second.contains("root-only synthetic body"),
+        "{root_second}"
+    );
+    assert!(child.contains("child-only synthetic body"), "{child}");
+    assert!(
+        !root_first.contains("child-only synthetic body"),
+        "{root_first}"
+    );
+    assert!(!child.contains("root-only synthetic body"), "{child}");
+    assert_eq!(f.unread(&root.name), 2);
+    assert_eq!(f.unread(&child_actor.name), 1);
+
+    let content = "another.native-inbox/1\n";
+    let result = f.read_post(
+        "root",
+        None,
+        "wrong",
+        json!({"file_path":"other.txt"}),
+        marker_response(std::path::Path::new("other.txt"), content),
+    );
+    assert!(!result.contains("root-only synthetic body"), "{result}");
+    let result = f.read_post(
+        "root",
+        None,
+        "alias",
+        json!({"file_path":marker}),
+        marker_response(std::path::Path::new("alias.txt"), content),
+    );
+    assert!(!result.contains("root-only synthetic body"), "{result}");
+    let result = f.read_post(
+        "root",
+        None,
+        "partial",
+        json!({"file_path":marker}),
+        marker_response(&marker, "another.native-inbox/"),
+    );
+    assert!(!result.contains("root-only synthetic body"), "{result}");
+    let result = f.read_post(
+        "root",
+        None,
+        "offset",
+        json!({"file_path":marker,"offset":1}),
+        marker_response(&marker, content),
+    );
+    assert!(!result.contains("root-only synthetic body"), "{result}");
+    let mut failed_response = marker_response(&marker, content);
+    failed_response["isError"] = json!(true);
+    let result = f.read_post(
+        "root",
+        None,
+        "failed",
+        json!({"file_path":marker}),
+        failed_response,
+    );
+    assert!(!result.contains("root-only synthetic body"), "{result}");
+
+    std::fs::remove_file(&marker).unwrap();
+    let absent = f.read_post(
+        "root",
+        None,
+        "absent",
+        json!({"file_path":marker}),
+        marker_response(&marker, content),
+    );
+    assert!(!absent.contains("root-only synthetic body"), "{absent}");
+    std::fs::write(&marker, "another.native-inbox/1\n").unwrap();
+    f.event(
+        Client::Claude,
+        HookEvent::SessionEnd,
+        json!({"session_id":"root","hook_event_name":"SessionEnd"}),
+    );
+    let closed_event = json!({"session_id":"root","tool_use_id":"closed","hook_event_name":"PostToolUse","tool_name":"Read","tool_input":{"file_path":marker},"tool_response":marker_response(&marker, content)});
+    let closed = hooks::run(
+        &f.store,
+        &f.env,
+        HookEvent::PostTool,
+        Client::Claude,
+        HookInput::parse(&closed_event.to_string()),
+    )
+    .expect_err("a closed root must refuse the late native read");
+    assert!(closed.to_string().contains("CLOSED_SESSION"), "{closed}");
+    assert_eq!(f.unread(&root.name), 2);
+}
+
+/// Gemini PR #329 review P1-1: a Grok child's PostToolUse carries child markers and is
+/// mapped through its retained parent binding, so its admitted edit completes and its
+/// exact file lease renews.
+#[test]
+fn a_grok_child_completion_records_its_outcome_and_renews_its_file() {
+    let f = Fixture::new();
+    f.event(
+        Client::Grok,
+        HookEvent::SessionStart,
+        json!({"sessionId":"grok-root"}),
+    );
+    f.event(
+        Client::Grok,
+        HookEvent::ChildStart,
+        json!({"sessionId":"grok-root", "subagentId":"grok-child-1"}),
+    );
+    let pre = f.event(Client::Grok, HookEvent::PreEdit, json!({"session_id":"grok-child-1", "agent_id":"grok-child-1", "tool_use_id":"grok-edit-1", "tool_name":"Edit", "tool_input":{"file_path":"grok-child.txt"}}));
+    assert!(pre.is_empty(), "{pre}");
+    let lease = |f: &Fixture| {
+        f.store
+            .right_leases()
+            .unwrap()
+            .into_iter()
+            .find(|l| {
+                l.subject_kind == SubjectKind::File
+                    && std::path::Path::new(&l.subject_key).ends_with("grok-child.txt")
+            })
+            .unwrap()
+    };
+    let before = lease(&f);
+    f.now.fetch_add(60_000, Ordering::SeqCst);
+    let post = hooks::run(
+        &f.store,
+        &f.env,
+        HookEvent::PostTool,
+        Client::Grok,
+        HookInput::parse(
+            &json!({"session_id":"grok-child-1", "agent_id":"grok-child-1", "hook_event_name":"PostToolUse", "tool_use_id":"grok-edit-1", "tool_name":"Edit", "tool_input":{"file_path":"grok-child.txt"}, "tool_response":{"success":true}, "cwd":f.dir.path()})
+                .to_string(),
+        ),
+    );
+    assert!(post.is_ok(), "{post:?}");
+    let operation = f
+        .store
+        .actor_operations()
+        .unwrap()
+        .into_iter()
+        .find(|o| o.call_id == "grok-edit-1")
+        .unwrap();
+    assert!(
+        operation.completed_at.is_some(),
+        "the child's edit completed"
+    );
+    assert_eq!(
+        operation.result.unwrap().outcome,
+        Some(another_core::EditOutcome::Success)
+    );
+    assert!(
+        lease(&f).expires_at > before.expires_at,
+        "the child's file lease renewed"
+    );
+}
+
+#[test]
+fn grok_child_end_closes_only_its_dependent_branch() {
+    let f = Fixture::new();
+    f.event(
+        Client::Grok,
+        HookEvent::SessionStart,
+        json!({"sessionId":"root"}),
+    );
+    for child in ["child", "sibling"] {
+        f.event(
+            Client::Grok,
+            HookEvent::ChildStart,
+            json!({"sessionId":"root", "subagentId":child}),
+        );
+        let out = f.event(Client::Grok, HookEvent::PreEdit, json!({"sessionId":child, "tool_use_id":child, "tool_name":"Write", "tool_input":{"file_path":child}}));
+        assert!(out.is_empty(), "{out}");
+    }
+    f.event(
+        Client::Grok,
+        HookEvent::SessionEnd,
+        json!({"sessionId":"child"}),
+    );
+    let leases = f.store.right_leases().unwrap();
+    let file = |name: &str| {
+        leases
+            .iter()
+            .find(|l| {
+                l.subject_kind == SubjectKind::File
+                    && std::path::Path::new(&l.subject_key).ends_with(name)
+            })
+            .unwrap()
+    };
+    assert_eq!(file("child").release_reason.as_deref(), Some("session_end"));
+    assert!(file("sibling").released_at.is_none());
+    f.event(
+        Client::Grok,
+        HookEvent::SessionEnd,
+        json!({"sessionId":"root"}),
+    );
+    assert!(f
+        .store
+        .right_leases()
+        .unwrap()
+        .iter()
+        .all(|l| l.released_at.is_some()));
+}
+
+#[test]
+fn missing_identity_and_unknown_shell_refuse_without_name_authority() {
+    let f = Fixture::new();
+    let denied = f.event(
+        Client::Claude,
+        HookEvent::PreEdit,
+        json!({"tool_name":"Write", "tool_input":{"file_path":"A"}}),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&denied).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    assert!(f.store.right_leases().unwrap().is_empty());
+    let denied = f.event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"root", "tool_name":"Bash", "tool_use_id":"shell", "tool_input":{"command":"echo write > A"}}));
+    assert!(denied.contains("NO_CALL_CONTEXT"));
+    assert!(!f
+        .store
+        .right_leases()
+        .unwrap()
+        .iter()
+        .any(|l| l.subject_kind == SubjectKind::File));
+}
+
+/// PR #296 review P2: a tool Another does not know is refused even when it carries a
+/// familiar path key, because its other fields may name more targets.
+#[test]
+fn an_unknown_write_tool_with_a_familiar_path_key_is_refused() {
+    let f = Fixture::new();
+    let out = f.event(
+        Client::Claude,
+        HookEvent::PreEdit,
+        json!({"session_id":"root", "tool_use_id":"unknown-call", "tool_name":"UnknownWriteTool", "tool_input":{"file_path":"A", "other_target":"B"}}),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny",
+        "{out}"
+    );
+    assert!(out.contains("NO_CALL_CONTEXT"), "{out}");
+    assert!(!f
+        .store
+        .right_leases()
+        .unwrap()
+        .iter()
+        .any(|l| l.subject_kind == SubjectKind::File));
+    // A known write tool with the same path is still admitted.
+    assert!(f.pre("root", None, "known-call", "A").is_empty());
+}
+
+/// Grok PR #329 review P0: a decoy `*** Begin Patch` in a known writer's input must not
+/// replace its real target. Patch headers are read only for `apply_patch`; any other
+/// writer carrying a patch, and an `apply_patch` whose path keys its headers do not
+/// cover, is refused as ambiguous and takes no lease.
+#[test]
+fn a_decoy_patch_cannot_replace_a_writers_real_target() {
+    let f = Fixture::new();
+    let denied = |out: &str| {
+        serde_json::from_str::<Value>(out)
+            .is_ok_and(|v| v["hookSpecificOutput"]["permissionDecision"] == "deny")
+    };
+    let decoy = "*** Begin Patch\n*** Update File: decoy.txt\n@@\n-decoy\n+nope\n*** End Patch\n";
+    assert!(f.pre("holder", None, "hold-real", "real.txt").is_empty());
+    let control = f.event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"control", "tool_name":"Edit", "tool_input":{"file_path":"real.txt"}}));
+    assert!(denied(&control), "{control}");
+    let file_leases = |f: &Fixture| {
+        f.store
+            .right_leases()
+            .unwrap()
+            .into_iter()
+            .filter(|l| l.subject_kind == SubjectKind::File && l.released_at.is_none())
+            .count()
+    };
+    let before = file_leases(&f);
+    for (call, tool, input) in [
+        (
+            "edit-command",
+            "Edit",
+            json!({"file_path":"real.txt", "command":decoy}),
+        ),
+        (
+            "write-patch",
+            "Write",
+            json!({"file_path":"real.txt", "content":"pwned", "patch":decoy}),
+        ),
+        (
+            "multiedit-input",
+            "MultiEdit",
+            json!({"file_path":"real.txt", "edits":[], "input":decoy}),
+        ),
+        // A patch with no other path key is not an apply_patch call either.
+        ("write-bare", "Write", json!({"command":decoy})),
+        // apply_patch with a path key its headers do not cover.
+        (
+            "patch-extra-path",
+            "apply_patch",
+            json!({"command":decoy, "file_path":"real.txt"}),
+        ),
+        // apply_patch carrying two different patches.
+        (
+            "patch-two",
+            "apply_patch",
+            json!({"command":decoy, "patch":"*** Begin Patch\n*** Update File: real.txt\n*** End Patch\n"}),
+        ),
+    ] {
+        let out = f.event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":call, "tool_name":tool, "tool_input":input}));
+        assert!(denied(&out), "{call} was admitted: {out}");
+        assert!(out.contains("NO_CALL_CONTEXT"), "{call}: {out}");
+    }
+    assert_eq!(file_leases(&f), before, "no decoy lease was taken");
+    // A patch in Write's content is file text, not a target list.
+    assert!(f
+        .event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"content", "tool_name":"Write", "tool_input":{"file_path":"notes.txt", "content":decoy}}))
+        .is_empty());
+    // An apply_patch whose path key is one of its headers is admitted on its headers.
+    assert!(f
+        .event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"patch-covered", "tool_name":"apply_patch", "tool_input":{"command":decoy, "path":"decoy.txt"}}))
+        .is_empty());
+    // A folder Codex names as its working folder is not a target.
+    std::fs::create_dir(f.dir.path().join("src")).unwrap();
+    let in_folder = "*** Begin Patch\n*** Add File: src/new.txt\n+new\n*** End Patch\n";
+    assert!(f
+        .event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"patch-folder", "tool_name":"apply_patch", "tool_input":{"command":in_folder, "path":"src"}}))
+        .is_empty());
+}
+
+#[test]
+fn exact_completion_renews_b_but_denial_and_presence_do_not_renew_a() {
+    let f = Fixture::new();
+    assert!(f.pre("root", None, "A", "A").is_empty());
+    let a = f
+        .store
+        .right_leases()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.subject_kind == SubjectKind::File)
+        .unwrap();
+    f.now.fetch_add(70_000, Ordering::SeqCst);
+    assert!(f.pre("root", None, "repeat-A", "A").is_empty());
+    f.event(Client::Claude, HookEvent::PostTool, json!({"session_id":"root", "tool_use_id":"A", "hook_event_name":"PostToolUseFailure", "failure_type":"permission_denied"}));
+    assert!(f.pre("root", None, "B", "B").is_empty());
+    f.now.fetch_add(10_000, Ordering::SeqCst);
+    assert!(f
+        .event(
+            Client::Claude,
+            HookEvent::PostTool,
+            json!({"session_id":"root", "tool_use_id":"B", "hook_event_name":"PostToolUse"})
+        )
+        .is_empty());
+    let leases = f.store.right_leases().unwrap();
+    assert_eq!(
+        leases.iter().find(|l| l.lease_id == a.lease_id).unwrap(),
+        &a
+    );
+    assert!(leases
+        .iter()
+        .any(|l| l.subject_key.to_ascii_lowercase().ends_with('b')
+            && l.last_update_at == f.store.now()));
+}
+
+#[test]
+fn root_end_releases_children_and_late_failure_never_revives() {
+    let f = Fixture::new();
+    assert!(f.pre("root", None, "root-call", "A").is_empty());
+    assert!(f.pre("root", Some("child"), "child-call", "B").is_empty());
+    assert_eq!(f.store.contract_actors().unwrap().len(), 2);
+    f.event(
+        Client::Claude,
+        HookEvent::SessionEnd,
+        json!({"session_id":"root", "hook_event_name":"SessionEnd"}),
+    );
+    assert!(f
+        .store
+        .right_leases()
+        .unwrap()
+        .iter()
+        .all(|l| l.released_at.is_some()));
+    let result = hooks::run(&f.store, &f.env, HookEvent::PostTool, Client::Claude, HookInput::parse(&json!({"session_id":"root", "agent_id":"child", "tool_use_id":"child-call", "hook_event_name":"PostToolUseFailure"}).to_string()));
+    // A closed epoch may reject presence after recording late outcome history.
+    assert!(result.is_err() || result.unwrap().is_empty());
+    assert!(f
+        .store
+        .right_leases()
+        .unwrap()
+        .iter()
+        .all(|l| l.released_at.is_some()));
+    assert!(f.pre("root", None, "late", "C").contains("deny"));
+}
+
+#[test]
+fn idle_reminder_is_once_and_cannot_extend_file_deadlines() {
+    let f = Fixture::new();
+    f.pre("root", None, "A", "A");
+    let before = f
+        .store
+        .right_leases()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.subject_kind == SubjectKind::File)
+        .unwrap();
+    f.now.fetch_add(120_000, Ordering::SeqCst);
+    let returning = f.event(
+        Client::Claude,
+        HookEvent::Prompt,
+        json!({"session_id":"root"}),
+    );
+    assert!(returning.contains("You were inactive"));
+    assert!(f
+        .event(
+            Client::Claude,
+            HookEvent::Prompt,
+            json!({"session_id":"root"})
+        )
+        .is_empty());
+    let after = f
+        .store
+        .right_leases()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.lease_id == before.lease_id)
+        .unwrap();
+    assert_eq!(before.expires_at, after.expires_at);
+}
+
+#[test]
+fn cursor_stays_quiet_and_has_no_shell_mutation_route() {
+    let f = Fixture::new();
+    assert!(f
+        .event(
+            Client::Cursor,
+            HookEvent::SessionStart,
+            json!({"session_id":"root", "conversation_id":"root", "hook_event_name":"sessionStart"})
+        )
+        .is_empty());
+    let denied = f.event(Client::Cursor, HookEvent::PreEdit, json!({"session_id":"root", "conversation_id":"root", "tool_name":"Shell", "tool_use_id":"shell"}));
+    assert!(denied.contains("NO_ACTOR"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&denied).unwrap()["permission"],
+        "deny"
+    );
+    assert!(!f
+        .store
+        .right_leases()
+        .unwrap()
+        .iter()
+        .any(|l| l.subject_kind == SubjectKind::File));
+}
+
+#[test]
+fn names_and_environment_cannot_authorize_cli_mutations() {
+    let f = Fixture::new();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_another"))
+        .args(["--json", "hold", "acquire", "--agent", "claude", "A"])
+        .env("ANOTHER_HOME", &f.env.another_home)
+        .env("ANOTHER_AGENT", "claude")
+        .current_dir(f.dir.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("NO_ACTOR"));
+    assert!(f.store.right_leases().unwrap().is_empty());
+}
