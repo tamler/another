@@ -2,6 +2,9 @@
 //! point (CLI or MCP) named it first. Spellings covered: a symlink to the directory (as
 //! macOS `/var` is to `/private/var`), and on Windows the path as the OS hands it out
 //! (short 8.3 names, the drive-letter case, no `\\?\` prefix) against its canonical form.
+//!
+//! Plain-name registration and holds are the operator repair surface since SPEC-B7, so the
+//! CLI runs with `--unguarded-repair` and MCP is served by `AnotherMcp::legacy_repair`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,7 +22,10 @@ async fn mcp(home: &Path) -> Client {
     let store = Store::open(home).unwrap();
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let server = AnotherMcp::new(store).serve(server_io).await.unwrap();
+        let server = AnotherMcp::legacy_repair(store)
+            .serve(server_io)
+            .await
+            .unwrap();
         let _ = server.waiting().await;
     });
     ClientConfig::default().serve(client_io).await.unwrap()
@@ -38,7 +44,7 @@ async fn call(client: &Client, tool: &str, args: Value) -> Value {
 }
 
 fn cli(home: &Path, cwd: &Path, args: &[&str]) -> Value {
-    let mut all = vec!["--json"];
+    let mut all = vec!["--json", "--unguarded-repair"];
     all.extend_from_slice(args);
     let out = Command::new(env!("CARGO_BIN_EXE_another"))
         .args(&all)
