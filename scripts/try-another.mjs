@@ -6,15 +6,122 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, mkdtemp, mkdir, open, rm } from 'node:fs/promises';
 
 const timeoutMs = 12_000;
 const closeTimeoutMs = 5_000;
-const workRoot = await mkdtemp(join(tmpdir(), 'another-try-'));
-const anotherHome = join(workRoot, 'home');
-const projectDirectory = join(workRoot, 'project');
+const stderrLimit = 4_096;
+const executable = join(
+  fileURLToPath(new URL('.', import.meta.url)),
+  process.platform === 'win32' ? 'another.exe' : 'another',
+);
+const archiveSuffix = {
+  'darwin-arm64': 'aarch64-apple-darwin.tar.gz',
+  'darwin-x64': 'x86_64-apple-darwin.tar.gz',
+  'linux-x64': 'x86_64-unknown-linux-musl.tar.gz',
+  'linux-arm64': 'aarch64-unknown-linux-musl.tar.gz',
+  'win32-x64': 'x86_64-pc-windows-msvc.zip',
+}[`${process.platform}-${process.arch}`];
+const archiveAdvice = archiveSuffix
+  ? `This computer needs the archive whose name ends with ${archiveSuffix}. Download it with its .sha256 file and try again.`
+  : `There is no Another archive for this computer (${process.platform} ${process.arch}).`;
 const actorProcesses = [];
 let interrupted = false;
+let interruptCount = 0;
+let rejectInterruption;
+const interruption = new Promise((_, reject) => { rejectInterruption = reject; });
+interruption.catch(() => {});
+
+function exitBeforeStart(message) {
+  process.stderr.write(`${message}\n`);
+  process.exit(1);
+}
+
+function printable(text) {
+  return text.replace(/[^\n\t\x20-\x7e -￿]/g, ' ').trim();
+}
+
+// The executable's header names the operating system and processor it was built for.
+// Scripts and formats not recognised here are left for the system to judge.
+async function builtForAnotherComputer() {
+  if (process.platform === 'win32') return false;
+  const header = Buffer.alloc(20);
+  let file;
+  try {
+    file = await open(executable, 'r');
+    const { bytesRead } = await file.read(header, 0, header.length, 0);
+    if (bytesRead < header.length) return false;
+  } catch {
+    return false;
+  } finally {
+    await file?.close();
+  }
+  const elf = header.readUInt32BE(0) === 0x7f454c46;
+  const machO = header.readUInt32LE(0) === 0xfeedfacf;
+  const universal = header.readUInt32BE(0) === 0xcafebabe;
+  const windows = header.readUInt16BE(0) === 0x4d5a;
+  if (!elf && !machO && !universal && !windows) return false;
+  if (process.platform === 'linux') {
+    const machine = { x64: 62, arm64: 183 }[process.arch];
+    return !elf || (machine !== undefined && header.readUInt16LE(18) !== machine);
+  }
+  if (process.platform === 'darwin') {
+    if (universal) return false;
+    if (!machO) return true;
+    const cpu = header.readUInt32LE(4);
+    // Apple Silicon runs Intel builds through Rosetta.
+    if (process.arch === 'arm64') return cpu !== 0x0100000c && cpu !== 0x01000007;
+    return process.arch === 'x64' && cpu !== 0x01000007;
+  }
+  return false;
+}
+
+function missingExecutable() {
+  return `No Another executable next to try-another.mjs (looked for ${executable}).\n` +
+    'Extract the whole archive and run try-another.mjs from the extracted folder.';
+}
+
+function notExecutable() {
+  return `${executable} is not executable.\nRun chmod +x "${executable}" and try again.`;
+}
+
+async function checkExecutable() {
+  try {
+    await access(executable, constants.F_OK);
+  } catch {
+    return missingExecutable();
+  }
+  if (process.platform !== 'win32') {
+    try {
+      await access(executable, constants.X_OK);
+    } catch {
+      return notExecutable();
+    }
+  }
+  if (await builtForAnotherComputer()) {
+    return `${executable} is built for a different computer, so it could not run on this computer.\n${archiveAdvice}`;
+  }
+  return undefined;
+}
+
+if (Number(process.versions.node.split('.')[0]) < 18) {
+  exitBeforeStart('Node.js 18 or newer is required for this test.');
+}
+const executableProblem = await checkExecutable();
+if (executableProblem) exitBeforeStart(executableProblem);
+
+let workRoot;
+try {
+  workRoot = await mkdtemp(join(tmpdir(), 'another-try-'));
+} catch (error) {
+  const advice = process.platform === 'win32'
+    ? 'Set TEMP to a folder you can write to, for example $env:TEMP = "$PWD" in PowerShell, and run node try-another.mjs again.'
+    : 'Set TMPDIR to a folder you can write to and run it again, for example: TMPDIR="$PWD" node try-another.mjs';
+  exitBeforeStart(`Could not create a temporary folder in ${tmpdir()} (${error?.code ?? 'unknown error'}).\n${advice}`);
+}
+const anotherHome = join(workRoot, 'home');
+const projectDirectory = join(workRoot, 'project');
 
 function isolatedEnvironment() {
   const environment = {
@@ -51,24 +158,27 @@ function withTimeout(promise, duration, message) {
   ]).finally(() => clearTimeout(timer));
 }
 
+function describeSpawnError(error) {
+  if (error?.code === 'ENOENT') return missingExecutable();
+  if (error?.code === 'EACCES') return notExecutable();
+  return `Could not start ${executable} (${error?.code ?? 'unknown error'}).\n${archiveAdvice}`;
+}
+
 function createActor(label) {
-  const executable = join(
-    fileURLToPath(new URL('.', import.meta.url)),
-    process.platform === 'win32' ? 'another.exe' : 'another',
-  );
   const child = spawn(executable, [
     '--home', anotherHome,
     'adapter', 'stdio', '--label', label,
   ], {
     cwd: projectDirectory,
     env: isolatedEnvironment(),
-    stdio: ['pipe', 'pipe', 'ignore'],
+    stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
   const lines = createInterface({ input: child.stdout });
   const lineIterator = lines[Symbol.asyncIterator]();
-  let childError = false;
+  let spawnError;
   let childClosed = false;
+  let stderrText = '';
   const closePromise = new Promise((resolveClose) => {
     child.once('close', (code, signal) => {
       childClosed = true;
@@ -76,18 +186,42 @@ function createActor(label) {
     });
   });
   child.stdin.on('error', () => {});
-  child.on('error', () => { childError = true; });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    if (stderrText.length < stderrLimit) stderrText = (stderrText + chunk).slice(0, stderrLimit);
+  });
+  child.on('error', (error) => { spawnError = error; });
+
+  function anotherSaid() {
+    const said = printable(stderrText).split('\n').slice(0, 8).map((line) => `  ${line}`).join('\n');
+    return said ? `\nAnother said:\n${said}` : '';
+  }
+
+  function describeExit(exit) {
+    if (spawnError) return describeSpawnError(spawnError);
+    if (exit?.signal) {
+      const gatekeeper = process.platform === 'darwin' && exit.signal === 'SIGKILL'
+        ? '\nIf macOS showed a warning about this program, record its exact text and stop there.'
+        : '';
+      return `Another was stopped by ${exit.signal} before it finished.${anotherSaid()}${gatekeeper}`;
+    }
+    if (exit && exit.code !== 0) {
+      return `Another exited with status ${exit.code} before it finished.${anotherSaid()}`;
+    }
+    return `Another closed before returning a response.${anotherSaid()}`;
+  }
 
   const actor = {
     name: label,
     async readLine() {
       const { value, done } = await withTimeout(
-        lineIterator.next(), timeoutMs, 'Another did not respond in time.',
+        Promise.race([lineIterator.next(), interruption]),
+        timeoutMs,
+        'Another did not respond in time.',
       );
       if (done) {
-        throw new Error(childError
-          ? 'Could not start the adjacent Another executable.'
-          : 'Another closed before returning a response.');
+        const exit = await withTimeout(closePromise, closeTimeoutMs, 'closing').catch(() => null);
+        throw new Error(describeExit(exit));
       }
       return value;
     },
@@ -101,8 +235,14 @@ function createActor(label) {
       if (!child.stdin.writable) throw new Error('Another adapter input closed early.');
       child.stdin.write(`${request}\n`);
       const response = parseProtocolLine(await this.readLine());
-      if (response.request_id !== requestId || response.ok !== true) {
-        throw new Error('Another refused a test operation.');
+      if (response.request_id !== requestId) {
+        throw new Error('Another answered a different request than the one sent.');
+      }
+      if (response.ok !== true) {
+        const reason = typeof response.error?.message === 'string'
+          ? printable(response.error.message)
+          : 'no reason given';
+        throw new Error(`Another refused the test ${operation.op}: ${reason}`);
       }
       return response;
     },
@@ -118,11 +258,14 @@ function createActor(label) {
         ).catch(() => null);
       }
       lines.close();
-      if (!exit) throw new Error('Another is still running. Its temporary files were kept.');
-      if (exit.code !== 0) throw new Error('Another exited before completing its test.');
+      if (!exit) throw new Error('Another is still running after a stop was requested.');
+      if (exit.code !== 0) throw new Error(describeExit(exit));
     },
     stop() {
       child.stdin.end();
+    },
+    terminate() {
+      if (!childClosed) child.kill('SIGTERM');
     },
     hasClosed() {
       return childClosed;
@@ -188,10 +331,6 @@ async function closeActors() {
 }
 
 async function main() {
-  if (Number(process.versions.node.split('.')[0]) < 18) {
-    throw new Error('Node.js 18 or newer is required for this test.');
-  }
-
   await mkdir(anotherHome, { recursive: true });
   await mkdir(projectDirectory, { recursive: true });
   const left = createActor('tester-left');
@@ -226,10 +365,17 @@ async function main() {
   process.stdout.write(`Reviewer → writer: ${reviewerMessage}\n`);
 }
 
+// The first interrupt asks each adapter to finish; another one stops them now.
+// Either way the temporary files are removed once the adapters have exited.
 for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.once(signal, () => {
+  process.on(signal, () => {
     interrupted = true;
-    for (const actor of actorProcesses) actor.stop();
+    interruptCount += 1;
+    rejectInterruption(new Error('Test interrupted.'));
+    for (const actor of actorProcesses) {
+      if (interruptCount > 1) actor.terminate();
+      else actor.stop();
+    }
   });
 }
 
@@ -246,14 +392,16 @@ let processesClosed = true;
 const cleanupFailure = await closeActors();
 failure ??= cleanupFailure;
 processesClosed = actorProcesses.every((actor) => actor.hasClosed());
-if (interrupted) failure ??= 'Test interrupted.';
+if (interrupted) failure = 'Test interrupted.';
 
 if (processesClosed) {
   try {
     await rm(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   } catch {
-    failure ??= 'Test could not remove its temporary files.';
+    failure ??= `Test could not remove its temporary files in ${workRoot}.`;
   }
+} else {
+  failure = `${failure ?? 'Another is still running.'}\nIts temporary files were kept in ${workRoot}.`;
 }
 
 if (failure) {
