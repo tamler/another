@@ -12,6 +12,15 @@ import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs
 const script = fileURLToPath(new URL('./try-another.mjs', import.meta.url));
 const posixOnly = { skip: process.platform === 'win32' ? 'POSIX executables only' : false };
 const success = 'Handoff verified. Both agents received the expected message.';
+const feedbackPointer = 'To report what happened, see docs/FEEDBACK.md and run node tester-feedback.mjs --run';
+
+// Every run ends with the feedback pointer on stdout, after anything else the script printed.
+function assertEndsWithPointer(result) {
+  const lines = result.stdout.split('\n').filter((line) => line !== '');
+  assert.equal(lines.at(-1), feedbackPointer, result.stdout);
+  assert.equal(lines.filter((line) => line === feedbackPointer).length, 1, result.stdout);
+  assert.ok(!result.stderr.includes(feedbackPointer), 'the first stderr line stays the failure');
+}
 const archiveSuffix = {
   'darwin-arm64': 'aarch64-apple-darwin.tar.gz',
   'darwin-x64': 'x86_64-apple-darwin.tar.gz',
@@ -87,6 +96,7 @@ function assertPlainFailure(result) {
   assert.equal(result.code, 1, result.stderr);
   assert.doesNotMatch(result.stdout, /Handoff verified/);
   assert.doesNotMatch(result.stderr, /node:internal|\n\s+at /, 'no Node.js stack trace');
+  assertEndsWithPointer(result);
 }
 
 test('an unusable temporary folder is named with the way out', async () => {
@@ -173,6 +183,7 @@ test('the packaged binary completes the handoff twice in a row', { skip: process
       const result = await run(folder, temp);
       assert.equal(result.code, 0, `attempt ${attempt}: ${result.stderr}`);
       assert.ok(result.stdout.split('\n').includes(success), result.stdout);
+      assertEndsWithPointer(result);
       assert.deepEqual(await readdir(temp), []);
     }
   });

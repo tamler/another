@@ -26,6 +26,8 @@ const archiveSuffix = {
 const archiveAdvice = archiveSuffix
   ? `This computer needs the archive whose name ends with ${archiveSuffix}. Download it with its .sha256 file and try again.`
   : `There is no Another archive for this computer (${process.platform} ${process.arch}).`;
+// Printed last on stdout after every run, so the first stderr line stays the failure.
+const feedbackPointer = 'To report what happened, see docs/FEEDBACK.md and run node tester-feedback.mjs --run';
 const actorProcesses = [];
 let interrupted = false;
 let interruptCount = 0;
@@ -33,8 +35,10 @@ let rejectInterruption;
 const interruption = new Promise((_, reject) => { rejectInterruption = reject; });
 interruption.catch(() => {});
 
-function exitBeforeStart(message) {
+// Waits for stdout to take the pointer: a pipe can be asynchronous, and exit would drop it.
+async function exitBeforeStart(message) {
   process.stderr.write(`${message}\n`);
+  await new Promise((resolve) => process.stdout.write(`${feedbackPointer}\n`, resolve));
   process.exit(1);
 }
 
@@ -106,10 +110,10 @@ async function checkExecutable() {
 }
 
 if (Number(process.versions.node.split('.')[0]) < 18) {
-  exitBeforeStart('Node.js 18 or newer is required for this test.');
+  await exitBeforeStart('Node.js 18 or newer is required for this test.');
 }
 const executableProblem = await checkExecutable();
-if (executableProblem) exitBeforeStart(executableProblem);
+if (executableProblem) await exitBeforeStart(executableProblem);
 
 let workRoot;
 try {
@@ -118,7 +122,7 @@ try {
   const advice = process.platform === 'win32'
     ? 'Set TEMP to a folder you can write to, for example $env:TEMP = "$PWD" in PowerShell, and run node try-another.mjs again.'
     : 'Set TMPDIR to a folder you can write to and run it again, for example: TMPDIR="$PWD" node try-another.mjs';
-  exitBeforeStart(`Could not create a temporary folder in ${tmpdir()} (${error?.code ?? 'unknown error'}).\n${advice}`);
+  await exitBeforeStart(`Could not create a temporary folder in ${tmpdir()} (${error?.code ?? 'unknown error'}).\n${advice}`);
 }
 const anotherHome = join(workRoot, 'home');
 const projectDirectory = join(workRoot, 'project');
@@ -410,3 +414,4 @@ if (failure) {
 } else {
   process.stdout.write('Handoff verified. Both agents received the expected message.\n');
 }
+process.stdout.write(`${feedbackPointer}\n`);
