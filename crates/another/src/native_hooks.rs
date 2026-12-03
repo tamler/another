@@ -447,11 +447,18 @@ pub fn event(
         if shell(tool) {
             return Ok(deny(client, "NO_CALL_CONTEXT: guarded shell execution needs an authenticated exact-target call declaration; no native shell carriage is implemented"));
         }
-        let paths = input.edit_paths();
         // Only a tool whose whole write set `edit_paths` is known to parse is admitted
         // from its extracted paths. Any other tool that happens to carry a familiar
         // path key may write elsewhere too, so it is refused, never guessed.
-        if !paths.is_empty() && known_write_tool(tool) {
+        let paths = if known_write_tool(tool) {
+            match input.edit_paths() {
+                Ok(paths) => paths,
+                Err(reason) => return Ok(deny(client, reason)),
+            }
+        } else {
+            Vec::new()
+        };
+        if !paths.is_empty() {
             let call_id = input
                 .call_id
                 .as_deref()

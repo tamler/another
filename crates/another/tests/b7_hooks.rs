@@ -411,6 +411,76 @@ fn an_unknown_write_tool_with_a_familiar_path_key_is_refused() {
     assert!(f.pre("root", None, "known-call", "A").is_empty());
 }
 
+/// Grok PR #329 review P0: a decoy `*** Begin Patch` in a known writer's input must not
+/// replace its real target. Patch headers are read only for `apply_patch`; any other
+/// writer carrying a patch, and an `apply_patch` whose path keys its headers do not
+/// cover, is refused as ambiguous and takes no lease.
+#[test]
+fn a_decoy_patch_cannot_replace_a_writers_real_target() {
+    let f = Fixture::new();
+    let denied = |out: &str| {
+        serde_json::from_str::<Value>(out)
+            .is_ok_and(|v| v["hookSpecificOutput"]["permissionDecision"] == "deny")
+    };
+    let decoy = "*** Begin Patch\n*** Update File: decoy.txt\n@@\n-decoy\n+nope\n*** End Patch\n";
+    assert!(f.pre("holder", None, "hold-real", "real.txt").is_empty());
+    let control = f.event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"control", "tool_name":"Edit", "tool_input":{"file_path":"real.txt"}}));
+    assert!(denied(&control), "{control}");
+    let file_leases = |f: &Fixture| {
+        f.store
+            .right_leases()
+            .unwrap()
+            .into_iter()
+            .filter(|l| l.subject_kind == SubjectKind::File && l.released_at.is_none())
+            .count()
+    };
+    let before = file_leases(&f);
+    for (call, tool, input) in [
+        (
+            "edit-command",
+            "Edit",
+            json!({"file_path":"real.txt", "command":decoy}),
+        ),
+        (
+            "write-patch",
+            "Write",
+            json!({"file_path":"real.txt", "content":"pwned", "patch":decoy}),
+        ),
+        (
+            "multiedit-input",
+            "MultiEdit",
+            json!({"file_path":"real.txt", "edits":[], "input":decoy}),
+        ),
+        // A patch with no other path key is not an apply_patch call either.
+        ("write-bare", "Write", json!({"command":decoy})),
+        // apply_patch with a path key its headers do not cover.
+        (
+            "patch-extra-path",
+            "apply_patch",
+            json!({"command":decoy, "file_path":"real.txt"}),
+        ),
+        // apply_patch carrying two different patches.
+        (
+            "patch-two",
+            "apply_patch",
+            json!({"command":decoy, "patch":"*** Begin Patch\n*** Update File: real.txt\n*** End Patch\n"}),
+        ),
+    ] {
+        let out = f.event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":call, "tool_name":tool, "tool_input":input}));
+        assert!(denied(&out), "{call} was admitted: {out}");
+        assert!(out.contains("NO_CALL_CONTEXT"), "{call}: {out}");
+    }
+    assert_eq!(file_leases(&f), before, "no decoy lease was taken");
+    // A patch in Write's content is file text, not a target list.
+    assert!(f
+        .event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"content", "tool_name":"Write", "tool_input":{"file_path":"notes.txt", "content":decoy}}))
+        .is_empty());
+    // An apply_patch whose path key is one of its headers is admitted on its headers.
+    assert!(f
+        .event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"patch-covered", "tool_name":"apply_patch", "tool_input":{"command":decoy, "path":"decoy.txt"}}))
+        .is_empty());
+}
+
 #[test]
 fn exact_completion_renews_b_but_denial_and_presence_do_not_renew_a() {
     let f = Fixture::new();
