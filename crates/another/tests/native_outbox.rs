@@ -732,3 +732,134 @@ fn codex_apply_patch_outbox_requires_verified_success_and_exact_patch_receipts()
     assert_eq!(altered_receipt["outbox"], "no_receipt", "{altered_context}");
     assert_eq!(f.unread(&recipient), 1);
 }
+
+/// Gemini PR #329 P0-2: a session without the grant cannot reach another actor's outbox
+/// files with any writing tool. Only the canonical whole-file `Write` is recognized as an
+/// outbox write; every other edit that targets the outbox is refused, for every client,
+/// and takes no file lease there.
+#[test]
+fn every_writing_tool_is_refused_on_an_outbox_file_unless_it_is_the_canonical_write() {
+    let f = Fixture::new();
+    let sender_session = "outbox-guard-sender";
+    let recipient_session = "outbox-guard-recipient";
+    let intruder_session = "outbox-guard-intruder";
+    for (session, call) in [
+        (sender_session, "sender-register"),
+        (recipient_session, "recipient-register"),
+        (intruder_session, "intruder-register"),
+    ] {
+        let path = f.project.join(format!("{session}.txt"));
+        assert!(f
+            .write_pair(session, call, &path, "registration")
+            .status
+            .success());
+    }
+    let grok_session = "outbox-guard-grok";
+    let grok_start = f.hook_as("grok", "session-start", json!({"sessionId":grok_session}));
+    assert!(
+        grok_start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&grok_start.stderr)
+    );
+    let grok_register = f.hook_as(
+        "grok",
+        "pre-edit",
+        json!({
+            "sessionId":grok_session,"tool_use_id":"grok-register",
+            "tool_name":"Write",
+            "tool_input":{"file_path":f.project.join("grok.txt"),"content":"registration"}
+        }),
+    );
+    assert!(
+        !String::from_utf8_lossy(&grok_register.stdout).contains("deny"),
+        "{}",
+        String::from_utf8_lossy(&grok_register.stdout)
+    );
+    let allow = f.cli(
+        [
+            "adapter".into(),
+            "outbox".into(),
+            "allow".into(),
+            "--from".into(),
+            f.actor(sender_session),
+            "--to".into(),
+            f.actor(recipient_session),
+        ],
+        None,
+    );
+    assert!(
+        allow.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allow.stderr)
+    );
+    let grant: Value = serde_json::from_slice(&allow.stdout).unwrap();
+    let draft_path = PathBuf::from(grant["draft"].as_str().unwrap());
+    let submit_path = PathBuf::from(grant["submit"].as_str().unwrap());
+
+    let leases_before = Store::open(&f.home).unwrap().right_leases().unwrap().len();
+    let mut attempts = Vec::new();
+    for (client, session) in [("claude", intruder_session), ("grok", grok_session)] {
+        for target in [&draft_path, &submit_path] {
+            attempts.push((
+                client,
+                session,
+                "Edit",
+                json!({"file_path":target,"old_string":"a","new_string":"b"}),
+            ));
+            attempts.push((
+                client,
+                session,
+                "MultiEdit",
+                json!({"file_path":target,"edits":[{"old_string":"a","new_string":"b"}]}),
+            ));
+            attempts.push((
+                client,
+                session,
+                "NotebookEdit",
+                json!({"notebook_path":target,"new_source":"b"}),
+            ));
+            // A Write that names the file through a non-canonical path.
+            let detour = target
+                .parent()
+                .unwrap()
+                .join("..")
+                .join(target.parent().unwrap().file_name().unwrap())
+                .join(target.file_name().unwrap());
+            attempts.push((
+                client,
+                session,
+                "Write",
+                json!({"file_path":detour,"content":"{}"}),
+            ));
+        }
+    }
+    // The granted sender is held to the canonical Write too.
+    attempts.push((
+        "claude",
+        sender_session,
+        "Edit",
+        json!({"file_path":draft_path,"old_string":"a","new_string":"b"}),
+    ));
+    for (n, (client, session, tool, input)) in attempts.into_iter().enumerate() {
+        let output = f.hook_as(
+            client,
+            "pre-edit",
+            json!({
+                "session_id":session,"sessionId":session,"tool_use_id":format!("outbox-bypass-{n}"),
+                "hook_event_name":"PreToolUse","tool_name":tool,"tool_input":input
+            }),
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("permissionDecision\":\"deny\""),
+            "{client} {tool} on the outbox was admitted: {input} -> {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let leases_after = Store::open(&f.home).unwrap().right_leases().unwrap();
+    assert_eq!(
+        leases_after.len(),
+        leases_before,
+        "no outbox file lease was taken"
+    );
+}

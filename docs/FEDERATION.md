@@ -49,6 +49,7 @@ Each event audit uses `agent = node:<origin id>` for the node that signed that e
 | Activity: sessions, requests, holds, resources | nodes with `read_feed`, plus the owner of a resource being borrowed |
 | `sync.skipped` and `sync.skip_acked` (see "An event that is too large to send") | the nodes the skipped event would have reached. Through a hub on an earlier build, every spoke with `read_feed` (see "With an earlier build" in that section) |
 | Tokens, audit records, pairing records, push records, and transport wake and gone records (which name local terminals) | never |
+| Actor contract records: participant enrolment, actor registration, leases, edit outcomes, and an actor session's close and resume (`contract.*`, `actor.*`, `lease.*`, `edit.*`, `session.closed`, `session.resumed`), which name local paths and private ids. An actor's directory entry (`agent.registered`) is sent like any other | never |
 
 ## Permissions
 

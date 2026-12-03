@@ -79,7 +79,11 @@ pub(crate) fn event(
         let mut first = false;
         let mut wait = true;
         let mut retry = 0;
-        for raw in input.edit_paths() {
+        let raw_paths = match input.edit_paths() {
+            Ok(paths) => paths,
+            Err(reason) => return Ok(crate::native_hooks::deny(client, reason)),
+        };
+        for raw in raw_paths {
             for target in hooks::edit_targets(&cwd.join(&raw)) {
                 if target.is_dir() || raw.ends_with('/') {
                     continue;

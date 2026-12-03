@@ -106,6 +106,12 @@ declare exact targets without model-selected actor names. Ambiguity is among
 live concurrent actors only; idle registrations are not additional candidates.
 There is no fallback to the one name that happens to be visible.
 
+Edit tools are admitted only on targets read from one source. Patch headers
+are read only for Codex `apply_patch`. Another writer whose input also
+carries a patch, an `apply_patch` call with two different patches, and one
+whose path field names a file its patch headers do not are refused
+`NO_CALL_CONTEXT` and take no lease.
+
 The old automatic queue lines and D96 digest behavior are superseded. Query the
 queue explicitly; proposed items still require admission before a claim.
 [Queue](QUEUE.md), [contract](AGENT-CONTRACT.md).
