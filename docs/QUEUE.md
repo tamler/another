@@ -9,8 +9,19 @@ the record retains who admitted it and when.
 
 The owner still acts explicitly at a terminal with `--owner` and a typed yes.
 An owner-set limit controls each actor's claimed, unfinished items; the default
-is one and zero means no seat. Changing a limit does not release work. Security
-and data-loss items wait for the owner personally.
+is one and zero means no seat. Changing a limit does not release work.
+
+Security and data-loss items (`--kind security`, `--kind data-loss`) may be
+admitted by the owner or by a keyed delegate (D115), including a finding the
+delegate proposed itself. A delegate admit needs `--reason`, which is stored on
+the `queue.admitted` event; it cannot change the scope or the done condition and
+cannot lower the priority from `high` (`--for` is allowed). Each such admit is
+listed for seven days under **Admitted by delegate** in
+`queue list --needs-owner` and `another needs`, so the owner sees it after the
+fact. Rejecting, editing or releasing another agent's claim on one of these
+items stays the owner's, as do naming or removing a delegate and changing the
+grace period or a claim limit. Schema v19 drops the database CHECK that limited
+these rows to an owner admit.
 
 A private `another.agent/1` integration uses the authenticated compatibility
 `next` operation to claim the first eligible ready item. Selection, limit and

@@ -114,6 +114,8 @@ An installed build migrates with no flag, whatever its path: `cargo install`, a 
 
 While a build refuses a home, non-admission hooks still exit 0 and print nothing, so background notices do not interrupt the session. Supported native pre-edit admission hooks deny the edit instead of proceeding unguarded. Messages are not announced until the home is fixed. The reason is written once to `logs/hooks.log` in the home, and any normal command or `another doctor` prints it.
 
+v19 only drops a CHECK on `queue_items` (a keyed delegate may admit a security or data-loss item, D115). The backup taken before that upgrade is a complete home at its old schema, v18 for a home the previous build used. To roll back, restore that `another-v18-*.db` backup as below and run a v18 build. A v19 build will migrate it again; a v18 build refuses a v19 database.
+
 To restore a backup:
 
 ```sh
