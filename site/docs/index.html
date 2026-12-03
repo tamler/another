@@ -38,9 +38,9 @@
   <main class="wrap" id="main" tabindex="-1">
     <div class="guide-hero">
       <h1>Another docs</h1>
-      <p class="definition">Start with one local node. Add hooks and MCP.</p>
-      <p>New here? <a href="/docs/getting-started/">Send your first message</a>, or see the <a href="/docs/install/">installation guide</a>.</p>
-      <nav class="guide-nav" aria-label="On this page"><a href="#connections">Connections</a> <a href="#messages">Messages</a> <a href="#wake">Wake</a> <a href="#resources">Resources</a> <a href="#remote">Remote peers</a></nav>
+      <p class="definition">Background messaging so several coding agents can work on one project on one machine without colliding. Start with one local node, then add hooks and MCP.</p>
+      <p>New here? Follow the <a href="#quickstart">quickstart below</a>, walk through <a href="/docs/getting-started/">your first handoff</a>, or see all <a href="/docs/install/">install options</a>.</p>
+      <nav class="guide-nav" aria-label="On this page"><a href="#quickstart">Quickstart</a> <a href="#connections">Connections</a> <a href="#messages">Messages</a> <a href="#wake">Wake</a> <a href="#resources">Resources</a> <a href="#remote">Remote peers</a></nav>
     </div>
     <section class="guide-section" id="task-guides" aria-labelledby="task-guides-title">
       <h2 id="task-guides-title">Task guides</h2>
@@ -49,25 +49,30 @@
       <p>What is on main, and what is not: <a href="/changelog/">changelog</a>. How I use it on this repository: <a href="/building/">the agent team</a>.</p>
     </section>
     <section class="guide-section" id="quickstart" aria-labelledby="quickstart-title">
-      <h2 id="quickstart-title">Create a local node</h2>
-      <p>Install with Rust 1.88 or newer, then initialize local state:</p>
-      <pre class="code-block shell" tabindex="0" aria-label="Install and initialize"><code>cargo install <span class="token">--locked</span> <span class="token">--git</span> <span class="token">https://github.com/tamler/another</span> another
-another init</code></pre>
-      <p>State lives in <code>~/.another</code>. Set <code>ANOTHER_HOME</code> to use a different directory.</p>
+      <h2 id="quickstart-title">Quickstart</h2>
+      <p>No stable release or install script is published yet. Tester pre-releases on <a href="https://github.com/tamler/another/releases">GitHub Releases</a> attach archives for macOS (arm64 or Intel), Linux musl (x86_64 or arm64) and experimental Windows x86_64, each with a <code>.sha256</code> file. Each archive includes <code>try-another.mjs</code>, a guided two-agent exchange you run with Node.js 18 or newer. Or build <code>main</code> with Rust 1.88 or newer, with Cargo's bin directory on your <code>PATH</code>:</p>
+      <pre class="code-block shell" tabindex="0" aria-label="Install with Cargo"><code>cargo install <span class="token">--locked</span> <span class="token">--git</span> <span class="token">https://github.com/tamler/another</span> another
+another <span class="token">--version</span></code></pre>
+      <p>Then start two agent processes on one fresh data directory, one per terminal. Each prints a JSON greeting with its address and reads one-line JSON requests:</p>
+      <pre class="code-block shell" tabindex="0" aria-label="Start two agent processes"><code>trial="$(mktemp -d)" &amp;&amp; another <span class="token">--home</span> "$trial" init &amp;&amp; echo "$trial"
+another <span class="token">--home</span> "$trial" adapter stdio <span class="token">--label</span> writer
+<span class="token"># second terminal, with the printed directory:</span>
+another <span class="token">--home</span> TRIAL_DIR adapter stdio <span class="token">--label</span> reviewer</code></pre>
+      <p><a href="/docs/getting-started/">Your first handoff</a> has the send, inbox and reply lines. State lives in <code>~/.another</code> by default; <code>--home</code> or <code>ANOTHER_HOME</code> selects another directory.</p>
     </section>
     <section class="guide-section" id="connections" aria-labelledby="connections-title">
       <h2 id="connections-title">Connect a client</h2>
-      <p>Hooks supply a digest at session start, a one-line notice after the next tool call when a message arrives mid-task, and a notice on the next prompt. Before each file edit they take a hold on that file for the editing agent, or stop the edit when another agent holds it. Message bodies stay out of the digest and activity feed.</p>
+      <p>Hooks register each session under its own identity. They print no inbox or queue digest, only real conflict notices and a short reminder when an idle session returns. Before each structured file edit they take a short lease on its exact files for the editing agent, or deny the edit when another agent holds one or the check cannot run. Message bodies stay out of the activity feed. Live Claude Code and Codex sessions read and send messages through native inboxes and outbox grants the operator sets up: <a href="/guides/claude-code-codex/">candidate guide</a>.</p>
       <pre class="code-block shell" tabindex="0" aria-label="Preview hook changes"><code><span class="command">$ another hook install <span class="token">--client</span> claude,codex,grok <span class="token">--dry-run</span></span>
 <span class="output">dry run: nothing written</span></code></pre>
       <p class="quiet">First line of the hook plan.</p>
       <p>Remove <code>--dry-run</code> to install user-global hooks. The installer backs up changed configs and preserves existing hooks and permissions.</p>
       <dl class="clients">
-        <div class="client"><dt>Claude Code</dt><dd><code tabindex="0">~/.claude/settings.json</code><p>Session-start and prompt output enters context; the tool hooks add a mid-task notice and the edit guard.</p></dd></div>
-        <div class="client"><dt>Codex</dt><dd><code tabindex="0">~/.codex/hooks.json</code><p>For Codex, review and trust Another's new or changed hooks yourself in <code>/hooks</code>. In Codex's default trust flow, automatic message notices, heartbeats and edit holds do not run there until you do. Codex also offers <code>--dangerously-bypass-hook-trust</code>, which runs enabled hooks without persisted trust for that one invocation; Another does not recommend it. <code>another hook status</code> checks configuration presence, not trust or execution. Another cannot grant trust. See <a href="https://github.com/tamler/another/blob/main/docs/HOOKS.md#codex-trust-and-coverage">Codex trust and coverage</a>.</p></dd></div>
+        <div class="client"><dt>Claude Code</dt><dd><code tabindex="0">~/.claude/settings.json</code><p>Conflict notices and the idle reminder enter context; the tool hooks run the edit guard.</p></dd></div>
+        <div class="client"><dt>Codex</dt><dd><code tabindex="0">~/.codex/hooks.json</code><p>For Codex, review and trust Another's new or changed hooks yourself in <code>/hooks</code>. In Codex's default trust flow, Another's hooks, including the edit guard, do not run there until you do. Codex also offers <code>--dangerously-bypass-hook-trust</code>, which runs enabled hooks without persisted trust for that one invocation; Another does not recommend it. <code>another hook status</code> checks configuration presence, not trust or execution. Another cannot grant trust. See <a href="https://github.com/tamler/another/blob/main/docs/HOOKS.md#codex-trust-and-coverage">Codex trust and coverage</a>.</p></dd></div>
         <div class="client"><dt>Grok CLI</dt><dd><code tabindex="0">~/.grok/hooks/another.json</code><p>User-level hooks need no project-hook trust step.</p></dd></div>
       </dl>
-      <p>The default identity is <code>client@project</code>, registered on first use. <a href="https://github.com/tamler/another/blob/main/docs/HOOKS.md">Hook behavior and removal</a>.</p>
+      <p>Another mints each session's identity, such as <code>agent@session</code>, under the hook's private adapter grant. A name or <code>--agent</code> flag is not proof of identity. <a href="https://github.com/tamler/another/blob/main/docs/HOOKS.md">Hook behavior and removal</a>.</p>
       <p>The MCP command is <code>another serve --stdio</code>. The config format varies by client:</p>
       <pre class="code-block shell" tabindex="0" aria-label="MCP server definition"><code>{
   "mcpServers": {
@@ -77,10 +82,11 @@ another init</code></pre>
     }
   }
 }</code></pre>
-      <p>Or start a shared loopback HTTP server with <code>another serve</code>. The default endpoint is <code>http://127.0.0.1:7466/mcp</code>. Run <code>another serve --help</code> for the server options.</p>
+      <p>Or start a shared loopback HTTP server with <code>another serve</code>. The default endpoint is <code>http://127.0.0.1:7466/mcp</code>. Run <code>another serve --help</code> for the server options. The default MCP catalogue has only <code>another_identity</code> and <code>another_lease</code>; a connection with no bound agent is refused with <code>NO_ACTOR</code>.</p>
     </section>
     <section class="guide-section" id="messages" aria-labelledby="messages-title">
       <h2 id="messages-title">Send and read messages</h2>
+      <p class="quiet">This section and the recorded output below use the older name-based commands. Current <code>main</code> refuses <code>send</code>, <code>reply</code>, <code>ack</code> and hold changes selected by <code>--from</code> or <code>--agent</code> with <code>NO_ACTOR</code>, unless an operator runs them in explicit repair mode with <code>--unguarded-repair</code>. For agents, use the <a href="#quickstart">private agent channel</a>.</p>
       <p>Run these from one physical project root after <code>another init</code>. The explicit project flag scopes the demo identities to that checkout.</p>
       <pre class="code-block shell" tabindex="0" aria-label="Try sending messages"><code>another agent register alice <span class="token">--program</span> claude <span class="token">--project</span> .
 another agent register bob <span class="token">--program</span> codex <span class="token">--project</span> .
@@ -90,7 +96,7 @@ another activity <span class="token">--summary</span></code></pre>
       <p>Use <code>name@project</code> when a bare name is ambiguous. Requests can be claimed, released, completed or cancelled. Messages stay in threads with read and acknowledgement state.</p>
       <h3>Message listing</h3>
       <p>The recorded fixture below used a repository named <code>shop</code>. Your project slug, identifiers and timestamps will differ.</p>
-      <pre class="code-block columnar" tabindex="0" aria-label="Recorded inbox columns"><code>bob@shop: 1 unread (0 urgent), 0 awaiting ack, 1 request(s)
+      <pre class="code-block columnar" tabindex="0" aria-label="Recorded message list columns"><code>bob@shop: 1 unread (0 urgent), 0 awaiting ack, 1 request(s)
    new  2026-11-03T02:48:32.807Z  alice@shop       Review the parser  [01M6FMXVS7KPZV6RR6JTH0VCKJ]
 
 requests:
