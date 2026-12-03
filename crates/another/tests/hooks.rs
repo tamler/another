@@ -948,9 +948,86 @@ fn uninstall_after_user_edits_keeps_them_and_drops_installer_keys() {
             }
         })
     );
+    // Cursor requires `version` while any hooks remain, so the one install added stays.
     assert_eq!(
         env.read(".cursor/hooks.json"),
-        json!({ "hooks": { "afterFileEdit": [{ "command": "fmt.sh" }], "stop": [{ "command": "bell.sh" }] } })
+        json!({ "version": 1, "hooks": { "afterFileEdit": [{ "command": "fmt.sh" }], "stop": [{ "command": "bell.sh" }] } })
+    );
+}
+
+#[test]
+fn uninstall_drops_an_added_cursor_version_only_when_no_hooks_remain() {
+    let env = Env::new();
+    write_raw(&env, ".cursor/hooks.json", "{}");
+    env.ok(&["hook", "install", "--client", "cursor"]);
+    let mut cursor = env.read(".cursor/hooks.json");
+    cursor["hooks"]["stop"] = json!([{ "command": "bell.sh" }]);
+    env.write(".cursor/hooks.json", &cursor);
+    env.ok(&["hook", "uninstall", "--client", "cursor"]);
+    assert_eq!(
+        env.read(".cursor/hooks.json"),
+        json!({ "version": 1, "hooks": { "stop": [{ "command": "bell.sh" }] } })
+    );
+
+    let env = Env::new();
+    write_raw(&env, ".cursor/hooks.json", "{}");
+    env.ok(&["hook", "install", "--client", "cursor"]);
+    let mut cursor = env.read(".cursor/hooks.json");
+    cursor["note"] = json!("edited");
+    env.write(".cursor/hooks.json", &cursor);
+    env.ok(&["hook", "uninstall", "--client", "cursor"]);
+    assert_eq!(env.read(".cursor/hooks.json"), json!({ "note": "edited" }));
+}
+
+#[test]
+fn uninstall_keeps_a_codex_description_that_matched_ours_before_install() {
+    let env = Env::new();
+    env.write(
+        ".codex/hooks.json",
+        &json!({ "description": CODEX_DESCRIPTION, "hooks": {} }),
+    );
+    env.ok(&["hook", "install", "--client", "codex"]);
+    let mut codex = env.read(".codex/hooks.json");
+    codex["hooks"]["Stop"] = json!([{ "hooks": [{ "type": "command", "command": "notify.sh" }] }]);
+    env.write(".codex/hooks.json", &codex);
+    env.ok(&["hook", "uninstall", "--client", "codex"]);
+    assert_eq!(
+        env.read(".codex/hooks.json"),
+        json!({
+            "description": CODEX_DESCRIPTION,
+            "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "notify.sh" }] }] }
+        })
+    );
+}
+
+#[test]
+fn uninstall_drops_a_codex_description_install_filled() {
+    // Filled into a blank value: the blank value comes back.
+    let env = Env::new();
+    env.write(
+        ".codex/hooks.json",
+        &json!({ "description": "", "theme": "x" }),
+    );
+    env.ok(&["hook", "install", "--client", "codex"]);
+    let mut codex = env.read(".codex/hooks.json");
+    codex["note"] = json!("edited");
+    env.write(".codex/hooks.json", &codex);
+    env.ok(&["hook", "uninstall", "--client", "codex"]);
+    assert_eq!(
+        env.read(".codex/hooks.json"),
+        json!({ "description": "", "theme": "x", "note": "edited" })
+    );
+
+    // A file install created has no backup; the description install wrote goes.
+    let env = Env::new();
+    env.ok(&["hook", "install", "--client", "codex"]);
+    let mut codex = env.read(".codex/hooks.json");
+    codex["note"] = json!("edited");
+    env.write(".codex/hooks.json", &codex);
+    env.ok(&["hook", "uninstall", "--client", "codex"]);
+    assert_eq!(
+        env.read(".codex/hooks.json"),
+        json!({ "hooks": {}, "note": "edited" })
     );
 }
 

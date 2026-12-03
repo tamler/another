@@ -470,9 +470,11 @@ fn uninstall_from(client: Client, root: &mut Map<String, Value>) {
     }
 }
 
-/// After our entries are gone, drop keys install added that are still as install wrote
-/// them: the Codex description it filled, and (when the pre-install copy shows the file
-/// lacked them) a Cursor `version: 1` and an empty `hooks` object.
+/// After our entries are gone, undo keys install added that are still as install wrote
+/// them. The Codex description goes back to its pre-install value when install filled it
+/// (a file with no pre-install copy was created by install). With a pre-install copy, a
+/// Cursor `version: 1` the file lacked goes once no hooks remain (Cursor requires it while
+/// any do), and so does an empty `hooks` object the file lacked.
 fn drop_inserted_keys(
     client: Client,
     root: &mut Map<String, Value>,
@@ -484,12 +486,31 @@ fn drop_inserted_keys(
     if client == Client::Codex
         && root.get("description").and_then(Value::as_str) == Some(CODEX_DESCRIPTION)
     {
-        root.remove("description");
+        match pre.map(|p| p.get("description")) {
+            None | Some(None) => {
+                root.remove("description");
+            }
+            Some(Some(old)) => {
+                let filled = match old {
+                    Value::Null => true,
+                    Value::String(s) => s.trim().is_empty(),
+                    _ => false,
+                };
+                if filled {
+                    root.insert("description".into(), old.clone());
+                }
+            }
+        }
     }
     let Some(pre) = pre else {
         return;
     };
+    let no_hooks = root
+        .get("hooks")
+        .and_then(Value::as_object)
+        .is_none_or(Map::is_empty);
     if client == Client::Cursor
+        && no_hooks
         && !pre.contains_key("version")
         && root.get("version") == Some(&json!(1))
     {
