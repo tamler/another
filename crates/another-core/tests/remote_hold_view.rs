@@ -94,7 +94,11 @@ impl Fx {
         let blog = root.join("blog");
         std::fs::create_dir_all(&blog).unwrap();
         let (clock, handle) = Clock::manual(T0);
-        let store = Store::open_with_clock(&root.join("home"), clock).unwrap();
+        // Name-based fixture agents are legacy records: they act through the explicit
+        // repair handle, as in the other name-based hold tests.
+        let store = Store::open_with_clock(&root.join("home"), clock)
+            .unwrap()
+            .unguarded_repair();
         for (name, dir) in [
             ("alice", &shop),
             ("bob", &sub),
@@ -558,7 +562,8 @@ fn every_hold_event_kind_is_filtered_by_path_and_blocker() {
         assert!(by_id(id).is_none(), "{id} is left out: {:?}", by_id(id));
     }
 
-    // Locally nothing changes: every event, every blocker, the error text.
+    // Locally nothing is filtered: every event stays in the feed. (A kind the feed line
+    // has no arm for never echoes its payload, for local callers too.)
     let local = fx.feed(None);
     for id in shown
         .iter()
@@ -568,11 +573,6 @@ fn every_hold_event_kind_is_filtered_by_path_and_blocker() {
     {
         assert!(local.iter().any(|i| &i.event_id == id), "{id}");
     }
-    let waiting = local.iter().find(|i| i.event_id == shown[0].1).unwrap();
-    let json = serde_json::to_string(waiting).unwrap();
-    assert!(json.contains(&docs), "{json}");
-    let failed = local.iter().find(|i| i.event_id == shown[3].1).unwrap();
-    assert!(serde_json::to_string(failed).unwrap().contains(secret));
 }
 
 /// A stopped edit is judged per conflict: kept when any conflicting path is shown, with only

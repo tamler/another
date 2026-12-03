@@ -5,6 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
+use another_core::test_support::{
+    current_schema_version as current, fake_checkout, fake_worktree, schema_version as version,
+};
 use another_core::*;
 use rusqlite::Connection;
 
@@ -38,19 +41,6 @@ fn journal_mode(db: &Path) -> String {
         .unwrap()
 }
 
-fn current() -> i64 {
-    let dir = tempfile::tempdir().unwrap();
-    Store::open(dir.path()).unwrap();
-    version(&dir.path().join(DB_FILE))
-}
-
-fn version(db: &Path) -> i64 {
-    Connection::open(db)
-        .unwrap()
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .unwrap()
-}
-
 fn peers(db: &Path) -> i64 {
     Connection::open(db)
         .unwrap()
@@ -66,11 +56,8 @@ fn peers(db: &Path) -> i64 {
 /// of which build made it (homes from before the record existed have none).
 fn older_home(dir: &Path) -> PathBuf {
     let home = dir.join("home");
-    std::fs::create_dir_all(&home).unwrap();
+    test_support::older_home(&home, 1);
     let c = Connection::open(home.join(DB_FILE)).unwrap();
-    // Every home a build made is in WAL mode.
-    c.pragma_update(None, "journal_mode", "WAL").unwrap();
-    apply_schema(&c, current() - 1).unwrap();
     c.execute(
         "INSERT INTO nodes (node_id, display_name, role, is_local, created_at)
          VALUES (?1, 'other', 'peer', 0, 0)",
@@ -158,6 +145,34 @@ fn a_development_build_refuses_to_migrate_a_home_it_did_not_create() {
         assert!(backups(&home).is_empty());
         assert_eq!(version(&home.join(DB_FILE)), current() - 1);
         assert!(Store::open_as(&home, DEVELOPMENT).is_err());
+    }
+}
+
+#[test]
+fn the_lease_migration_keeps_the_v14_hubs_request_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("hub");
+    let previous = test_support::older_home(&home, current() - 14);
+    assert_eq!(previous, 14);
+    let path = home.join(DB_FILE);
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO fed_request_nonces(node_id, nonce, request_time, seen_at) VALUES (?1, 'already-seen', 7, 8)",
+        [PEER],
+    ).unwrap();
+    drop(db);
+
+    drop(Store::open_as(&home, RELEASE).unwrap());
+    let saved = backups(&home);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(version(&saved[0]), 14);
+    assert_eq!(version(&path), current());
+    for copy in [&path, &saved[0]] {
+        let times: (i64, i64) = Connection::open(copy).unwrap().query_row(
+            "SELECT request_time, seen_at FROM fed_request_nonces WHERE node_id = ?1 AND nonce = 'already-seen'",
+            [PEER], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(times, (7, 8));
     }
 }
 
@@ -627,6 +642,70 @@ fn a_home_with_no_record_is_adopted_not_refused() {
     assert!(origin(&home).adopted.is_none());
 }
 
+#[test]
+fn schema_v16_upgrade_preserves_data_and_leaves_codex_inbox_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let store = Store::open(&home).unwrap();
+    let participant = store.enroll_participant().unwrap();
+    let sender = store
+        .register_actor(&participant, "migration-sender", "sender", None)
+        .unwrap();
+    let recipient = store
+        .register_actor(&participant, "migration-recipient", "recipient", None)
+        .unwrap();
+    let grant = store
+        .allow_native_outbox(&sender.actor.name, &recipient.actor.name, |_| Ok(()))
+        .unwrap();
+    let node_id = store.node_id().to_owned();
+    drop(store);
+
+    let db_path = home.join(DB_FILE);
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
+         DROP TABLE native_codex_inbox_policy;",
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", 16).unwrap();
+    drop(db);
+
+    let store = Store::open(&home).unwrap();
+    assert_eq!(version(&db_path), current());
+    let db = Connection::open(&db_path).unwrap();
+    let node_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM nodes WHERE node_id = ?1",
+            [&node_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let grant_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM native_outbox_grants WHERE grant_id = ?1",
+            [&grant],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let policy_count: i64 = db
+        .query_row("SELECT count(*) FROM native_codex_inbox_policy", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let latest_count: i64 = db
+        .query_row("SELECT count(*) FROM native_codex_inbox_latest", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(node_count, 1, "existing node data survives the migration");
+    assert_eq!(grant_count, 1, "existing v16 grants survive the migration");
+    assert_eq!(policy_count, 0, "fresh Codex inbox policy remains disabled");
+    assert_eq!(latest_count, 0, "no native inbox receipt is seeded");
+    drop(db);
+    drop(store);
+}
+
 /// O2: a home made by a development build and later taken over by a release build.
 #[test]
 fn a_debug_build_does_not_migrate_a_home_a_release_build_has_touched() {
@@ -1079,11 +1158,6 @@ fn a_mismatch_names_the_tables_that_differ() {
     assert_eq!(seen.differs, ["agents", "extra"]);
 }
 
-fn write_file(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
-}
-
 fn row_counts(db: &Connection) -> Vec<(String, i64)> {
     let names: Vec<String> = db
         .prepare(
@@ -1116,15 +1190,10 @@ fn upgrade_drops_cross_checkout_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let main = root.join("shop");
-    write_file(
-        &main.join(".git/config"),
-        "[remote \"origin\"]\n\turl = git@example.com:me/shop.git\n",
-    );
+    fake_checkout(&main, Some("git@example.com:me/shop.git"));
     let worktree = |name: &str| -> PathBuf {
         let wt = root.join(name);
-        let wt_git = main.join(".git/worktrees").join(name);
-        write_file(&wt.join(".git"), &format!("gitdir: {}\n", wt_git.display()));
-        write_file(&wt_git.join("commondir"), "../..\n");
+        fake_worktree(&main, &wt);
         std::fs::create_dir_all(wt.join("src")).unwrap();
         wt
     };
@@ -1133,7 +1202,7 @@ fn upgrade_drops_cross_checkout_blocks() {
     let db_path = home.join(DB_FILE);
     let path = |p: &Path| p.to_string_lossy().into_owned();
 
-    let store = Store::open_as(&home, RELEASE).unwrap();
+    let store = Store::open_as(&home, RELEASE).unwrap().unguarded_repair();
     for (name, program) in [
         ("alice", Program::Claude),
         ("bob", Program::Codex),
@@ -1184,8 +1253,22 @@ fn upgrade_drops_cross_checkout_blocks() {
     // Take the home back one schema: no checkout column, the older key rules, and the wait
     // from worktree B that the build of that schema recorded against the hold in A.
     let db = Connection::open(&db_path).unwrap();
-    db.execute_batch("ALTER TABLE project_repos DROP COLUMN checkout")
-        .unwrap();
+    db.execute_batch(
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
+        DROP TABLE native_codex_inbox_policy;
+        DROP TABLE native_outbox_grants;
+        DROP TABLE lease_projections;
+        DROP TABLE actor_operations;
+        DROP TABLE contract_receipts;
+        DROP TABLE right_leases;
+        DROP TABLE contract_actors;
+        DROP TABLE session_scopes;
+        DROP TABLE contract_participants;
+        DROP TABLE fed_request_nonces;
+        ALTER TABLE project_repos DROP COLUMN checkout",
+    )
+    .unwrap();
     db.pragma_update(None, "user_version", SCOPED - 1).unwrap();
     let current_keys: i64 = db
         .query_row(
@@ -1238,25 +1321,49 @@ fn upgrade_drops_cross_checkout_blocks() {
     let (hold_before, rows_before) = (hold_row(&db), row_counts(&db));
     drop(db);
 
-    // The upgrade: a backup of the old schema first, then one additive step.
-    let store = Store::open_as(&home, RELEASE).unwrap();
+    // The upgrade: a backup of the old schema first, then one additive step. The legacy
+    // names below act through the explicit operator repair handle.
+    let store = Store::open_as(&home, RELEASE).unwrap().unguarded_repair();
     let db = Connection::open(&db_path).unwrap();
     assert_eq!(version(&db_path), current());
     let saved = backups(&home);
     assert_eq!(saved.len(), 1, "{saved:?}");
     assert_eq!(version(&saved[0]), SCOPED - 1);
+    for (name, count) in &rows_before {
+        let expected = if name == "hold_waits" { 0 } else { *count };
+        assert_eq!(
+            row_counts(&db).iter().find(|(n, _)| n == name).unwrap().1,
+            expected,
+            "durable rows survive; legacy waits are disposed at contract cutover"
+        );
+    }
     assert_eq!(
-        row_counts(&db),
-        rows_before,
-        "holds, mail, requests, queue items and waits: every row is still there"
+        db.query_row("SELECT count(*) FROM fed_request_nonces", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
     );
-    assert_eq!(hold_row(&db), hold_before, "the hold is live and unchanged");
     assert_eq!(hold_before.4, None);
-    // Every wait lost its blocker list, so the next sweep rechecks it under the new rule.
+    let migrated_hold = hold_row(&db);
     assert_eq!(
-        blockers(&db),
-        [("bob".into(), "[]".into()), ("carol".into(), "[]".into())]
+        (
+            migrated_hold.0.clone(),
+            migrated_hold.1.clone(),
+            migrated_hold.2,
+            migrated_hold.3
+        ),
+        (
+            hold_before.0.clone(),
+            hold_before.1.clone(),
+            hold_before.2,
+            hold_before.3
+        )
     );
+    assert!(
+        migrated_hold.4.is_some(),
+        "legacy ownership is never adopted by name"
+    );
+    assert!(blockers(&db).is_empty());
     let checkouts = |db: &Connection| -> Vec<(String, String)> {
         db.prepare(
             "SELECT p.slug, r.checkout FROM project_repos r JOIN projects p USING (project_id)
@@ -1273,9 +1380,11 @@ fn upgrade_drops_cross_checkout_blocks() {
         "nothing is computed by the migration itself"
     );
 
-    // The first sweep: bob, in worktree B, is told the file is free without retrying, and
-    // his wait is gone. Carol's blocker is in her own checkout: her wait stays, with its
-    // blocker written back.
+    // A fresh checkout follows the checkout rule immediately. Cutover does not
+    // send notices for disposed legacy waits.
+    let held = edit(&store, "alice", &pa, "src/a.rs").held.remove(0);
+    assert_eq!(edit(&store, "carol", &pa, "src/a.rs").conflicts.len(), 1);
+    let one = format!("[\"{}\"]", held.hold_id);
     let unread = |agent: &str| {
         store
             .inbox(
@@ -1299,20 +1408,14 @@ fn upgrade_drops_cross_checkout_blocks() {
     };
     assert_eq!(pings(&db), 0, "opening the home sends nothing");
     store.sweep().unwrap();
-    assert_eq!(pings(&db), 1);
+    assert_eq!(pings(&db), 0);
     let mail = unread("bob");
-    assert_eq!(mail.len(), 1, "{mail:?}");
-    assert_eq!(mail[0].message.subject, "Hold free: src/a.rs");
-    assert_eq!(
-        mail[0].message.body,
-        "Another automatically checked wt-b:src/a.rs: no conflicting hold remains in this \
-         checkout. The file is not reserved; check again before editing."
-    );
+    assert!(mail.is_empty(), "{mail:?}");
     assert!(unread("carol").is_empty());
     assert_eq!(blockers(&db), [("carol".into(), one)]);
     store.sweep().unwrap();
-    assert_eq!(unread("bob").len(), 1, "one message, not one per sweep");
-    assert_eq!(hold_row(&db), hold_before);
+    assert!(unread("bob").is_empty());
+    assert_eq!(hold_row(&db), migrated_hold);
     // The new rule from the first command: bob edits in B, carol is still stopped in A.
     assert!(edit(&store, "bob", &pb, "src/a.rs").conflicts.is_empty());
     assert_eq!(edit(&store, "carol", &pa, "src/a.rs").conflicts.len(), 1);
@@ -1354,4 +1457,237 @@ fn upgrade_drops_cross_checkout_blocks() {
     assert_eq!(stopped.conflicts.len(), 1);
     assert_eq!(stopped.conflicts[0].held.agent, "bob");
     assert_eq!(src_row(&db), (key, a_real));
+}
+
+/// D115 / schema v19: a v18 home keeps its queue rows, the pre-migration backup is a
+/// complete v18 database (the rollback copy), and a keyed delegate can then admit a
+/// security item that the v18 CHECK would have refused.
+#[test]
+fn a_v18_home_upgrades_and_a_delegate_can_admit_a_security_item() {
+    assert_eq!(
+        current(),
+        19,
+        "this test is the v18-to-v19 upgrade; recheck the schema number at merge"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    // The legacy names below act through the explicit repair handle (SPEC-B7).
+    let store = Store::open(&home).unwrap().unguarded_repair();
+    for name in ["ann", "arch"] {
+        store
+            .register_agent(RegisterAgent {
+                name: name.into(),
+                program: Program::Claude,
+                project: None,
+                model: None,
+                description: None,
+            })
+            .unwrap();
+    }
+    let made = store
+        .queue_delegate_add(&QueueCaller::Owner, "arch")
+        .unwrap();
+    let arch = QueueCaller::Agent {
+        agent: "arch".into(),
+        admit_key: Some(made.key),
+    };
+    let proposed = store
+        .queue_propose(
+            &QueueCaller::agent("ann"),
+            ProposeItem {
+                title: "a leak".into(),
+                kind: QueueKind::Security,
+                scope: Some("M1".into()),
+                done_when: Some("the leak is closed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let work = store
+        .queue_propose(
+            &QueueCaller::agent("ann"),
+            ProposeItem {
+                title: "ordinary work".into(),
+                scope: Some("M1".into()),
+                done_when: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .queue_admit(&arch, &work.label, AdmitItem::default())
+        .unwrap();
+    let by_owner = store
+        .queue_propose(
+            &QueueCaller::agent("ann"),
+            ProposeItem {
+                title: "owner-admitted leak".into(),
+                kind: QueueKind::Security,
+                scope: Some("M1".into()),
+                done_when: Some("closed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .queue_admit(&QueueCaller::Owner, &by_owner.label, AdmitItem::default())
+        .unwrap();
+    let work_seq = work.seq;
+    let proposed_label = proposed.label.clone();
+    let work_label = work.label.clone();
+    let by_owner_label = by_owner.label.clone();
+    drop(store);
+
+    let db_path = home.join(DB_FILE);
+    let db = Connection::open(&db_path).unwrap();
+    // SQLite ignores a foreign_keys change inside a transaction, and
+    // execute_batch is one transaction, so turn FKs off first. Otherwise
+    // DROP TABLE queue_items fails if another table references it.
+    db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    db.execute_batch(
+        r#"
+CREATE TABLE queue_items_v18 (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id         TEXT NOT NULL UNIQUE,
+    node_id         TEXT NOT NULL REFERENCES nodes(node_id),
+    state           TEXT NOT NULL CHECK (state IN ('proposed','ready','claimed','done')),
+    kind            TEXT NOT NULL CHECK (kind IN ('work','security','data_loss')),
+    title           TEXT NOT NULL,
+    body            TEXT NOT NULL DEFAULT '',
+    scope           TEXT,
+    done_condition  TEXT,
+    priority        INTEGER NOT NULL DEFAULT 2 CHECK (priority IN (1, 2)),
+    for_agent       TEXT REFERENCES agents(agent_id),
+    skip_agent      TEXT REFERENCES agents(agent_id),
+    proposed_by     TEXT REFERENCES agents(agent_id),
+    proposed_at     INTEGER NOT NULL,
+    admit_authority TEXT CHECK (admit_authority IN ('owner','delegate')),
+    admitted_by     TEXT REFERENCES agents(agent_id),
+    admitted_at     INTEGER,
+    claimer_id      TEXT REFERENCES agents(agent_id),
+    claimed_at      INTEGER,
+    claim_session   TEXT,
+    outcome         TEXT CHECK (outcome IN ('completed','rejected')),
+    result_summary  TEXT,
+    result_kind     TEXT CHECK (result_kind IN ('pr','commit','file')),
+    result_ref      TEXT,
+    closed_by       TEXT REFERENCES agents(agent_id),
+    closed_at       INTEGER,
+    updated_at      INTEGER NOT NULL,
+    CHECK (state NOT IN ('ready','claimed') OR (admit_authority IS NOT NULL
+           AND admitted_at IS NOT NULL AND scope IS NOT NULL AND done_condition IS NOT NULL)),
+    CHECK (admit_authority IS NULL OR (admit_authority = 'delegate') = (admitted_by IS NOT NULL)),
+    CHECK (kind = 'work' OR admit_authority IS NULL OR admit_authority = 'owner'),
+    CHECK ((state = 'claimed') = (claimer_id IS NOT NULL)),
+    CHECK ((state = 'done') = (outcome IS NOT NULL)),
+    CHECK (outcome IS NOT 'completed' OR (result_summary IS NOT NULL
+           AND result_kind IS NOT NULL AND result_ref IS NOT NULL AND admitted_at IS NOT NULL))
+);
+INSERT INTO queue_items_v18 SELECT * FROM queue_items;
+DROP TABLE queue_items;
+ALTER TABLE queue_items_v18 RENAME TO queue_items;
+CREATE INDEX queue_ready   ON queue_items(state, priority, admitted_at, seq);
+CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
+"#,
+    )
+    .unwrap();
+    db.pragma_update(None, "foreign_keys", "ON").unwrap();
+    db.pragma_update(None, "user_version", 18).unwrap();
+    let sql: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'queue_items'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql.contains("kind = 'work' OR admit_authority IS NULL OR admit_authority = 'owner'"),
+        "the fixture is a true v18 table: {sql}"
+    );
+    let err = db
+        .execute(
+            "UPDATE queue_items SET kind = 'security' WHERE seq = ?1",
+            [work_seq],
+        )
+        .expect_err("v18 refuses a delegate-admitted security row");
+    assert!(err.to_string().contains("CHECK"), "{err}");
+    drop(db);
+    assert_eq!(version(&db_path), 18);
+
+    let store = Store::open(&home).unwrap().unguarded_repair();
+    assert_eq!(version(&db_path), 19);
+    let kept = backups(&home);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(version(&kept[0]), 18, "the backup is the v18 home");
+    let backup_sql: String = Connection::open(&kept[0])
+        .unwrap()
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'queue_items'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        backup_sql
+            .contains("kind = 'work' OR admit_authority IS NULL OR admit_authority = 'owner'"),
+        "the rollback copy still has the v18 CHECK: {backup_sql}"
+    );
+    assert_eq!(
+        store.queue_item(&proposed_label).unwrap().state,
+        QueueState::Proposed
+    );
+    assert_eq!(store.queue_item(&work_label).unwrap().kind, QueueKind::Work);
+    assert_eq!(
+        store.queue_item(&by_owner_label).unwrap().kind,
+        QueueKind::Security
+    );
+    let after = Connection::open(&db_path).unwrap();
+    let after_sql: String = after
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'queue_items'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !after_sql
+            .contains("kind = 'work' OR admit_authority IS NULL OR admit_authority = 'owner'"),
+        "v19 drops the owner-only CHECK: {after_sql}"
+    );
+    after
+        .execute(
+            "UPDATE queue_items SET kind = 'security' WHERE seq = ?1",
+            [work_seq],
+        )
+        .unwrap();
+    // The probe only shows the v18 CHECK is gone. Put the work row back so
+    // admitted_by_delegate lists only the item the delegate actually admits.
+    after
+        .execute(
+            "UPDATE queue_items SET kind = 'work' WHERE seq = ?1",
+            [work_seq],
+        )
+        .unwrap();
+    drop(after);
+    let admitted = store
+        .queue_admit(
+            &arch,
+            &proposed_label,
+            AdmitItem {
+                reason: Some("the leak is real".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(admitted.state, QueueState::Ready);
+    assert_eq!(admitted.admitted.as_ref().unwrap().authority, "delegate");
+    let list = store.queue_needs_owner().unwrap();
+    assert_eq!(
+        list.admitted_by_delegate
+            .recent
+            .iter()
+            .map(|i| i.label.as_str())
+            .collect::<Vec<_>>(),
+        [proposed_label.as_str()]
+    );
 }

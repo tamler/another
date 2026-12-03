@@ -321,7 +321,8 @@ pub async fn activity(
     Query(params): Query<ActivityParams>,
 ) -> Response {
     let peer = peer.map(|p| p.0);
-    // A remote peer sees hold events only for holds its token may see.
+    // A token holder is a remote reader: the node's actor contract records stay local, and
+    // it sees hold events only for holds its token may see.
     let scope = peer.as_ref().map(|p| p.scope.clone());
     let query_store = store.clone();
     let detail = format!(
