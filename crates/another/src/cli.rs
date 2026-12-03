@@ -1111,6 +1111,11 @@ fn cli_hint(code: &str, message: &str) -> Option<&'static str> {
     if code == "db" && message.contains("database is locked") {
         return Some("Another process is writing to the database; run the command again.");
     }
+    if code == "db"
+        && (message.contains("disk I/O error") || message.contains("database or disk is full"))
+    {
+        return Some("Another could not write its database. Check free space and write access where the Another home is (for example with `df -h`), then run the command again.");
+    }
     None
 }
 
@@ -1862,7 +1867,23 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         _ => false,
     };
     if requires_actor && !cli.unguarded_repair {
-        return Err(another_core::Error::Forbidden("NO_ACTOR: names and --agent are not authority. Use the private another.agent/1 channel. An operator may explicitly leave guarded participation with --unguarded-repair for legacy records".into()).into());
+        let mut message = String::from("NO_ACTOR: names and --agent are not authority. Use the private another.agent/1 channel. An operator may explicitly leave guarded participation with --unguarded-repair for legacy records");
+        // next, note and done reject --owner: they are run as an agent.
+        if matches!(
+            cli.command,
+            Command::Queue(
+                crate::queue_cli::QueueCmd::Propose { .. }
+                    | crate::queue_cli::QueueCmd::Admit { .. }
+                    | crate::queue_cli::QueueCmd::Reject { .. }
+                    | crate::queue_cli::QueueCmd::Edit { .. }
+                    | crate::queue_cli::QueueCmd::Release { .. }
+            )
+        ) {
+            message.push_str(
+                ". To act as the owner at a terminal, add --owner (it asks you to type yes)",
+            );
+        }
+        return Err(another_core::Error::Forbidden(message).into());
     }
     let code = match cli.command {
         Command::Adapter(_) => unreachable!("handled above"),
