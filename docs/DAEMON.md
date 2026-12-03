@@ -4,7 +4,7 @@ Current participating policy: contract-minted actors authorize actions; names an
 
 `another serve` is the local daemon. The legacy repair service can serve MCP and the dashboard on loopback and run the operations below. Participating message/wake delivery reservations are not currently connected to private actor carriage, so these are not participating actor behaviors:
 
-- sweeps expired holds and overdue requests every 30 seconds, and releases queue claims with no sign of life for the grace period ([QUEUE.md](QUEUE.md#when-a-claim-is-released-automatically));
+- sweeps expired holds and overdue requests every 30 seconds, and releases legacy repair queue claims with no sign of life for the historical grace period (`another queue grace`). Participating queue claims need no sweep: they end at their lease deadline or at session end ([QUEUE.md](QUEUE.md#release-expiry-and-results));
 - asks each transport in use (Herdr) what it can see every 30 seconds, and records it per agent session ("The sweep", below);
 - wakes an idle agent session when a message is waiting and no hook has announced it ("Waking idle agents", below);
 - every 10 minutes, drops session rows and captured wake targets that have aged out.
