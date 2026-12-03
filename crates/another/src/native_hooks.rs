@@ -156,13 +156,16 @@ fn retain_actor(
     }
 }
 
+/// The event's actor, and the edit outcome its native payload reports. Both come from
+/// one mapping that used the adapter's retained parent binding, so a child's
+/// completion is never re-mapped without it.
 fn actor(
     store: &Store,
     env: &HookEnv,
     client: Client,
     event: HookEvent,
     input: &HookInput,
-) -> Result<RegisteredActor> {
+) -> Result<(RegisteredActor, Option<EditOutcome>)> {
     let instance = env.another_home.join("adapters/v1").join(client.as_str());
     private_dir(&instance)?;
     let native_session = input
@@ -205,17 +208,19 @@ fn actor(
         &root_key,
         store.register_actor(&participant, &root_key, client.as_str(), None)?,
     )?;
+    let outcome = binding.outcome;
     let Some(child) = binding.child_id.as_deref() else {
-        return Ok(root);
+        return Ok((root, outcome));
     };
     let child_key = binding_key(client, &binding.root_session, Some(child));
     if matches!(event, HookEvent::PostTool | HookEvent::SessionEnd) {
         // Resolve retained proof even after the parent closed, without reopening it.
-        return retain_actor(
+        let child = retain_actor(
             &instance,
             &child_key,
             store.resolve_registered_actor(&participant, &child_key)?,
-        );
+        )?;
+        return Ok((child, outcome));
     }
     let label = format!(
         "child-{}",
@@ -224,7 +229,7 @@ fn actor(
     let registered = store.register_actor(&participant, &child_key, &label, Some(&root.proof))?;
     let registered = retain_actor(&instance, &child_key, registered)?;
     remember_parent(&instance, child, &binding.root_session)?;
-    Ok(registered)
+    Ok((registered, outcome))
 }
 
 fn remember_parent(instance: &Path, child: &str, parent: &str) -> Result<()> {
@@ -300,7 +305,7 @@ pub fn event(
     client: Client,
     input: &HookInput,
 ) -> Result<String> {
-    let registered = actor(store, env, client, event, input)?;
+    let (registered, native_outcome) = actor(store, env, client, event, input)?;
     let proof = &registered.proof;
     if event == HookEvent::SessionEnd {
         let id = input
@@ -343,9 +348,7 @@ pub fn event(
             } else {
                 None
             };
-            let mut outcome = map_native_actor(profile(client), &input.raw, None)?
-                .outcome
-                .unwrap_or(EditOutcome::Unknown);
+            let mut outcome = native_outcome.unwrap_or(EditOutcome::Unknown);
             if client == Client::Codex
                 && outcome == EditOutcome::Success
                 && (revoked.is_some()

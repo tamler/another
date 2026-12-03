@@ -315,6 +315,69 @@ fn explicit_native_marker_read_returns_only_the_callers_proof_bound_mail() {
     assert_eq!(f.unread(&root.name), 2);
 }
 
+/// Gemini PR #329 review P1-1: a Grok child's PostToolUse carries child markers and is
+/// mapped through its retained parent binding, so its admitted edit completes and its
+/// exact file lease renews.
+#[test]
+fn a_grok_child_completion_records_its_outcome_and_renews_its_file() {
+    let f = Fixture::new();
+    f.event(
+        Client::Grok,
+        HookEvent::SessionStart,
+        json!({"sessionId":"grok-root"}),
+    );
+    f.event(
+        Client::Grok,
+        HookEvent::ChildStart,
+        json!({"sessionId":"grok-root", "subagentId":"grok-child-1"}),
+    );
+    let pre = f.event(Client::Grok, HookEvent::PreEdit, json!({"session_id":"grok-child-1", "agent_id":"grok-child-1", "tool_use_id":"grok-edit-1", "tool_name":"Edit", "tool_input":{"file_path":"grok-child.txt"}}));
+    assert!(pre.is_empty(), "{pre}");
+    let lease = |f: &Fixture| {
+        f.store
+            .right_leases()
+            .unwrap()
+            .into_iter()
+            .find(|l| {
+                l.subject_kind == SubjectKind::File
+                    && std::path::Path::new(&l.subject_key).ends_with("grok-child.txt")
+            })
+            .unwrap()
+    };
+    let before = lease(&f);
+    f.now.fetch_add(60_000, Ordering::SeqCst);
+    let post = hooks::run(
+        &f.store,
+        &f.env,
+        HookEvent::PostTool,
+        Client::Grok,
+        HookInput::parse(
+            &json!({"session_id":"grok-child-1", "agent_id":"grok-child-1", "hook_event_name":"PostToolUse", "tool_use_id":"grok-edit-1", "tool_name":"Edit", "tool_input":{"file_path":"grok-child.txt"}, "tool_response":{"success":true}, "cwd":f.dir.path()})
+                .to_string(),
+        ),
+    );
+    assert!(post.is_ok(), "{post:?}");
+    let operation = f
+        .store
+        .actor_operations()
+        .unwrap()
+        .into_iter()
+        .find(|o| o.call_id == "grok-edit-1")
+        .unwrap();
+    assert!(
+        operation.completed_at.is_some(),
+        "the child's edit completed"
+    );
+    assert_eq!(
+        operation.result.unwrap().outcome,
+        Some(another_core::EditOutcome::Success)
+    );
+    assert!(
+        lease(&f).expires_at > before.expires_at,
+        "the child's file lease renewed"
+    );
+}
+
 #[test]
 fn grok_child_end_closes_only_its_dependent_branch() {
     let f = Fixture::new();
