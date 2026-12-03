@@ -6,16 +6,17 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { constants } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import { access, mkdtemp, mkdir, open, rm } from 'node:fs/promises';
 
 const timeoutMs = 12_000;
 const closeTimeoutMs = 5_000;
+const forceExitMs = 2_000;
 const stderrLimit = 4_096;
-const executable = join(
-  fileURLToPath(new URL('.', import.meta.url)),
-  process.platform === 'win32' ? 'another.exe' : 'another',
-);
+// A real Another executable is several megabytes; a smaller one is a partial download.
+const minimumExecutableSize = 1024 * 1024;
+const folder = fileURLToPath(new URL('.', import.meta.url));
+const executable = join(folder, process.platform === 'win32' ? 'another.exe' : 'another');
 const archiveSuffix = {
   'darwin-arm64': 'aarch64-apple-darwin.tar.gz',
   'darwin-x64': 'x86_64-apple-darwin.tar.gz',
@@ -27,45 +28,91 @@ const archiveAdvice = archiveSuffix
   ? `This computer needs the archive whose name ends with ${archiveSuffix}. Download it with its .sha256 file and try again.`
   : `There is no Another archive for this computer (${process.platform} ${process.arch}).`;
 // Printed last on stdout after every run, so the first stderr line stays the failure.
-const feedbackPointer = 'To report what happened, see docs/FEEDBACK.md and run node tester-feedback.mjs --run';
+// The release archive is one flat folder; point only at what is in it, or at the web.
+const feedbackPointer = existsSync(join(folder, 'tester-feedback.mjs'))
+  ? 'To report what happened, run node tester-feedback.mjs --run'
+  : 'To report what happened, open https://github.com/tamler/another/issues/new?title=Tester%20feedback';
 const actorProcesses = [];
 let interrupted = false;
 let interruptCount = 0;
 let rejectInterruption;
 const interruption = new Promise((_, reject) => { rejectInterruption = reject; });
 interruption.catch(() => {});
+let executableIsScript = false;
+let scriptInterpreter;
+let finishing = false;
 
-// Waits for stdout to take the pointer: a pipe can be asynchronous, and exit would drop it.
-async function exitBeforeStart(message) {
-  process.stderr.write(`${message}\n`);
+// Prints the outcome and the pointer, then exits: open adapter pipes would otherwise keep
+// Node running. Waits for each write, because a pipe can be asynchronous.
+async function finish(failure) {
+  if (finishing) return;
+  finishing = true;
+  if (failure) await new Promise((resolve) => process.stderr.write(`${failure}\n`, resolve));
+  else await new Promise((resolve) => process.stdout.write('Handoff verified. Both agents received the expected message.\n', resolve));
   await new Promise((resolve) => process.stdout.write(`${feedbackPointer}\n`, resolve));
-  process.exit(1);
+  process.exit(failure ? 1 : 0);
 }
 
 function printable(text) {
   return text.replace(/[^\n\t\x20-\x7e -￿]/g, ' ').trim();
 }
 
-// The executable's header names the operating system and processor it was built for.
-// Scripts and formats not recognised here are left for the system to judge.
-async function builtForAnotherComputer() {
-  if (process.platform === 'win32') return false;
-  const header = Buffer.alloc(20);
+function damagedExecutable() {
+  return `${executable} is incomplete or damaged, so it could not run.\n` +
+    'Download the archive again, check it against its .sha256 file, and extract it again.';
+}
+
+// Where the header says the program and section tables end. A file shorter than that
+// was cut off.
+function headerTablesEnd(header, elf, machO) {
+  if (elf && header[4] === 2 && header[5] === 1) {
+    const programs = header.readBigUInt64LE(0x20) + BigInt(header.readUInt16LE(0x36) * header.readUInt16LE(0x38));
+    const sections = header.readBigUInt64LE(0x28) + BigInt(header.readUInt16LE(0x3a) * header.readUInt16LE(0x3c));
+    return programs > sections ? programs : sections;
+  }
+  if (machO) return 32n + BigInt(header.readUInt32LE(20));
+  return 0n;
+}
+
+// Reads the executable's header before it runs. A file the system cannot run would
+// otherwise be handed to /bin/sh, which reports a confusing syntax error.
+async function inspectExecutable() {
+  if (process.platform === 'win32') return undefined;
+  const header = Buffer.alloc(256);
+  let bytesRead;
+  let size;
   let file;
   try {
     file = await open(executable, 'r');
-    const { bytesRead } = await file.read(header, 0, header.length, 0);
-    if (bytesRead < header.length) return false;
+    size = (await file.stat()).size;
+    ({ bytesRead } = await file.read(header, 0, header.length, 0));
   } catch {
-    return false;
+    return undefined;
   } finally {
     await file?.close();
   }
+  if (header.toString('latin1', 0, 2) === '#!') {
+    executableIsScript = true;
+    scriptInterpreter = printable(header.toString('latin1', 2, bytesRead).split('\n')[0]).split(/\s+/)[0];
+    return undefined;
+  }
+  if (bytesRead < 64) return damagedExecutable();
   const elf = header.readUInt32BE(0) === 0x7f454c46;
   const machO = header.readUInt32LE(0) === 0xfeedfacf;
   const universal = header.readUInt32BE(0) === 0xcafebabe;
   const windows = header.readUInt16BE(0) === 0x4d5a;
-  if (!elf && !machO && !universal && !windows) return false;
+  if (!elf && !machO && !universal && !windows) return damagedExecutable();
+  if (builtForAnotherComputer(header, elf, machO, universal)) {
+    return `${executable} is built for a different computer, so it could not run on this computer.\n${archiveAdvice}`;
+  }
+  if (size < minimumExecutableSize || BigInt(size) < headerTablesEnd(header, elf, machO)) {
+    return damagedExecutable();
+  }
+  return undefined;
+}
+
+// The header names the operating system and processor the executable was built for.
+function builtForAnotherComputer(header, elf, machO, universal) {
   if (process.platform === 'linux') {
     const machine = { x64: 62, arm64: 183 }[process.arch];
     return !elf || (machine !== undefined && header.readUInt16LE(18) !== machine);
@@ -103,17 +150,14 @@ async function checkExecutable() {
       return notExecutable();
     }
   }
-  if (await builtForAnotherComputer()) {
-    return `${executable} is built for a different computer, so it could not run on this computer.\n${archiveAdvice}`;
-  }
-  return undefined;
+  return inspectExecutable();
 }
 
 if (Number(process.versions.node.split('.')[0]) < 18) {
-  await exitBeforeStart('Node.js 18 or newer is required for this test.');
+  await finish('Node.js 18 or newer is required for this test.');
 }
 const executableProblem = await checkExecutable();
-if (executableProblem) await exitBeforeStart(executableProblem);
+if (executableProblem) await finish(executableProblem);
 
 let workRoot;
 try {
@@ -122,7 +166,7 @@ try {
   const advice = process.platform === 'win32'
     ? 'Set TEMP to a folder you can write to, for example $env:TEMP = "$PWD" in PowerShell, and run node try-another.mjs again.'
     : 'Set TMPDIR to a folder you can write to and run it again, for example: TMPDIR="$PWD" node try-another.mjs';
-  await exitBeforeStart(`Could not create a temporary folder in ${tmpdir()} (${error?.code ?? 'unknown error'}).\n${advice}`);
+  await finish(`Could not create a temporary folder in ${tmpdir()} (${error?.code ?? 'unknown error'}).\n${advice}`);
 }
 const anotherHome = join(workRoot, 'home');
 const projectDirectory = join(workRoot, 'project');
@@ -163,7 +207,15 @@ function withTimeout(promise, duration, message) {
 }
 
 function describeSpawnError(error) {
-  if (error?.code === 'ENOENT') return missingExecutable();
+  if (error?.code === 'ENOENT') {
+    if (!existsSync(executable)) return missingExecutable();
+    // The file is there; the program the system needs to start it is not.
+    if (scriptInterpreter) {
+      return `${executable} could not start because ${scriptInterpreter}, named on its first line, is missing.\n` +
+        'The archive contains the Another program itself. Extract the whole archive again and run try-another.mjs from the extracted folder.';
+    }
+    return `${executable} could not start because a system file it needs is missing.\n${archiveAdvice}`;
+  }
   if (error?.code === 'EACCES') return notExecutable();
   return `Could not start ${executable} (${error?.code ?? 'unknown error'}).\n${archiveAdvice}`;
 }
@@ -210,6 +262,11 @@ function createActor(label) {
       return `Another was stopped by ${exit.signal} before it finished.${anotherSaid()}${gatekeeper}`;
     }
     if (exit && exit.code !== 0) {
+      // The system could not run the file and /bin/sh tried it as a script instead.
+      if (!executableIsScript && stderrText.startsWith(`${executable}:`) &&
+        /syntax error|exec format error|cannot execute/i.test(stderrText)) {
+        return damagedExecutable();
+      }
       return `Another exited with status ${exit.code} before it finished.${anotherSaid()}`;
     }
     return `Another closed before returning a response.${anotherSaid()}`;
@@ -274,6 +331,7 @@ function createActor(label) {
     hasClosed() {
       return childClosed;
     },
+    pid: child.pid,
   };
 
   actorProcesses.push(actor);
@@ -369,8 +427,20 @@ async function main() {
   process.stdout.write(`Reviewer → writer: ${reviewerMessage}\n`);
 }
 
-// The first interrupt asks each adapter to finish; another one stops them now.
-// Either way the temporary files are removed once the adapters have exited.
+// Leaves without waiting further for adapters that ignored the stop, naming them.
+async function forceExit() {
+  const running = actorProcesses.filter((actor) => !actor.hasClosed()).map((actor) => actor.pid);
+  if (running.length === 0) {
+    await rm(workRoot, { recursive: true, force: true }).catch(() => {});
+    await finish('Test interrupted.');
+  }
+  await finish(`Test interrupted.\nAnother is still running as process ${running.join(', ')}. ` +
+    `Its temporary files were kept in ${workRoot}.`);
+}
+
+// The first interrupt asks each adapter to finish; a second one stops them and exits
+// within a few seconds even if they ignore it; a third exits at once. The temporary
+// files are removed once the adapters have exited.
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => {
     interrupted = true;
@@ -380,6 +450,8 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
       if (interruptCount > 1) actor.terminate();
       else actor.stop();
     }
+    if (interruptCount === 2) setTimeout(forceExit, forceExitMs);
+    if (interruptCount > 2) forceExit();
   });
 }
 
@@ -408,10 +480,4 @@ if (processesClosed) {
   failure = `${failure ?? 'Another is still running.'}\nIts temporary files were kept in ${workRoot}.`;
 }
 
-if (failure) {
-  process.stderr.write(`${failure}\n`);
-  process.exitCode = 1;
-} else {
-  process.stdout.write('Handoff verified. Both agents received the expected message.\n');
-}
-process.stdout.write(`${feedbackPointer}\n`);
+await finish(failure);
