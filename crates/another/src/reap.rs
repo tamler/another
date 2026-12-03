@@ -262,6 +262,14 @@ pub fn plan(store: &Store, target: &str, grace_seconds: i64) -> anyhow::Result<R
                 )),
             },
         }
+        if let Some(pid) = resource.pid {
+            if store.resource_pid_unverified(&resource.resource_id)? {
+                plan.blockers.push(format!(
+                    "pid {pid} was recorded before the v20 upgrade and may now belong to another process; check it, stop it by hand, then `another release {} --stopped`",
+                    resource.resource_id
+                ));
+            }
+        }
     }
     if plan.age_seconds.unwrap_or(0) < grace_seconds {
         plan.blockers.push(format!(

@@ -157,7 +157,10 @@ A development build must use its own throwaway `ANOTHER_HOME`, never the live
 home. Schema migration takes a verified backup, is transactional, and refuses
 unknown/newer schemas. Quiesce participating writers and upgrade the binaries,
 daemon and integrations together. Legacy claims are disposed at cutover, not
-adopted by name. [Upgrade safety](docs/DOCTOR.md).
+adopted by name. The v20 upgrade gives a resource left lapsed with no lapse time
+the upgrade time as its lapse time, and `another reap` will not stop a pid
+recorded before that upgrade; stop it by hand, then
+`another release <id> --stopped`. [Upgrade safety](docs/DOCTOR.md).
 
 In explicit operator repair mode, edit hooks match the physical checkout while
 keeping its registered path spelling. If both a symlink and its resolved path

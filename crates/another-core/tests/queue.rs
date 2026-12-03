@@ -1992,6 +1992,7 @@ fn migration_adds_only_queue_tables() {
          DROP TABLE contract_participants;
          DROP TABLE fed_request_nonces;
          DROP TABLE transport_sessions;
+         ALTER TABLE resources DROP COLUMN pid_unverified;
          ALTER TABLE project_repos DROP COLUMN checkout;",
     )
     .unwrap();

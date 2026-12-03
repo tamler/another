@@ -804,7 +804,9 @@ impl Store {
                 )?;
                 tx.execute(
                     "UPDATE resources SET endpoint = coalesce(?2, endpoint), port = coalesce(?3, port),
-                       pid = coalesce(?4, pid), purpose = coalesce(?5, purpose), mode = ?6,
+                       pid = coalesce(?4, pid),
+                       pid_unverified = CASE WHEN ?4 IS NULL THEN pid_unverified ELSE 0 END,
+                       purpose = coalesce(?5, purpose), mode = ?6,
                        project_id = coalesce(?7, project_id)
                      WHERE resource_id = ?1",
                     params![
@@ -1272,6 +1274,21 @@ impl Store {
         })
     }
 
+    /// True when the resource's pid was recorded before the v20 upgrade and no adoption has
+    /// supplied one since: nothing ties it to the process that holds that number now, so
+    /// reap refuses to stop it.
+    pub fn resource_pid_unverified(&self, resource_id: &str) -> Result<bool> {
+        self.read(|conn| {
+            conn.query_row(
+                "SELECT pid_unverified FROM resources WHERE resource_id = ?1",
+                [resource_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("unknown resource {resource_id:?}")))
+        })
+    }
+
     /// Log that an agent asked for a reap (it is never executed from MCP).
     pub fn note_reap_request(&self, agent: &str, target: &str, reason: &str) -> Result<()> {
         self.write(|tx| {
@@ -1350,9 +1367,9 @@ impl Store {
             if aliases != 0 { return Err(Error::Conflict("another registered resource uses this pid".into())); }
             if let Some(rid) = resource_id {
                 let resource = get_resource(tx, rid, tx.now)?;
-                let lapsed_at: Option<i64> = tx.query_row("SELECT lapsed_at FROM resources WHERE resource_id=?1", [rid], |row| row.get(0))?;
+                let (lapsed_at, pid_unverified): (Option<i64>, bool) = tx.query_row("SELECT lapsed_at, pid_unverified FROM resources WHERE resource_id=?1", [rid], |row| Ok((row.get(0)?, row.get(1)?)))?;
                 let grace_ms = grace_seconds.checked_mul(1000).ok_or_else(|| Error::Invalid("grace is too large".into()))?;
-                if resource_node(tx, rid)? != tx.node_id || resource.status != "lapsed" || resource.pid != Some(pid)
+                if resource_node(tx, rid)? != tx.node_id || resource.status != "lapsed" || resource.pid != Some(pid) || pid_unverified
                     || lapsed_at.and_then(|at| tx.now.checked_sub(at)).is_none_or(|elapsed| elapsed < grace_ms) {
                     return Err(Error::Conflict("resource is no longer the eligible lapsed process".into()));
                 }

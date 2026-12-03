@@ -220,6 +220,49 @@ fn reap_requires_lapse_grace_and_confirmation() {
         .any(|i| i["kind"] == "resource.reaped"));
 }
 
+/// #336 review P1-2: a pid recorded before the v20 upgrade may name a different process
+/// now, so the plan names that and a confirmed reap does not signal it, even past grace.
+#[test]
+fn reap_refuses_a_pid_recorded_before_the_v20_upgrade() {
+    #[cfg(windows)]
+    hosted_ci::require_hosted_runner();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    setup(home);
+    let mut child = sleeper();
+    let pid = child.id().to_string();
+    let reg = json(
+        home,
+        &[
+            "resource", "register", "long_job", "old-run", "--agent", "alice", "--pid", &pid,
+        ],
+    );
+    let id = reg["resource"]["resource_id"].as_str().unwrap().to_string();
+    json(home, &["release", &id, "--agent", "alice"]);
+    rusqlite::Connection::open(home.join(another_core::DB_FILE))
+        .unwrap()
+        .execute(
+            "UPDATE resources SET pid_unverified = 1 WHERE resource_id = ?1",
+            [&id],
+        )
+        .unwrap();
+
+    let plan = json(home, &["reap", &id, "--grace", "0"]);
+    assert_eq!(plan["eligible"], false, "{plan}");
+    assert!(
+        plan["blockers"].as_array().unwrap().iter().any(|b| b
+            .as_str()
+            .unwrap()
+            .contains("recorded before the v20 upgrade")),
+        "{plan}"
+    );
+    let refused = another(home, &["reap", &id, "--grace", "0", "--confirm"]);
+    assert!(!refused.status.success());
+    assert!(child.try_wait().unwrap().is_none(), "still running");
+    drop(child.stdin.take());
+    child.wait().unwrap();
+}
+
 #[tokio::test]
 async fn mcp_reap_never_terminates() {
     hosted_ci::require_hosted_runner();
