@@ -23,6 +23,8 @@ archive, open `START-HERE.md`. [Downloads](https://github.com/tamler/another/rel
 
 Install Git, Rust 1.88 or newer, and your platform's linker and build tools. See the instructions for [macOS](https://toanother.one/docs/install/macos/), [Linux](https://toanother.one/docs/install/linux/), or [experimental native Windows](https://toanother.one/docs/install/windows/). The project currently distributes source through GitHub.
 
+After the first release, you can skip the toolchain. On macOS and Linux, download `install.sh` from [GitHub Releases](https://github.com/tamler/another/releases) and run `sh install.sh VERSION`; it verifies the archive's SHA-256 checksum before unpacking. On Windows x86_64, download the release zip and its `.sha256` file and [verify it](docs/VERIFY.md#windows). Until then, install with Cargo:
+
 ```sh
 cargo install --locked --git https://github.com/tamler/another another
 another --version
