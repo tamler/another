@@ -542,6 +542,12 @@ fn a_decoy_patch_cannot_replace_a_writers_real_target() {
     assert!(f
         .event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"patch-covered", "tool_name":"apply_patch", "tool_input":{"command":decoy, "path":"decoy.txt"}}))
         .is_empty());
+    // A folder Codex names as its working folder is not a target.
+    std::fs::create_dir(f.dir.path().join("src")).unwrap();
+    let in_folder = "*** Begin Patch\n*** Add File: src/new.txt\n+new\n*** End Patch\n";
+    assert!(f
+        .event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"patch-folder", "tool_name":"apply_patch", "tool_input":{"command":in_folder, "path":"src"}}))
+        .is_empty());
 }
 
 #[test]

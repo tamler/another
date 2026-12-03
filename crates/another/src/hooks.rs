@@ -771,7 +771,8 @@ impl HookInput {
     /// Refuses ([`AMBIGUOUS_TARGETS`]) when the write set has more than one possible
     /// source: any other tool carrying a patch where `apply_patch` keeps one, an
     /// `apply_patch` call with two different patches, or one with a path key its headers
-    /// do not name. A decoy can then never stand in for the real target.
+    /// do not name (an existing folder, which Codex may send as its working folder, is
+    /// not a target). A decoy can then never stand in for the real target.
     pub fn edit_paths(&self) -> std::result::Result<Vec<String>, &'static str> {
         let Some(input) = &self.tool_input else {
             return Ok(Vec::new());
@@ -828,7 +829,13 @@ impl HookInput {
             }
             _ => return Err(AMBIGUOUS_TARGETS),
         }
-        if keyed.iter().any(|p| !out.contains(p)) {
+        // Codex may name the folder it works in. A folder is never a file target, so
+        // only a path that is not an existing folder must be one of the headers.
+        let folder = |p: &str| match &self.cwd {
+            Some(cwd) => cwd.join(p).is_dir(),
+            None => Path::new(p).is_dir(),
+        };
+        if keyed.iter().any(|p| !out.contains(p) && !folder(p)) {
             return Err(AMBIGUOUS_TARGETS);
         }
         Ok(out)
