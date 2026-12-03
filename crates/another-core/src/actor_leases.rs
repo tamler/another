@@ -546,6 +546,21 @@ fn load_lease(conn: &Connection, id: &str) -> Result<RightLease> {
 }
 
 fn file_subject_key(key: &str) -> Result<String> {
+    let (link, target) = file_subject_spellings(key)?;
+    Ok(link.unwrap_or(target))
+}
+
+/// Every key a file subject is checked under (D55): its physical target, and, when the
+/// named file is itself a link, the link entry too. Holds resolve a link to its target,
+/// so the target key is what a hold, a checkout and an edit of either spelling share.
+fn file_subject_keys(key: &str) -> Result<Vec<String>> {
+    let (link, target) = file_subject_spellings(key)?;
+    Ok(std::iter::once(target).chain(link).collect())
+}
+
+/// The link entry's key (`None` when the named file is not a link) and the physical
+/// target's key.
+fn file_subject_spellings(key: &str) -> Result<(Option<String>, String)> {
     let path = std::path::Path::new(key);
     // The serving process's folder is not the caller's (a daemon or MCP server
     // serves many callers), so a relative target is refused, never guessed. The
@@ -556,21 +571,26 @@ fn file_subject_key(key: &str) -> Result<String> {
         ));
     }
     let absolute = path.to_path_buf();
-    let canonical =
-        if std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink()) {
-            crate::repo::resolve_existing(
-                absolute
-                    .parent()
-                    .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
-            )
-            .join(
-                absolute
-                    .file_name()
-                    .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
-            )
-        } else {
-            crate::repo::resolve_existing(&absolute)
-        };
+    let target = file_key(crate::repo::resolve_existing(&absolute))?;
+    if !std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok((None, target));
+    }
+    let link = file_key(
+        crate::repo::resolve_existing(
+            absolute
+                .parent()
+                .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
+        )
+        .join(
+            absolute
+                .file_name()
+                .ok_or_else(|| Error::Invalid("exact file target required".into()))?,
+        ),
+    )?;
+    Ok(((link != target).then_some(link), target))
+}
+
+fn file_key(canonical: std::path::PathBuf) -> Result<String> {
     if canonical.is_dir() {
         return Err(Error::Invalid("exact file target required".into()));
     }
@@ -942,6 +962,14 @@ impl Store {
             if let Some(saved) = replay(tx, &actor, request, &hash)? {
                 return Ok(saved);
             }
+            // One checkout is one lease: a link is checked out as its physical target,
+            // the key a hold or an edit of either spelling also takes (D55).
+            let mut input = input.clone();
+            if input.subject_kind == SubjectKind::File {
+                if let Some(target) = file_subject_keys(&input.subject_key)?.into_iter().next() {
+                    input.subject_key = target;
+                }
+            }
             let lease = checkout_tx(tx, &actor, &input, "checkout")?;
             save(tx, &actor, request, &hash, &lease)?;
             Ok(lease)
@@ -1191,20 +1219,23 @@ fn begin_actor_edit_tx(
         return Ok(saved);
     }
     let mut refs = Vec::new();
+    // A target that is a link is admitted as the link and as its target (D55).
     for target in targets {
-        let lease = checkout_tx(
-            tx,
-            actor,
-            &CheckoutRight {
-                subject_kind: SubjectKind::File,
-                subject_key: target.clone(),
-                ttl_seconds,
-            },
-            "edit_admission",
-        )?;
-        let reference = LeaseRef::from(&lease);
-        if !refs.contains(&reference) {
-            refs.push(reference);
+        for key in file_subject_keys(target)? {
+            let lease = checkout_tx(
+                tx,
+                actor,
+                &CheckoutRight {
+                    subject_kind: SubjectKind::File,
+                    subject_key: key,
+                    ttl_seconds,
+                },
+                "edit_admission",
+            )?;
+            let reference = LeaseRef::from(&lease);
+            if !refs.contains(&reference) {
+                refs.push(reference);
+            }
         }
     }
     let receipt = EditReceipt {

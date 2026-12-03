@@ -678,3 +678,108 @@ fn contract_lease_and_edit_records_never_federate_and_the_feed_shows_no_payload(
         );
     }
 }
+
+/// Gemini PR #329 review P1-2 and D55: a file that is itself a link is checked both as the
+/// link and as its target, whichever spelling each actor names and whichever entry point
+/// (edit admission, a single checkout or a compatibility hold) it uses.
+#[cfg(unix)]
+#[test]
+fn a_link_and_its_target_are_one_subject_for_every_entry_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    let project = work.to_string_lossy().into_owned();
+    let real = work.join("src/real.rs");
+    let link = work.join("src/link.rs");
+    std::fs::write(&real, "fn real() {}\n").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let real = real.to_string_lossy().into_owned();
+    let link = link.to_string_lossy().into_owned();
+    let conflict = |what: &str, result: Result<()>| match result {
+        Err(Error::Conflict(m)) => assert!(m.contains("subject held by actor"), "{what}: {m}"),
+        Err(e) => panic!("{what}: expected a held-subject conflict, got {e}"),
+        Ok(()) => panic!("{what}: admitted concurrently on the same file"),
+    };
+    let checkout = |store: &Store, proof: &ActorProof, id: &str, key: &str| {
+        store
+            .checkout_right(
+                proof,
+                id,
+                CheckoutRight {
+                    subject_kind: SubjectKind::File,
+                    subject_key: key.into(),
+                    ttl_seconds: None,
+                },
+            )
+            .map(|_| ())
+    };
+    // Each case starts on a fresh node: A takes the first spelling, B tries the second.
+    let fresh = || {
+        let store = Store::open_in_memory(Clock::System).unwrap();
+        let grant = store.enroll_participant().unwrap();
+        let a = store.register_actor(&grant, "root-a", "a", None).unwrap();
+        let b = store.register_actor(&grant, "root-b", "b", None).unwrap();
+        (store, a.proof, b.proof)
+    };
+
+    let (store, a, b) = fresh();
+    store
+        .begin_actor_edit(&a, "a", std::slice::from_ref(&real), None)
+        .unwrap();
+    conflict(
+        "edit real, then edit link",
+        store
+            .begin_actor_edit(&b, "b", std::slice::from_ref(&link), None)
+            .map(|_| ()),
+    );
+
+    let (store, a, b) = fresh();
+    checkout(&store, &a, "a", &real).unwrap();
+    conflict(
+        "checkout real, then checkout link",
+        checkout(&store, &b, "b", &link),
+    );
+
+    let (store, a, b) = fresh();
+    checkout(&store, &a, "a", &link).unwrap();
+    conflict(
+        "checkout link, then edit real",
+        store
+            .begin_actor_edit(&b, "b", std::slice::from_ref(&real), None)
+            .map(|_| ()),
+    );
+
+    let (store, a, b) = fresh();
+    store
+        .begin_actor_edit(&a, "a", std::slice::from_ref(&link), None)
+        .unwrap();
+    conflict(
+        "edit link, then checkout real",
+        checkout(&store, &b, "b", &real),
+    );
+    store
+        .clone()
+        .unguarded_repair()
+        .ensure_project("operator", &project)
+        .unwrap();
+    let hold = act(
+        &store,
+        &b,
+        "hold-link",
+        CompatibilityAction::Hold {
+            project: project.clone(),
+            paths: vec!["src/link.rs".into()],
+            ttl_seconds: Some(600),
+        },
+    );
+    match hold {
+        Err(Error::Conflict(m)) => assert!(m.contains("subject held by actor"), "{m}"),
+        Err(e) => panic!("edit link, then hold link: expected a conflict, got {e}"),
+        Ok(v) => assert!(
+            v["projection"]["granted"]
+                .as_array()
+                .is_none_or(|g| g.is_empty()),
+            "edit link, then hold link: granted concurrently: {v}"
+        ),
+    }
+}
