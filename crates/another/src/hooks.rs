@@ -470,6 +470,60 @@ fn uninstall_from(client: Client, root: &mut Map<String, Value>) {
     }
 }
 
+/// After our entries are gone, drop keys install added that are still as install wrote
+/// them: the Codex description it filled, and (when the pre-install copy shows the file
+/// lacked them) a Cursor `version: 1` and an empty `hooks` object.
+fn drop_inserted_keys(
+    client: Client,
+    root: &mut Map<String, Value>,
+    pre: Option<&Map<String, Value>>,
+) {
+    if contains_ours(root) {
+        return;
+    }
+    if client == Client::Codex
+        && root.get("description").and_then(Value::as_str) == Some(CODEX_DESCRIPTION)
+    {
+        root.remove("description");
+    }
+    let Some(pre) = pre else {
+        return;
+    };
+    if client == Client::Cursor
+        && !pre.contains_key("version")
+        && root.get("version") == Some(&json!(1))
+    {
+        root.remove("version");
+    }
+    if !pre.contains_key("hooks")
+        && root
+            .get("hooks")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+    {
+        root.remove("hooks");
+    }
+}
+
+/// The newest backup of `path` that holds no Another entries: the file as it was before
+/// install. Backups are `<path>.another-backup-<digits>`, so names sort by time.
+fn pre_install_copy(path: &Path) -> Option<(String, Map<String, Value>)> {
+    let name = path.file_name()?.to_string_lossy().to_string();
+    let prefix = format!("{name}.another-backup-");
+    let mut backups: Vec<PathBuf> = std::fs::read_dir(path.parent()?)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect();
+    backups.sort();
+    backups
+        .iter()
+        .rev()
+        .filter_map(|b| read_json(b).ok().flatten())
+        .find(|(text, _)| !mentions_ours(text))
+}
+
 fn contains_ours(root: &Map<String, Value>) -> bool {
     serde_json::to_string(root).is_ok_and(|s| mentions_ours(&s))
 }
@@ -504,7 +558,26 @@ fn plan_config(client: Client, env: &HookEnv, install: bool) -> Result<FileChang
         match &before {
             None => (ChangeKind::Unchanged, None),
             Some(b) => {
+                let pre = if client == Client::Grok || !contains_ours_text(b) {
+                    None
+                } else {
+                    pre_install_copy(&path)
+                };
+                // Unedited since install: installing into the pre-install copy reproduces
+                // the file exactly, so write that copy's bytes back.
+                if let Some((text, map)) = &pre {
+                    let mut again = map.clone();
+                    if install_into(client, env, &mut again).is_ok() && render(&again)? == *b {
+                        return Ok(FileChange {
+                            path: path.display().to_string(),
+                            change: ChangeKind::Update,
+                            backup: None,
+                            after: Some(text.clone()),
+                        });
+                    }
+                }
                 uninstall_from(client, &mut root);
+                drop_inserted_keys(client, &mut root, pre.as_ref().map(|(_, m)| m));
                 let grok_now_empty = client == Client::Grok
                     && root
                         .get("hooks")
