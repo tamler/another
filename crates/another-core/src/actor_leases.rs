@@ -83,6 +83,12 @@ pub(crate) fn validate_projection(
         .optional()?;
     if let Some(id) = id {
         let lease = load_lease(tx, &id)?;
+        // The mapping outlives its lease. Once that lease is released or expired the
+        // subject is no longer held, so a caller naming no lease acts on it unheld. A
+        // reference to the ended lease is still refused below.
+        if expected.is_none() && (lease.released_at.is_some() || lease.expires_at <= tx.now) {
+            return Ok(());
+        }
         if expected != Some(&LeaseRef::from(&lease)) {
             return Err(Error::Forbidden(
                 "STALE_GENERATION: exact current lease reference is required".into(),

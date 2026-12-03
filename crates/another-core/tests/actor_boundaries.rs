@@ -426,6 +426,104 @@ fn a_worker_actor_completes_another_actors_request() {
     );
 }
 
+/// Gemini PR #329 review P1-3: a request whose earlier claim was released or expired is
+/// open again, so any eligible actor completes it without a lease reference. A stale
+/// reference to the ended claim is still refused.
+#[test]
+fn an_open_request_completes_after_an_earlier_claim_ended() {
+    let (clock, now) = Clock::manual(1_800_000_000_000);
+    let s = Store::open_in_memory(clock).unwrap();
+    let p = s.enroll_participant().unwrap();
+    let a = s.register_actor(&p, "a", "a", None).unwrap();
+    let b = s.register_actor(&p, "b", "b", None).unwrap();
+    let c = s.register_actor(&p, "c", "c", None).unwrap();
+    let open = |id: &str| {
+        act(
+            &s,
+            &a.proof,
+            id,
+            CompatibilityAction::Send {
+                to: vec![b.actor.name.clone(), c.actor.name.clone()],
+                subject: "do work".into(),
+                body: "request".into(),
+                create_request: true,
+                due_in_seconds: None,
+            },
+        )
+        .unwrap()["projection"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let claim = |id: &str, rid: &str| -> LeaseRef {
+        let claim = act(
+            &s,
+            &b.proof,
+            id,
+            CompatibilityAction::ClaimRequest {
+                request_id: rid.into(),
+            },
+        )
+        .unwrap();
+        let lease: RightLease = serde_json::from_value(
+            claim["leases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["subject_kind"] == "request")
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        LeaseRef::from(&lease)
+    };
+    let complete = |actor: &ActorProof, id: &str, rid: &str, lease: Option<LeaseRef>| {
+        act(
+            &s,
+            actor,
+            id,
+            CompatibilityAction::Request {
+                request_id: rid.into(),
+                request_action: RequestAction::Complete,
+                ttl_seconds: None,
+                lease,
+                note: None,
+            },
+        )
+    };
+
+    // Expired claim.
+    let expired = open("send-expired");
+    let stale = claim("claim-expired", &expired);
+    now.fetch_add(121_000, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        complete(&b.proof, "complete-stale", &expired, Some(stale)).is_err(),
+        "a stale reference to the ended claim is refused"
+    );
+    complete(&c.proof, "complete-expired", &expired, None).unwrap();
+    assert_eq!(s.request(&expired).unwrap().status, RequestStatus::Done);
+
+    // Released claim.
+    let released = open("send-released");
+    let lease = claim("claim-released", &released);
+    act(
+        &s,
+        &b.proof,
+        "release",
+        CompatibilityAction::Request {
+            request_id: released.clone(),
+            request_action: RequestAction::Release,
+            ttl_seconds: None,
+            lease: Some(lease),
+            note: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.request(&released).unwrap().status, RequestStatus::Open);
+    complete(&c.proof, "complete-released", &released, None).unwrap();
+    assert_eq!(s.request(&released).unwrap().status, RequestStatus::Done);
+}
+
 /// PR #296 review P2: mail from a minted actor on a spoke is delivered on the hub; the
 /// actor's public directory entry travels with federation sync.
 #[test]
