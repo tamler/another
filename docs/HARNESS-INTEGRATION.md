@@ -375,7 +375,9 @@ creates a new grant.
    the draft receipt, for example
    `{"op":"send","id":"review-42","sha256":"DIGEST_FROM_RECEIPT","attempt":"first"}`.
    A successful hook response contains `"outbox":"sent"` and the message ID.
-   Reading either working file leaves the mailbox untouched.
+   Reading either working file leaves the mailbox untouched. Edit, MultiEdit
+   and any other writing tool on an outbox file are refused, for every
+   session, as is a Write that names the file by any other path.
 3. A missing send receipt or `no_receipt` means delivery is unconfirmed.
    The message may already be in the recipient's inbox. Keep the same draft bytes, ID and
    digest. Read the submit file if Claude requires it before overwriting,

@@ -474,10 +474,17 @@ pub fn event(
             }
             if let Some(write) = &outbox {
                 write.pre(store, proof)?;
-            } else if client == Client::Codex
-                && crate::native_outbox::targets_outbox(&env.another_home, &targets)
-            {
-                return Ok(deny(client, "Outbox edits require one canonical Add or whole-line Update of the granted draft or submit file."));
+            } else if crate::native_outbox::targets_outbox(&env.another_home, &targets) {
+                // Any other writing tool on the outbox, from any client, is refused: only
+                // the recognized canonical write is checked against the grant.
+                return Ok(deny(
+                    client,
+                    if client == Client::Codex {
+                        "Outbox edits require one canonical Add or whole-line Update of the granted draft or submit file."
+                    } else {
+                        "Outbox edits require one Write of the whole granted draft or submit file at its exact path."
+                    },
+                ));
             }
             let admission = if let Some(read) = &inbox {
                 read.pre(store, proof, &targets)?;
