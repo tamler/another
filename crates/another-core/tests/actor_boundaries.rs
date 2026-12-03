@@ -516,3 +516,165 @@ fn a_relative_file_subject_is_refused_not_resolved_from_the_serving_process() {
     }
     assert!(store.right_leases().unwrap().is_empty());
 }
+
+/// Gemini PR #329 P0-1: contract, actor, lease and edit records, and an actor session's
+/// close and resume, stay on their node. They name exact local paths, private outbox and
+/// inbox directories and participant ids. The directory entry an actor needs for mail
+/// still federates, and the local feed shows each record without its payload.
+#[test]
+fn contract_lease_and_edit_records_never_federate_and_the_feed_shows_no_payload() {
+    const LOCAL_ONLY: [&str; 8] = [
+        "contract.enrolled",
+        "actor.registered",
+        "lease.checked_out",
+        "lease.renewed",
+        "lease.released",
+        "edit.completed",
+        "session.closed",
+        "session.resumed",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("private-vault");
+    std::fs::create_dir(&vault).unwrap();
+    let secret_file = vault.join("tax-return-2026.pdf");
+    let secret_path = secret_file.to_string_lossy().into_owned();
+    let other_path = vault.join("ledger.txt").to_string_lossy().into_owned();
+
+    // Every B7 record, written on the node it happens on.
+    let exercise = |store: &Store, key: &str| {
+        let grant = store.enroll_participant().unwrap();
+        let actor = store.register_actor(&grant, key, "worker", None).unwrap();
+        let receipt = store
+            .begin_actor_edit(
+                &actor.proof,
+                "edit-1",
+                std::slice::from_ref(&secret_path),
+                None,
+            )
+            .unwrap();
+        store
+            .complete_actor_edit(&actor.proof, "edit-1", EditOutcome::Success)
+            .unwrap();
+        store
+            .renew_right(&actor.proof, "renew-1", receipt.targets[0].clone())
+            .unwrap();
+        let lease = store
+            .checkout_right(
+                &actor.proof,
+                "checkout-1",
+                CheckoutRight {
+                    subject_kind: SubjectKind::File,
+                    subject_key: other_path.clone(),
+                    ttl_seconds: None,
+                },
+            )
+            .unwrap();
+        store
+            .release_right(&actor.proof, "release-1", LeaseRef::from(&lease))
+            .unwrap();
+        store.end_actor_session(&actor.proof, "end-1").unwrap();
+        store.resume_actor(&actor.proof, None).unwrap();
+        (grant, actor)
+    };
+
+    let hub = Store::open_in_memory(Clock::System).unwrap();
+    let spoke = Store::open_in_memory(Clock::System).unwrap();
+    let peer = Store::open_in_memory(Clock::System).unwrap();
+    hub.set_node_name("hub").unwrap();
+    spoke.set_node_name("spoke").unwrap();
+    peer.set_node_name("peer").unwrap();
+    for joiner in [&spoke, &peer] {
+        let code = hub
+            .create_invite("https://hub.example", &Perm::ALL, 3600)
+            .unwrap();
+        let (invite, req) = joiner.prepare_join(&code).unwrap();
+        let resp = hub.accept_pairing(&req).unwrap();
+        joiner.complete_join(&invite, &resp).unwrap();
+    }
+
+    // Push: the spoke's records never leave it.
+    let (grant, spoke_actor) = exercise(&spoke, "spoke-root");
+    let (pushed, _) = spoke.outbound_events(0, 10_000).unwrap();
+    let pushed_kinds: Vec<&str> = pushed.iter().map(|e| e.kind.as_str()).collect();
+    assert!(
+        pushed_kinds.contains(&"agent.registered"),
+        "the actor's directory entry still federates: {pushed_kinds:?}"
+    );
+    for kind in LOCAL_ONLY {
+        assert!(
+            !pushed_kinds.contains(&kind),
+            "{kind} was pushed: {pushed_kinds:?}"
+        );
+    }
+    let wire = serde_json::to_string(&pushed).unwrap();
+    assert!(
+        !wire.contains("private-vault"),
+        "a local path left the node"
+    );
+    assert!(
+        !wire.contains(&grant.participant_id),
+        "a participant id left the node"
+    );
+    let report = hub
+        .ingest(spoke.node_id(), &pushed, &[spoke.node_entry().unwrap()])
+        .unwrap();
+    assert!(report.rejected.is_empty());
+
+    // Pull: the hub's own records never reach a reader, and neither do the spoke's.
+    exercise(&hub, "hub-root");
+    let page = hub.pull_for(peer.node_id(), 0, 10_000).unwrap();
+    let pulled_kinds: Vec<&str> = page.events.iter().map(|e| e.kind.as_str()).collect();
+    for kind in LOCAL_ONLY {
+        assert!(
+            !pulled_kinds.contains(&kind),
+            "{kind} was pulled: {pulled_kinds:?}"
+        );
+    }
+    assert!(!serde_json::to_string(&page.events)
+        .unwrap()
+        .contains("private-vault"));
+    peer.ingest(hub.node_id(), &page.events, &page.nodes)
+        .unwrap();
+    let seen = serde_json::to_string(&peer.activity(ActivityQuery::default()).unwrap()).unwrap();
+    assert!(!seen.contains("private-vault"), "{seen}");
+
+    // The local feed lists each record without its payload: no path, no participant.
+    let feed = spoke
+        .activity(ActivityQuery {
+            limit: 500,
+            ..ActivityQuery::default()
+        })
+        .unwrap();
+    let local: Vec<&ActivityItem> = feed
+        .items
+        .iter()
+        .filter(|i| LOCAL_ONLY.contains(&i.kind.as_str()))
+        .collect();
+    let local_kinds: Vec<&str> = local.iter().map(|i| i.kind.as_str()).collect();
+    for kind in LOCAL_ONLY {
+        assert!(
+            local_kinds.contains(&kind),
+            "{kind} missing from the local feed"
+        );
+    }
+    let shown = serde_json::to_string(&local).unwrap();
+    assert!(!shown.contains("private-vault"), "{shown}");
+    assert!(!shown.contains(&grant.participant_id), "{shown}");
+    assert!(!shown.contains(&spoke_actor.proof.secret));
+
+    // A remote reader's feed leaves the node's private records out entirely.
+    let shared = spoke
+        .shared_activity(ActivityQuery {
+            limit: 500,
+            ..ActivityQuery::default()
+        })
+        .unwrap();
+    assert!(!shared.items.is_empty());
+    for item in &shared.items {
+        assert!(
+            !LOCAL_ONLY.contains(&item.kind.as_str()),
+            "{} reached a remote reader",
+            item.kind
+        );
+    }
+}
