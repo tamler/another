@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -45,8 +46,182 @@ def run(binary: Path, home: Path, cwd: Path, *args: str, expected: int = 0) -> s
     )
     output = result.stdout + result.stderr
     if result.returncode != expected:
-        fail(f"{args!r}: expected exit {expected}, got {result.returncode}: {output}")
+        fail(f"command failed: expected exit {expected}, got {result.returncode}")
     return output
+
+
+def contract_event(
+    binary: Path,
+    home: Path,
+    cwd: Path,
+    request_id: str,
+    operation: dict[str, object],
+    *,
+    expected: int = 0,
+) -> dict[str, object]:
+    env = os.environ.copy()
+    env["HOME"] = str(home.parent)
+    env["USERPROFILE"] = str(home.parent)
+    env["APPDATA"] = str(home.parent / "AppData" / "Roaming")
+    env["XDG_CONFIG_HOME"] = str(home.parent / ".config")
+    env["ANOTHER_HOME"] = str(home)
+    env.pop("ANOTHER_AGENT", None)
+    env.pop("ANOTHER_LOG", None)
+    envelope = {
+        "major": 1,
+        "minor": 0,
+        "request_id": request_id,
+        "required_features": ["leases", "exact_targets"],
+        "operation": operation,
+    }
+    result = subprocess.run(
+        [str(binary), "--json", "adapter", "event"],
+        cwd=cwd,
+        env=env,
+        input=json.dumps(envelope),
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != expected:
+        fail(f"authenticated contract operation failed: expected exit {expected}, got {result.returncode}")
+    if expected:
+        return {"error": (result.stdout + result.stderr)}
+    try:
+        response = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        fail("authenticated contract operation returned invalid JSON")
+    if response.get("request_id") != request_id:
+        fail("authenticated contract response did not match its request id")
+    return response
+
+
+def register_actor(binary: Path, home: Path, project: Path, label: str) -> dict[str, object]:
+    enrollment = json.loads(run(binary, home, project, "--json", "adapter", "enroll"))
+    grant_path = Path(enrollment["private_grant_path"])
+    if enrollment.get("contract") != "another.agent/1" or not grant_path.is_file():
+        fail("private actor enrollment did not produce its local grant")
+    grant = json.loads(grant_path.read_text(encoding="utf-8"))
+    response = contract_event(
+        binary,
+        home,
+        project,
+        f"register-{label}-{secrets.token_hex(8)}",
+        {
+            "operation": "register",
+            "participant": grant,
+            "native_key": f"archive-e2e:{label}",
+            "label": label,
+            "parent": None,
+        },
+    )
+    actor = response["result"]
+    if not isinstance(actor, dict) or not isinstance(actor.get("proof"), dict):
+        fail("private actor registration returned no actor capability")
+    return actor
+
+
+def actor_event(
+    binary: Path,
+    home: Path,
+    project: Path,
+    actor: dict[str, object],
+    operation: dict[str, object],
+    request_prefix: str,
+) -> dict[str, object]:
+    response = contract_event(
+        binary,
+        home,
+        project,
+        f"{request_prefix}-{secrets.token_hex(8)}",
+        {"actor": actor["proof"], **operation},
+    )
+    result = response.get("result")
+    if not isinstance(result, dict):
+        fail("authenticated contract response has no typed result")
+    return result
+
+
+def edit_begin(
+    binary: Path, home: Path, project: Path, actor: dict[str, object], path: Path, label: str
+) -> dict[str, object]:
+    return actor_event(
+        binary,
+        home,
+        project,
+        actor,
+        {"operation": "edit_begin", "targets": [str(path)], "ttl_seconds": 300},
+        f"{label}-edit-begin",
+    )
+
+
+def edit_complete(
+    binary: Path,
+    home: Path,
+    project: Path,
+    actor: dict[str, object],
+    receipt: dict[str, object],
+    label: str,
+) -> None:
+    actor_event(
+        binary,
+        home,
+        project,
+        actor,
+        {
+            "operation": "edit_complete",
+            "call_id": receipt["call_id"],
+            "outcome": "success",
+        },
+        f"{label}-edit-complete",
+    )
+
+
+def release_target(
+    binary: Path,
+    home: Path,
+    project: Path,
+    actor: dict[str, object],
+    receipt: dict[str, object],
+    label: str,
+) -> None:
+    targets = receipt.get("targets")
+    if not isinstance(targets, list) or len(targets) != 1 or not isinstance(targets[0], dict):
+        fail("edit admission returned no unique target lease")
+    lease = targets[0]
+    actor_event(
+        binary,
+        home,
+        project,
+        actor,
+        {"operation": "release", "lease": {"lease_id": lease["lease_id"], "generation": lease["generation"]}},
+        f"{label}-release",
+    )
+
+
+def assert_conflict(
+    binary: Path,
+    home: Path,
+    project: Path,
+    actor: dict[str, object],
+    holder_id: str,
+    path: Path,
+    label: str,
+) -> None:
+    receipt = contract_event(
+        binary,
+        home,
+        project,
+        f"{label}-conflict-{secrets.token_hex(8)}",
+        {
+            "operation": "edit_begin",
+            "actor": actor["proof"],
+            "targets": [str(path)],
+            "ttl_seconds": 300,
+        },
+        expected=3,
+    )
+    if f"subject held by actor {holder_id} " not in receipt.get("error", ""):
+        fail(f"{label} did not receive the expected held-subject conflict")
 
 
 def verify_sidecar(archive: Path) -> None:
@@ -79,7 +254,12 @@ def safe_member(name: str, root: str, filename: str) -> bool:
 
 def extract_verified(archive: Path, target: str, filename: str, destination: Path) -> Path:
     root = archive.name.removesuffix(".tar.gz").removesuffix(".zip")
-    expected = {f"{root}/{item}" for item in (filename, "LICENSE", "NOTICE", "README.md")}
+    demo = "try-another.mjs"
+    feedback = "tester-feedback.mjs"
+    expected = {
+        f"{root}/{item}"
+        for item in (filename, "LICENSE", "NOTICE", "README.md", "START-HERE.md", demo, feedback)
+    }
     binary_path = destination / filename
 
     if archive.suffix == ".zip":
@@ -103,8 +283,9 @@ def extract_verified(archive: Path, target: str, filename: str, destination: Pat
                 files.add(entry.filename)
             if files != expected:
                 fail(f"unexpected archive entries: {sorted(files)}")
-            with bundle.open(f"{root}/{filename}") as source, binary_path.open("wb") as sink:
-                shutil.copyfileobj(source, sink)
+            for name in (filename, demo, feedback):
+                with bundle.open(f"{root}/{name}") as source, (destination / name).open("wb") as sink:
+                    shutil.copyfileobj(source, sink)
     else:
         with tarfile.open(archive, "r:gz") as bundle:
             files = set()
@@ -122,15 +303,16 @@ def extract_verified(archive: Path, target: str, filename: str, destination: Pat
                 files.add(entry.name)
             if files != expected:
                 fail(f"unexpected archive entries: {sorted(files)}")
-            source = bundle.extractfile(f"{root}/{filename}")
-            if source is None:
-                fail("verified archive is missing its binary")
-            with source, binary_path.open("wb") as sink:
-                shutil.copyfileobj(source, sink)
+            for name in (filename, demo, feedback):
+                source = bundle.extractfile(f"{root}/{name}")
+                if source is None:
+                    fail(f"verified archive is missing {name}")
+                with source, (destination / name).open("wb") as sink:
+                    shutil.copyfileobj(source, sink)
 
     if target != "x86_64-pc-windows-msvc":
         binary_path.chmod(binary_path.stat().st_mode | stat.S_IXUSR)
-    print("PASS: archive contents; extracted only binary")
+    print("PASS: archive contents; extracted binary and tester scripts")
     return binary_path
 
 
@@ -141,93 +323,64 @@ def exercise(binary: Path, home: Path, project: Path, version: str) -> None:
     print("PASS: packaged binary --version")
 
     run(binary, home, project, "init")
-    run(
+    alice = register_actor(binary, home, project, "alice")
+    bob = register_actor(binary, home, project, "bob")
+    bob_name = bob["actor"]["name"]
+    sent = actor_event(
         binary,
         home,
         project,
-        "agent",
-        "register",
-        "alice",
-        "--program",
-        "other",
-        "--project",
-        str(project),
+        alice,
+        {
+            "operation": "compatibility",
+            "action": {
+                "action": "send",
+                "to": [bob_name],
+                "subject": "archive e2e",
+                "body": "verified archive",
+                "create_request": False,
+                "due_in_seconds": None,
+            },
+        },
+        "alice-send",
     )
-    run(
-        binary,
-        home,
-        project,
-        "agent",
-        "register",
-        "bob",
-        "--program",
-        "other",
-        "--project",
-        str(project),
-    )
-    sent = json.loads(run(
-        binary,
-        home,
-        project,
-        "--json",
-        "send",
-        "--from",
-        "alice",
-        "--to",
-        "bob",
-        "--subject",
-        "archive e2e",
-        "--body",
-        "verified archive",
-    ))
     inbox = json.loads(
-        run(binary, home, project, "--json", "inbox", "--agent", "bob", "--unread")
+        run(binary, home, project, "--json", "inbox", "--agent", str(bob_name), "--unread")
     )
-    message_id = sent.get("message_id")
+    projection = sent.get("projection", {})
+    message_id = projection.get("message_id") if isinstance(projection, dict) else None
     recipient = inbox.get("agent")
     received = any(
         item.get("message_id") == message_id
+        and item.get("from") == alice["actor"]["name"]
         and item.get("role") == "to"
         and recipient in item.get("to", [])
         for item in inbox.get("messages", [])
     )
-    if not message_id or not recipient or not received:
+    if not message_id or recipient != bob_name or not received:
         fail("bob did not receive the sent message as a direct recipient")
-    print("PASS: init, two agents, and mail delivery")
+    print("PASS: init, two privately enrolled actors, and authenticated mail delivery")
 
-    run(
-        binary,
-        home,
-        project,
-        "hold",
-        "acquire",
-        "--agent",
-        "alice",
-        "--project",
-        str(project),
-        "README.md",
-    )
-    conflict = run(
-        binary, home, project, "hold", "check", "--agent", "bob", "README.md", expected=3
-    )
-    if "alice" not in conflict:
-        fail(f"hold conflict did not identify alice: {conflict}")
-    run(
-        binary,
-        home,
-        project,
-        "hold",
-        "release",
-        "--agent",
-        "alice",
-        "--project",
-        str(project),
-        "README.md",
-    )
-    clear = run(binary, home, project, "hold", "check", "--agent", "bob", "README.md")
-    if "no conflicts" not in clear.lower():
-        fail(f"released hold still conflicts: {clear}")
-    print("PASS: hold conflict and release")
+    target = project / "shared.txt"
+    target.write_text("baseline\n", encoding="utf-8")
+    alice_admission = edit_begin(binary, home, project, alice, target, "alice")
+    if len(alice_admission.get("targets", [])) != 1:
+        fail("Alice did not receive exact-target edit admission")
+    assert_conflict(binary, home, project, bob, alice["actor"]["actor_id"], target, "bob")
+    target.write_text("alice wrote after admission\n", encoding="utf-8")
+    edit_complete(binary, home, project, alice, alice_admission, "alice")
+    release_target(binary, home, project, alice, alice_admission, "alice")
+
+    bob_admission = edit_begin(binary, home, project, bob, target, "bob")
+    target.write_text("bob wrote after admission\n", encoding="utf-8")
+    edit_complete(binary, home, project, bob, bob_admission, "bob")
+    if target.read_text(encoding="utf-8") != "bob wrote after admission\n":
+        fail("file contents did not reflect Bob's post-admission write")
+    assert_conflict(binary, home, project, alice, bob["actor"]["actor_id"], target, "alice-reciprocal")
+    release_target(binary, home, project, bob, bob_admission, "bob")
+    actor_event(binary, home, project, alice, {"operation": "session_end"}, "alice-session-end")
+    actor_event(binary, home, project, bob, {"operation": "session_end"}, "bob-session-end")
+    print("PASS: exact edit admission, reciprocal conflict, file writes, and release")
 
 
 def main() -> None:
@@ -257,6 +410,43 @@ def main() -> None:
         project.mkdir()
         subprocess.run(["git", "init", "--quiet", str(project)], check=True)
         exercise(binary, home, project, crate_version)
+        demo = scratch / "try-another.mjs"
+        trial_temp = scratch / "temporary tester files"
+        trial_temp.mkdir()
+        env = dict(os.environ, TMPDIR=str(trial_temp), TMP=str(trial_temp), TEMP=str(trial_temp))
+        command = ["node", str(demo)]
+        success = "Handoff verified. Both agents received the expected message."
+        result = subprocess.run(command, cwd=project, env=env, capture_output=True, text=True, timeout=60)
+        if result.returncode or success not in result.stdout.splitlines():
+            fail(f"packaged tester handoff failed: {result.stderr.strip()} {result.stdout.strip()}")
+        if any(trial_temp.iterdir()):
+            fail("tester handoff left temporary data after a successful run")
+        feedback = [
+            "node", str(scratch / "tester-feedback.mjs"), "--no-prompt", "--run",
+            "--stuck", f"nowhere, files under {project}",
+        ]
+        result = subprocess.run(feedback, cwd=project, env=env, capture_output=True, text=True, timeout=120)
+        report = result.stdout
+        if (
+            result.returncode
+            or f"- Another: another {crate_version}\n" not in report
+            or "- try-another result: verified reply seen, exit 0 (run by this report)\n" not in report
+            or not re.search(r"^- Executable SHA-256: [0-9a-f]{64}$", report, re.MULTILINE)
+            or "Nothing was sent." not in result.stderr
+        ):
+            fail(f"packaged feedback report is incomplete: {result.stderr.strip()} {report.strip()}")
+        if str(scratch) in report or str(project) in report or str(trial_temp) in report:
+            fail("packaged feedback report kept a local path")
+        if any(trial_temp.iterdir()):
+            fail("feedback report run left temporary data")
+        print("PASS: packaged feedback report with a real tester handoff and redacted paths")
+        binary.unlink()
+        result = subprocess.run(command, cwd=project, env=env, capture_output=True, text=True, timeout=60)
+        if result.returncode != 1 or success in result.stdout or not result.stderr.strip():
+            fail("tester handoff did not report a clean failure without its packaged binary")
+        if any(trial_temp.iterdir()):
+            fail("tester handoff left temporary data after an unsuccessful run")
+        print("PASS: tester handoff and missing-binary failure")
     print("PASS: packaged archive consumption")
 
 

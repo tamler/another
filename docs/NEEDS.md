@@ -1,5 +1,7 @@
 # What needs the owner
 
+Current participating policy: contract-minted actors authorize actions; names and transport labels are selectors only. All rights use a 120-second default TTL with requested bounds of 30 seconds through 24 hours. Observed session end releases all session and dependent rights immediately. Presence, idle reminders, status and transport observations renew no file leases. Routine hooks are quiet except for conflicts and one idle reminder. Cursor remains unguarded. The older operational examples below describe operator compatibility, not participating authority; see [AGENT-CONTRACT.md](AGENT-CONTRACT.md).
+
 `another needs` is the one list of what will not move without you: decisions that wait, agent sessions that are blocked, stuck or unreachable, claims that have gone quiet, and ready work nobody can take. Each row prints its next step. It is scope item M7 of [v0.1.0](V0.1.0-SCOPE.md), with C2; the decision is D94 in [DECISIONS.md](DECISIONS.md).
 
 ```bash
@@ -76,6 +78,7 @@ Proposals (1)
 
 4 sessions gone with nothing waiting: another wake prune --dry-run
 1 notice could not be sent in the last 24 hours (Q1 to claude@shop): another queue show Q1
+1 admitted by delegate in the last 7 days (Q8), 1 in all: another queue list --needs-owner
 2 self-admitted in the last 7 days (Q6, Q5), 2 in all: another queue list --self-admitted
 ```
 
@@ -116,7 +119,7 @@ A counted row exists only for a condition that stops agreed work or waits on a d
 
 | Kind | Raised | Cleared | Who |
 |---|---|---|---|
-| `decide_now` | A proposed item of kind `security` or `data-loss` | Admitted or rejected | The owner only |
+| `decide_now` | A proposed item of kind `security` or `data-loss` | Admitted or rejected | The owner, or a keyed delegate (admit needs `--reason`; reject stays the owner) |
 | `proposal` | A proposed item of kind `work` | Admitted or rejected | The owner, or a delegate |
 
 Next: `another queue show`, then `another queue admit` or `another queue reject`. A proposed item is the one way a decision reaches this list: messages and requests are not read.
@@ -190,6 +193,7 @@ These are shown under the list, never counted and never in `--brief`, because no
 |---|---|
 | `<n> sessions gone with nothing waiting` | Sessions the transport no longer lists that hold no bound claim and have no unannounced messages, or whose agent already has a row for its messages: closed panes. They are pruned after a day |
 | `<n> notices could not be sent in the last 24 hours` | Queue notices that failed, with up to five named |
+| `<n> admitted by delegate in the last 7 days` | Security and data-loss items a keyed delegate admitted, by number, with the total. This is how those admits appear in the owner list for seven days ([QUEUE.md](QUEUE.md)) |
 | `<n> self-admitted in the last 7 days` | Items a delegate admitted for itself, by number, with the total. This is how a self-admitted item appears in the owner list for seven days ([QUEUE.md](QUEUE.md)) |
 
 ## JSON
@@ -209,7 +213,8 @@ One object. Every key is always present; a value that does not apply is `null` o
   "closing": {
     "gone_idle": 4,
     "failed_notices": [{"item": "Q1", "to": "claude@shop", "at": "2026-11-17T16:05:17.492Z"}],
-    "self_admitted": {"recent": ["Q6", "Q5"], "total": 2}
+    "self_admitted": {"recent": ["Q6", "Q5"], "total": 2},
+    "admitted_by_delegate": {"recent": ["Q8"], "total": 1}
   },
   "rows": [
     {

@@ -1,8 +1,10 @@
 # The background daemon
 
-`another serve` is the local daemon. Besides serving MCP and the dashboard on loopback, it does the work nobody else is around to do:
+Current participating policy: contract-minted actors authorize actions; names and transport labels are selectors only. All rights use a 120-second default TTL with requested bounds of 30 seconds through 24 hours. Observed session end releases all session and dependent rights immediately. Presence, idle reminders, status and transport observations renew no file leases. Routine hooks are quiet except for conflicts and one idle reminder. Cursor remains unguarded. The daemon and CLI wake/delivery reservation routes described below are legacy operator compatibility and refuse for participating actors until private carriage is implemented. See [AGENT-CONTRACT.md](AGENT-CONTRACT.md).
 
-- sweeps expired holds and overdue requests every 30 seconds, and releases queue claims with no sign of life for the grace period ([QUEUE.md](QUEUE.md#when-a-claim-is-released-automatically));
+`another serve` is the local daemon. The legacy repair service can serve MCP and the dashboard on loopback and run the operations below. Participating message/wake delivery reservations are not currently connected to private actor carriage, so these are not participating actor behaviors:
+
+- sweeps expired holds and overdue requests every 30 seconds, and releases legacy repair queue claims with no sign of life for the historical grace period (`another queue grace`). Participating queue claims need no sweep: they end at their lease deadline or at session end ([QUEUE.md](QUEUE.md#release-expiry-and-results));
 - asks each transport in use (Herdr) what it can see every 30 seconds, and records it per agent session ("The sweep", below);
 - wakes an idle agent session when a message is waiting and no hook has announced it ("Waking idle agents", below);
 - every 10 minutes, drops session rows and captured wake targets that have aged out.

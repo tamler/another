@@ -43,6 +43,7 @@
     </section>
     <section class="guide-section" aria-labelledby="prereq-title">
       <h2 id="prereq-title">1. Install a compiler, and Rust from rustup</h2>
+      <p>The Cargo install and mail walkthrough on this page follow the installable main branch. For the portable handoff candidate, use the <a href="/guides/claude-code-codex/">Claude Code and Codex guide</a> or its <a href="https://github.com/tamler/another/blob/774e77aef7740c8264f6910d6fa58d401230b59e/docs/AGENT-CONTRACT.md">actor integration contract</a>.</p>
       <p>Another needs Rust 1.88 or newer. Your distribution's package may be older: on Ubuntu 24.04, <code>apt</code> offered <code>rustc</code> 1.75 when we checked. Use rustup unless <code>rustc --version</code> already prints 1.88 or newer.</p>
       <p>You also need a C compiler. Without one, the install stops with <code>linker `cc` not found</code>. On Debian and Ubuntu:</p>
       <pre class="code-block shell" tabindex="0" aria-label="Install prerequisites on Debian or Ubuntu"><code>sudo apt-get update
@@ -69,7 +70,7 @@ command -v another</code></pre>
   another send --from alice --to bob --subject "Hello" --body "First message." --request
   another inbox --agent bob
 )</code></pre>
-      <p>Bob should see Alice's message and its open request. Then <a href="/docs/getting-started/">connect hooks and MCP</a> using your real <code>~/.another</code>.</p>
+      <p>Bob's inbox should show one unread message and one open request. Then <a href="/docs/getting-started/">connect hooks and MCP</a> using your real <code>~/.another</code>.</p>
     </section>
     <section class="guide-section" aria-labelledby="scan-title">
       <h2 id="scan-title">Linux details worth knowing</h2>

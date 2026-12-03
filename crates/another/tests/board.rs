@@ -53,7 +53,9 @@ impl Env {
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = cli::another_cmd(&self.another_home);
-        c.args(args).env("HOME", &self.home);
+        c.arg("--unguarded-repair")
+            .args(args)
+            .env("HOME", &self.home);
         c
     }
 
@@ -137,6 +139,47 @@ fn board_needs_an_existing_database_and_creates_nothing() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("run `another init` first"), "{err}");
     assert!(!env.another_home.exists(), "board must not create a home");
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_edits_keep_the_registered_checkout_spelling() {
+    let env = Env::new();
+    let alias = env.main.with_file_name("linked-shop");
+    std::os::unix::fs::symlink(&env.main, &alias).unwrap();
+    env.start("claude", &alias);
+    assert_eq!(env.edit("claude", &alias, "src/a.rs"), "");
+
+    let board = env.json(&["board", "--project", "linked-shop"]);
+    let projects = board["projects"].as_array().unwrap();
+    let registered = projects
+        .iter()
+        .find(|p| p["project"] == "linked-shop")
+        .unwrap();
+    assert_eq!(registered["holds"][0]["agent"], "claude@linked-shop");
+    assert_eq!(registered["holds"][0]["pattern"], "src/a.rs");
+    assert_eq!(projects.len(), 1, "one checkout has one board section");
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_edit_through_a_second_spelling_respects_the_original_hold() {
+    for (first, second) in [("shop", "alias"), ("alias", "shop"), ("alias", "z-alias")] {
+        let env = Env::new();
+        for alias in ["alias", "z-alias"] {
+            std::os::unix::fs::symlink(&env.main, env.main.with_file_name(alias)).unwrap();
+        }
+        let owner = env.main.with_file_name(first);
+        let writer = env.main.with_file_name(second);
+        env.start("claude", &owner);
+        assert_eq!(env.edit("claude", &owner, "src/a.rs"), "");
+        env.start("codex", &writer);
+        let outcome = env.edit("codex", &writer, "src/a.rs");
+        assert!(
+            outcome.contains(&format!("held by claude@{first}")),
+            "{first} -> {second}: {outcome}"
+        );
+    }
 }
 
 #[test]

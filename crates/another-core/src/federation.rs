@@ -493,6 +493,11 @@ fn classify(kind: &str, payload: &Value, origin: &str) -> Share {
         "token" | "peer" | "oauth" | "queue" | "push" | "transport" => return Share::Never,
         _ => {}
     }
+    // The actor contract's private records (SPEC-B7) name local paths, outbox grants and
+    // participant ids. An actor's `agent.registered` directory entry still federates.
+    if crate::activity::is_local_only(kind) {
+        return Share::Never;
+    }
     match kind {
         "node.created" | "node.renamed" | "project.ensured" | "agent.registered" => {
             Share::Directory
@@ -3434,7 +3439,7 @@ mod tests {
     #[test]
     fn foreign_hold_update_cannot_rewrite_a_local_hold() {
         let (clock, _) = crate::Clock::manual(1_000_000);
-        let store = Store::open_in_memory(clock).unwrap();
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().to_str().unwrap().to_owned();
         let actor = store
@@ -3492,7 +3497,7 @@ mod tests {
     #[test]
     fn foreign_stop_cannot_end_local_leases() {
         let (clock, _) = crate::Clock::manual(1_000_000);
-        let store = Store::open_in_memory(clock).unwrap();
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
         store
             .register_agent(crate::RegisterAgent {
                 name: "owner".into(),
@@ -3547,9 +3552,11 @@ mod tests {
     #[test]
     fn signed_peer_collision_cannot_rewrite_local_hold() {
         let (clock, store_now) = crate::Clock::manual(1_000_000);
-        let store = Store::open_in_memory(clock).unwrap();
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
         let (peer_clock, peer_now) = crate::Clock::manual(1_000_000);
-        let peer = Store::open_in_memory(peer_clock).unwrap();
+        let peer = Store::open_in_memory(peer_clock)
+            .unwrap()
+            .unguarded_repair();
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().to_str().unwrap().to_owned();
         let actor = store
@@ -3705,7 +3712,7 @@ mod tests {
                 )?)
             })
             .unwrap();
-        assert_eq!(peer_expiry, 2_801_000);
+        assert_eq!(peer_expiry, 2_800_000, "checkout replay does not renew");
     }
 
     #[test]

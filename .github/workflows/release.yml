@@ -11,6 +11,9 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - "scripts/e2e-release-archive.py"
+      - "scripts/try-another.mjs"
+      - "scripts/tester-feedback.mjs"
+      - "docs/START-HERE.md"
   workflow_dispatch:
 
 concurrency:
@@ -114,12 +117,12 @@ jobs:
           mkdir -p "dist/$name"
           cp "target/${{ matrix.target }}/release/another" "dist/$name/"
           # Apache-2.0 section 4(d): redistributions carry the NOTICE file.
-          cp LICENSE NOTICE README.md "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cp LICENSE NOTICE README.md docs/START-HERE.md scripts/try-another.mjs scripts/tester-feedback.mjs "dist/$name/"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           # Check what will be published, the way docs/VERIFY.md tells users to.
           (cd dist && shasum -a 256 -c "$name.tar.gz.sha256")
-          expected=$(printf '%s\n' "$name/" "$name/LICENSE" "$name/NOTICE" "$name/README.md" "$name/another" | sort)
+          expected=$(printf '%s\n' "$name/" "$name/LICENSE" "$name/NOTICE" "$name/README.md" "$name/START-HERE.md" "$name/another" "$name/tester-feedback.mjs" "$name/try-another.mjs" | sort)
           actual=$(tar -tzf "dist/$name.tar.gz" | sort)
           if [[ "$actual" != "$expected" ]]; then
             printf 'unexpected archive contents:\n%s\n' "$actual" >&2
@@ -140,13 +143,13 @@ jobs:
           $name = "another-$version-$env:TARGET"
           $archive = "$name.zip"
           New-Item -ItemType Directory -Path "dist/$name" | Out-Null
-          Copy-Item "target/$env:TARGET/release/another.exe", LICENSE, NOTICE, README.md "dist/$name/"
+          Copy-Item "target/$env:TARGET/release/another.exe", LICENSE, NOTICE, README.md, docs/START-HERE.md, scripts/try-another.mjs, scripts/tester-feedback.mjs "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$archive"
           $digest = (Get-FileHash -Algorithm SHA256 "dist/$archive").Hash.ToLowerInvariant()
           Set-Content -LiteralPath "dist/$archive.sha256" -Value "${digest}  ${archive}`n" -Encoding ascii -NoNewline
           $zip = [IO.Compression.ZipFile]::OpenRead("dist/$archive")
           try {
-            $expected = @('LICENSE', 'NOTICE', 'README.md', 'another.exe') | ForEach-Object { "$name/$_" }
+            $expected = @('LICENSE', 'NOTICE', 'README.md', 'START-HERE.md', 'another.exe', 'tester-feedback.mjs', 'try-another.mjs') | ForEach-Object { "$name/$_" }
             $actual = $zip.Entries.FullName | Where-Object { $_ -ne "$name/" }
             if (Compare-Object $expected $actual -CaseSensitive) {
               throw "Unexpected archive contents: $actual"

@@ -4,15 +4,26 @@
 
 **Several agents, one project, one machine.**
 
-[![ci](https://github.com/tamler/another/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tamler/another/actions/workflows/ci.yml) [![license Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-informational)](Cargo.toml) [![platforms macOS and Linux](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-informational)](https://toanother.one/docs/install/) [![no GitHub Release yet](https://img.shields.io/badge/GitHub%20Release-none%20yet-lightgrey)](https://github.com/tamler/another/releases)
+[![ci](https://github.com/tamler/another/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tamler/another/actions/workflows/ci.yml) [![license Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-informational)](Cargo.toml) [macOS, Linux and experimental Windows downloads](https://github.com/tamler/another/releases)
 
 Another is a background messaging system that helps coding agents work on the same project on the same machine at the same time. It helps reduce editing conflicts, exchange updates and reuse registered resources. Free and open source, always. [Measured resource use](docs/RESOURCE-MEASUREMENTS.md) records a sample on one Mac and its limits.
 
+## Try the candidate
+
+Each tester archive includes a guided exchange between two local test agents.
+Extract it and run `node try-another.mjs` from the extracted folder (Node.js
+18 or newer). The exercise uses temporary mailboxes and leaves existing
+Claude Code and Codex settings alone. The guide also covers a handoff
+between your own two clients and where to send feedback. In a downloaded
+archive, open `START-HERE.md`. [Downloads](https://github.com/tamler/another/releases) · [Tester instructions](docs/START-HERE.md).
+
+> `cargo install --locked --git https://github.com/tamler/another another` now installs the SPEC-B7 candidate, the same line of source as the tester archive. The Quickstart, Try the work queue in a test database, Connect real agent sessions, MCP tools, CLI at a glance, Concepts and Safety defaults sections below still describe the older name-based interface and will not match this binary. For the candidate, see [Try the candidate](#try-the-candidate). In a downloaded archive, open `START-HERE.md` in the same folder. The candidate's supported interfaces are documented in [the agent contract](https://github.com/tamler/another/blob/main/docs/AGENT-CONTRACT.md).
+
 ## Quickstart
 
-The project currently distributes source through GitHub. After the first release, macOS and Linux users can download the installer from [GitHub Releases](https://github.com/tamler/another/releases). It verifies the archive checksum before unpacking. Until then, install with Cargo. See [installation instructions](https://toanother.one/docs/install/) for prerequisites and archive verification.
+Install Git, Rust 1.88 or newer, and your platform's linker and build tools. See the instructions for [macOS](https://toanother.one/docs/install/macos/), [Linux](https://toanother.one/docs/install/linux/), or [experimental native Windows](https://toanother.one/docs/install/windows/). The project currently distributes source through GitHub.
 
-Before publication, the release workflow downloads each of the five archives on a fresh native runner, verifies its checksum, and runs the extracted binary to deliver mail and check file holds. The targets are macOS and Linux on arm64 and x86_64, plus Windows on x86_64.
+After the first release, you can skip the toolchain. On macOS and Linux, download `install.sh` from [GitHub Releases](https://github.com/tamler/another/releases) and run `sh install.sh VERSION`; it verifies the archive's SHA-256 checksum before unpacking. On Windows x86_64, download the release zip and its `.sha256` file and [verify it](docs/VERIFY.md#windows). Until then, install with Cargo:
 
 ```sh
 cargo install --locked --git https://github.com/tamler/another another
@@ -80,65 +91,179 @@ Normal builds expose only signed federation exchange. Library compatibility test
 
 ## Status
 
-Federated holds follow the node that took them. Ownership collisions appear in the audit log and sync report; `another doctor` reports inconsistent legacy holds and orphan holds with missing references. Batch audit summaries distinguish the delivering peer from the events' signing origins. See [federation](docs/FEDERATION.md#model).
+The original seven milestones are on main. The approved SPEC-B7 actor/lease
+cutover (one lease model, owner decision Q1) is the current release candidate
+for the v0.1.0 single-node queue release. The stable release is pending.
+See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
-Hosted Windows CI runs the workspace tests, including CLI thread exit-status checks, and the fresh-install, hook-pack and daemon dry-run checks. The forced small-stack test uses Unix `ulimit`; Windows exercises the CLI with its native main-thread stack. Install upgrades from the pre-Windows schema-v8 build are checked on Linux and macOS.
+## Install and inspect
 
-Security hardening: local listener scans match only local resource registrations, and terminal text flattens Unicode line and paragraph separators. On Unix, database files and build records are created owner-only (0600), and normal database opens tighten those existing files too. Federation hub calls refuse redirects, and unknown pairing invites are refused before taking the write transaction. A push or pull is signed for one hub and one nonce, and the hub records each nonce it serves, so a captured sync request cannot be sent again. When updating a hub and its spokes, update the spokes first: a new spoke still syncs with an older hub, and a new hub tells an older spoke to update ([docs/FEDERATION.md](docs/FEDERATION.md)).
+The `cargo install --locked --git https://github.com/tamler/another another`
+command installs public `main`; follow its [public quickstart](https://toanother.one/docs/getting-started/).
+This checkout is the SPEC-B7 candidate. Its separate runtime and acceptance
+notes are in the [candidate guide source](site/guides/claude-code-codex/index.html)
+and [candidate actor contract](docs/AGENT-CONTRACT.md).
 
-Hub backups are secret material: they contain the node's private signing key, mail and authentication records. Keep them owner-only and protect every copy. Unauthenticated rejection audits are capped at 32 rows per server store per 60 seconds, including summaries. Omitted refusals are summarized on the next audit write after the window closes, at most once per 60 seconds.
+The public quickstart builds from GitHub source. The release workflow
+builds archives for macOS arm64 and x86_64, Linux x86_64 and arm64, and Windows
+x86_64. Pull requests that change the release workflow or its archive test
+build these archives. Manual runs also build them. A `v*` tag is
+required for the automatic stable-release publication. Tester prereleases
+use the verified archives from a candidate CI run. Fresh native runners verify archive
+checksums and smoke-test authenticated mail and file edits. Each archive
+contains the executable, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`
+and `try-another.mjs`. After the first
+release, macOS and Linux users can also download the checksum-verifying
+installer. See [verification](docs/VERIFY.md).
 
-| Milestone | Scope | Status |
-|---|---|---|
-| 1 | Local core: SQLite event log, agents, messages, requests, path holds, MCP (stdio + loopback HTTP), CLI | ✅ tamler/another#1 |
-| 2 | Message notices: activity feed + summary, session events, hook packs, `another hook install` | ✅ tamler/another#2 |
-| 3 | Resource registry: shared/exclusive leases, orphan scanner, human-approved reap | ✅ tamler/another#3 |
-| 4 | Authenticated remote peer (Grok Bot): scoped bearer tokens, audit log, `GET /activity` | ✅ tamler/another#4 |
-| 5 | Federation (v2): signed event logs, pairing, hub-and-spoke sync, cross-node messages | ✅ tamler/another#5 |
-| 6 | Polish: `another wake` (tmux, cmux, Herdr), Herdr plugin, release builds, quickstart, CONTRIBUTING | ✅ complete |
-| 7 | Hosted connectors: OAuth 2.1 on the authenticated server, local approval, `another remote up`, `whats_new`, ChatGPT desktop local MCP | ✅ tamler/another#99 |
-| - | Local dashboard: agents, holds, messages, requests, resources, timeline, peers | ✅ [docs/DASHBOARD.md](docs/DASHBOARD.md) |
-| - | Push and enforced holds: mid-task notices, edit guard, holds scoped to a checkout, launchd daemon, Herdr wakes, `another stats` | ✅ tamler/another#103, #104, #105 ([docs/HOOKS.md](docs/HOOKS.md), [docs/HOLDS.md](docs/HOLDS.md), [docs/DAEMON.md](docs/DAEMON.md)) |
-| - | Read-only work board: holds, recent and stopped edits, what is waiting on whom, per project (`another board`, `work_board`) | ✅ [docs/BOARD.md](docs/BOARD.md) |
-| M1 | Work queue for one node: propose, admit (owner or delegate, recorded), atomic `next` with per-agent limits, results, handoff, the owner list and the audit (`another queue`, `queue_*` tools) | Built: [docs/QUEUE.md](docs/QUEUE.md). M1's done condition also needs the three-day fleet run, which has not happened yet |
-| M2 | Results and the lapse rule: claims, handoffs and results are events and a result is stored on its item; a claim returns to ready, with its history and a message to the agent that held it, at the end hook of the session that made it or after the grace period (24 hours by default) with no sign of life | Built: [docs/QUEUE.md](docs/QUEUE.md#when-a-claim-is-released-automatically). Only Claude Code claims are bound to a session; release on the transport's confirmed-gone signal is still to come |
-| - | Upgrade safety (the code half of v0.1.0 scope M3): a checked backup before any migration, unknown schemas refused, development builds keep to their own homes, `another doctor` reports a build and database mismatch | ✅ tamler/another#260 ([docs/DOCTOR.md](docs/DOCTOR.md#upgrades-and-backups)) |
-| M5 | Transport interface: `wake`, `status` and `list`; the Herdr transport; command transports configured in `transports.json`, which replace the built-in tmux and cmux adapters; one row per agent session; a wake that does not start work is recorded as failed and shown; blocked, stuck and vanished sessions in `another transport status` | Built: [docs/WAKE.md](docs/WAKE.md). The remaining live checks against Herdr are still to come, the command transports have been run against fake programs only, and the confirmed-gone signal ships switched off |
-| M7 | One list of what needs the owner: proposals to decide, sessions that are blocked, stuck or unreachable, quiet claims and ready items nobody can take, each with its next step (`another needs`); read-only and local | Built: [docs/NEEDS.md](docs/NEEDS.md). The other half of M7, the read-only scan in `another doctor` for lapsed resources and unregistered listeners, is built too ([docs/DOCTOR.md](docs/DOCTOR.md)) |
-| M9 (Q31) | Pre-tag security fixes: federation-only listener (`--federation` without `--auth`) serves only `/fed/*` and `/health`, token-gated federation dashboards, hook-quoted wake subjects and edit denials, bounded unauthenticated rejection audits, read-only invalid token checks, bounded IP-literal foreign resource probes | ✅ tamler/another#281 ([docs/FEDERATION.md](docs/FEDERATION.md), [docs/REMOTE.md](docs/REMOTE.md)) |
-| M-A, M-B, M-C, M-E | Admitted FLE-23 pre-tag consolidations: shared time helpers and bare-seconds support (`M-A`), shared crypto helpers with constant-time digest compare (`M-B`), shared git-root/path/`shell_word` helpers (`M-C`), and `test-support` forged-event helpers (`M-E`). See the completed and open work in the [27 Nov admissions](docs/V0.1.0-SCOPE.md#admitted-27-nov-2026-by-the-pm-delegate-fle-23-follow-through). M-T waits for the owner's admission. | ✅ tamler/another#287, #294, #283, #284, #282 ([docs/V0.1.0-SCOPE.md](docs/V0.1.0-SCOPE.md#admitted-pre-tag-consolidations-fle-23)) |
+To try the candidate on macOS or Linux, run this from the root of this
+checkout. Cargo installs the executable alongside a fresh Another home in
+a temporary directory. Keep this terminal open for the handoff.
 
-**Now: v0.1.0.** The milestones above are what is on `main`. The [vision](docs/VISION.md) and the [scope approved on 17 Nov 2026](docs/V0.1.0-SCOPE.md) set the plan for the single-node queue release, with a target tag date of 1 Dec 2026. The [roadmap](docs/ROADMAP.md) tracks prebuilt binaries, remaining security fixes and one lease model before the first tag (D105 to D109). Cross-node queue claims follow in v0.2.0. Hosted connectors (OAuth), bearer-token peers, reaping, the dashboard, native Windows features and external commands are frozen and get only security and data-loss fixes. Windows x86_64 prebuilt binaries are an approved packaging exception (D105).
+```sh
+another_trial=$(mktemp -d /tmp/another-trial.XXXXXXXX) &&
+  cargo install --locked --debug --path crates/another \
+    --root "$another_trial/tools" --target-dir "$another_trial/build" &&
+  "$another_trial/tools/bin/another" --home "$another_trial/state" init &&
+  "$another_trial/tools/bin/another" --home "$another_trial/state" adapter status &&
+  printf 'Trial directory: %s\n' "$another_trial"
+```
 
-Current brief: [AGENTS.md](AGENTS.md). Every change merges only with CI green: test, clippy `-D warnings`, fmt, MSRV 1.88, copy lint.
+Before starting an adapter, you can preview what the candidate would
+change in your Claude and Codex user configuration:
 
-Superseded pull request CI runs are canceled. Pull requests and pushes to `main` trigger fuzzing when they change files under `crates/` or `fuzz/`, `Cargo.lock`, or the fuzz workflow. Pull requests run a 60-second smoke per target with a 15-minute job limit. Pushes to `main`, the weekly run on Mondays at 04:17 UTC (12:17 p.m. Asia/Manila), and manual runs fuzz each target for 300 seconds by default with a 30-minute job limit. Manual overrides accept whole seconds from 1 to 1800 and use a 40-minute job limit for values other than the default.
+```sh
+"$another_trial/tools/bin/another" --home "$another_trial/state" hook install --client claude,codex --dry-run
+```
+
+Next, [exchange a message and reply between two agents](docs/HARNESS-INTEGRATION.md#try-the-dedicated-process-interface)
+using the printed directory. This trial needs two terminals and no hook installation.
+
+For stock Claude Code and Codex on Unix, the operator pairs two live root
+sessions and grants each sender access to its own draft and submit paths.
+Use the [Claude sender instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-claude-session)
+and the [Codex sender instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guarded-codex-session)
+for the two directions.
+
+An actual hook install edits user-wide client settings and records paths
+to its wrapper and executable. Use a persistent candidate installation
+and a dedicated Another home if you choose to install hooks.
+For Codex, review and trust new or changed hooks in `/hooks`. Configuration
+presence does not prove trust or execution. Another cannot grant trust and does
+not recommend `--dangerously-bypass-hook-trust`.
+See [hook coverage](docs/HOOKS.md).
+
+A development build must use its own throwaway `ANOTHER_HOME`, never the live
+home. Schema migration takes a verified backup, is transactional, and refuses
+unknown/newer schemas. Quiesce participating writers and upgrade the binaries,
+daemon and integrations together. Legacy claims are disposed at cutover, not
+adopted by name. [Upgrade safety](docs/DOCTOR.md).
+
+In explicit operator repair mode, edit hooks match the physical checkout while
+keeping its registered path spelling. If both a symlink and its resolved path
+are registered, the resolved-path row is preferred to preserve older holds.
+
+After upgrading, a missing working directory used in a weak wake match is
+resolved through its existing physical parent, including on Windows where that
+can restore a verbatim prefix and on-disk letter case. A cwd value stored by an
+older process may miss that match until the session's hook runs again and
+restamps it. See [docs/WAKE.md](docs/WAKE.md#sessions). Upgrade a federation hub
+and all its spokes together; see
+[docs/FEDERATION.md](docs/FEDERATION.md#upgrading).
+
+## Integrating an agent
+
+A local integration can enroll with `another adapter enroll`. That command
+writes its grant under the private adapter directory and prints the location,
+not the secret. Keep the grant, returned actor proof and call contexts in the
+integration backend, outside model context, argv, ordinary environment and logs.
+
+`another adapter event` reads one typed envelope on stdin and returns JSON.
+Register a root/child under the participant grant before admission. Checkout,
+check, renew, release and completion carry actor proof, epoch and exact lease or
+call references. Resume keeps identity and opens a new epoch; old callbacks cannot
+change the new epoch. The facade also exposes authenticated hold/resource,
+queue-next/result, mail and request operations. It does not select an actor from
+a supplied display name. [Protocol](docs/AGENT-CONTRACT.md).
+
+The default MCP catalogue contains only `another_identity` and
+`another_lease`. An unbound connection reports/refuses `NO_ACTOR`; it cannot
+substitute its shared root or a model-selected id. The historical catalogue is
+available only when an operator explicitly starts a legacy repair service.
 
 ## Guides
 
-Task guides, all listed on the [guides hub](site/guides/index.html) (website source): [Claude Code + Codex](site/guides/claude-code-codex/index.html), [coordinate local agents](site/guides/coordinate-local-agents/index.html), [multiple Claude Code sessions](site/guides/multiple-claude-code-sessions/index.html), [MCP messaging](site/guides/mcp-agent-messaging/index.html), [file holds](site/guides/avoid-agent-file-conflicts/index.html), [git worktrees](site/guides/git-worktrees/index.html), [hand off a task](site/guides/hand-off-tasks/index.html), [share a model server](site/guides/share-model-server/index.html), [wake idle agents](site/guides/wake-idle-agents/index.html) and [agents on two machines](site/guides/agents-on-two-machines/index.html).
+- [Actor contract, leases and coverage](docs/AGENT-CONTRACT.md)
+- [Read-only actor, lease and operation status](docs/STATUS.md)
+- [Path holds](docs/HOLDS.md), [hook packs](docs/HOOKS.md)
+- [Work queue](docs/QUEUE.md), [requests and mail](docs/REQUESTS.md)
+- [Resource registry and physical cleanup](docs/RESOURCES.md)
+- [Wake transports](docs/WAKE.md), [owner needs](docs/NEEDS.md)
+- [Glossary](docs/GLOSSARY.md), [decisions](docs/DECISIONS.md)
+- [Daemon](docs/DAEMON.md), [doctor and backups](docs/DOCTOR.md)
+- [Federation](docs/FEDERATION.md), [experimental remote peers](docs/REMOTE.md)
 
-| Doc | What it covers |
-|---|---|
-| [docs/HOOKS.md](docs/HOOKS.md) | Hook packs for each client; trust steps; the digest; mid-task notices; the edit guard; failing open |
-| [docs/HOLDS.md](docs/HOLDS.md) | Path holds, releasing a file by path, holds and checkouts, whole-project holds |
-| [docs/DAEMON.md](docs/DAEMON.md) | The background daemon (launchd, systemd user unit, Task Scheduler), waking idle Herdr agents, `another stats` |
-| [docs/RESOURCES.md](docs/RESOURCES.md) | Resource registry, orphans, human-approved reaping |
-| [docs/REMOTE.md](docs/REMOTE.md) | Remote peers: bearer tokens, OAuth for ChatGPT and Claude, tunnels, audit log |
-| [docs/FEDERATION.md](docs/FEDERATION.md) | Several machines: node keys, pairing, sync, permissions |
-| [docs/WAKE.md](docs/WAKE.md) | Waking agents through a transport: the interface, the Herdr transport, sessions, `another wake`, `another transport status`, command transports (tmux, cmux, any tool with a CLI), the Herdr plugin |
-| [docs/DASHBOARD.md](docs/DASHBOARD.md) | Local web dashboard (`another dashboard`, `GET /ui`) |
-| [docs/BOARD.md](docs/BOARD.md) | `another board`: who holds what, recent and stopped edits, pending handoffs, per project; writes nothing |
-| [docs/QUEUE.md](docs/QUEUE.md) | The work queue: proposing, admitting, `next`, limits, results, the owner list, the audit, and what the authority checks do not protect against |
-| [docs/NEEDS.md](docs/NEEDS.md) | `another needs`: the one list of what needs the owner, the next step for each row, `--brief` for a prompt, `--json` for a coordinating agent; writes nothing |
-| [docs/PLUGINS.md](docs/PLUGINS.md) | External commands: `another <name>` runs `another-<name>` from `PATH`; the rules and the trust model |
-| [examples/](examples/README.md) | Runnable scripts on one machine: a two-agent review handoff, and a federation hub with two spokes |
-| [docs/VISION.md](docs/VISION.md) | Purpose, users, principles and non-goals |
-| [docs/V0.1.0-SCOPE.md](docs/V0.1.0-SCOPE.md) | What v0.1.0 must have, may have, freezes and cuts |
-| [docs/COMPETITORS.md](docs/COMPETITORS.md) | Zipline, Polyroom and KittyClaw against Another: capability table, gaps, and claims we can back |
-| [docs/SPEC.md](docs/SPEC.md) | Original research and product spec (historical) |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | Locked defaults and every design decision made while building |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute (clean-room rules, checks, MSRV) |
+Hub/spoke federation remains the existing signed topology. Old imported ownership
+is historical/informational and never a grant of a new local actor's rights.
+The hub can read relayed mail; use HTTPS or a private network for link secrecy.
+Remote peers cannot reap. No deployment, DNS, credential or publication change is
+part of this cutover.
+
+`another serve --federation` without `--auth` serves only `/fed/*` and
+`/health`, even when a proxy rewrites `Host` to loopback, and never mounts the
+dashboard. Add `--auth` for token-gated MCP and activity routes; an explicitly
+enabled dashboard on that federation listener also needs a token. Unauthenticated
+rejection audits are capped at 32 rows per server store per 60 seconds. Wake
+subjects and edit-denial hold values use the hook quoting rules. Foreign
+resource checks use IP literals only and a bounded probe budget.
+
+Normal builds expose only signed federation exchange. Library compatibility tests
+can enable the `another` crate's `test-support` feature to simulate an older
+unsigned node; workspace tests enable it automatically. Keep that feature off in
+shipped builds.
+
+Security hardening: local listener scans match only local resource registrations,
+and terminal text flattens Unicode line and paragraph separators. On Unix,
+database files and build records are created owner-only (0600), and normal
+database opens tighten those existing files too. Federation hub calls refuse
+redirects, and unknown pairing invites are refused before taking the write
+transaction.
+
+Federated path hold authority follows the hold's node. Foreign ownership rows
+are inert on this node, and ownership collisions appear in audit and sync output
+(D111, tamler/another#313; see [federation](docs/FEDERATION.md#model)).
+
+Hub backups are secret material: they contain the node's private signing key,
+mail and authentication records. Keep them owner-only and protect every copy.
+The operator's Mac hub has a nightly local backup job with seven-snapshot
+retention. [Schedule and verification](docs/FEDERATION.md#scheduled-mac-hub-backups).
+In a recovery drill with the packaged lease candidate, a Linux VPS detected
+that its Mac hub had been restored from an older backup. All six delivered
+messages appeared once in their recipients' inboxes. A seventh message written
+only to the hub after the backup was lost. [Recovery drill](docs/FEDERATION.md#lease-candidate-recovery-drill).
+Unauthenticated refusal audits have a deliberate write budget during floods;
+individual refusals can be omitted after that budget is exhausted.
+
+Plain unauthenticated `another serve` and `another daemon install` print a
+warning on stderr: never tunnel or reverse-proxy this local-agent port. It checks
+no token, and a proxy that rewrites `Host` to loopback lets remote callers read
+the feed. Use a separate authenticated or federation-only listener for remote
+access ([docs/REMOTE.md](docs/REMOTE.md)). Federation-only listeners do not print
+this warning.
+
+`resource register --meta KEY=VALUE` and `send --field KEY=VALUE` trim keys and
+require nonempty, unique keys. Missing `=`, empty keys and duplicate keys produce
+a usage error (exit 2). Metadata keys are stored in sorted order; values keep
+whitespace and further `=` characters ([docs/RESOURCES.md](docs/RESOURCES.md)).
+On the repair MCP surface, a `heartbeat` call that sets both `start` and `end`
+returns `invalid`.
+
+An opt-in docs/quickstart clarity eval (a model plays a stranger seeing only the
+public docs) is documented in
+[evals/quickstart_clarity/README.md](evals/quickstart_clarity/README.md). It stays
+out of default CI, defaults to offline fixture mode (zero spend), and requires
+explicit live opt-in, an existing durable spend ledger, per-call/run caps and
+billing-confirmation flags before making paid API calls.
 
 ## MCP tools
 
@@ -203,32 +328,59 @@ Logs go to stderr: `info` and above for `another serve`, `warn` and above for ev
 
 ## Development
 
-```bash
-cargo test
-```
-
-```bash
+```sh
+export ANOTHER_HOME="$(mktemp -d)"
+cargo fmt
 cargo clippy --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features --locked --no-fail-fast
+cargo clean
+rm -rf "$ANOTHER_HOME"
 ```
 
-```bash
-cargo fmt --all -- --check
-```
+Some process/signal tests deliberately refuse local macOS through
+`hosted_ci::require_hosted_runner`; run them on GitHub-hosted Linux/Windows.
+Do not bypass or weaken that guard. A local pass excludes only those exact
+refusals, never another failure. CI also checks MSRV 1.88 and copy lint.
+Automated, native runtime/device, independent review and human acceptance are
+separate evidence.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). The minimum supported Rust version is 1.88.
+For Rust callers, `another_core` exports `now_ms`, `fmt_ts`, `parse_ts` and
+`parse_duration`. The duration helper returns seconds and lets the caller choose
+whether to accept bare numbers. CLI durations, including `--since`, accept bare
+seconds or a suffix (`s`, `m`, `h`, `d` or `w`). Federation
+requests use the store's clock, including a manual clock supplied by a caller.
+MCP `since` inputs also accept bare seconds. An unknown `--since` event id for
+`another stats` is a `not_found` error, as for `activity`.
 
-For Rust callers, `another_core` exports `now_ms`, `fmt_ts`, `parse_ts` and `parse_duration`. The duration helper returns seconds and lets the caller choose whether to accept bare numbers. CLI durations, including `--since`, accept bare seconds or a suffix (`s`, `m`, `h`, `d` or `w`). Federation requests use the store's clock, including a manual clock supplied by a caller. MCP `since` inputs also accept bare seconds.
+Bearer-token creation and OAuth approval reject project globs that cannot compile
+for matching, even when their syntax is valid. Existing stored globs that cannot
+compile continue to grant no project access. Invalid-glob diagnostics show at most
+the first 80 characters of the pattern, followed by its character count when truncated.
 
-Bearer-token creation and OAuth approval reject project globs that cannot compile for matching, even when their syntax is valid. Existing stored globs that cannot compile continue to grant no project access. Invalid-glob diagnostics show at most the first 80 characters of the pattern, followed by its character count when truncated.
+OAuth URI and HTTP Host/Origin ports must be 1 to 65535 written in ASCII decimal
+without a sign or leading zero; an empty port after `:` is refused. See
+[remote access](docs/REMOTE.md) for existing-client and allow-list compatibility.
+Malformed client metadata URLs report client metadata errors; `--public-url`
+errors retain their operator guidance. Stored-client warnings for invalid
+redirect ports show only the escaped authority, without the URI path or query.
 
-OAuth URI and HTTP Host/Origin ports must be 1 to 65535 written in ASCII decimal without a sign or leading zero; an empty port after `:` is refused. See [remote access](docs/REMOTE.md) for existing-client and allow-list compatibility.
-Malformed client metadata URLs report client metadata errors; `--public-url` errors retain their operator guidance.
-Stored-client warnings for invalid redirect ports show only the escaped authority, without the URI path or query.
+On macOS, `another daemon status` checks the loaded label's recorded
+`ANOTHER_HOME`; on Linux it reads the installed systemd unit's `ANOTHER_HOME`. If
+it belongs to a different home or cannot be verified, status says so and does not
+report that daemon's PID or health as this home's. Daemon status reports healthy
+only when `/health` identifies this home's node, and distinguishes an address it
+cannot reach, a bind that is not numeric loopback, and a health response that does
+not identify this home's node. On macOS and Linux, `another doctor` reads
+`ANOTHER_HOME` from the installed service definition, flags a different home, and
+checks the service manager.
 
-Workspace tests share schema and file-only checkout/worktree fixtures through `another_core::test_support` (the `test-support` feature). `older_home(home, behind)` returns the older schema version and leaves build records and scenario data to the caller. Tests that need the system clock use `another_core::now_ms`.
-
-An opt-in docs/quickstart clarity eval (a model plays a stranger seeing only the public docs) is documented in [evals/quickstart_clarity/README.md](evals/quickstart_clarity/README.md). It stays out of default CI, defaults to offline fixture mode (zero spend), and requires explicit live opt-in, an existing durable spend ledger, per-call/run caps, and billing-confirmation flags before making paid API calls.
+The website source lives in [site/](site/README.md). `sh site/build.sh` checks
+the pages, and `python3 scripts/check-copy.py` rejects em dashes and a
+banned-phrase list.
 
 ## Clean-room
 
-Written from this repository's own spec. Do **not** copy code from MCP Agent Mail or any other project with a non-permissive license or license rider.
+Implementation uses this repository's docs and public integration docs only.
+Do not copy restricted code, schemas, SQL, phrasing or distinctive APIs from
+`mcp_agent_mail*` or projects with non-permissive riders. Call GPL cmux only as
+a separate CLI process; never link or vendor it.
