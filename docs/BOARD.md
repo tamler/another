@@ -32,7 +32,7 @@ No message bodies are included.
 | Option | Default | Meaning |
 |---|---|---|
 | `--project`, `-p` | all projects | A slug or a path. Sibling checkouts of the same repository (see [HOLDS.md](HOLDS.md)) are included: they are other work on the repository, though their holds do not block this checkout (D92) |
-| `--since` | `24h` | Window for recent and stopped edits: a duration (`30m`, `2h`, `2d`) or an RFC 3339 time. Holds and requests are always current |
+| `--since` | `24h` | Window for recent and stopped edits: a duration (bare seconds such as `3600`, or `30m`, `2h`, `2d`) or an RFC 3339 time. Holds and requests are always current |
 | `--limit` | `20` | Items per list, at most 200. Holds are never cut. A cut list says so. A separate cap on how much edit history is scanned is described under Limits |
 
 ## Sample
@@ -67,9 +67,11 @@ Pending requests
   open  Review the parser change  from claude@shop to codex@shop-review, opened 0s ago  [01M7H3C0K20TE0AY0CTEW62YT8]
 ```
 
-## It writes nothing
+## Read-only access requires an existing database
 
-`another board` opens the database the way the hooks do: it does not create a data directory, run a migration or sweep. No event is written. If there is no database yet it says to run `another init`.
+`another board` and `another needs` open the database read-only. They do not create a data directory, migrate, sweep or write events. SQLite may create WAL side files in a writable directory. If there is no database yet, both commands say to run `another init` first.
+
+If the database cannot be opened, both commands exit 1. With `--json`, the CLI error object includes the hint `run another doctor`.
 
 Because nothing is swept, a hold past its expiry is left out by its expiry time, and a request past its due time that no sweep has marked `stale` yet is shown with `overdue: true` (`overdue` in the text output).
 

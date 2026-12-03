@@ -84,6 +84,7 @@ This conservative selection also omits local-safe tests in the excluded targets.
 - Keep the **Status** section of [README.md](README.md) and the current [AGENTS.md](AGENTS.md) brief accurate when milestone progress changes.
 - Dependency updates must keep building on Rust 1.88. `resolver = "3"` in `Cargo.toml` makes `cargo update` prefer compatible versions.
 - Copy lint: `python3 scripts/check-copy.py`.
+- Tester script: `node --test scripts/try-another.test.mjs` with Node.js 18 or newer. Set `ANOTHER_BIN` to a built `another` to include the real handoff.
 - Website edits: `sh site/build.sh` with Python 3. That regenerates `site/dist`, checks links and SEO metadata, and runs `scripts/check-copy.py` (em dashes, en dashes, and banned phrases in `site/`, `docs/`, and CLI strings in `crates/another/src/cli.rs`). Deploying the site is a maintainer action.
 
 ## Releases

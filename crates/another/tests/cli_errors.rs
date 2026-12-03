@@ -7,19 +7,40 @@ use std::process::{Command, Output, Stdio};
 use serde_json::Value;
 
 fn another(home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_another"))
-        .args(args)
-        .current_dir(cwd)
-        .env("ANOTHER_HOME", home)
-        .env_remove("ANOTHER_AGENT")
-        .env_remove("ANOTHER_LOG")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run another")
+    {
+        let mut legacy_fixture_command = Command::new(env!("CARGO_BIN_EXE_another"));
+        legacy_fixture_command.arg("--unguarded-repair");
+        legacy_fixture_command
+    }
+    .args(args)
+    .current_dir(cwd)
+    .env("ANOTHER_HOME", home)
+    .env_remove("ANOTHER_AGENT")
+    .env_remove("ANOTHER_LOG")
+    .stdin(Stdio::null())
+    .output()
+    .expect("run another")
 }
 
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
+}
+
+#[test]
+fn heartbeat_rejects_start_and_end_before_session_mutation() {
+    let fx = Fx::new();
+    fx.ok(&["heartbeat", "--agent", "lead", "--start"]);
+    let store = another_core::Store::open(&fx.home).unwrap();
+    let before = store.agent("lead").unwrap();
+    let (code, message) = fx.fail(&["heartbeat", "--agent", "lead", "--start", "--end"]);
+    assert_eq!(code, Some(2));
+    assert!(
+        message.contains("--start") && message.contains("--end"),
+        "{message}"
+    );
+    let after = store.agent("lead").unwrap();
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.last_seen_at, before.last_seen_at);
 }
 
 struct Fx {
@@ -257,4 +278,90 @@ fn self_explaining_errors_get_no_hint() {
     let (_, err) = fx.fail(&["activity", "--since", "yesterday"]);
     assert!(err.contains("use a duration like"), "{err}");
     assert!(!err.contains("hint: "), "{err}");
+}
+
+/// A queue command refused for want of an actor names the owner's way in, so an operator
+/// at a terminal is not sent to `--unguarded-repair` and an unregistered name.
+#[test]
+fn a_queue_command_without_an_actor_names_the_owner_flag() {
+    let fx = Fx::new();
+    let refuse = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("queue")
+            .args(args)
+            .args(["--agent", "lead"])
+            .current_dir(&fx.shop)
+            .env("ANOTHER_HOME", &fx.home)
+            .env_remove("ANOTHER_AGENT")
+            .env_remove("ANOTHER_LOG")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run another");
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains("NO_ACTOR"), "{args:?}: {err}");
+        err
+    };
+    // These accept --owner and ask the owner to type yes.
+    for args in [
+        &["propose", "--title", "trial"][..],
+        &["admit", "Q1"],
+        &["release", "Q1", "--reason", "stale"],
+    ] {
+        let err = refuse(args);
+        assert!(err.contains("--owner"), "{args:?}: {err}");
+    }
+    // These reject --owner, so the refusal must not suggest it.
+    for args in [
+        &["next"][..],
+        &["note", "Q1", "--body", "progress"],
+        &["done", "Q1", "--summary", "finished", "--commit", "abcdef1"],
+    ] {
+        let err = refuse(args);
+        assert!(!err.contains("--owner"), "{args:?}: {err}");
+    }
+}
+
+/// A write that fails because the disk is full (here, a file size limit of zero) says
+/// where to look next, in text and in --json.
+#[cfg(unix)]
+#[test]
+fn a_failed_database_write_names_free_space_and_a_retry() {
+    let fx = Fx::new();
+    let run = |json: bool| {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("ulimit -f 0; trap '' XFSZ; exec \"$0\" \"$@\"")
+            .arg(env!("CARGO_BIN_EXE_another"))
+            .arg("--unguarded-repair");
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.args(["heartbeat", "--agent", "lead"])
+            .current_dir(&fx.shop)
+            .env("ANOTHER_HOME", &fx.home)
+            .env_remove("ANOTHER_AGENT")
+            .env_remove("ANOTHER_LOG")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run another under a file size limit")
+    };
+
+    let out = run(false);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("disk I/O error"), "{err}");
+    let hint = err.lines().find(|l| l.starts_with("hint: ")).unwrap_or("");
+    assert!(hint.contains("free space"), "{err}");
+    assert!(hint.contains("run the command again"), "{err}");
+
+    let out = run(true);
+    let body: Value = serde_json::from_slice(&out.stdout).expect("json error on stdout");
+    assert_eq!(body["error"]["code"], "db", "{body}");
+    assert!(
+        body["error"]["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("free space")),
+        "{body}"
+    );
 }

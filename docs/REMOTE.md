@@ -111,6 +111,8 @@ Tunnels usually forward the public hostname in the `Host` header. Another reject
 
 The canonical resource is `{public-url}/mcp`. That is the URL you paste into the app. `--public-url` is an origin with no path (`https://another.example.com`). `http://` is accepted only for a loopback host, so tests can run without TLS. A real connector needs HTTPS, which the tunnel provides. Another does not terminate TLS.
 
+OAuth URI and HTTP Host/Origin ports must be 1 to 65535 written in ASCII decimal without a sign or leading zero; an empty port after `:` is refused. This includes `--public-url`, redirect URIs, resource identifiers and client metadata URLs. A client stored with a port such as `+80` or `0080` must register again before authorization. Previously stored grant and token resource identifiers already have canonical ports and need no migration. Invalid operator Host or origin allow-list entries, including entries with these port spellings, never match and are ignored without a warning; replace them with canonical decimal ports. Host headers containing userinfo (`@`) or a backslash are refused.
+
 ### A person approves each client, on this machine
 
 There is no HTTP request that approves a client. When an app starts the OAuth flow, the browser opens a page that shows the client name, the redirect host, and a short code. The page cannot grant access. On the machine running Another:
@@ -308,7 +310,7 @@ A client that is not using MCP can still poll the feed with a bearer token or an
 curl -H "Authorization: Bearer $ANOTHER_TOKEN" "https://another.example.com/activity?since=1h&kinds=mail,request"
 ```
 
-`GET /activity` takes `since` (a duration like `30m`, an RFC 3339 time, or an event-id cursor), `limit` and `kinds`. The kinds are `mail`, `request`, `hold`, `resource`, `session`, `system`, `federation`, `queue` and `sync`; `sync` holds the events a sync skipped as too large to send and their acknowledgements ([FEDERATION.md](FEDERATION.md#an-event-that-is-too-large-to-send)). It never includes message bodies.
+`GET /activity` takes `since` (bare seconds like `3600`, a duration like `30m`, an RFC 3339 time, or an event-id cursor), `limit` and `kinds`. The kinds are `mail`, `request`, `hold`, `resource`, `session`, `system`, `federation`, `queue` and `sync`; `sync` holds the events a sync skipped as too large to send and their acknowledgements ([FEDERATION.md](FEDERATION.md#an-event-that-is-too-large-to-send)). It never includes message bodies. A token holder, over `GET /activity` or `activity_feed`, never sees the node's actor contract records (enrolment, actor registration, leases, edit outcomes, and an actor session's close and resume); `another activity` on the node lists them as one line each, without paths.
 
 ## Audit log
 
@@ -324,7 +326,7 @@ Unknown `Host` values are rejected on every HTTP route except `/fed`, including 
 
 **Proxy Host rewriting:** reverse proxies may replace the public `Host` with the loopback upstream address. Host checks cannot identify a remote caller in that setup, nor can a loopback peer IP. Expose only an `--auth` listener for MCP/activity access, or a federation-only listener (`--federation` without `--auth`), which has just `/fed/*` and `/health`. A dashboard explicitly enabled with both `--federation` and `--auth` also requires a token and stays redacted. Plain local listeners must stay private.
 
-Unauthenticated failures on bearer and federation routes share a fixed in-memory audit budget of 32 rows per server store per 60 seconds, including across cloned handles. Excess failures are refused without an audit write. The budget resets on restart. Authenticated operations retain their audit records. Invalid bearer and OAuth token candidates are checked without a SQLite write transaction; a valid candidate is checked again within the transaction that updates its last-use time.
+Unauthenticated failures on bearer and federation routes share a fixed in-memory audit budget of 32 rows per server store per 60 seconds, including across cloned handles; summary rows count toward that 32. Excess failures are refused and counted. After 60 seconds have passed since the first omitted refusal, or since the last summary, the next audit write records one summary of how many were omitted in the last 60 seconds, at most once per 60 seconds. The in-memory budget resets on restart. Authenticated operations retain their audit records. Invalid bearer and OAuth token candidates are checked without a SQLite write transaction; a valid candidate is checked again within the transaction that updates its last-use time.
 
 ## What still needs a live check
 

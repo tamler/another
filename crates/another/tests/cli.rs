@@ -6,14 +6,18 @@ use std::process::{Command, Output, Stdio};
 use serde_json::Value;
 
 fn another(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_another"))
-        .args(args)
-        .env("ANOTHER_HOME", home)
-        .env_remove("ANOTHER_AGENT")
-        .env_remove("ANOTHER_LOG")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run another")
+    {
+        let mut legacy_fixture_command = Command::new(env!("CARGO_BIN_EXE_another"));
+        legacy_fixture_command.arg("--unguarded-repair");
+        legacy_fixture_command
+    }
+    .args(args)
+    .env("ANOTHER_HOME", home)
+    .env_remove("ANOTHER_AGENT")
+    .env_remove("ANOTHER_LOG")
+    .stdin(Stdio::null())
+    .output()
+    .expect("run another")
 }
 
 fn json(home: &Path, args: &[&str]) -> Value {
@@ -27,6 +31,24 @@ fn json(home: &Path, args: &[&str]) -> Value {
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).expect("json output")
+}
+
+#[test]
+fn since_accepts_bare_seconds_and_describes_them_in_invalid_input_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("h");
+    json(&home, &["init"]);
+    for command in ["activity", "stats", "board"] {
+        json(&home, &[command, "--since", "3600"]);
+        let help = another(&home, &[command, "--help"]);
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("bare seconds"));
+    }
+    let out = another(&home, &["activity", "--since", "nonsense"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(
+        "invalid since \"nonsense\": use a duration like 3600 (bare seconds), 90m or 2h, an RFC 3339 time, or an event id"
+    ));
 }
 
 #[test]

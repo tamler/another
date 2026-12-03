@@ -10,7 +10,7 @@ fn setup() -> (Store, std::sync::Arc<std::sync::atomic::AtomicI64>) {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("work/app").to_string_lossy().into_owned();
     let (clock, handle) = Clock::manual(T0);
-    let store = Store::open_in_memory(clock).unwrap();
+    let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
     for (name, program) in [("alice", Program::Claude), ("bob", Program::Grok)] {
         store
             .register_agent(RegisterAgent {
@@ -155,14 +155,16 @@ fn feed_filters_pages_and_limits() {
     assert!(next.items[0].summary.ends_with("m1"));
 
     // Time window.
-    let recent = store
-        .activity(ActivityQuery {
-            since: Some(Since::parse("2s", store.now()).unwrap()),
-            kinds: vec![ActivityKind::Mail],
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(recent.items.len(), 3);
+    for since in ["2s", "2"] {
+        let recent = store
+            .activity(ActivityQuery {
+                since: Some(Since::parse(since, store.now()).unwrap()),
+                kinds: vec![ActivityKind::Mail],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(recent.items.len(), 3);
+    }
 
     let bad = store.activity(ActivityQuery {
         since: Some(Since::After("01ARZ3NDEKTSV4RRFFQ69G5FAV".into())),
@@ -225,7 +227,9 @@ fn kinds_sync_lists_only_sync_events() {
     let open = |name: &str| {
         let dir = tempfile::tempdir().unwrap();
         let (clock, _) = Clock::manual(T0);
-        let store = Store::open_with_clock(dir.path(), clock).unwrap();
+        let store = Store::open_with_clock(dir.path(), clock)
+            .unwrap()
+            .unguarded_repair();
         store.set_node_name(name).unwrap();
         (dir, store)
     };

@@ -1,13 +1,17 @@
 # The background daemon
 
-`another serve` is the local daemon. Besides serving MCP and the dashboard on loopback, it does the work nobody else is around to do:
+Current participating policy: contract-minted actors authorize actions; names and transport labels are selectors only. All rights use a 120-second default TTL with requested bounds of 30 seconds through 24 hours. Observed session end releases all session and dependent rights immediately. Presence, idle reminders, status and transport observations renew no file leases. Routine hooks are quiet except for conflicts and one idle reminder. Cursor remains unguarded. The daemon and CLI wake/delivery reservation routes described below are legacy operator compatibility and refuse for participating actors until private carriage is implemented. See [AGENT-CONTRACT.md](AGENT-CONTRACT.md).
 
-- sweeps expired holds and overdue requests every 30 seconds, and releases queue claims with no sign of life for the grace period ([QUEUE.md](QUEUE.md#when-a-claim-is-released-automatically));
+`another serve` is the local daemon. The legacy repair service can serve MCP and the dashboard on loopback and run the operations below. Participating message/wake delivery reservations are not currently connected to private actor carriage, so these are not participating actor behaviors:
+
+- sweeps expired holds and overdue requests every 30 seconds, and releases legacy repair queue claims with no sign of life for the historical grace period (`another queue grace`). Participating queue claims need no sweep: they end at their lease deadline or at session end ([QUEUE.md](QUEUE.md#release-expiry-and-results));
 - asks each transport in use (Herdr) what it can see every 30 seconds, and records it per agent session ("The sweep", below);
 - wakes an idle agent session when a message is waiting and no hook has announced it ("Waking idle agents", below);
 - every 10 minutes, drops session rows and captured wake targets that have aged out.
 
 Waking through a transport is a core part of Another, and hooks are the fallback everywhere (D84). Hooks work without the daemon: holds still expire when the next command looks at them, and a message still reaches a session at its next tool call or prompt. Without the daemon an idle agent is not woken, no session is checked, and `another transport status` says so.
+
+On every supported platform, `another daemon status` reports `healthy` only when a successful `/health` response names the same `node_id` as the current home's database, opened read-only. Another node, a missing node id, malformed JSON or an unreadable database reports `healthy no`, with a detail. A failed connection reports that `/health` could not be reached; a non-numeric or non-loopback bind reports that the address was not checked. The check contacts only a numeric loopback address, follows no redirects and reads at most 16 KiB. `another doctor` checks launchd on macOS and the systemd user unit on Linux, reading the installed definition's `ANOTHER_HOME` on both platforms to flag another home, and reusing its server check's result without another network call. Doctor warns when a response names a different node, but still accepts a successful response with no readable node id or no local database identity; its `healthy` row does not guarantee identity in those cases.
 
 ## Run it in the background (macOS)
 
@@ -25,6 +29,8 @@ This writes a per-user LaunchAgent, `~/Library/LaunchAgents/one.toanother.anothe
 ```bash
 another daemon status
 ```
+
+Status compares the loaded launchd job's recorded `ANOTHER_HOME` with the current home (`--home` or `ANOTHER_HOME`). A label serving a different home reports `loaded no`, no PID and `healthy no`, with a `detail` explaining that it belongs to a different home. If the job's home cannot be read, the detail says its home could not be verified and status likewise does not attribute it to this home. JSON includes the same `detail` when present. The file and log paths still describe the current home's configuration. Status changes nothing; installing again still replaces the label as described under Upgrading.
 
 ```bash
 another daemon restart
@@ -45,7 +51,7 @@ The same commands manage a systemd **user** unit, `~/.config/systemd/user/one.to
 - with `ANOTHER_HOME` and your current `PATH` recorded;
 - logging to `$ANOTHER_HOME/logs/serve.log` (`StandardOutput=append:`, which needs systemd 240 or newer).
 
-`another daemon status` reads `systemctl --user show` for whether the unit is loaded and enabled and for its main PID, then checks `GET /health`. `restart` is `systemctl --user restart`. `uninstall` disables and stops the unit, deletes the file and reloads the manager. If disabling fails, it deletes the file only when `systemctl --user show` confirms the unit is stopped and not enabled; when the manager cannot be asked, or the unit is still running, it stops with an error and keeps the file, so you can run it again. `--dry-run` and `--no-load` work as on macOS. systemd stops the daemon with SIGTERM.
+`another daemon status` reads `systemctl --user show` for whether the unit is loaded and enabled and for its main PID, and reads `ANOTHER_HOME` from the installed unit. A foreign or unverifiable home reports `loaded no`, no PID and `healthy no`, with a detail; a matching home is checked through `GET /health`. `restart` is `systemctl --user restart`. `uninstall` disables and stops the unit, deletes the file and reloads the manager. If disabling fails, it deletes the file only when `systemctl --user show` confirms the unit is stopped and not enabled; when the manager cannot be asked, or the unit is still running, it stops with an error and keeps the file, so you can run it again. `--dry-run` and `--no-load` work as on macOS. systemd stops the daemon with SIGTERM.
 
 Your user manager, and so the daemon, runs while you have a session. To keep it running after you log out, and to start it at boot, turn on lingering for your user; Another does not do this for you:
 
@@ -156,7 +162,9 @@ another stats --since 48h
 another --json stats --since 48h
 ```
 
-`another stats` counts this node's coordination evidence from the event log for a period (a duration such as `30m`, `48h` or `2d`, an RFC 3339 time, or an event id; the default is `24h`):
+`another stats` counts this node's coordination evidence from the event log for a period (bare seconds such as `3600`, a duration such as `30m`, `48h` or `2d`, an RFC 3339 time, or an event id; the default is `24h`):
+
+An event id that is not in this node's log is refused with `unknown event id "<id>"` (exit status 1). With `--json` the error code is `not_found`; before M-P it was `db`, so callers that matched `db` for this case should match `not_found`.
 
 | Count | From |
 |---|---|

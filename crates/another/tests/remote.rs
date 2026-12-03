@@ -29,8 +29,12 @@ struct Server {
 }
 
 async fn start() -> Server {
+    start_with_federation(false).await
+}
+
+async fn start_with_federation(federation: bool) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let store = Store::open(dir.path()).unwrap().unguarded_repair();
     let work = dir.path().join("work/shop").to_string_lossy().into_owned();
     let secret = dir
         .path()
@@ -62,7 +66,9 @@ async fn start() -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let opts = HttpOptions {
+        legacy_repair: true,
         auth: true,
+        federation,
         bound_port: addr.port(),
         ..Default::default()
     };
@@ -118,6 +124,24 @@ fn error_code(res: &CallToolResult) -> Option<String> {
 }
 
 #[tokio::test]
+async fn federated_listener_rejects_conflicting_mcp_heartbeat() {
+    let srv = start_with_federation(true).await;
+    let token = srv
+        .store
+        .create_token("grok-bot", std::slice::from_ref(&srv.work_glob), None, None)
+        .unwrap();
+    let client = connect(&srv.base, &token.secret).await;
+    let before = srv.store.agent("grok-bot").unwrap();
+    let conflict = call(&client, "heartbeat", json!({ "start": true, "end": true })).await;
+    assert_eq!(error_code(&conflict).as_deref(), Some("invalid"));
+    let after = srv.store.agent("grok-bot").unwrap();
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.last_seen_at, before.last_seen_at);
+    client.cancel().await.unwrap();
+    srv.ct.cancel();
+}
+
+#[tokio::test]
 async fn bearer_tokens_scope_and_audit_remote_calls() {
     let srv = start().await;
     let http = reqwest::Client::new();
@@ -161,6 +185,13 @@ async fn bearer_tokens_scope_and_audit_remote_calls() {
         )
         .unwrap();
     let client = connect(&srv.base, &token.secret).await;
+
+    let before = srv.store.agent("grok-bot").unwrap();
+    let conflict = call(&client, "heartbeat", json!({ "start": true, "end": true })).await;
+    assert_eq!(error_code(&conflict).as_deref(), Some("invalid"));
+    let after = srv.store.agent("grok-bot").unwrap();
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.last_seen_at, before.last_seen_at);
 
     // Acting agent is filled in, and only the token's agent is allowed.
     let inbox = call(&client, "fetch_inbox", json!({})).await;
@@ -536,11 +567,16 @@ async fn work_board_hides_request_participants_outside_the_globs() {
 fn token_cli_and_bind_rules() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_another"))
-            .args(args)
-            .env("ANOTHER_HOME", dir.path())
-            .output()
-            .unwrap()
+        {
+            let mut legacy_fixture_command =
+                std::process::Command::new(env!("CARGO_BIN_EXE_another"));
+            legacy_fixture_command.arg("--unguarded-repair");
+            legacy_fixture_command
+        }
+        .args(args)
+        .env("ANOTHER_HOME", dir.path())
+        .output()
+        .unwrap()
     };
     assert!(
         run(&["agent", "register", "grok-bot", "--program", "grok_bot"])
@@ -581,4 +617,72 @@ fn token_cli_and_bind_rules() {
     assert!(String::from_utf8_lossy(&auth_only.stderr).contains("--allow-remote-bind"));
     let flag_only = run(&["serve", "--allow-remote-bind", "--bind", "0.0.0.0:0"]);
     assert!(!flag_only.status.success(), "clap requires --auth");
+}
+
+/// Gemini PR #329 P0-1: a remote reader never sees the node's actor contract records,
+/// over HTTP or MCP. They name exact local paths and private ids, and no token's project
+/// globs can confine them.
+#[tokio::test]
+async fn remote_feed_reads_leave_out_actor_contract_records() {
+    let srv = start().await;
+    std::fs::create_dir_all(&srv.secret).unwrap();
+    let private = Path::new(&srv.secret)
+        .join("tax-return-2026.pdf")
+        .to_string_lossy()
+        .into_owned();
+    let grant = srv.store.enroll_participant().unwrap();
+    let actor = srv
+        .store
+        .register_actor(&grant, "root", "worker", None)
+        .unwrap();
+    srv.store
+        .begin_actor_edit(&actor.proof, "edit-1", &[private], None)
+        .unwrap();
+    srv.store
+        .complete_actor_edit(&actor.proof, "edit-1", another_core::EditOutcome::Success)
+        .unwrap();
+    srv.store.end_actor_session(&actor.proof, "end-1").unwrap();
+    let local = serde_json::to_string(
+        &srv.store
+            .activity(another_core::ActivityQuery {
+                limit: 500,
+                ..Default::default()
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        local.contains("lease.checked_out"),
+        "the local feed lists them"
+    );
+
+    let token = srv.store.create_token("grok-bot", &[], None, None).unwrap();
+    let http = reqwest::Client::new();
+    let r = http
+        .get(format!("{}/activity?limit=500", srv.base))
+        .header("authorization", format!("Bearer {}", token.secret))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body = r.text().await.unwrap();
+    let client = connect(&srv.base, &token.secret).await;
+    let feed = call(&client, "activity_feed", json!({ "limit": 500 })).await;
+    assert_eq!(error_code(&feed), None);
+    let mcp = serde_json::to_string(&feed.content).unwrap();
+    for (route, seen) in [("GET /activity", &body), ("activity_feed", &mcp)] {
+        for kind in [
+            "contract.enrolled",
+            "actor.registered",
+            "lease.checked_out",
+            "edit.completed",
+            "lease.released",
+            "session.closed",
+        ] {
+            assert!(!seen.contains(kind), "{route} served {kind}: {seen}");
+        }
+        assert!(!seen.contains("tax-return-2026"), "{route}: {seen}");
+        assert!(!seen.contains(&grant.participant_id), "{route}: {seen}");
+    }
+    srv.ct.cancel();
 }
