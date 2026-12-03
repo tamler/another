@@ -1126,6 +1126,23 @@ pub(crate) fn require_event_seq(conn: &Connection, event_id: &str) -> Result<i64
         .ok_or_else(|| Error::NotFound(format!("unknown event id {event_id:?}")))
 }
 
+/// Stamp `lapsed_at` on every unreleased resource that has no unreleased lease left and no
+/// stamp yet: the time its last lease ended, or its registration when it never had one.
+/// Data only, so no schema catalog changes. Used by v15 (after the cutover ends every
+/// live lease) and by v20 (homes a build without that stamp already took past v15).
+macro_rules! lapsed_at_backfill {
+    () => {
+        r#"
+UPDATE resources SET lapsed_at = COALESCE(
+    (SELECT MAX(l.released_at) FROM resource_leases l WHERE l.resource_id = resources.resource_id),
+    created_at)
+WHERE released_at IS NULL AND lapsed_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM resource_leases l
+                  WHERE l.resource_id = resources.resource_id AND l.released_at IS NULL);
+"#
+    };
+}
+
 const MIGRATIONS: &[&str] = &[
     r#"
 CREATE TABLE nodes (
@@ -1594,7 +1611,8 @@ CREATE INDEX fed_request_nonces_time ON fed_request_nonces (node_id, request_tim
 "#,
     // B7 cutover: legacy names do not adopt minted actors or carry claims across it.
     // The existing migration runner backs up on disk and commits this as one step.
-    r#"
+    concat!(
+        r#"
 CREATE TABLE contract_participants (
     participant_id TEXT PRIMARY KEY,
     proof_hash TEXT NOT NULL,
@@ -1668,6 +1686,9 @@ DELETE FROM queue_sessions;
 DELETE FROM hold_waits;
 DELETE FROM queue_settings WHERE key = 'grace_seconds';
 "#,
+        // A resource whose last live lease the cutover just ended is lapsed from then on.
+        lapsed_at_backfill!()
+    ),
     // Native outbox grants bind one sender and recipient to the actor epochs
     // authorized for the delivery. These grants stay local, never event-built.
     r#"
@@ -1752,6 +1773,10 @@ ALTER TABLE queue_items_new RENAME TO queue_items;
 CREATE INDEX queue_ready   ON queue_items(state, priority, admitted_at, seq);
 CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
 "#,
+    // v20 (proposed; decision number at merge): data only. Builds before the v15 stamp
+    // below ended live resource leases at cutover without stamping `lapsed_at`, so those
+    // resources showed as lapsed but could never be reaped. Same statement as in v15.
+    lapsed_at_backfill!(),
 ];
 
 /// Switch to WAL. While several connections convert a new database at once, SQLite answers
@@ -2152,6 +2177,8 @@ const CATALOGS: &[&str] = &[
     "9f839203f0aabbb8ee9623ebfe95624d0de61efc587fc0cd51ad171548e82292",
     // v19 drops a CHECK on queue_items; CHECKs are not in the catalog shape, so the digest
     // is v18's.
+    "9f839203f0aabbb8ee9623ebfe95624d0de61efc587fc0cd51ad171548e82292",
+    // v20 only backfills resources.lapsed_at: the digest is v19's.
     "9f839203f0aabbb8ee9623ebfe95624d0de61efc587fc0cd51ad171548e82292",
 ];
 

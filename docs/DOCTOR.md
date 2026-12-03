@@ -116,6 +116,8 @@ While a build refuses a home, non-admission hooks still exit 0 and print nothing
 
 v19 only drops a CHECK on `queue_items` (a keyed delegate may admit a security or data-loss item, D115). The backup taken before that upgrade is a complete home at its old schema, v18 for a home the previous build used. To roll back, restore that `another-v18-*.db` backup as below and run a v18 build. A v19 build will migrate it again; a v18 build refuses a v19 database.
 
+v20 changes no table. The v15 upgrade ended every live resource lease but did not record when the resource lapsed, so such a resource was listed as lapsed with no lapse time, and `another reap` refused it as not eligible. v15 now records that time, and v20 fills it in for homes that an earlier build already took to v15 through v19: the time the resource's last lease ended, or its registration time if it never had one. After the upgrade those resources show how long they have been lapsed and can be reaped once the grace period has passed. To roll back, restore the backup taken before the upgrade and run the matching build; a v19 build refuses a v20 database.
+
 To restore a backup:
 
 ```sh

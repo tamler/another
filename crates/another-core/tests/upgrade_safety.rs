@@ -1464,10 +1464,11 @@ fn upgrade_drops_cross_checkout_blocks() {
 /// security item that the v18 CHECK would have refused.
 #[test]
 fn a_v18_home_upgrades_and_a_delegate_can_admit_a_security_item() {
+    // v20 only backfills data, so a v18 fixture built from a current home is still exact.
     assert_eq!(
         current(),
-        19,
-        "this test is the v18-to-v19 upgrade; recheck the schema number at merge"
+        20,
+        "this test is the v18 upgrade through v19; recheck the schema number at merge"
     );
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -1615,7 +1616,7 @@ CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
     assert_eq!(version(&db_path), 18);
 
     let store = Store::open(&home).unwrap().unguarded_repair();
-    assert_eq!(version(&db_path), 19);
+    assert_eq!(version(&db_path), current());
     let kept = backups(&home);
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(version(&kept[0]), 18, "the backup is the v18 home");
@@ -1690,4 +1691,182 @@ CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
             .collect::<Vec<_>>(),
         [proposed_label.as_str()]
     );
+}
+
+/// Milliseconds since the Unix epoch, for fixture rows a real-clock store reads.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// An empty WAL home at exactly schema `version`, with no build record.
+fn home_at(home: &Path, version: i64) {
+    std::fs::create_dir_all(home).unwrap();
+    let conn = Connection::open(home.join(DB_FILE)).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    apply_schema(&conn, version).unwrap();
+}
+
+const RES: &str = "01RESOURCERESOURCERESOURC";
+const RES_PID: u32 = 4242;
+
+/// A local node, one agent and one registered resource (pid [`RES_PID`]) with one lease.
+/// `released_at` None leaves the lease live, as a pre-cutover home has it.
+fn seed_resource(db: &Path, lease_renewed: i64, released_at: Option<i64>) {
+    let c = Connection::open(db).unwrap();
+    let node = "01LOCALLOCALLOCALLOCALLOCA";
+    c.execute(
+        "INSERT INTO nodes (node_id, display_name, role, is_local, created_at) VALUES (?1, 'here', 'home', 1, 1)",
+        [node],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO agents (agent_id, node_id, name, program, status, created_at, updated_at, event_id, address)
+         VALUES ('01AGENTAGENTAGENTAGENTAGEN', ?1, 'alice', 'claude', 'active', 1, 1, 'e-agent', 'alice')",
+        [node],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO resources (resource_id, node_id, kind, name, pid, mode, created_at, event_id)
+         VALUES (?1, ?2, 'long_job', 'dev server', ?3, 'exclusive', ?4, 'e-res')",
+        rusqlite::params![RES, node, RES_PID, lease_renewed - 1_000],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO resource_leases (lease_id, resource_id, node_id, agent_id, role, ttl_seconds,
+           created_at, renewed_at, expires_at, released_at, release_reason)
+         VALUES ('01LEASELEASELEASELEASELEAS', ?1, ?2, '01AGENTAGENTAGENTAGENTAGEN', 'owner', 600,
+           ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            RES,
+            node,
+            lease_renewed - 1_000,
+            lease_renewed,
+            lease_renewed + 600_000,
+            released_at,
+            released_at.map(|_| "contract_cutover"),
+        ],
+    )
+    .unwrap();
+}
+
+fn lapsed_at(db: &Path) -> Option<i64> {
+    Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT lapsed_at FROM resources WHERE resource_id = ?1",
+            [RES],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// After the upgrade the resource is lapsed since its lease ended, and a human-confirmed
+/// reap past the grace period collects it.
+fn assert_reapable(store: &Store, ended: i64) {
+    let db = store.db_path().unwrap();
+    assert_eq!(lapsed_at(db), Some(ended), "lapsed_at is the lease's end");
+    let resource = store
+        .lapsed_resources()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.resource_id == RES)
+        .expect("the resource is listed as lapsed");
+    assert!(resource.lapsed_since.is_some(), "{resource:?}");
+    let lapsed_for = store.lapsed_for_ms(RES).unwrap().expect("lapsed_for_ms");
+    assert!(lapsed_for >= 3_600_000, "{lapsed_for}");
+    let mut stopped = false;
+    let reaped = store
+        .guarded_reap(Some(RES), RES_PID, 60, "test", || {
+            stopped = true;
+            Ok(true)
+        })
+        .unwrap();
+    assert!(reaped && stopped, "the reap ran");
+    assert_eq!(
+        store.lapsed_for_ms(RES).unwrap(),
+        None,
+        "the reaped resource is released"
+    );
+}
+
+/// Gemini P2-1 (#329 review): migration 15 ends every live resource lease at cutover. A
+/// resource that loses its last lease there must get `lapsed_at`, or `another reap` can
+/// never collect it.
+#[test]
+fn a_resource_whose_lease_the_cutover_ended_can_be_reaped() {
+    for from in [13, 14] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        home_at(&home, from);
+        let renewed = wall_ms() - 2 * 3_600_000;
+        seed_resource(&home.join(DB_FILE), renewed, None);
+
+        let store = Store::open_as(&home, RELEASE).unwrap();
+        assert_eq!(version(&home.join(DB_FILE)), current(), "from v{from}");
+        assert_reapable(&store, renewed);
+    }
+}
+
+/// Homes already upgraded past migration 15 by a build without the stamp (the v18 and v19
+/// tester builds) have such a resource with `lapsed_at` NULL; the next migration fills it.
+#[test]
+fn an_already_upgraded_home_gets_its_lapsed_at_backfilled() {
+    for from in 15..current() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        home_at(&home, from);
+        let renewed = wall_ms() - 2 * 3_600_000;
+        seed_resource(&home.join(DB_FILE), renewed, Some(renewed));
+        assert_eq!(lapsed_at(&home.join(DB_FILE)), None, "the v{from} fixture");
+
+        let store = Store::open_as(&home, RELEASE).unwrap();
+        assert_eq!(version(&home.join(DB_FILE)), current(), "from v{from}");
+        assert_reapable(&store, renewed);
+    }
+}
+
+/// The backfill touches only resources with no lease left: a live one, a released one and
+/// one already stamped keep what they had.
+#[test]
+fn the_backfill_leaves_live_released_and_stamped_resources_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    home_at(&home, 19);
+    let db = home.join(DB_FILE);
+    let renewed = wall_ms() - 2 * 3_600_000;
+    seed_resource(&db, renewed, None);
+    let c = Connection::open(&db).unwrap();
+    for (id, lapsed, released) in [
+        ("01RELEASEDRELEASEDRELEASED", None, Some(5_i64)),
+        ("01STAMPEDSTAMPEDSTAMPEDSTA", Some(7_i64), None),
+    ] {
+        c.execute(
+            "INSERT INTO resources (resource_id, node_id, kind, name, mode, created_at, event_id, lapsed_at, released_at)
+             SELECT ?1, node_id, 'long_job', ?1, 'shared', 1, 'e', ?2, ?3 FROM nodes WHERE is_local = 1",
+            rusqlite::params![id, lapsed, released],
+        )
+        .unwrap();
+    }
+    drop(c);
+
+    drop(Store::open_as(&home, RELEASE).unwrap());
+    let c = Connection::open(&db).unwrap();
+    let row = |id: &str| -> (Option<i64>, Option<i64>) {
+        c.query_row(
+            "SELECT lapsed_at, released_at FROM resources WHERE resource_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        row(RES),
+        (None, None),
+        "a resource with a live lease is not lapsed"
+    );
+    assert_eq!(row("01RELEASEDRELEASEDRELEASED"), (None, Some(5)));
+    assert_eq!(row("01STAMPEDSTAMPEDSTAMPEDSTA"), (Some(7), None));
 }
