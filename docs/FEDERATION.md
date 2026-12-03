@@ -4,7 +4,13 @@ Several machines, such as a laptop, a remote runner and a GPU box, each run thei
 
 **Status:** Hub and spoke between the owner's Mac and VPS is in scope for v0.1.0 (M9) and required for the tag, including a tested hub backup restore. Fixes to this path are admitted case by case. Bearer-token remote peers and hosted OAuth connectors remain frozen and experimental; federation does not depend on them.
 
+**SPEC-B7 command boundary:** Federation transports signed events but does not authorize a participating actor. The name-based `send`, hold, renewal and repair commands shown in historical recovery examples require explicit `--unguarded-repair` when they mutate legacy records. That operator mode must not run alongside participating actors. Private actor mail through federation still needs its supported authenticated integration path; successful transport tests do not prove ordinary client handoff.
+
 ## Model
+
+Legacy hold rows whose node differs from their agent's or project's node are inert and reported by `another doctor`, along with orphan holds whose agent, project or referenced node is missing. They remain stored, without automatic repair or release. A refused acquisition or update naming another node's agent, project or hold writes a `federation hold ownership` audit row. A renewal, release or expiry naming another node's holds still travels, applies only its origin's ids, and reports the ignored ids under `not applied`. Ownership audits are capped at 20 rows per sync call plus one summary; a refused replay is audited again on the next call. Accepted duplicates add no ownership audit.
+
+Each event audit uses `agent = node:<origin id>` for the node that signed that event. The batch summary uses `agent = peer:<sender id>` and says "received via peer": it identifies the authenticated peer that delivered the batch, which may be a hub relaying several origins. It does not attribute all those events to the relay. Individual event rows and the ingest report retain the event origins and reasons.
 
 - **Per-node authority.** Each node is authoritative for its own agents, path holds and resources. Events from other nodes are projected into local read models but never rewrite another node's ownership. Only the owning node can stop or reap its resources. A signature proves only who sent an event, so before storing one a node also checks that the agents, projects, messages, holds and resources it would create or change belong to the event's origin node. An event that names another node's object (for example, a registration reusing another node's agent id, mail claiming another node's sender, or a read, ack, transfer or stop for another node's delivery or resource) is rejected, listed in the sync report's rejected events, and is not relayed. Mail to another node's agents and borrowing another node's resource are still allowed, within the permissions below. Whether a borrow needs `borrow_resource` follows the resource the hub knows, not any routing field in the event. A node may not rename itself to a name another known node has, and an address whose node name matches more than one known node is refused as ambiguous (use the node id). The origin chooses an event's time and TTLs, so a receiver takes the time no later than its own clock and clamps lease and hold TTLs to the local limits (24 hours for leases, 4 hours for holds): a skewed clock or a huge TTL cannot keep a foreign lease or hold alive. Each node bounds a lease by its own clock, and a node that syncs later sees the same borrow later. So the node that owns a resource also expires other nodes' leases on it when they run out, and publishes that expiry. Every node that replays the history then ends the lease at the same point, including the lease holder's node, which is always sent the expiry. A hub that ran an earlier build with untrusted spokes may still hold rows that forged events changed before this check existed; those rows are not repaired automatically.
 - **Local rules.** A signature also does not prove that the sender's build applied the rules a local command applies, so the receiver applies them again (D98). An event is rejected, listed in the sync report's rejected events and not relayed when it carries: an agent name that is not 1 to 64 ASCII letters, digits, `-`, `_` or `.`; a resource name that is blank, over 200 bytes or holds a control or text-direction character; a resource endpoint over 2 KiB, purpose over 1 KiB, or metadata that is not a JSON object of at most 64 KiB; or a message body that is not text of at most 256 KiB. A rejected event is not sent again and does not hold back later events. A message is never rejected for its subject: an over-long subject is cut to 300 characters and stored as one safe line (D75). Other free text from a peer (a hold's reason, an agent's program, model and description, a resource's endpoint and purpose) is stored as one safe line (D97). An agent whose registration is rejected is not known on the receiving node, so it cannot be addressed there and its mail is not delivered there.
@@ -38,11 +44,12 @@ Several machines, such as a laptop, a remote runner and a GPU box, each run thei
 | Events | Sent to |
 |---|---|
 | Directory: node, project and agent registrations | every paired node |
-| Mail (`message.sent`) | only nodes that host a recipient; mail between agents on one node never leaves it |
+| Messages (`message.sent`) | only nodes that host a recipient; messages between agents on one node stay there |
 | Read and acknowledgement receipts | only the node that sent the message |
 | Activity: sessions, requests, holds, resources | nodes with `read_feed`, plus the owner of a resource being borrowed |
 | `sync.skipped` and `sync.skip_acked` (see "An event that is too large to send") | the nodes the skipped event would have reached. Through a hub on an earlier build, every spoke with `read_feed` (see "With an earlier build" in that section) |
 | Tokens, audit records, pairing records, push records, and transport wake and gone records (which name local terminals) | never |
+| Actor contract records: participant enrolment, actor registration, leases, edit outcomes, and an actor session's close and resume (`contract.*`, `actor.*`, `lease.*`, `edit.*`, `session.closed`, `session.resumed`), which name local paths and private ids. An actor's directory entry (`agent.registered`) is sent like any other | never |
 
 ## Permissions
 
@@ -60,7 +67,7 @@ The hub enforces permissions on what spokes push, and each node checks them agai
 
 ## Set up
 
-Upgrade a hub and all its spokes together, and make invites after the hub's upgrade: a hub and a spoke sync only when both run a build that signs answers, a hub accepts only signed pairing requests, and a spoke joins only with an invite its hub signed (see "Upgrading" below). Nodes that are already paired stay paired; they do not pair again.
+For the current signed-request upgrade, update the spokes first. See [Upgrading](#upgrading) for the current procedure and the earlier transition to signed answers. Hubs accept signed pairing requests, and spokes require invites signed by their hubs. Nodes that are already paired stay paired.
 
 Name each node first; names must be unique across the federation, whatever their case:
 
@@ -78,7 +85,7 @@ Without `--auth`, this listener serves only `/fed/*` and `/health`. MCP, activit
 
 **Proxy Host rewriting:** a proxy can replace the public `Host` with `127.0.0.1:<port>`. A loopback Host check cannot authenticate traffic behind such a proxy. Never expose a plain local listener through it; use the federation-only listener or `--auth` for remote access. Peer IP is no substitute: a local proxy makes remote callers appear local.
 
-Unauthenticated pairing and signature failures share an in-memory audit budget with rejected bearer requests: at most 32 rows per server store per 60 seconds, across all sources and routes. Excess failures are still refused but leave no row. Restarting the server resets the budget; successful pairing and authenticated operations keep their existing audit records.
+Unauthenticated pairing and signature failures share an in-memory audit budget with rejected bearer requests: at most 32 rows per server store per 60 seconds, across all sources and routes (summary rows count toward that 32). Excess failures are still refused and are counted. After 60 seconds have passed since the first omitted refusal, or since the last summary, the next audit write (another refusal, a successful authenticated audit, or an explicit flush) records one `audit.budget` summary of how many were omitted in the last 60 seconds. At most one summary is written per 60 seconds. Restarting the server resets the in-memory budget; successful pairing and authenticated operations keep their existing audit records.
 
 ```bash
 another pair invite --url https://studio.my-tailnet.ts.net --perms read_feed,send_mail,borrow_resource --expires 1h
@@ -138,8 +145,8 @@ A paired, unrevoked spoke may redeem a fresh invite to get other permissions or 
 
 What a lost spoke home costs:
 
-- Without `release-name`, the old name stays on the revoked node. Addresses `x@@oldname` keep resolving to the dead node's agents, and mail sent to them is accepted by the hub and never delivered. The new machine's agents have addresses under the new name.
-- With `release-name`, the old node is listed by its id. `x@@oldname` resolves to the new node's agent `x` once that agent is registered and synced, and to nothing before. Mail already sent to the old node's agents stays undelivered; it is not moved to the new node.
+- Without `release-name`, the old name stays on the revoked node. Addresses `x@@oldname` keep resolving to the dead node's agents, and messages sent to them are accepted by the hub and never delivered. The new machine's agents have addresses under the new name.
+- With `release-name`, the old node is listed by its id. `x@@oldname` resolves to the new node's agent `x` once that agent is registered and synced, and to nothing before. Messages already sent to the old node's agents stay undelivered and are never moved to the new node.
 
 Two things you will see after a release, both expected:
 
@@ -162,13 +169,15 @@ It means this home and its hub hold two different keys for one node. A node's ke
 - **The pinned key is wrong.** This home synced, on a build before the hub signed its answers, through something that answered in the hub's place and listed its own key for that node. The home may also hold events that were accepted under that key and has skipped that node's real ones. There is no repair command: replace the home. Make a new home, name it and join with a fresh invite; on the hub, `another pair revoke <old node>` and, to give the new home the old name, `another pair release-name <old node>` (see "Replacing a machine" above).
 - **The hub's key is wrong.** This can only be a hub that is itself a spoke of another hub and whose own home was damaged in the same way: it now signs the wrong key to its spokes. That hub's home is the one to replace.
 
-What a replaced home loses: its node id, and everything that never leaves a node, which is the queue, tokens, OAuth clients and grants, the local pairing history, wake targets and the audit log. What it shared (its agents' registrations, mail and activity) stays on the hub and the other nodes under the old node id.
+What a replaced home loses: its node id, and everything that never leaves a node, which is the queue, tokens, OAuth clients and grants, the local pairing history, wake targets and the audit log. What it shared (its agents' registrations, messages and activity) stays on the hub and the other nodes under the old node id.
 
 From this build on, a list reaches a spoke only in an answer its hub signed, so nothing on the path can pin a key. The one remaining way into this state is to join an invite whose hub key was replaced and to sync without comparing the fingerprint.
 
 ### Upgrading
 
-**A hub and its spokes are upgraded together.** From this build on the hub signs its answers to a push and a pull, and a spoke applies nothing else. There is no working mix of builds for sync:
+**Signed requests (#308).** Update the spokes first, then the hub. A spoke with this change can sync with a hub that signs its answers but still accepts the earlier request signature. After the hub is updated, it requires the new request signature. No node pairs again.
+
+**Earlier transition to signed answers (D103).** The table below compares builds with and without D103. In that transition, no mixed-build link can sync.
 
 | Hub | Spoke | Join | Sync |
 |---|---|---|---|
@@ -177,7 +186,7 @@ From this build on, a list reaches a spoke only in an answer its hub signed, so 
 | older | this build | refused before anything is sent: `this invite is not signed by its hub: ...` | refused by the spoke: `the hub at <address> answered the push without a signature; refused, and nothing from that answer was applied. Either the hub runs an older build (update the hub and its spokes together), or ...`, exit 1. If that request was a push, the older hub has already stored the batch; it is sent again after the hub is updated and counts as already there |
 | older | older | as before | as before, and open to everything this build closes |
 
-- Upgrade a hub and all its spokes in one sitting. In a chain (a hub that is itself a spoke of another hub), go from the top down. Each link behaves by the table on its own: a node on this build between an older hub and its own spokes refuses the older hub's answers and keeps serving its spokes.
+- For the D103 transition, upgrade a hub and all its spokes in one sitting. In a chain (a hub that is itself a spoke of another hub), go from the top down. Each link behaves by the table on its own: a node on this build between an older hub and its own spokes refuses the older hub's answers and keeps serving its spokes.
 - The order within the sitting does not matter for safety. Whichever end is behind, sync on that link stops with one of the two texts above until it follows, and then resumes from the stored cursors.
 - Nothing is lost in between. Events wait in each node's log, and cursors move only on an answer that was applied.
 - No node pairs again. Neither refusal touches a pairing, so after both ends are updated `another sync` works with the hub, key and cursors each node already has.
@@ -220,7 +229,7 @@ To undo it, with commands only:
 3. Victim: `another sync`, `another node name <its old name>`, `another sync`. If the victim should be revoked, as it was before, run `another pair revoke <victim id>` on the hub instead.
 4. The victim's permissions were replaced by the attacker's invite: pair it again with an invite carrying the right ones.
 5. Other spokes: `another sync`, twice if the first still shows the old names.
-6. Mail sent to the taken name between the attacker's rename and its revoke went to the attacker's node and cannot be recalled. To list it, take `T1`, the `ts` of the attacker's `node.renamed` to that name, and `T2`, the `ts` of its `peer.revoked`, then:
+6. Messages sent to the taken name between the attacker's rename and its revoke went to the attacker's node and cannot be recalled. To list it, take `T1`, the `ts` of the attacker's `node.renamed` to that name, and `T2`, the `ts` of its `peer.revoked`, then:
 
    ```sh
    sqlite3 "$ANOTHER_HOME/another.db" "SELECT event_id, ts, actor FROM events WHERE kind = 'message.sent' AND ts BETWEEN <T1> AND <T2> AND payload LIKE '%<attacker node id>%'"
@@ -230,10 +239,63 @@ From now on every change to a peer's name, permissions or revoked state is on re
 
 ## Cross-node behaviour
 
-- **Mail**: `another send --from bob --to carol@@runner …`. Replies, threads and acknowledgements work across nodes. Requests stay node-local: open them only with agents on the same node.
+- **Messages**: `another send --from bob --to carol@@runner …`. Replies, threads and acknowledgements work across nodes. Requests stay node-local: open them only with agents on the same node.
 - **Merged activity feed**: `another activity` shows other nodes' events prefixed with their node name, e.g. `[hub] alice@shop holds shop:src/**`. Message bodies never appear in the feed.
 - **Resources**: `another resources` lists other nodes' resources with their `node` and whether this machine can **reach** them (a TCP connect to an IP-literal endpoint; hostnames are not resolved). A listing checks at most eight live foreign endpoints, with at most 100 ms per connect and a shared 500 ms connect budget. Hostnames, failed probes and entries skipped after either bound show `reachable: false`; that value does not prove an endpoint is down. Borrow checks its endpoint separately, outside the database write transaction, and refuses if the endpoint or owner changed before the lease is recorded. Resources can be borrowed only when reachable and when `borrow_resource` was granted, and the lease is reported back to the owning node. Loopback endpoints are reachable only from the same machine.
 - **Path holds**: holds stay node- and repo-local and are never distributed locks. When an agent acquires a hold that overlaps a live hold on another node, in a project with the **same name**, the result carries a **warning** (`warnings` in JSON, `warning:` lines in the CLI), never a conflict. The comparison with other nodes' holds is best effort: it runs after the acquire has been committed, within one fixed budget of work for the command (about 40 ms), lists at most ten overlapping holds and counts the rest, and when the budget is spent says in one line how many holds of which nodes were not compared (`not_compared` in JSON). A peer decides how many holds it sends and how costly their patterns are to compare, so this is what keeps its holds from slowing a command. A hold from another node whose stored pattern cannot be read (a glob that does not compile, or a row over the limit that an earlier build stored) warns on every acquire in that project until it ends, and the warning names the node and the hold. Details and measurements: [HOLDS.md](HOLDS.md#pattern-size-and-a-pattern-that-cannot-be-read).
+
+## Mac and Linux VPS field check
+
+On 30 November 2026 (Manila), a separate check paired two disposable homes
+on one Mac using the lease candidate's local federation listener. Each node
+enrolled its own private adapter and registered an actor. The spoke sent a
+message to the hub actor and the hub actor sent a message back. In each
+direction the recipient saw the exact message ID once after two syncs. The
+recipient address on the sending node was `ACTOR_ID@@NODE_NAME`; a bare
+remote ID did not resolve. This exercised private actor mail over the
+federation protocol.
+
+A second test used a temporary SSH tunnel between the Mac candidate hub and
+a disposable home on the Linux VPS. The installed VPS binary paired but its
+first sync was refused because it did not supply the v2 signed nonce. A
+fresh pairing using the checksummed Linux x86_64 archive from packaging PR
+#293 at `a6e9e41a` synced successfully. The Mac actor sent one message to
+the VPS agent, the VPS agent sent one back, and both inboxes contained their
+expected message ID once after repeated syncs. The archive ran from a
+temporary directory; both installed services kept their existing binaries
+and databases. Upgrade a pre-v2 spoke before switching its hub to a build
+that requires v2. This checked mixed-build delivery through the private
+adapter and CLI. The stock-client handoff remains a separate M6 check.
+
+On 29 November 2026, the installed pre-release binaries both reported version `0.1.0`. The check did not record their commit IDs. The Mac hub sent a message to a test agent on the Linux VPS. The agent acknowledged it on the VPS and replied in the original thread. The Mac inbox contained one matching reply with the original message as its parent. The VPS activity feed also showed a Mac path hold being acquired and released. Under the current federation rules, remote holds are advisory and each node assigns its own queue items.
+
+A private SQLite backup of the running production hub was copied into an isolated data directory. Integrity and foreign-key checks passed. The installed CLI opened the copy and read the original hub identity, the paired spoke and both messages. An older backup retained the hub identity but lacked the current spoke pairing. The copy stayed offline, so this inspection did not test service recovery.
+
+In a separate synthetic drill on 29 November, the installed pre-release `0.1.0` binaries paired fresh, disposable Mac hub and Linux VPS spoke homes over a temporary SSH reverse-forward. A private schema-13 SQLite snapshot passed integrity and foreign-key checks. After the spoke sent a synthetic message, the hub received it once. The test stopped its hub, restored the snapshot, and restarted the same endpoint. The spoke reported `hub_reset: true`, replayed one event, and received three hub events with no rejection or skip. The restored inbox contained the same message once. A new hub-to-spoke message then arrived once, and a repeated sync pulled zero events without duplicating it. The test used no production database, service or configuration.
+
+The 29 November restore used one synthetic spoke. Restoring the production snapshot with a reconnecting spoke, multi-spoke recovery and power-loss recovery remain unverified.
+
+### Lease candidate recovery drill
+
+On 30 November 2026, two disposable nodes on one Mac used the Apple Silicon binary from the [combined candidate build](https://github.com/tamler/another/actions/runs/46289299963) at `e457e442`. Its SHA-256 was `e5e5a4f61ab83af89bbcc5a4841ebf17058ae8a3800ad82360c5232e684e3248`. Its Rust source and lockfile matched PR #296 at `2314f367`. The nodes paired over loopback and registered actors through the private adapter contract.
+
+The actors exchanged one message in each direction before an online SQLite backup, one in each direction after the backup, and one in each direction after recovery. The backup passed SQLite's quick and foreign-key checks. After the hub stopped, its database was restored and the hub restarted at the same endpoint. The spoke resynced. The six returned message IDs each appeared once in the intended recipient's inbox after a repeated sync.
+
+On 1 December 2026, a Mac hub and a Linux VPS spoke ran the Apple Silicon and x86_64 Linux archives from the same build in disposable homes. Both archives passed their checksum checks. The Linux binary on the VPS had SHA-256 `4883b7bb545816591cc8a7b6f7ca32f4444211fe01b19b2445bf396d79c4d563`. The two nodes paired over a loopback SSH tunnel and each registered one actor. A clean restart at the same address reported `hub_reset: false` and moved zero events.
+
+An online SQLite backup passed integrity and foreign-key checks. After more mail arrived, the test stopped the hub and restored that backup. Before sync, the hub's inbox contained only the pre-backup delivery. The VPS then reported `hub_reset: true`, pushed two events and pulled seven. The actors exchanged one more message each. Two further syncs moved zero events. All six messages sent in those three exchanges appeared exactly once in their intended inboxes with matching IDs and bodies.
+
+Comparing the hub database files by message ID showed what the backup lost. The hub-originated message delivered to the VPS after the backup survived in the VPS inbox, but its row was missing from the restored hub. One additional hub message was sent after the backup and never synced. Its ID was absent from both the restored hub database and the VPS inbox. This drill used a clean stop, one spoke and a synthetic database. Production service recovery and recovery after power loss remain unverified.
+
+### Scheduled Mac hub backups
+
+The operator's Mac runs a per-user launchd job named `one.toanother.nightly-backup` at 22:05 local time. It takes an online SQLite snapshot of the running hub, checks database integrity, foreign keys and the local node identity, then publishes the snapshot in `~/.another/backups/nightly/`. After a successful run it keeps the newest seven completed snapshots. Manual and migration backups have separate paths.
+
+The snapshots and run log are readable only by the operator. Each snapshot contains private mail and the hub's signing key. These copies share the hub's disk. Recovery from disk loss requires a copy on another device.
+
+On this Mac, `launchctl print "gui/$(id -u)/one.toanother.nightly-backup"` shows the registered calendar interval, run count and last exit code. The job writes success or failure to `~/.another/logs/nightly-backup.log`. The schedule belongs to the operator's login session.
+
+On 1 December 2026, launchd fired at 22:05 Manila time and recorded exit code 0. Its first scheduled snapshot was 53,071,872 bytes. An isolated restore passed SQLite integrity and foreign-key checks and matched the live hub's node ID and signing key. The installed CLI opened the restored database and reported the expected node. The production service continued running throughout. In a separate disposable rehearsal, nine additional successful runs reduced the set to seven snapshots, and a subsequent failed backup preserved all seven.
 
 ## Restarts, restores and offline spokes
 
@@ -255,7 +317,7 @@ From now on every change to a peer's name, permissions or revoked state is on re
   - it lost none of this spoke's own events, and not the last event the hub sent this spoke (or that event is back at exactly the same sequence number);
   - the hub then writes past the spoke's old pull cursor before the spoke syncs.
 
-  For example, it lost only mail between other nodes, for a spoke without `read-feed`. In that case the hub's new events between the backup's end and that cursor are skipped. A spoke upgraded from a version without these anchors also lacks them until its next pull and push. To rule it out after restoring a hub, run on each spoke:
+  For example, it lost only messages between other nodes, for a spoke without `read-feed`. In that case the hub's new events between the backup's end and that cursor are skipped. A spoke upgraded from a version without these anchors also lacks them until its next pull and push. To rule it out after restoring a hub, run on each spoke:
 
   ```sh
   sqlite3 "$ANOTHER_HOME/another.db" "UPDATE peers SET push_cursor = 0, pull_cursor = 0"
@@ -267,9 +329,9 @@ From now on every change to a peer's name, permissions or revoked state is on re
 
 A sync between honest nodes does not stop because of how much is waiting (D99). Three things bound it: the size of one event this build writes, the size of one request or answer, and the size of the batch or page that fills it.
 
-**One event this build writes** is at most 2 MiB (2,097,152 bytes) as it travels: its wire JSON, escaping included, with the sequence number counted as one digit. The largest mail an honest node writes to one recipient is 1,837,191 bytes: a 256 KiB body made only of control characters, which cost seven bytes each on the wire, a 300-character subject and the longest names. This is a rule for local writes only. An event already in a log, or one a peer sends, is not judged by it: it travels if it fits the transport (below). One that does not fit the transport even alone is skipped and reported, and the events after it travel (see "An event that is too large to send").
+**One event this build writes** is at most 2 MiB (2,097,152 bytes) as it travels: its wire JSON, escaping included, with the sequence number counted as one digit. The largest message an honest node writes to one recipient is 1,837,191 bytes: a 256 KiB body made only of control characters, which cost seven bytes each on the wire, a 300-character subject and the longest names. This is a rule for local writes only. An event already in a log, or one a peer sends, is not judged by it: it travels if it fits the transport (below). One that does not fit the transport even alone is skipped and reported, and the events after it travel (see "An event that is too large to send").
 
-- A local command or tool that would write a larger event is refused as `invalid`, with the kind of event and both sizes, and nothing is written. Mail has no rule on how many agents one message names, so this is what stops a message to thousands of recipients: with the costliest body and the longest names it is refused at roughly 1,500 recipients, with a plain 256 KiB body at roughly 10,000.
+- A local command or tool that would write a larger event is refused as `invalid`, with the kind of event and both sizes, and nothing is written. There is no fixed recipient-count limit, so this is what stops a message to thousands of recipients: with the costliest body and the longest names it is refused at roughly 1,500 recipients, with a plain 256 KiB body at roughly 10,000.
 - The fields that had no size rule each have one, so the caller is told which field is too long: an agent's description 4 KiB and model 200 bytes, a hold's reason 1 KiB and each pattern 4,096 bytes, a request's completion or cancellation note 16 KiB. The CLI prints, for example, `another: agent description is 4097 bytes; the limit is 4096` and exits non-zero; the MCP tools answer `invalid` with the same text. These rules apply to what a local caller writes, including a remote caller of `another serve`. The edit hook's holds and a session start are not held to them and write nothing near them.
 - A heartbeat or a session end over more than 10,000 holds, or 10,000 leases, writes several `hold.renewed`, `hold.released`, `resource.renewed` or `resource.released` events of at most 10,000 ids each in its one transaction, so neither can meet the 2 MiB rule. Up to 10,000 it is one event, as before, and a reader takes the ids event by event.
 - A peer's event is not refused for its size. What bounds it is the transport: it reaches a hub only in a push, so it is at most 8 MiB, and only the signed push of a paired, unrevoked node is read and stored. The other rules for a peer's event (see "Model") are unchanged.
@@ -304,7 +366,7 @@ A spoke reads a pull answer of at most 32 MiB, and a pairing or push answer of a
 
 ## An event that is too large to send
 
-An event that does not fit the transport even alone is skipped, and the skip is reported until you acknowledge it (D-next). It never blocks the events after it and it is never silent. Nothing is deleted and there is no command that removes an event.
+An event that does not fit the transport even alone is skipped, and the skip is reported until you acknowledge it (D104). It never blocks the events after it and it is never silent. Nothing is deleted and there is no command that removes an event.
 
 **What is skipped.** In a spoke's log, one of its own events that alone makes a push over the 8 MiB a hub reads (an event of more than 8,388,595 bytes). In a hub's log, an event that alone makes a pull answer, the node directory included, over the 32 MiB a spoke reads. No build from D99 on writes such an event (it writes at most 2 MiB), but an earlier build could, for example by registering an agent with a description of many megabytes through an MCP tool. The node whose log holds the event (the holder) decides, by this build's limits. Everything before and after the event travels in the same sync.
 
@@ -338,10 +400,10 @@ A value from a marker is put into a printed command only when it is what this so
 *An agent's registration (`agent.registered`).* Missing: what this registration changed: the agent's description and model. If it was the agent's first registration, other nodes do not know the agent at all: nobody there can address it; mail it sent them is stored and not delivered; they do not see its holds, so an agent there is not warned before it edits the same files; they do not see its leases, so a resource it owns shows no owner there and cannot be borrowed from another node, and a resource it borrowed on another node is not held for it there. Steps:
 
 1. `another agent register <name> --program <program> --model <model> --description "<4096 bytes or fewer>"` (add `--project <path>` if it has one; a model left out is cleared).
-2. Each hold it has (`another holds --agent <name>` lists them): `another hold acquire --agent <name> -p <project> <the same paths>`, with `--shared`, `--repo-wide`, `--reason` and `--ttl` as the hold has them. The same hold is sent again; without `-p` from another directory it is a different hold, and without `--shared` a shared hold becomes exclusive or is refused.
+2. Each hold it has (`another holds --agent <name>` lists them): `another hold release --agent <name> <hold id>`, then `another hold acquire --agent <name> -p <project> <the same paths>`, with `--shared`, `--repo-wide`, `--reason` and `--ttl` as the hold had them. This sends a fresh checkout; replaying a live checkout does not renew or resend it. Between release and checkout another actor may acquire the file, so resolve any new conflict. Without `-p` from another directory it is a different hold; preserve `--shared` for a shared hold.
 3. Each resource of this node it holds a lease on: `another release <resource id or kind:name> --agent <name>`, then at once `another borrow <the same> --agent <name>`. A borrow without the release only renews, and a renewal brings nothing to a node that never had the lease. Between the two commands the resource has no lease unless another agent holds one: another agent on this node that borrows it in that moment becomes its owner, and if the resource is exclusive this agent's borrow is then refused. If another agent already holds a lease, that agent becomes the owner at the release and this agent comes back as a borrower.
 4. Each resource of another node it borrowed: `another release <resource id> --agent <name>`, then `another borrow <resource id> --agent <name>`. If the borrow is refused, the release has already happened: it is refused when the hub does not grant borrowing, when the resource has no live owner, or when it cannot be reached from this machine.
-5. Mail it sent to other nodes before step 1 is not delivered there and no command delivers it: send it again.
+5. Messages it sent before step 1 stay undelivered on other nodes. Send them again.
 6. `another sync`.
 
 *A hold (`hold.acquired`, `hold.updated`).* Missing: this hold: an agent on another node is not warned before it edits the same files, and renewals of it change nothing there. Steps: `another hold release --agent <agent> <hold id>`; `another hold acquire --agent <agent> -p <project> <paths>`, with `--shared`, `--repo-wide` and `--ttl` as the hold had them, each pattern 4096 bytes or fewer and `--reason` 1024 bytes or fewer; `another sync`.
@@ -374,7 +436,7 @@ While an event is skipped, a node that would have received it treats later event
 
 | Skipped event | On the other nodes | Later events affected |
 |---|---|---|
-| `agent.registered`, first registration | The agent is unknown | Its mail is stored and not delivered, its holds and leases are not shown, until it registers again. Mail sent before that stays undelivered |
+| `agent.registered`, first registration | The agent is unknown | Its messages are stored but held, its holds and leases are not shown, until it registers again. Messages sent before that stay undelivered |
 | `agent.registered`, a later one | Description and model are older | None |
 | `project.ensured` | The project is unknown | The node's agents there have no project in their address and their holds in it are not shown. No build from D99 on can write this event too large |
 | `node.created`, `node.renamed` | The name is older until the next sync's node list | None |
@@ -461,10 +523,16 @@ Because an older hub relays both kinds as activity events, a marker for a messag
   - `x-another-node: <node id>`
   - `x-another-time: <ms>`
   - `x-another-signature: <Ed25519 over "another-request-v1\n{method}\n{path?query}\n{time}\n{sha256(body)}">`
+  - `x-another-nonce: <16 random bytes as 32 lowercase hex characters>`, new for every request, a retry included.
+  - `x-another-signature-v2: <Ed25519 over "another-request-v2\n{hub node_id}\n{node_id}\n{method}\n{path?query}\n{time}\n{nonce}\n{sha256(body)}">`, where `{hub node_id}` is the id the spoke pinned for its hub at pairing and `{nonce}` is the `x-another-nonce` header.
 
-  - `x-another-nonce: <16 random bytes as 32 lowercase hex characters>`, new for every request, a retry included. It is not part of the request signature.
+  A hub serves a push or a pull only on `x-another-signature-v2`, checked with the strict rules against the key it pinned for the node. The signature is checked in a read; only then, in a write transaction, the hub rechecks the peer, records the nonce, and prunes stale nonces. The nonce is recorded at signature check, before the work, so a request is served once: a captured request sent again, before or after a hub restart, a revoke or a new pairing, is refused (`401`, `request already seen`). Because the hub's id is signed, a request is not valid at any other hub that pins the same node key. The hub keeps the nonces of a node whose request time is at most 10 minutes below the highest time it accepted from that node, refuses a request older than that (`401`), and keeps at most 65,536 per node (`401` beyond that, until older ones age out). Those rows survive restarts; with WAL and `synchronous = NORMAL`, a power loss can roll back the last commits, and then also the work those requests did, so a replay does no more than the original. A hub restored from a backup has the nonces of the backup's time only: a request captured after the backup and still inside its 5 minutes is served once more by the restored hub.
 
-  The hub rejects requests from unpaired or revoked nodes, and requests whose clock is more than 5 minutes off (`401`). After that check, and before anything is stored or read from its log, it answers a request with no `x-another-nonce` with `426`, the header `Upgrade: another-signed-sync/1` and an `invalid` error, and one whose nonce is not 32 lowercase hex characters with `400`.
+  A spoke still sends `x-another-signature` so that a hub of the build before keeps serving it during an upgrade. A hub of this build never serves a request on that one; it only uses it to answer an older node.
+
+  The hub rejects requests from unpaired or revoked nodes, and requests whose clock is more than 5 minutes off (`401`). After that check, and before anything is stored or read from its log, it answers a request with no `x-another-nonce` with `426`, the header `Upgrade: another-signed-sync/1` and an `invalid` error, and one whose nonce is not 32 lowercase hex characters with `400`. One with a nonce but no `x-another-signature-v2` (a node of the build before) is answered `401` with the header `Upgrade: another-signed-request/2` and a `forbidden` error that tells the node to update; it is `401`, not `426`, because a node of that build quotes the hub's text for every refusal except a `426`.
+
+  **Upgrading.** Update the spokes first, then the hub. A spoke of this build syncs with a hub of the build before (that hub checks `x-another-signature` and signs its answer over it; the spoke accepts an answer signed over either of its own two signatures). A hub of this build refuses a spoke of the build before until that spoke is updated; nothing is stored or lost, and no new pairing is needed. Until the hub is updated, it can still be sent a captured request again.
 - Every `200` answer to a push or a pull carries `x-another-signature`: the hub's Ed25519 signature, checked by the spoke with the strict rules against the hub key it pinned at pairing, over these fields joined by one `\n`:
 
   ```
@@ -472,7 +540,7 @@ Because an older hub relays both kinds as activity events, a marker for a messag
   {hub node_id}
   {spoke node_id}
   {the request's x-another-nonce}
-  {the request's x-another-signature, as text}
+  {the request's x-another-signature-v2, as text; a hub of the build before uses x-another-signature}
   {sha256_hex(answer body)}
   ```
 
@@ -482,8 +550,8 @@ Because an older hub relays both kinds as activity events, a marker for a messag
 
 ## Limits (v2)
 
-- Mail bodies are readable by the hub that relays them. Host the hub yourself; end-to-end encryption is future work.
+- The hub can read the messages it relays. Host the hub yourself; end-to-end encryption is future work.
 - Hub-and-spoke only, with no mesh. A spoke syncs with one hub.
 - Requests and path holds are node-local.
 - A spoke of a node that is itself a spoke refuses that node's hub's `sync.skipped` markers for other nodes' events: it takes a marker for another node's event only from its own hub. Each such marker is listed once in the sync's rejected events and is not stored.
-- Mail a skipped agent sent to other nodes before it registered again is not delivered there (see "An event that is too large to send"). The query behind the skip report is not bounded against a flood of markers from a paired node.
+- Messages a skipped agent sent before it registered again stay undelivered on other nodes (see "An event that is too large to send"). The query behind the skip report is not bounded against a flood of markers from a paired node.
