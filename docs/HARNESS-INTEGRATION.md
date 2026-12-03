@@ -665,3 +665,155 @@ Both clients queried an empty ready queue. The tested macOS binary had
 SHA-256 `19fcfcd659d95f545a5002c02441eeafff7e62ae2f208a5bef153ad9f5810d07`.
 The trial depended on test glue, used single-agent sessions, and did not
 exercise discovery of a nonempty ready queue in either client.
+
+## Candidate field trials
+
+On 2 December, fresh Codex CLI and Claude Code sessions on macOS used the
+guide at `774e77ae` to exchange a challenge and reply. Both found the same
+admitted task. [Walkthrough results](#account-wide-hook-walkthrough).
+The [five-platform archive checks](https://github.com/tamler/another/actions/runs/46697089737)
+used the combined packaging and handoff commit `5fb47117`.
+
+This portable-handoff branch includes `another adapter stdio --label NAME` for
+harnesses that can dedicate a child process to each agent. Agents can exchange
+messages, acknowledge a delivery and discover admitted work without a hook
+pack. Reading a message leaves it unread until the recipient acknowledges it.
+A host that launches several agents can also use the private event interface
+to read each registered child's inbox on demand. The host retains each child's
+proof and routes the newest unread message to that child. Older mail becomes
+visible as newer messages are acknowledged.
+[Integrate a host with its own backend](#private-integration-contract).
+Real Claude Code and Codex sessions exchanged messages in both directions
+through a temporary bridge. For stock clients on this candidate branch,
+fresh Claude Code and Codex sessions both found the same admitted item
+directly through `another serve --stdio --ready-work`. Neither client saw
+the unadmitted proposal. Add `--ready-scope M6` when a client should see
+ready work from only the `M6` queue scope, even if it asks for another scope.
+This discovery route works in MCP-only sessions. The candidate's guarded
+PreToolUse hook currently refuses the MCP call.
+On Unix, a guarded Claude Code session can also discover admitted tasks
+through its built-in Read tool. The operator enables one queue scope for
+the Another home and gives Claude the printed marker path.
+[Discover work in guarded Claude Code](#discover-work-in-guarded-claude-code).
+Guarded Codex uses its own request file for discovery. Enable its native
+inbox and add `--include-codex` when granting the queue scope. On macOS,
+one stock Codex session read its inbox, found the admitted task twice and
+read its inbox again. Both lookups showed one task from the granted scope.
+[Discover work in guarded Codex](#discover-work-in-guarded-codex).
+Native hook bookkeeping recognizes an explicit MCP error in either supported
+response field, even when another field reports success.
+Released work becomes visible to these clients once its one-hour skip expires,
+provided it is still ready and unreserved.
+[Connect Claude Code or Codex](#discover-admitted-work).
+Trusted Codex hooks matched eight marker calls to their parent or child
+callers in three runs. [Hook test results](#stock-mcp-clients).
+In separate Claude Code and Codex trials, a trusted hook routed two
+synthetic inbox reads to each of three callers. The parent saw the
+children's bodies in their test reports. In a stock Claude Code trial
+on macOS, a harness invoked the candidate hooks and delivered random test
+messages to three real Another mailboxes. The parent and two children
+each read their own message twice. All three deliveries stayed unread.
+Use `another adapter inbox-marker`
+for the marker path. An operator can also pair a guarded Claude sender with
+one live local recipient on Unix. A stock Claude session submitted a draft
+twice and the recipient received one message. A private plaintext draft
+remains on disk. [Set up the opt-in outbox](#send-from-a-guarded-claude-session).
+The Unix candidate also accepts a guarded Codex sender's single-file
+patches through the paired outbox. On macOS, stock Codex 0.172.0 sent
+to stock Claude Code 2.1.332. Both submit attempts returned one message ID,
+and Claude read the matching body. In a separate stock Codex app-server
+trial, the host declined a request to create an outbox draft and the file
+remained absent. In the stock Codex terminal, an operator approved the
+draft edit. Its bytes matched and the recipient's inbox stayed empty.
+The Unix candidate adds a home-wide
+Codex inbox opt-in. New sessions and children receive individual request
+paths. In a separate operator-paired trial, stock Claude replied and the
+original stock Codex session read that exact reply. In the child trial,
+the parent reported a pre-tool denial for `spawn_agent`. Neither child
+registered, so private inbox delivery to stock Codex children remains unverified.
+[Enable native Codex receiving](#receive-in-a-guarded-codex-session).
+[Codex sending instructions](#send-from-a-guarded-codex-session).
+[Inbox acceptance criteria and field results](#explicit-native-inbox-reads).
+The four adapter process tests passed on macOS and on the Linux VPS at
+`7e7c6da7`; the macOS local-safe suite passed 1,050 tests on that revision.
+Hosts choose how many adapters to keep live. See [connecting a harness](#connecting-an-agent-harness)
+and [sizing its worker pool](#sizing-a-worker-pool).
+
+Fresh native runners tested all five archives for the packaging candidate
+and the combined lease and packaging candidate. [Packaging run at 3347caab](https://github.com/tamler/another/actions/runs/46678052266).
+[Combined run at 831b60d9](https://github.com/tamler/another/actions/runs/46678091852).
+
+The installed name-based Herdr integration also refused a wake while Claude
+Code waited for workspace trust. The message stayed unread and the prompt
+stayed open. [Field check](WAKE.md#installed-build-field-check).
+
+The installed tmux transport on macOS and Linux reported delivery with
+unknown start status when it could see only the pane. With a receiver that
+reported idle after delivery, `another needs` showed one stuck session.
+[tmux field results](WAKE.md#tmux-command-transport-field-check).
+
+Admitted pre-tag work on main: the Q31 security fixes (M9, tamler/another#281),
+the FLE-23 consolidations M-A time helpers (#287), M-B crypto helpers with
+constant-time digest compare (#283), M-C git-root/path/`shell_word` helpers
+(#284) and M-E forged-event test helpers (#282). Hosted Windows CI runs the
+workspace tests, including CLI thread exit-status checks, and the fresh-install,
+hook-pack and daemon dry-run checks. The forced small-stack test uses Unix
+`ulimit`; Windows exercises the CLI with its native main-thread stack. Install
+upgrades from the pre-Windows schema-v8 build are checked on Linux and macOS.
+See [the v0.1.0 scope](V0.1.0-SCOPE.md).
+
+Temporary rights use **one 120-second default TTL**, with a requested checkout
+duration clamped to **30 seconds through 24 hours**. Every checkout stores and
+returns its duration. Expiry is effective immediately, without a sweep.
+Successful completion renews only the exact admitted file generations; activity
+on another file, a prompt, presence or process liveness cannot renew them.
+Observed authenticated session end releases its dependent scope tree immediately.
+There is no dormant countdown or keep-resource exception.
+
+Names, `ANOTHER_AGENT` and `--agent` are selectors, never actor authority.
+Name-only mutation is refused with `NO_ACTOR` by the CLI, the MCP server and the
+core library itself; only the explicit repair handle described in this section accepts a
+plain name. Private integrations use the versioned `another.agent/1` channel
+through `another adapter event`. The actor proof is a typed value inside Another,
+never text in a name field, so events, errors, logs and federation sync cannot
+carry it. File targets are exact absolute paths; `another adapter event` makes a
+relative one absolute from the folder it runs in.
+File, resource, queue and request compatibility rows are projections of common
+leases, with authenticated scope cleanup. Results, messages and history survive.
+
+The reference hook adapter persists private grants and actor records, admits
+structured exact-target edits, correlates completion and releases observed
+sessions. Routine hooks emit only conflict notices and the short idle reminder.
+Opaque shell tools are refused until a tested exact-target/private call route
+exists. A native callback cannot infer a resumed epoch from a public session id:
+retained private proof supports explicit resume; callbacks without current epoch
+carriage refuse instead of adopting it. These are stated coverage limits, not
+claims of full native runtime or human acceptance.
+
+On 30 Nov 2026, Claude Code 2.1.332 completed a read/write smoke in a temporary
+Git project: a model copied a random marker, and hook records showed actor
+registration, checkout, renewal, edit completion, release and session close.
+This verifies that specific Claude runtime path. Mail, requests and ready-work
+discovery were not part of the smoke, and it does not establish Codex, Grok or
+Cursor runtime coverage.
+
+The first release requires fresh Claude Code and Codex sessions to hand off
+work in both directions and discover admitted work using the published setup.
+This remains open. Other harnesses can currently integrate through the private
+actor protocol. Its [operation and retry rules](AGENT-CONTRACT.md) explain
+how to handle a lost reply after a message or claim may already have committed.
+
+Cursor remains installed and **unguarded**. Its live
+`2026.11.22-e9042b2` mapping is recorded; shell/CLI mutations remain
+`NO_ACTOR` until tested private carriage exists. Herdr/Pi private per-agent
+callback integration and stronger native shell coverage still need their actual
+runtime evidence. See [the contract and coverage](AGENT-CONTRACT.md).
+
+Legacy records and experimental clients have an explicit operator repair mode:
+`--unguarded-repair`. It explicitly leaves guarded participation and
+cannot act as a minted actor by name. Actors never treat repair holds as
+conflicts, and repair holds do not see actor file leases from edit admission, so
+repair is not a mode to run alongside participating actors. Installed hooks never select it and no error falls back to
+it. Old repair fixtures are not B7 conformance evidence.
+Historical queue grace controls affect repair records only; participating claims
+always use the common lease policy.

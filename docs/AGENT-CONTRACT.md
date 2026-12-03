@@ -259,8 +259,8 @@ this visibility acquires no identity, lease or right to claim an item.
 Migration uses verified backup plus a transactional schema/catalog step.
 Unknown/newer schemas refuse. Quiesce participating writers; upgrade the binary,
 daemon and integrations together. Existing legacy current claims are disposed,
-not adopted by name; durable facts are retained. Schema/decision numbers are
-assigned by the architect at merge, not reserved by this lane.
+not adopted by name; durable facts are retained. Decision D113 and schema versions 15 to 18
+were assigned by the architect at merge.
 
 `--unguarded-repair` is an explicit visible operator scope exit for historical
 records and observations. Its named labels cannot mutate a minted actor. It is
