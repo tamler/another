@@ -9,6 +9,7 @@ use crate::identity::{address, resolve_agent, AgentRef};
 use crate::requests::{create_request_tx, list_requests_for_inbox, Request};
 use crate::store::{new_id, Store, Tx};
 use crate::time::{fmt_opt, fmt_ts};
+use crate::ActorProof;
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_SUBJECT_CHARS: usize = 300;
@@ -156,6 +157,19 @@ pub struct Inbox {
     /// Requests addressed to this agent that are open or stale, plus ones it owns.
     pub requests: Vec<Request>,
 }
+
+/// A proof-bound, bounded mail view for a participating actor. Requests are a separate
+/// business surface and are deliberately omitted from this page.
+#[derive(Debug, Clone, Serialize)]
+pub struct ActorInbox {
+    pub agent: String,
+    pub unread: u32,
+    pub urgent_unread: u32,
+    pub awaiting_ack: u32,
+    pub messages: Vec<InboxItem>,
+}
+
+const MAX_ACTOR_INBOX_MESSAGES: u32 = 100;
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ThreadSummary {
@@ -331,7 +345,7 @@ fn send_inner_tx(tx: &Tx<'_>, input: &SendMessage, touch_sender: bool) -> Result
     if input.to.is_empty() {
         return Err(Error::Invalid("at least one recipient is required".into()));
     }
-    let sender = resolve_agent(tx, tx.node_id, &input.from)?;
+    let sender = crate::identity::resolve_acting_agent(tx, tx.node_id, &input.from)?;
     let to = resolve_all(tx, &input.to)?;
     let cc = resolve_all(tx, &input.cc)?;
     deliver_tx(tx, input, &sender, &to, &cc, touch_sender)
@@ -534,6 +548,65 @@ pub(crate) fn touch(tx: &Tx<'_>, agent_id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn inbox_page(
+    conn: &Connection,
+    agent_id: &str,
+    address: &str,
+    query: InboxQuery,
+) -> Result<ActorInbox> {
+    let (unread, urgent_unread, awaiting_ack): (u32, u32, u32) = conn.query_row(
+        "SELECT
+           count(*) FILTER (WHERE d.read_at IS NULL),
+           count(*) FILTER (WHERE d.read_at IS NULL AND m.importance IN ('high', 'urgent')),
+           count(*) FILTER (WHERE m.ack_required = 1 AND d.acked_at IS NULL)
+         FROM deliveries d JOIN messages m ON m.message_id = d.message_id
+         WHERE d.agent_id = ?1",
+        [agent_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let limit = if query.limit == 0 { 50 } else { query.limit };
+    let mut stmt = conn.prepare(
+        "SELECT d.message_id, d.role, d.read_at, d.acked_at
+         FROM deliveries d JOIN messages m ON m.message_id = d.message_id
+         WHERE d.agent_id = ?1
+           AND (?2 = 0 OR d.read_at IS NULL)
+           AND (?3 = 0 OR m.importance IN ('high', 'urgent'))
+         ORDER BY m.created_at DESC, m.message_id DESC
+         LIMIT ?4",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![agent_id, query.unread_only, query.urgent_only, limit],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let messages = rows
+        .into_iter()
+        .map(|(id, role, read_at, acked_at)| {
+            Ok(InboxItem {
+                message: load_message(conn, &id)?,
+                role,
+                read_at: fmt_opt(read_at),
+                acked_at: fmt_opt(acked_at),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ActorInbox {
+        agent: address.to_owned(),
+        unread,
+        urgent_unread,
+        awaiting_ack,
+        messages,
+    })
+}
+
 impl Store {
     /// Send a message (optionally opening a request) to one or more agents.
     pub fn send_message(&self, input: SendMessage) -> Result<Message> {
@@ -544,7 +617,7 @@ impl Store {
     pub fn reply(&self, input: Reply) -> Result<Message> {
         self.write(|tx| {
             let original = load_message(tx, &input.message_id)?;
-            let me = resolve_agent(tx, tx.node_id, &input.from)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, &input.from)?;
             let mut to = vec![original.from.clone()];
             let mut cc = Vec::new();
             if input.all {
@@ -578,63 +651,37 @@ impl Store {
 
     /// Messages delivered to `who`, newest first, plus counters and relevant requests.
     pub fn inbox(&self, who: &str, query: InboxQuery) -> Result<Inbox> {
-        // Expire stale requests/holds first so the digest is current even without a daemon.
-        self.sweep()?;
+        // A view must not materialize expiry or claim notifications.
         self.read(|conn| {
             let me = resolve_agent(conn, self.node_id(), who)?;
-            let (unread, urgent_unread, awaiting_ack): (u32, u32, u32) = conn.query_row(
-                "SELECT
-                   count(*) FILTER (WHERE d.read_at IS NULL),
-                   count(*) FILTER (WHERE d.read_at IS NULL AND m.importance IN ('high', 'urgent')),
-                   count(*) FILTER (WHERE m.ack_required = 1 AND d.acked_at IS NULL)
-                 FROM deliveries d JOIN messages m ON m.message_id = d.message_id
-                 WHERE d.agent_id = ?1",
-                [&me.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            let limit = if query.limit == 0 { 50 } else { query.limit };
-            let mut stmt = conn.prepare(
-                "SELECT d.message_id, d.role, d.read_at, d.acked_at
-                 FROM deliveries d JOIN messages m ON m.message_id = d.message_id
-                 WHERE d.agent_id = ?1
-                   AND (?2 = 0 OR d.read_at IS NULL)
-                   AND (?3 = 0 OR m.importance IN ('high', 'urgent'))
-                 ORDER BY m.created_at DESC, m.message_id DESC
-                 LIMIT ?4",
-            )?;
-            let rows = stmt
-                .query_map(
-                    params![me.id, query.unread_only, query.urgent_only, limit],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Option<i64>>(2)?,
-                            r.get::<_, Option<i64>>(3)?,
-                        ))
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let messages = rows
-                .into_iter()
-                .map(|(id, role, read_at, acked_at)| {
-                    Ok(InboxItem {
-                        message: load_message(conn, &id)?,
-                        role,
-                        read_at: fmt_opt(read_at),
-                        acked_at: fmt_opt(acked_at),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let page = inbox_page(conn, &me.id, &me.address, query)?;
             let requests = list_requests_for_inbox(conn, &me.id)?;
             Ok(Inbox {
                 agent: me.address,
-                unread,
-                urgent_unread,
-                awaiting_ack,
-                messages,
+                unread: page.unread,
+                urgent_unread: page.urgent_unread,
+                awaiting_ack: page.awaiting_ack,
+                messages: page.messages,
                 requests,
             })
+        })
+    }
+
+    /// Proof-bound actor inbox page, newest first, without the unbounded request list.
+    /// It is read-only: reading messages does not mark them read or update actor activity.
+    pub fn actor_inbox(&self, proof: &ActorProof, query: InboxQuery) -> Result<ActorInbox> {
+        if query.limit > MAX_ACTOR_INBOX_MESSAGES {
+            return Err(Error::Invalid(format!(
+                "actor inbox limit exceeds {MAX_ACTOR_INBOX_MESSAGES}"
+            )));
+        }
+        self.read(|conn| {
+            // Bind authorization, unread count and message selection to one snapshot.
+            let snapshot = conn.unchecked_transaction()?;
+            let actor = crate::actor_leases::actor_for_read(&snapshot, proof, self.now())?;
+            let page = inbox_page(&snapshot, &actor.actor_id, &actor.name, query)?;
+            snapshot.commit()?;
+            Ok(page)
         })
     }
 
@@ -705,7 +752,7 @@ impl Store {
             return Err(Error::Invalid("no message ids given".into()));
         }
         self.write(|tx| {
-            let me = resolve_agent(tx, tx.node_id, who)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, who)?;
             let mut updated = Vec::new();
             let mut unchanged = Vec::new();
             for id in message_ids {
