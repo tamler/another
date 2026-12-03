@@ -30,7 +30,7 @@ If `node` is missing, you can still check the binary with `./another --version` 
 
 ## Tell us what happened
 
-Which archive did you choose? Did you see the verified reply? Which two harnesses would you want to use together, and what would you hand off? If you got stuck, include your OS, the step and the first error, with personal paths removed. Keep transcripts, mailbox contents, credentials and private project files off the public issue. To collect these details with personal paths removed, run `node tester-feedback.mjs` in the same folder and read the report it prints before you paste it. [Report tester feedback on GitHub](https://github.com/tamler/another/issues/new?title=Tester%20feedback).
+Which archive did you choose? Did you see the verified reply? Which two harnesses would you want to use together, and what would you hand off? If you got stuck, include your OS, the step and the first error, with personal paths removed. Keep transcripts, mailbox contents, credentials and private project files off the public issue. [Report tester feedback on GitHub](https://github.com/tamler/another/issues/new?title=Tester%20feedback).
 
 ## Optional: try your own Claude Code and Codex sessions on macOS
 

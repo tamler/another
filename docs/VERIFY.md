@@ -2,7 +2,7 @@
 
 For a tester prerelease, download your platform archive and matching checksum from the same GitHub release page. Those archives retain the `dev` filenames from the verified candidate workflow run. The prerelease includes a standalone `START-HERE.md` so you can read the instructions before downloading a binary. The prerelease notes identify the commit and run. The macOS/Linux installer targets versioned stable assets. [Tester guide](START-HERE.md) · [Source installation](../README.md#install-and-inspect).
 
-Before a tagged release can publish, the workflow tests all five archives on fresh native runners covering macOS and Linux on arm64 and x86_64, plus Windows on x86_64. It verifies the archive's checksum and contents, then extracts the expected binary and tester scripts. It checks version output, initialization, authenticated mail delivery, exact file-edit admission, conflict, write and release behavior. It also runs the packaged tester handoff and checks that it fails if the executable is missing, and runs the packaged feedback report to check that it records the handoff without local paths. Pull request artifacts use the `dev` name. Tagged artifacts use the version without the leading `v`.
+Before a tagged release can publish, the workflow tests all five archives on fresh native runners covering macOS and Linux on arm64 and x86_64, plus Windows on x86_64. It verifies the archive's checksum and contents, then extracts the expected binary and tester script. It checks version output, initialization, authenticated mail delivery, exact file-edit admission, conflict, write and release behavior. It also runs the packaged tester handoff and checks that it fails if the executable is missing. Pull request artifacts use the `dev` name. Tagged artifacts use the version without the leading `v`.
 
 ## What the workflow publishes
 
@@ -12,7 +12,7 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 
 | File | Written by |
 |---|---|
-| `another-VERSION-TARGET.tar.gz` | `tar -czf` of a folder named `another-VERSION-TARGET` holding `another`, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`, `tester-feedback.mjs` and `try-another.mjs` |
+| `another-VERSION-TARGET.tar.gz` | `tar -czf` of a folder named `another-VERSION-TARGET` holding `another`, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md` and `try-another.mjs` |
 | `another-VERSION-TARGET.tar.gz.sha256` | `shasum -a 256 another-VERSION-TARGET.tar.gz` |
 | `another-VERSION-x86_64-pc-windows-msvc.zip` | PowerShell `Compress-Archive` of the same files with `another.exe` for Windows |
 | `another-VERSION-x86_64-pc-windows-msvc.zip.sha256` | PowerShell `Get-FileHash -Algorithm SHA256`, written in the same format |
