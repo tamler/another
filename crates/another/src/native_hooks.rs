@@ -156,13 +156,16 @@ fn retain_actor(
     }
 }
 
+/// The event's actor, and the edit outcome its native payload reports. Both come from
+/// one mapping that used the adapter's retained parent binding, so a child's
+/// completion is never re-mapped without it.
 fn actor(
     store: &Store,
     env: &HookEnv,
     client: Client,
     event: HookEvent,
     input: &HookInput,
-) -> Result<RegisteredActor> {
+) -> Result<(RegisteredActor, Option<EditOutcome>)> {
     let instance = env.another_home.join("adapters/v1").join(client.as_str());
     private_dir(&instance)?;
     let native_session = input
@@ -205,17 +208,19 @@ fn actor(
         &root_key,
         store.register_actor(&participant, &root_key, client.as_str(), None)?,
     )?;
+    let outcome = binding.outcome;
     let Some(child) = binding.child_id.as_deref() else {
-        return Ok(root);
+        return Ok((root, outcome));
     };
     let child_key = binding_key(client, &binding.root_session, Some(child));
     if matches!(event, HookEvent::PostTool | HookEvent::SessionEnd) {
         // Resolve retained proof even after the parent closed, without reopening it.
-        return retain_actor(
+        let child = retain_actor(
             &instance,
             &child_key,
             store.resolve_registered_actor(&participant, &child_key)?,
-        );
+        )?;
+        return Ok((child, outcome));
     }
     let label = format!(
         "child-{}",
@@ -224,7 +229,7 @@ fn actor(
     let registered = store.register_actor(&participant, &child_key, &label, Some(&root.proof))?;
     let registered = retain_actor(&instance, &child_key, registered)?;
     remember_parent(&instance, child, &binding.root_session)?;
-    Ok(registered)
+    Ok((registered, outcome))
 }
 
 fn remember_parent(instance: &Path, child: &str, parent: &str) -> Result<()> {
@@ -300,7 +305,7 @@ pub fn event(
     client: Client,
     input: &HookInput,
 ) -> Result<String> {
-    let registered = actor(store, env, client, event, input)?;
+    let (registered, native_outcome) = actor(store, env, client, event, input)?;
     let proof = &registered.proof;
     if event == HookEvent::SessionEnd {
         let id = input
@@ -343,9 +348,7 @@ pub fn event(
             } else {
                 None
             };
-            let mut outcome = map_native_actor(profile(client), &input.raw, None)?
-                .outcome
-                .unwrap_or(EditOutcome::Unknown);
+            let mut outcome = native_outcome.unwrap_or(EditOutcome::Unknown);
             if client == Client::Codex
                 && outcome == EditOutcome::Success
                 && (revoked.is_some()
@@ -447,11 +450,18 @@ pub fn event(
         if shell(tool) {
             return Ok(deny(client, "NO_CALL_CONTEXT: guarded shell execution needs an authenticated exact-target call declaration; no native shell carriage is implemented"));
         }
-        let paths = input.edit_paths();
         // Only a tool whose whole write set `edit_paths` is known to parse is admitted
         // from its extracted paths. Any other tool that happens to carry a familiar
         // path key may write elsewhere too, so it is refused, never guessed.
-        if !paths.is_empty() && known_write_tool(tool) {
+        let paths = if known_write_tool(tool) {
+            match input.edit_paths() {
+                Ok(paths) => paths,
+                Err(reason) => return Ok(deny(client, reason)),
+            }
+        } else {
+            Vec::new()
+        };
+        if !paths.is_empty() {
             let call_id = input
                 .call_id
                 .as_deref()
@@ -474,10 +484,17 @@ pub fn event(
             }
             if let Some(write) = &outbox {
                 write.pre(store, proof)?;
-            } else if client == Client::Codex
-                && crate::native_outbox::targets_outbox(&env.another_home, &targets)
-            {
-                return Ok(deny(client, "Outbox edits require one canonical Add or whole-line Update of the granted draft or submit file."));
+            } else if crate::native_outbox::targets_outbox(&env.another_home, &targets) {
+                // Any other writing tool on the outbox, from any client, is refused: only
+                // the recognized canonical write is checked against the grant.
+                return Ok(deny(
+                    client,
+                    if client == Client::Codex {
+                        "Outbox edits require one canonical Add or whole-line Update of the granted draft or submit file."
+                    } else {
+                        "Outbox edits require one Write of the whole granted draft or submit file at its exact path."
+                    },
+                ));
             }
             let admission = if let Some(read) = &inbox {
                 read.pre(store, proof, &targets)?;

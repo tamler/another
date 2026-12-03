@@ -97,6 +97,10 @@ pub const EDIT_TOOLS: &str = "Edit|Write|MultiEdit|NotebookEdit";
 /// Codex edits files with `apply_patch`, which its matchers also accept as `Edit` or `Write`.
 pub const CODEX_EDIT_TOOLS: &str = "apply_patch|Edit|Write";
 
+/// Refusal for an edit whose targets cannot be read from one source
+/// ([`HookInput::edit_paths`]).
+pub const AMBIGUOUS_TARGETS: &str = "NO_CALL_CONTEXT: ambiguous edit targets. Only apply_patch carries a patch, and its path fields must name files its patch headers name";
+
 /// The `statusMessage` for each of our Codex hooks. Codex documents it as text shown while
 /// the hook runs. Codex CLI 0.172.0 also shows it as the label in `/hooks`.
 fn codex_status(event: HookEvent) -> &'static str {
@@ -761,52 +765,80 @@ impl HookInput {
     }
 
     /// Files an edit tool is about to change, as given (absolute or relative to `cwd`).
-    /// Reads the path keys the supported clients use, and the file headers of a Codex
-    /// `apply_patch` patch. Empty when the tool names no file.
-    pub fn edit_paths(&self) -> Vec<String> {
+    /// Reads the path keys the supported clients use, and, for Codex `apply_patch` only,
+    /// the file headers of its patch. Empty when the tool names no file.
+    ///
+    /// Refuses ([`AMBIGUOUS_TARGETS`]) when the write set has more than one possible
+    /// source: any other tool carrying a patch where `apply_patch` keeps one, an
+    /// `apply_patch` call with two different patches, or one with a path key its headers
+    /// do not name (an existing folder, which Codex may send as its working folder, is
+    /// not a target). A decoy can then never stand in for the real target.
+    pub fn edit_paths(&self) -> std::result::Result<Vec<String>, &'static str> {
         let Some(input) = &self.tool_input else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let mut out: Vec<String> = Vec::new();
-        let mut add = |p: &str| {
+        fn add(out: &mut Vec<String>, p: &str) {
             let p = p.trim();
             if !p.is_empty() && !out.iter().any(|q| q == p) {
                 out.push(p.to_string());
             }
-        };
-        let patch = input
-            .get("command")
-            .or_else(|| input.get("patch"))
-            .or_else(|| input.get("input"))
-            .and_then(Value::as_str)
-            .or_else(|| input.as_str());
-        if let Some(patch) = patch.filter(|p| p.contains("*** Begin Patch")) {
-            for line in patch.lines() {
-                for header in [
-                    "*** Add File: ",
-                    "*** Update File: ",
-                    "*** Delete File: ",
-                    "*** Move to: ",
-                ] {
-                    if let Some(p) = line.strip_prefix(header) {
-                        add(p);
+        }
+        let mut keyed: Vec<String> = Vec::new();
+        for key in [
+            "file_path",
+            "filePath",
+            "notebook_path",
+            "path",
+            "target_notebook",
+        ] {
+            if let Some(p) = input.get(key).and_then(Value::as_str) {
+                add(&mut keyed, p);
+            }
+        }
+        let mut patches: Vec<&str> = ["command", "patch", "input"]
+            .into_iter()
+            .filter_map(|key| input.get(key).and_then(Value::as_str))
+            .chain(input.as_str())
+            .filter(|p| p.contains("*** Begin Patch"))
+            .collect();
+        patches.sort_unstable();
+        patches.dedup();
+        if self.tool_name.as_deref() != Some("apply_patch") {
+            return if patches.is_empty() {
+                Ok(keyed)
+            } else {
+                Err(AMBIGUOUS_TARGETS)
+            };
+        }
+        let mut out: Vec<String> = Vec::new();
+        match patches.as_slice() {
+            [] => {}
+            [patch] => {
+                for line in patch.lines() {
+                    for header in [
+                        "*** Add File: ",
+                        "*** Update File: ",
+                        "*** Delete File: ",
+                        "*** Move to: ",
+                    ] {
+                        if let Some(p) = line.strip_prefix(header) {
+                            add(&mut out, p);
+                        }
                     }
                 }
             }
-        } else {
-            for key in [
-                "file_path",
-                "filePath",
-                "notebook_path",
-                "path",
-                "target_notebook",
-            ] {
-                if let Some(p) = input.get(key).and_then(Value::as_str) {
-                    add(p);
-                }
-            }
+            _ => return Err(AMBIGUOUS_TARGETS),
         }
-        out
+        // Codex may name the folder it works in. A folder is never a file target, so
+        // only a path that is not an existing folder must be one of the headers.
+        let folder = |p: &str| match &self.cwd {
+            Some(cwd) => cwd.join(p).is_dir(),
+            None => Path::new(p).is_dir(),
+        };
+        if keyed.iter().any(|p| !out.contains(p) && !folder(p)) {
+            return Err(AMBIGUOUS_TARGETS);
+        }
+        Ok(out)
     }
 
     pub(crate) fn read_stdin() -> HookInput {
@@ -1701,7 +1733,7 @@ mod tests {
 
     #[test]
     fn finds_edited_files_in_every_client_shape() {
-        let paths = |raw: &str| HookInput::parse(raw).edit_paths();
+        let paths = |raw: &str| HookInput::parse(raw).edit_paths().unwrap();
         // Claude Edit / Write / MultiEdit, and NotebookEdit.
         assert_eq!(
             paths(r#"{"tool_name":"Edit","tool_input":{"file_path":"/w/a.rs","old_string":"x"}}"#),
@@ -1732,10 +1764,62 @@ mod tests {
             paths(&raw.to_string()),
             ["src/a.rs", "src/new.rs", "old.rs", "src/m.rs", "src/n.rs"]
         );
+        // A path field that one of the headers names is the same target.
+        let raw = json!({ "tool_name": "apply_patch", "tool_input": { "command": patch, "path": "old.rs" } });
+        assert_eq!(paths(&raw.to_string()).len(), 5);
         // No path, or text that is not a patch: nothing to hold.
         assert!(paths(r#"{"tool_name":"Edit","tool_input":{}}"#).is_empty());
         assert!(paths(r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#).is_empty());
         assert!(paths("not json").is_empty());
+        // A patch in a file's content is text, not a target list.
+        let raw = json!({ "tool_name": "Write", "tool_input": { "file_path": "a.md", "content": patch } });
+        assert_eq!(paths(&raw.to_string()), ["a.md"]);
+    }
+
+    #[test]
+    fn a_decoy_patch_or_an_uncovered_path_is_ambiguous() {
+        let refused = |raw: Value| HookInput::parse(&raw.to_string()).edit_paths();
+        let decoy = "*** Begin Patch\n*** Update File: decoy.rs\n*** End Patch";
+        for tool in ["Edit", "Write", "MultiEdit", "search_replace"] {
+            for key in ["command", "patch", "input"] {
+                let input = json!({ "file_path": "real.rs", key: decoy });
+                assert_eq!(
+                    refused(json!({ "tool_name": tool, "tool_input": input })),
+                    Err(AMBIGUOUS_TARGETS),
+                    "{tool} {key}"
+                );
+            }
+        }
+        assert_eq!(
+            refused(json!({ "tool_name": "Write", "tool_input": decoy })),
+            Err(AMBIGUOUS_TARGETS)
+        );
+        assert_eq!(
+            refused(
+                json!({ "tool_name": "apply_patch", "tool_input": { "command": decoy, "file_path": "real.rs" } })
+            ),
+            Err(AMBIGUOUS_TARGETS)
+        );
+        assert_eq!(
+            refused(
+                json!({ "tool_name": "apply_patch", "tool_input": { "file_path": "real.rs" } })
+            ),
+            Err(AMBIGUOUS_TARGETS)
+        );
+        let other = "*** Begin Patch\n*** Update File: real.rs\n*** End Patch";
+        assert_eq!(
+            refused(
+                json!({ "tool_name": "apply_patch", "tool_input": { "command": decoy, "patch": other } })
+            ),
+            Err(AMBIGUOUS_TARGETS)
+        );
+        // The same patch in two fields is one patch.
+        assert_eq!(
+            refused(
+                json!({ "tool_name": "apply_patch", "tool_input": { "command": decoy, "patch": decoy } })
+            ),
+            Ok(vec!["decoy.rs".to_string()])
+        );
     }
 
     #[test]

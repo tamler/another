@@ -426,6 +426,104 @@ fn a_worker_actor_completes_another_actors_request() {
     );
 }
 
+/// Gemini PR #329 review P1-3: a request whose earlier claim was released or expired is
+/// open again, so any eligible actor completes it without a lease reference. A stale
+/// reference to the ended claim is still refused.
+#[test]
+fn an_open_request_completes_after_an_earlier_claim_ended() {
+    let (clock, now) = Clock::manual(1_800_000_000_000);
+    let s = Store::open_in_memory(clock).unwrap();
+    let p = s.enroll_participant().unwrap();
+    let a = s.register_actor(&p, "a", "a", None).unwrap();
+    let b = s.register_actor(&p, "b", "b", None).unwrap();
+    let c = s.register_actor(&p, "c", "c", None).unwrap();
+    let open = |id: &str| {
+        act(
+            &s,
+            &a.proof,
+            id,
+            CompatibilityAction::Send {
+                to: vec![b.actor.name.clone(), c.actor.name.clone()],
+                subject: "do work".into(),
+                body: "request".into(),
+                create_request: true,
+                due_in_seconds: None,
+            },
+        )
+        .unwrap()["projection"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let claim = |id: &str, rid: &str| -> LeaseRef {
+        let claim = act(
+            &s,
+            &b.proof,
+            id,
+            CompatibilityAction::ClaimRequest {
+                request_id: rid.into(),
+            },
+        )
+        .unwrap();
+        let lease: RightLease = serde_json::from_value(
+            claim["leases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["subject_kind"] == "request")
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        LeaseRef::from(&lease)
+    };
+    let complete = |actor: &ActorProof, id: &str, rid: &str, lease: Option<LeaseRef>| {
+        act(
+            &s,
+            actor,
+            id,
+            CompatibilityAction::Request {
+                request_id: rid.into(),
+                request_action: RequestAction::Complete,
+                ttl_seconds: None,
+                lease,
+                note: None,
+            },
+        )
+    };
+
+    // Expired claim.
+    let expired = open("send-expired");
+    let stale = claim("claim-expired", &expired);
+    now.fetch_add(121_000, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        complete(&b.proof, "complete-stale", &expired, Some(stale)).is_err(),
+        "a stale reference to the ended claim is refused"
+    );
+    complete(&c.proof, "complete-expired", &expired, None).unwrap();
+    assert_eq!(s.request(&expired).unwrap().status, RequestStatus::Done);
+
+    // Released claim.
+    let released = open("send-released");
+    let lease = claim("claim-released", &released);
+    act(
+        &s,
+        &b.proof,
+        "release",
+        CompatibilityAction::Request {
+            request_id: released.clone(),
+            request_action: RequestAction::Release,
+            ttl_seconds: None,
+            lease: Some(lease),
+            note: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.request(&released).unwrap().status, RequestStatus::Open);
+    complete(&c.proof, "complete-released", &released, None).unwrap();
+    assert_eq!(s.request(&released).unwrap().status, RequestStatus::Done);
+}
+
 /// PR #296 review P2: mail from a minted actor on a spoke is delivered on the hub; the
 /// actor's public directory entry travels with federation sync.
 #[test]
@@ -515,4 +613,308 @@ fn a_relative_file_subject_is_refused_not_resolved_from_the_serving_process() {
         }
     }
     assert!(store.right_leases().unwrap().is_empty());
+}
+
+/// Gemini PR #329 P0-1: contract, actor, lease and edit records, and an actor session's
+/// close and resume, stay on their node. They name exact local paths, private outbox and
+/// inbox directories and participant ids. The directory entry an actor needs for mail
+/// still federates, and the local feed shows each record without its payload.
+#[test]
+fn contract_lease_and_edit_records_never_federate_and_the_feed_shows_no_payload() {
+    const LOCAL_ONLY: [&str; 8] = [
+        "contract.enrolled",
+        "actor.registered",
+        "lease.checked_out",
+        "lease.renewed",
+        "lease.released",
+        "edit.completed",
+        "session.closed",
+        "session.resumed",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("private-vault");
+    std::fs::create_dir(&vault).unwrap();
+    let secret_file = vault.join("tax-return-2026.pdf");
+    let secret_path = secret_file.to_string_lossy().into_owned();
+    let other_path = vault.join("ledger.txt").to_string_lossy().into_owned();
+
+    // Every B7 record, written on the node it happens on.
+    let exercise = |store: &Store, key: &str| {
+        let grant = store.enroll_participant().unwrap();
+        let actor = store.register_actor(&grant, key, "worker", None).unwrap();
+        let receipt = store
+            .begin_actor_edit(
+                &actor.proof,
+                "edit-1",
+                std::slice::from_ref(&secret_path),
+                None,
+            )
+            .unwrap();
+        store
+            .complete_actor_edit(&actor.proof, "edit-1", EditOutcome::Success)
+            .unwrap();
+        store
+            .renew_right(&actor.proof, "renew-1", receipt.targets[0].clone())
+            .unwrap();
+        let lease = store
+            .checkout_right(
+                &actor.proof,
+                "checkout-1",
+                CheckoutRight {
+                    subject_kind: SubjectKind::File,
+                    subject_key: other_path.clone(),
+                    ttl_seconds: None,
+                },
+            )
+            .unwrap();
+        store
+            .release_right(&actor.proof, "release-1", LeaseRef::from(&lease))
+            .unwrap();
+        store.end_actor_session(&actor.proof, "end-1").unwrap();
+        store.resume_actor(&actor.proof, None).unwrap();
+        (grant, actor)
+    };
+
+    let hub = Store::open_in_memory(Clock::System).unwrap();
+    let spoke = Store::open_in_memory(Clock::System).unwrap();
+    let peer = Store::open_in_memory(Clock::System).unwrap();
+    hub.set_node_name("hub").unwrap();
+    spoke.set_node_name("spoke").unwrap();
+    peer.set_node_name("peer").unwrap();
+    for joiner in [&spoke, &peer] {
+        let code = hub
+            .create_invite("https://hub.example", &Perm::ALL, 3600)
+            .unwrap();
+        let (invite, req) = joiner.prepare_join(&code).unwrap();
+        let resp = hub.accept_pairing(&req).unwrap();
+        joiner.complete_join(&invite, &resp).unwrap();
+    }
+
+    // Push: the spoke's records never leave it.
+    let (grant, spoke_actor) = exercise(&spoke, "spoke-root");
+    let (pushed, _) = spoke.outbound_events(0, 10_000).unwrap();
+    let pushed_kinds: Vec<&str> = pushed.iter().map(|e| e.kind.as_str()).collect();
+    assert!(
+        pushed_kinds.contains(&"agent.registered"),
+        "the actor's directory entry still federates: {pushed_kinds:?}"
+    );
+    for kind in LOCAL_ONLY {
+        assert!(
+            !pushed_kinds.contains(&kind),
+            "{kind} was pushed: {pushed_kinds:?}"
+        );
+    }
+    let wire = serde_json::to_string(&pushed).unwrap();
+    assert!(
+        !wire.contains("private-vault"),
+        "a local path left the node"
+    );
+    assert!(
+        !wire.contains(&grant.participant_id),
+        "a participant id left the node"
+    );
+    let report = hub
+        .ingest(spoke.node_id(), &pushed, &[spoke.node_entry().unwrap()])
+        .unwrap();
+    assert!(report.rejected.is_empty());
+
+    // Pull: the hub's own records never reach a reader, and neither do the spoke's.
+    exercise(&hub, "hub-root");
+    let page = hub.pull_for(peer.node_id(), 0, 10_000).unwrap();
+    let pulled_kinds: Vec<&str> = page.events.iter().map(|e| e.kind.as_str()).collect();
+    for kind in LOCAL_ONLY {
+        assert!(
+            !pulled_kinds.contains(&kind),
+            "{kind} was pulled: {pulled_kinds:?}"
+        );
+    }
+    assert!(!serde_json::to_string(&page.events)
+        .unwrap()
+        .contains("private-vault"));
+    peer.ingest(hub.node_id(), &page.events, &page.nodes)
+        .unwrap();
+    let seen = serde_json::to_string(&peer.activity(ActivityQuery::default()).unwrap()).unwrap();
+    assert!(!seen.contains("private-vault"), "{seen}");
+
+    // The local feed lists each record without its payload: no path, no participant.
+    let feed = spoke
+        .activity(ActivityQuery {
+            limit: 500,
+            ..ActivityQuery::default()
+        })
+        .unwrap();
+    let local: Vec<&ActivityItem> = feed
+        .items
+        .iter()
+        .filter(|i| LOCAL_ONLY.contains(&i.kind.as_str()))
+        .collect();
+    let local_kinds: Vec<&str> = local.iter().map(|i| i.kind.as_str()).collect();
+    for kind in LOCAL_ONLY {
+        assert!(
+            local_kinds.contains(&kind),
+            "{kind} missing from the local feed"
+        );
+    }
+    let shown = serde_json::to_string(&local).unwrap();
+    assert!(!shown.contains("private-vault"), "{shown}");
+    assert!(!shown.contains(&grant.participant_id), "{shown}");
+    assert!(!shown.contains(&spoke_actor.proof.secret));
+
+    // A remote reader's feed leaves the node's private records out entirely.
+    let shared = spoke
+        .shared_activity(ActivityQuery {
+            limit: 500,
+            ..ActivityQuery::default()
+        })
+        .unwrap();
+    assert!(!shared.items.is_empty());
+    for item in &shared.items {
+        assert!(
+            !LOCAL_ONLY.contains(&item.kind.as_str()),
+            "{} reached a remote reader",
+            item.kind
+        );
+    }
+}
+
+/// Gemini PR #329 review P1-2 and D55: a file that is itself a link is checked both as the
+/// link and as its target, whichever spelling each actor names and whichever entry point
+/// (edit admission, a single checkout or a compatibility hold) it uses.
+#[cfg(unix)]
+#[test]
+fn a_link_and_its_target_are_one_subject_for_every_entry_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    let project = work.to_string_lossy().into_owned();
+    let real = work.join("src/real.rs");
+    let link = work.join("src/link.rs");
+    std::fs::write(&real, "fn real() {}\n").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let real = real.to_string_lossy().into_owned();
+    let link = link.to_string_lossy().into_owned();
+    let conflict = |what: &str, result: Result<()>| match result {
+        Err(Error::Conflict(m)) => assert!(m.contains("subject held by actor"), "{what}: {m}"),
+        Err(e) => panic!("{what}: expected a held-subject conflict, got {e}"),
+        Ok(()) => panic!("{what}: admitted concurrently on the same file"),
+    };
+    let checkout = |store: &Store, proof: &ActorProof, id: &str, key: &str| {
+        store
+            .checkout_right(
+                proof,
+                id,
+                CheckoutRight {
+                    subject_kind: SubjectKind::File,
+                    subject_key: key.into(),
+                    ttl_seconds: None,
+                },
+            )
+            .map(|_| ())
+    };
+    // Each case starts on a fresh node: A takes the first spelling, B tries the second.
+    let fresh = || {
+        let store = Store::open_in_memory(Clock::System).unwrap();
+        let grant = store.enroll_participant().unwrap();
+        let a = store.register_actor(&grant, "root-a", "a", None).unwrap();
+        let b = store.register_actor(&grant, "root-b", "b", None).unwrap();
+        (store, a.proof, b.proof)
+    };
+
+    let (store, a, b) = fresh();
+    store
+        .begin_actor_edit(&a, "a", std::slice::from_ref(&real), None)
+        .unwrap();
+    conflict(
+        "edit real, then edit link",
+        store
+            .begin_actor_edit(&b, "b", std::slice::from_ref(&link), None)
+            .map(|_| ()),
+    );
+
+    let (store, a, b) = fresh();
+    checkout(&store, &a, "a", &real).unwrap();
+    conflict(
+        "checkout real, then checkout link",
+        checkout(&store, &b, "b", &link),
+    );
+
+    let (store, a, b) = fresh();
+    checkout(&store, &a, "a", &link).unwrap();
+    conflict(
+        "checkout link, then edit real",
+        store
+            .begin_actor_edit(&b, "b", std::slice::from_ref(&real), None)
+            .map(|_| ()),
+    );
+
+    let (store, a, b) = fresh();
+    store
+        .begin_actor_edit(&a, "a", std::slice::from_ref(&link), None)
+        .unwrap();
+    conflict(
+        "edit link, then checkout real",
+        checkout(&store, &b, "b", &real),
+    );
+    store
+        .clone()
+        .unguarded_repair()
+        .ensure_project("operator", &project)
+        .unwrap();
+    let hold = act(
+        &store,
+        &b,
+        "hold-link",
+        CompatibilityAction::Hold {
+            project: project.clone(),
+            paths: vec!["src/link.rs".into()],
+            ttl_seconds: Some(600),
+        },
+    );
+    match hold {
+        Err(Error::Conflict(m)) => assert!(m.contains("subject held by actor"), "{m}"),
+        Err(e) => panic!("edit link, then hold link: expected a conflict, got {e}"),
+        Ok(v) => assert!(
+            v["projection"]["granted"]
+                .as_array()
+                .is_none_or(|g| g.is_empty()),
+            "edit link, then hold link: granted concurrently: {v}"
+        ),
+    }
+}
+
+/// Gemini PR #329 review P1-4: a child's address is its label under its parent's, so two
+/// children of one parent with one label, or a grandchild and a child whose dotted
+/// labels spell the same address, would share a name. The second registration is a
+/// typed conflict, never a raw database error, and the first stays usable.
+#[test]
+fn a_child_label_that_repeats_an_actor_name_is_a_typed_conflict() {
+    let s = Store::open_in_memory(Clock::System).unwrap();
+    let p = s.enroll_participant().unwrap();
+    let parent = s.register_actor(&p, "root-1", "claude", None).unwrap();
+    let first = s
+        .register_actor(&p, "child-1", "worker", Some(&parent.proof))
+        .unwrap();
+    let taken = |result: Result<RegisteredActor>| match result {
+        Err(Error::Conflict(m)) => assert!(m.contains("different label"), "{m}"),
+        Err(e) => panic!("expected a typed conflict, got {e:?}"),
+        Ok(a) => panic!("registered a second actor named {}", a.actor.name),
+    };
+    taken(s.register_actor(&p, "child-2", "worker", Some(&parent.proof)));
+    // A grandchild `a` under child `b` and a child `a.b` share an address.
+    let b = s
+        .register_actor(&p, "child-b", "b", Some(&parent.proof))
+        .unwrap();
+    s.register_actor(&p, "grandchild-a", "a", Some(&b.proof))
+        .unwrap();
+    taken(s.register_actor(&p, "child-ab", "a.b", Some(&parent.proof)));
+    // Re-registering the first child's native key returns it unchanged.
+    let again = s
+        .register_actor(&p, "child-1", "worker", Some(&parent.proof))
+        .unwrap();
+    assert_eq!(again.actor.actor_id, first.actor.actor_id);
+    assert_eq!(
+        s.contract_actors().unwrap().len(),
+        4,
+        "a refused registration leaves no actor behind"
+    );
 }

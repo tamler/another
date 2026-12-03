@@ -39,6 +39,12 @@ relative path instead of resolving it. `another adapter event` runs in its
 caller's folder and makes relative file targets absolute from there before
 admission; native hooks resolve from the hook payload's `cwd`.
 
+A file that is itself a link is one subject with its target (D55). An
+`edit_begin` target that is a link takes a lease on the link and one on its
+target; a file `checkout` of a link takes the target's lease. Either spelling
+therefore conflicts with the other, and with a compatibility hold, which
+resolves the link to its target.
+
 Inside Another the actor proof travels as a typed value bound to the call, never
 as text in an agent-name field, so no event, error, log line, federation event
 or database row can carry it. Only its hash is stored.
@@ -55,6 +61,11 @@ Register/resolve returns canonical identity and private proof before admission.
 A public native id, display name, `ANOTHER_AGENT` or `--agent` cannot adopt
 or select an actor as mutation authority. Parent/child proofs are distinct.
 A public name/id remains usable as a recipient or read-only filter.
+A root's name is its label and a fresh id (`label@ROOT_ID`); a child's is its
+label followed by its parent's name (`label.parent@ROOT_ID`). A new child whose
+name is already taken, by a sibling with the same label or by an actor at
+another depth whose dotted labels spell the same name, is refused as a
+conflict; register it with a different label.
 
 ## Operations
 
@@ -248,8 +259,8 @@ this visibility acquires no identity, lease or right to claim an item.
 Migration uses verified backup plus a transactional schema/catalog step.
 Unknown/newer schemas refuse. Quiesce participating writers; upgrade the binary,
 daemon and integrations together. Existing legacy current claims are disposed,
-not adopted by name; durable facts are retained. Schema/decision numbers are
-assigned by the architect at merge, not reserved by this lane.
+not adopted by name; durable facts are retained. Decision D113 and schema versions 15 to 18
+were assigned by the architect at merge.
 
 `--unguarded-repair` is an explicit visible operator scope exit for historical
 records and observations. Its named labels cannot mutate a minted actor. It is

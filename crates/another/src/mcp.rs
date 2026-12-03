@@ -1045,13 +1045,20 @@ impl AnotherMcp {
         &self,
         Parameters(a): Parameters<ActivityFeedArgs>,
     ) -> ToolResult<ActivityFeed> {
+        // A remote caller never reads the node's actor contract records.
+        let remote = crate::remote::current_scope().is_some();
         self.run(move |s| {
             let since = a.since.map(|v| Since::parse(&v, s.now())).transpose()?;
-            s.activity(ActivityQuery {
+            let query = ActivityQuery {
                 since,
                 limit: a.limit.unwrap_or(50),
                 kinds: a.kinds,
-            })
+            };
+            if remote {
+                s.shared_activity(query)
+            } else {
+                s.activity(query)
+            }
         })
         .await
     }
