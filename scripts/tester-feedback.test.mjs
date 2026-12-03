@@ -114,11 +114,107 @@ test('tokens, keys and secret values are replaced', () => {
     'Authorization: <redacted> <token>',
     'key <token>',
     'aws <token> and <token>',
-    'password: <redacted>',
+    'password: "<redacted>"',
     'random <key>',
     'digest <key>',
     '<private-key>',
   ].join('\n'));
+});
+
+// The tests below reproduce the redaction bypasses found in the PR #332 review.
+
+test('JSON secret fields and every Authorization scheme are replaced', () => {
+  const sample = [
+    '{"password": "mySuperSecretPassword", "token": "my-secret-token-123", "api_key": "abc123456"}',
+    '{"credentials":{"access_token":"abc12345","refresh_token":"xyz98765"}}',
+    '{"secret": "a\\"b-hidden", "Authorization": "Token abc123456"}',
+    "password='hunter22'",
+    'Authorization: Token mysecret123456',
+    'authorization: ApiKey k3y-value-123',
+    'Authorization: Digest username="sam", realm="x", response="6629fae49393a053"',
+    fake('curl -H "Author', 'ization: Token tok987654" https://example.com'),
+  ].join('\n');
+  const { text } = redacted(posix, sample);
+  assert.equal(text, [
+    '{"password": "<redacted>", "token": "<redacted>", "api_key": "<redacted>"}',
+    '{"credentials":{"access_token":"<redacted>","refresh_token":"<redacted>"}}',
+    '{"secret": "<redacted>", "Authorization": "<redacted>"}',
+    "password='<redacted>'",
+    'Authorization: <redacted> <token>',
+    'authorization: <redacted> <token>',
+    'Authorization: <redacted> <token>',
+    'curl -H "Authorization: <redacted> <token>" https://example.com',
+  ].join('\n'));
+  assert.ok(!/Super|my-secret|abc12|xyz98|hidden|hunter|mysecret|k3y|6629|tok98/.test(text));
+});
+
+test('a multi-word home followed by a full stop or hyphen loses the whole name', () => {
+  assert.equal(redacted(windows, 'In C:\\Users\\Sam Rivera. Also C:\\Users\\Sam Rivera-old').text, 'In <home>. Also <home>');
+  const macSpaces = { ...mac, home: '/Users/Sam Rivera', user: 'Sam Rivera' };
+  assert.equal(redacted(macSpaces, 'In /Users/Sam Rivera. Or /Users/Sam Rivera-old/x').text, 'In <home>. Or <home>/x');
+  assert.equal(redacted(posix, 'In /home/sam.rivera. Or /home/sam.rivera.bak/x').text, 'In <home>. Or <home>/x');
+});
+
+test('full IPv6 addresses followed by a colon or port are replaced', () => {
+  const sample = '2001:0db8:85a3:0000:0000:8a2e:0370:7334: connection refused\n'
+    + 'dial 2001:0db8:85a3:0000:0000:8a2e:0370:7334:8080\n'
+    + '2001:db8:1:2:3:4::1: failed\n'
+    + 'link fe80::1%br-1234abcd up';
+  assert.equal(redacted(posix, sample).text, '<ip>: connection refused\ndial <ip>:8080\n<ip>: failed\nlink <ip> up');
+});
+
+test('keys after = or / in links and parameters are replaced', () => {
+  const hex = '3d95685d91b1ede44fa41e55007d9ba8c42c61c6';
+  const sample = [
+    `k=${hex}`,
+    `https://example.com/cb?sig=${hex}`,
+    `https://example.com/hook/${hex}`,
+    'https://example.com/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/9fK2xQ7mLpT4vB8nR3sW6yZ1cH5jD0gE',
+    'x=9fK2xQ7mLpT4vB8nR3sW6yZ1cH5jD0gE',
+  ].join('\n');
+  assert.equal(redacted(posix, sample).text, [
+    'k=<key>',
+    'https://example.com/cb?sig=<key>',
+    'https://example.com/hook/<key>',
+    'https://example.com/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/<key>',
+    'x=<key>',
+  ].join('\n'));
+});
+
+test('JSON-escaped and extended-length network shares lose the server name', () => {
+  const sample = [
+    '{"path":"\\\\\\\\FILESERVER01\\\\team\\\\notes.txt"}',
+    '\\\\?\\UNC\\FILESERVER01\\team\\notes.txt',
+    '{"path":"\\\\\\\\?\\\\UNC\\\\FILESERVER01\\\\team"}',
+  ].join('\n');
+  const { text } = redacted(windows, sample);
+  assert.equal(text, [
+    '{"path":"\\\\\\\\<host>\\\\team\\\\notes.txt"}',
+    '\\\\?\\UNC\\<host>\\team\\notes.txt',
+    '{"path":"\\\\\\\\?\\\\UNC\\\\<host>\\\\team"}',
+  ].join('\n'));
+  assert.ok(!/FILESERVER/.test(text));
+});
+
+test('names in angle brackets are replaced but redaction markers are not', () => {
+  assert.equal(redacted(posix, 'from <sam.rivera> on <rivera-laptop>').text, 'from <<user>> on <<host>>');
+  const markerNames = { home: '/home/host', user: 'host', host: 'temp', tmp: '/tmp' };
+  assert.equal(redacted(markerNames, '/home/host/x on temp').text, '<home>/x on <host>');
+});
+
+test('encoded spaces, WSL and lowercase homes, and colour codes do not hide paths', () => {
+  const spaced = { ...posix, tmp: '/srv/my temp dir' };
+  assert.equal(redacted(spaced, 'at file:///srv/my%20temp%20dir/try-another.mjs:12').text, 'at file:<temp>');
+  assert.equal(redacted(windows, 'at file:///C:/Users/Sam%20Rivera/Downloads/x.mjs').text, 'at file:///<home>/Downloads/x.mjs');
+  assert.equal(
+    redacted(posix, '/mnt/c/Users/Alex Smith/Downloads/another and /users/alex/Downloads; /home/x and /home/y').text,
+    '<home>/Downloads/another and <home>/Downloads; <home> and <home>',
+  );
+  assert.equal(redacted(posix, 'failed: \u001b[31m/home/other/secret\u001b[0m').text, 'failed: <home>/secret');
+});
+
+test('the configured temp folder is not matched inside a longer folder name', () => {
+  assert.equal(redacted(posix, 'kept /tmp2/file and /tmp_other/file').text, 'kept /tmp2/file and /tmp_other/file');
 });
 
 test('ordinary tester text, versions and archive names are kept', () => {
@@ -148,6 +244,9 @@ test('argument parsing accepts both forms, repeats lists and rejects mistakes', 
   assert.throws(() => parseArguments(['--upload']), UsageError);
   assert.throws(() => parseArguments(['--out']), UsageError);
   assert.throws(() => parseArguments(['--try-exit', 'one']), UsageError);
+  assert.equal(parseArguments(['--try-exit', '-1073741819']).tryExit, -1073741819);
+  assert.equal(parseArguments(['--try-exit', '3221225477']).tryExit, 3221225477);
+  assert.throws(() => parseArguments(['--try-exit', '99999999999']), UsageError);
   assert.throws(() => parseArguments(['--run=yes']), UsageError);
 });
 

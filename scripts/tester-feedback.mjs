@@ -94,7 +94,9 @@ export function parseArguments(argv) {
     else options[key] = value;
   }
   if (options.tryExit !== undefined) {
-    if (!/^-?\d{1,3}$/.test(options.tryExit.trim())) {
+    // Windows crash codes such as -1073741819 (or 3221225477 unsigned) are valid.
+    const code = options.tryExit.trim();
+    if (!/^-?\d{1,10}$/.test(code) || Number(code) < -2147483648 || Number(code) > 4294967295) {
       throw new UsageError('--try-exit needs a whole number, such as 0 or 1.');
     }
     options.tryExit = Number(options.tryExit.trim());
@@ -107,14 +109,22 @@ function escapeRegExp(text) {
 }
 
 // Matches a literal path with either separator, including JSON-escaped
-// backslashes, so C:\Users\x, C:/Users/x and C:\\Users\\x all match.
+// backslashes, so C:\Users\x, C:/Users/x and C:\\Users\\x all match. A space
+// also matches %20, as in file:// links.
 function pathPattern(path) {
   const trimmed = path.replace(/[\\/]+$/, '');
-  return trimmed.split(/[\\/]+/).map(escapeRegExp).join('[\\\\/]+');
+  return trimmed.split(/[\\/]+/).map((part) => escapeRegExp(part).replace(/ /g, '(?: |%20)')).join('[\\\\/]+');
 }
 
+const MARKERS = new Set(['home', 'user', 'host', 'temp', 'ip', 'email', 'key', 'token', 'redacted', 'private-key']);
+
+// A name that is also a marker word skips <name>, so it cannot break a marker
+// that an earlier rule wrote. Other names are replaced inside angle brackets too.
 function wordPattern(word) {
-  return new RegExp(`(?<![<A-Za-z0-9_])${escapeRegExp(word)}(?![>A-Za-z0-9_])`, 'gi');
+  const marker = MARKERS.has(word.toLowerCase());
+  const before = marker ? '(?<![<A-Za-z0-9_])' : '(?<![A-Za-z0-9_])';
+  const after = marker ? '(?![>A-Za-z0-9_])' : '(?![A-Za-z0-9_])';
+  return new RegExp(`${before}${escapeRegExp(word)}${after}`, 'gi');
 }
 
 function looksLikeKey(candidate) {
@@ -150,27 +160,40 @@ export function createRedactor(context = systemContext()) {
   add('token', /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36})/g, '<token>');
   add('token', /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '<token>');
   add('token', /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 <token>');
-  add('secret value', /\b([A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization)[A-Za-z0-9_.-]*)(\s*[=:]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)/gi, '$1$2<redacted>');
+  // Any scheme (Token, ApiKey, Digest): the rest of the header value goes.
+  add('token', /\b(authorization[ \t]*[=:][ \t]*)([A-Za-z][\w-]*)[ \t]+(?:"[^"\r\n]*"|[^\r\n"'])+/gi, '$1$2 <token>');
+  // The key may be quoted, as in JSON. A quoted value keeps its quotes.
+  add('secret value', /\b([A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization)[A-Za-z0-9_.-]*)(["']?\s*[=:]\s*)(?:(["'])(?:\\.|[^\\\r\n])*?\3|[^\s,;&"'{}[\]]+)/gi, '$1$2$3<redacted>$3');
   add('address in a link', /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+(?::[^\s/@]*)?@/gi, '$1<redacted>@');
   add('email', /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g, '<email>');
 
   if (usable(context.tmp)) {
     // macOS reports /var/folders/... but error messages often show /private/var/folders/...
-    add('temporary path', new RegExp(`(?:/private)?${pathPattern(context.tmp)}(?:[\\\\/][^\\s"'<>|]*)?`, 'gi'), '<temp>');
+    add('temporary path', new RegExp(`(?:/private)?${pathPattern(context.tmp)}(?![\\w-])(?:[\\\\/][^\\s"'<>|]*)?`, 'gi'), '<temp>');
   }
   add('temporary path', /(?<![\w.-])\/(?:private\/)?(?:tmp|var\/tmp|var\/folders)(?=[/\s"'<>|]|$)(?:\/[^\s"'<>|]*)?/g, '<temp>');
   add('temporary path', /\b[A-Za-z]:[\\/]+Users[\\/]+[^\\/\r\n"'<>|:*?]+[\\/]+AppData[\\/]+Local[\\/]+Temp(?:[\\/]+[^\s"'<>|]*)?/gi, '<temp>');
   add('temporary path', /\b[A-Za-z]:[\\/]+Windows[\\/]+Temp(?:[\\/]+[^\s"'<>|]*)?/gi, '<temp>');
   if (usable(context.home)) {
-    add('home path', new RegExp(`${pathPattern(context.home)}(?=[\\\\/]|$|[^\\w.-])`, 'gi'), '<home>');
+    // A suffix such as .bak or -old belongs to the same folder name; a full
+    // stop at the end of a sentence does not.
+    add('home path', new RegExp(`${pathPattern(context.home)}(?:[.-][\\w.-]*\\w)?(?!\\w)`, 'gi'), '<home>');
   }
-  add('home path', /(?<![\w.-])\/(?:Users|home|var\/home)\/[^/\s"'<>|:]+/g, '<home>');
+  // Also WSL (/mnt/c/Users/...) and lowercase macOS paths. A name with spaces
+  // is taken only when a separator follows it.
+  add('home path', /(?<![\w.-])(?:\/mnt\/[a-z])?\/(?:Users|home|var\/home)\/(?:[^/\r\n"'<>|:]*[^/\s"'<>|:](?=\/)|[^/\s"'<>|:]+)/gi, '<home>');
   add('home path', /(?<![\w.-])\/root(?=\/|\s|$)/g, '<home>');
   add('home path', /\b[A-Za-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+(?:[^\\/\r\n"'<>|:*?]+(?=[\\/])|[^\\/\s"'<>|:*?]+)/gi, '<home>');
-  add('network path', /(?<![\\\w:>])\\\\[^\\\s"'<>|]+/g, '\\\\<host>');
+  // Shares as \\server, JSON-escaped \\\\server, and extended-length \\?\UNC\server.
+  add('network path', /(?<![\\\w])(\\\\(?:\\\\)?)\?(\\(?:\\)?)UNC\2[^\\\s"'<>|]+/gi, '$1?$2UNC$2<host>');
+  add('network path', /(?<![\\\w:>?])(\\\\(?:\\\\)?)[^\\\s"'<>|?]+/g, '$1<host>');
   add('IP address', /(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\w]|\.\d)/g, '<ip>');
-  add('IP address', /(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[\w.]+)?(?![\w:])/g, '<ip>', validIpv6);
-  add('key', /(?<![\w+/=-])[A-Za-z0-9_+/=-]{24,}(?![\w+/=-])/g, '<key>', looksLikeKey);
+  // A colon may follow, as in "<address>: refused" or "<address>:8080".
+  add('IP address', /(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[\w.-]+)?(?!\w)/g, '<ip>', validIpv6);
+  // Base64-like keys first, then URL-safe ones, so a key after = or / in a
+  // link is checked on its own.
+  add('key', /(?<![\w+/=-])[A-Za-z0-9_+-][A-Za-z0-9_+/-]{23,}={0,2}(?![\w+/=-])/g, '<key>', looksLikeKey);
+  add('key', /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_-])/g, '<key>', looksLikeKey);
 
   const host = typeof context.host === 'string' ? context.host : '';
   for (const name of new Set([host, host.split('.')[0]])) {
@@ -182,7 +205,8 @@ export function createRedactor(context = systemContext()) {
 
   function redact(value) {
     if (value === undefined || value === null) return value;
-    let text = String(value).replace(/\r\n?/g, '\n');
+    // Colour codes are dropped first so they cannot hide a path boundary.
+    let text = String(value).replace(/\r\n?/g, '\n').replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '');
     for (const rule of rules) {
       text = text.replace(rule.pattern, (match, ...groups) => {
         if (rule.accept && !rule.accept(match)) return match;

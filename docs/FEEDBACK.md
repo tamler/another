@@ -38,7 +38,7 @@ Before printing, the report replaces:
 - temporary folder paths, including macOS `/var/folders` and Windows `AppData\Local\Temp`, with `<temp>`
 - other `/home`, `/Users` and `C:\Users` paths, and network share names
 - IP addresses, email addresses and passwords in links
-- tokens and anything that looks like a key, such as `ghp_`, `sk-`, AWS and Google keys, JSON web tokens, private key blocks, `Bearer` values, values named token, secret, password or API key, and long random strings
+- tokens and anything that looks like a key, such as `ghp_`, `sk-`, AWS and Google keys, JSON web tokens, private key blocks, `Bearer` and other `Authorization` values, values named token, secret, password or API key (including JSON fields), and long random strings
 
 If your user name or computer name is an ordinary word, that word is replaced everywhere in the report. Edit the report before you paste it if that hides something you meant to say.
 
