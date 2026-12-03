@@ -190,8 +190,8 @@ build these archives. Manual runs also build them. A `v*` tag is
 required for the automatic stable-release publication. Tester prereleases
 use the verified archives from a candidate CI run. Fresh native runners verify archive
 checksums and smoke-test authenticated mail and file edits. Each archive
-contains the executable, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`
-and `try-another.mjs`. After the first
+contains the executable, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`,
+`tester-feedback.mjs` and `try-another.mjs`. After the first
 release, macOS and Linux users can also download the checksum-verifying
 installer. See [verification](docs/VERIFY.md).
 
