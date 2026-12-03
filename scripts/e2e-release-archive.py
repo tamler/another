@@ -255,7 +255,11 @@ def safe_member(name: str, root: str, filename: str) -> bool:
 def extract_verified(archive: Path, target: str, filename: str, destination: Path) -> Path:
     root = archive.name.removesuffix(".tar.gz").removesuffix(".zip")
     demo = "try-another.mjs"
-    expected = {f"{root}/{item}" for item in (filename, "LICENSE", "NOTICE", "README.md", "START-HERE.md", demo)}
+    feedback = "tester-feedback.mjs"
+    expected = {
+        f"{root}/{item}"
+        for item in (filename, "LICENSE", "NOTICE", "README.md", "START-HERE.md", demo, feedback)
+    }
     binary_path = destination / filename
 
     if archive.suffix == ".zip":
@@ -279,7 +283,7 @@ def extract_verified(archive: Path, target: str, filename: str, destination: Pat
                 files.add(entry.filename)
             if files != expected:
                 fail(f"unexpected archive entries: {sorted(files)}")
-            for name in (filename, demo):
+            for name in (filename, demo, feedback):
                 with bundle.open(f"{root}/{name}") as source, (destination / name).open("wb") as sink:
                     shutil.copyfileobj(source, sink)
     else:
@@ -299,7 +303,7 @@ def extract_verified(archive: Path, target: str, filename: str, destination: Pat
                 files.add(entry.name)
             if files != expected:
                 fail(f"unexpected archive entries: {sorted(files)}")
-            for name in (filename, demo):
+            for name in (filename, demo, feedback):
                 source = bundle.extractfile(f"{root}/{name}")
                 if source is None:
                     fail(f"verified archive is missing {name}")
@@ -308,7 +312,7 @@ def extract_verified(archive: Path, target: str, filename: str, destination: Pat
 
     if target != "x86_64-pc-windows-msvc":
         binary_path.chmod(binary_path.stat().st_mode | stat.S_IXUSR)
-    print("PASS: archive contents; extracted binary and tester script")
+    print("PASS: archive contents; extracted binary and tester scripts")
     return binary_path
 
 
@@ -417,6 +421,25 @@ def main() -> None:
             fail(f"packaged tester handoff failed: {result.stderr.strip()} {result.stdout.strip()}")
         if any(trial_temp.iterdir()):
             fail("tester handoff left temporary data after a successful run")
+        feedback = [
+            "node", str(scratch / "tester-feedback.mjs"), "--no-prompt", "--run",
+            "--stuck", f"nowhere, files under {project}",
+        ]
+        result = subprocess.run(feedback, cwd=project, env=env, capture_output=True, text=True, timeout=120)
+        report = result.stdout
+        if (
+            result.returncode
+            or f"- Another: another {crate_version}\n" not in report
+            or "- try-another result: verified reply seen, exit 0 (run by this report)\n" not in report
+            or not re.search(r"^- Executable SHA-256: [0-9a-f]{64}$", report, re.MULTILINE)
+            or "Nothing was sent." not in result.stderr
+        ):
+            fail(f"packaged feedback report is incomplete: {result.stderr.strip()} {report.strip()}")
+        if str(scratch) in report or str(project) in report or str(trial_temp) in report:
+            fail("packaged feedback report kept a local path")
+        if any(trial_temp.iterdir()):
+            fail("feedback report run left temporary data")
+        print("PASS: packaged feedback report with a real tester handoff and redacted paths")
         binary.unlink()
         result = subprocess.run(command, cwd=project, env=env, capture_output=True, text=True, timeout=60)
         if result.returncode != 1 or success in result.stdout or not result.stderr.strip():
