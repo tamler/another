@@ -25,9 +25,9 @@ use crate::time::fmt_ts;
 pub const DEFAULT_QUEUE_LIMIT: i64 = 1;
 /// The highest limit the owner can set. 0 means no seat.
 pub const MAX_QUEUE_LIMIT: i64 = 20;
-/// The grace period until the owner changes it: 24 hours.
+/// Historical operator repair grace only. Participating claims use lease_policy.
 pub const DEFAULT_QUEUE_GRACE_SECONDS: i64 = 86_400;
-/// The shortest grace period: an hour of silence never costs a claim.
+/// Historical operator repair bound; never applied to a projected actor claim.
 pub const MIN_QUEUE_GRACE_SECONDS: i64 = 2 * 3600;
 pub const MAX_QUEUE_GRACE_SECONDS: i64 = 30 * 86_400;
 
@@ -299,6 +299,16 @@ pub struct QueueFilter {
     pub self_admitted: bool,
     /// Maximum items (default 100).
     pub limit: u32,
+}
+
+/// A bounded, read-only view of work ready for an agent to discover.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct ReadyWorkSummary {
+    pub item_id: String,
+    pub label: String,
+    pub title: String,
+    pub scope: Option<String>,
+    pub priority: QueuePriority,
 }
 
 /// The approval record of an admitted item.
@@ -915,7 +925,8 @@ fn check_text(what: &str, text: &str, max: usize, multi_line: bool) -> Result<()
     Ok(())
 }
 
-fn check_scope(scope: &str) -> Result<()> {
+/// Validate a queue scope identifier without opening a database.
+pub fn check_scope(scope: &str) -> Result<()> {
     let ok = !scope.is_empty()
         && scope.chars().count() <= MAX_SCOPE_CHARS
         && scope
@@ -1113,6 +1124,10 @@ fn skip_holds(conn: &Connection, row: &ItemRow, now: i64) -> Result<bool> {
 
 const GIVEN_UP_SQL: &str = "SELECT max(at) FROM queue_history
      WHERE item_id = ?1 AND kind IN ('queue.released', 'queue.handoff')";
+const READY_GIVEN_UP_SQL: &str = "(SELECT max(h.at) FROM queue_history h
+     WHERE h.item_id = queue_items.item_id
+       AND h.kind IN ('queue.released', 'queue.handoff'))";
+const READY_ORDER_SQL: &str = "ORDER BY priority, admitted_at, seq";
 
 /// When the item last came back to ready: its latest release or handoff.
 fn given_up_at(conn: &Connection, item_id: &str) -> Result<Option<i64>> {
@@ -1201,10 +1216,8 @@ fn ready_sql() -> String {
          WHERE state = 'ready' AND node_id = ?1
            AND (for_agent IS NULL OR for_agent = ?2)
            AND (skip_agent IS NULL OR skip_agent != ?2
-                OR (SELECT max(h.at) FROM queue_history h
-                    WHERE h.item_id = queue_items.item_id
-                      AND h.kind IN ('queue.released', 'queue.handoff')) <= ?3)
-         ORDER BY priority, admitted_at, seq LIMIT 1"
+                OR {READY_GIVEN_UP_SQL} <= ?3)
+         {READY_ORDER_SQL} LIMIT 1"
     )
 }
 
@@ -1220,7 +1233,7 @@ fn first_ready(
     Ok(conn
         .query_row(
             &ready_sql(),
-            params![node_id, agent_id, now - SKIP_MS],
+            params![node_id, agent_id, now.checked_sub(SKIP_MS)],
             row_from,
         )
         .optional()?)
@@ -1449,12 +1462,65 @@ fn notify_tx(
 }
 
 /// Return a claim to `ready`, keeping the approval, the admission time and the priority.
+pub(crate) fn actor_ended_tx(tx: &Tx<'_>, actor_id: &str) -> Result<()> {
+    let mut stmt = tx.prepare(&format!(
+        "SELECT {ITEM_COLUMNS} FROM queue_items WHERE claimer_id = ?1 AND state = 'claimed'"
+    ))?;
+    let rows = stmt
+        .query_map([actor_id], row_from)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for row in rows {
+        lapse_tx(
+            tx,
+            &row,
+            "session_end",
+            "the claiming session ended",
+            json!({"actor_id": actor_id}),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn projection_ended_tx(tx: &Tx<'_>, item: &str) -> Result<()> {
+    let row = find_item(tx, tx.node_id, item)?;
+    if row.state == QueueState::Claimed {
+        lapse_tx(
+            tx,
+            &row,
+            "lease_ended",
+            "the claim lease ended",
+            json!({"item_id": item}),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn discard_legacy_claims_tx(tx: &Tx<'_>) -> Result<()> {
+    let mut stmt = tx.prepare(&format!("SELECT {ITEM_COLUMNS} FROM queue_items WHERE state = 'claimed' AND NOT EXISTS (SELECT 1 FROM contract_actors a WHERE a.actor_id = queue_items.claimer_id)"))?;
+    let rows = stmt
+        .query_map([], row_from)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for row in rows {
+        lapse_tx(
+            tx,
+            &row,
+            "legacy_informational",
+            "legacy labels are not actor responsibility",
+            json!({"item_id":row.item_id}),
+        )?;
+    }
+    tx.execute("UPDATE queue_items SET for_agent = NULL WHERE for_agent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM contract_actors a WHERE a.actor_id = queue_items.for_agent)", [])?;
+    tx.execute("UPDATE queue_items SET skip_agent = NULL WHERE skip_agent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM contract_actors a WHERE a.actor_id = queue_items.skip_agent)", [])?;
+    Ok(())
+}
+
 fn unclaim_tx(
     tx: &Tx<'_>,
     row: &ItemRow,
     for_agent: Option<&str>,
     skip_agent: Option<&str>,
 ) -> Result<()> {
+    crate::actor_leases::projection_release(tx, &format!("queue:{}", row.item_id), "released")?;
     tx.execute(
         "UPDATE queue_items SET state = 'ready', claimer_id = NULL, claimed_at = NULL,
            claim_session = NULL, for_agent = ?2, skip_agent = ?3, updated_at = ?4
@@ -1602,6 +1668,17 @@ pub(crate) fn queue_sweep_tx(tx: &Tx<'_>, calling_agent: Option<&str>) -> Result
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut released_claims = Vec::new();
     for row in claimed {
+        if tx
+            .query_row(
+                "SELECT 1 FROM lease_projections WHERE projection_id = ?1",
+                [format!("queue:{}", row.item_id)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+        {
+            continue;
+        }
         let (Some(claimer), Some(claimed_at)) = (&row.claimer_id, row.claimed_at) else {
             continue;
         };
@@ -1660,7 +1737,9 @@ impl Store {
         self.write(|tx| {
             let proposer = match caller {
                 QueueCaller::Owner => None,
-                QueueCaller::Agent { agent, .. } => Some(resolve_agent(tx, tx.node_id, agent)?),
+                QueueCaller::Agent { agent, .. } => Some(crate::identity::resolve_acting_agent(
+                    tx, tx.node_id, agent,
+                )?),
             };
             let actor = proposer.as_ref().map_or("owner", |a| a.address.as_str());
             let proposer_id = proposer.as_ref().map(|a| a.id.as_str());
@@ -2081,8 +2160,14 @@ impl Store {
     /// Hand the first ready item the agent may take to the agent, or say why not. The only
     /// way into `claimed`. One write transaction: two callers never get the same item.
     pub fn queue_next(&self, agent: &str) -> Result<QueueNext> {
+        self.queue_next_with_ttl(agent, None)
+    }
+
+    pub fn queue_next_with_ttl(&self, agent: &str, ttl_seconds: Option<i64>) -> Result<QueueNext> {
+        let ttl = crate::checkout_ttl(ttl_seconds)?;
         self.write(|tx| {
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, agent)?;
+            crate::actor_leases::prepare_business_subject(tx, &me.id, crate::SubjectKind::Queue, "")?;
             touch(tx, &me.id)?;
             // After the caller's own sign of life, and never against the caller's claims.
             queue_sweep_tx(tx, Some(&me.id))?;
@@ -2125,6 +2210,7 @@ impl Store {
                 });
             };
             let session = fresh_session(tx, &me.id, tx.now)?;
+            crate::actor_leases::projection_checkout(tx, &me.id, crate::SubjectKind::Queue, &row.item_id, ttl, &format!("queue:{}", row.item_id))?;
             let changed = tx.execute(
                 "UPDATE queue_items SET state = 'claimed', claimer_id = ?2, claimed_at = ?3,
                    claim_session = ?4, skip_agent = NULL, updated_at = ?3
@@ -2200,7 +2286,7 @@ impl Store {
     pub fn queue_note(&self, agent: &str, item: &str, body: &str) -> Result<QueueItem> {
         check_text("the note", body, MAX_NOTE_CHARS, true)?;
         self.write(|tx| {
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, agent)?;
             let row = find_item(tx, tx.node_id, item)?;
             if row.state == QueueState::Done {
                 return Err(wrong_state(tx, &row, "a finished item takes no notes")?);
@@ -2259,7 +2345,10 @@ impl Store {
             unchanged_since(tx, &row, shown)?;
             let claimer = match caller {
                 QueueCaller::Agent { agent, .. } => {
-                    let me = resolve_agent(tx, tx.node_id, agent)?;
+                    let me = crate::identity::resolve_acting_agent(tx, tx.node_id, agent)?;
+                    if matches!(tx.caller, crate::store::Caller::Actor(_)) {
+                        return Err(Error::Invalid("NO_CALL_CONTEXT: queue handoff requires exact claim generation carriage; use exact lease release".into()));
+                    }
                     (row.claimer_id.as_deref() == Some(me.id.as_str())).then_some(me)
                 }
                 QueueCaller::Owner => None,
@@ -2343,11 +2432,27 @@ impl Store {
     /// Finish a claimed item with its result: a summary and one pointer, stored on the item
     /// and in the event. The claimer's alone.
     pub fn queue_done(&self, agent: &str, item: &str, input: DoneItem) -> Result<QueueItem> {
+        self.queue_done_with_lease(agent, item, input, None)
+    }
+
+    pub fn queue_done_with_lease(
+        &self,
+        agent: &str,
+        item: &str,
+        input: DoneItem,
+        expected: Option<&crate::LeaseRef>,
+    ) -> Result<QueueItem> {
         check_text("the summary", &input.summary, MAX_SUMMARY_CHARS, true)?;
         check_pointer(input.pointer_kind, &input.pointer)?;
         self.write(|tx| {
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, agent)?;
             let row = find_item(tx, tx.node_id, item)?;
+            crate::actor_leases::validate_projection(
+                tx,
+                &me.id,
+                &format!("queue:{}", row.item_id),
+                expected,
+            )?;
             let (Some(claimer), Some(claimed_at)) = (
                 row.claimer_id
                     .as_deref()
@@ -2368,6 +2473,7 @@ impl Store {
                     me.address
                 )));
             }
+            crate::actor_leases::projection_release(tx, &format!("queue:{}", row.item_id), "done")?;
             record_tx(
                 tx,
                 &row,
@@ -2616,6 +2722,18 @@ impl Store {
         })
     }
 
+    /// Discover ready, unassigned work on this node without claiming or changing it.
+    /// Scope filtering happens in SQLite before the validated bound is applied.
+    pub fn ready_work(&self, scope: Option<&str>, limit: u32) -> Result<Vec<ReadyWorkSummary>> {
+        if !(1..=50).contains(&limit) {
+            return Err(Error::Invalid("ready work limit must be 1 to 50".into()));
+        }
+        if let Some(scope) = scope {
+            check_scope(scope)?;
+        }
+        self.read(|conn| ready_work_in(conn, self.node_id(), self.now(), scope, limit))
+    }
+
     /// Every claimed item of this node with its claimer and the session the claim is bound
     /// to, oldest claim first. No limit: [`Store::queue_list`] stops at 100 rows. Read only.
     pub fn queue_claims(&self) -> Result<Vec<QueueClaimed>> {
@@ -2826,6 +2944,41 @@ impl Store {
     }
 }
 
+/// Read the shared bounded ready-work projection from an existing connection snapshot.
+/// Callers validate the public limit and any supplied scope before reaching this helper.
+pub(crate) fn ready_work_in(
+    conn: &Connection,
+    node_id: &str,
+    now: i64,
+    scope: Option<&str>,
+    limit: u32,
+) -> Result<Vec<ReadyWorkSummary>> {
+    let sql = format!(
+        "SELECT item_id, seq, title, scope, priority FROM queue_items
+         WHERE node_id = ?1 AND state = 'ready' AND kind = 'work'
+           AND for_agent IS NULL
+           AND (skip_agent IS NULL OR {READY_GIVEN_UP_SQL} <= ?3)
+           AND (?2 IS NULL OR scope = ?2)
+         {READY_ORDER_SQL} LIMIT ?4"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![node_id, scope, now.checked_sub(SKIP_MS), limit],
+        |row| {
+            let seq: i64 = row.get(1)?;
+            Ok(ReadyWorkSummary {
+                item_id: row.get(0)?,
+                label: label(seq),
+                title: row.get(2)?,
+                scope: row.get(3)?,
+                priority: QueuePriority::of_rank(row.get(4)?),
+            })
+        },
+    )?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
 /// Release another agent's claim as an admitter, and mail the former claimer.
 fn admin_release_tx(
     tx: &Tx<'_>,
@@ -2842,7 +2995,7 @@ fn admin_release_tx(
         if row.state != QueueState::Claimed {
             return Err(wrong_state(tx, &row, "only a claimed item is released")?);
         }
-        let me = resolve_agent(tx, tx.node_id, agent)?;
+        let me = crate::identity::resolve_acting_agent(tx, tx.node_id, agent)?;
         return Err(Error::Forbidden(format!(
             "{} is {}, not by {}; only the claimer or an admitter releases it",
             row.label(),
@@ -3210,7 +3363,7 @@ mod tests {
     #[test]
     fn the_queue_sweep_skips_the_calling_agents_claims() {
         let (clock, now) = crate::store::Clock::manual(1_800_000_000_000);
-        let store = Store::open_in_memory(clock).unwrap();
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
         for name in ["ann", "bob"] {
             store
                 .register_agent(crate::RegisterAgent {
@@ -3246,6 +3399,77 @@ mod tests {
         assert_eq!(store.queue_item("Q1").unwrap().state, QueueState::Claimed);
         let swept = store.write(|tx| queue_sweep_tx(tx, None)).unwrap();
         assert_eq!(swept.released_claims, ["Q1"]);
+    }
+
+    #[test]
+    fn anonymous_ready_work_returns_after_release_skip_expires() {
+        let (clock, now) = crate::store::Clock::manual(1_800_000_000_000);
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
+        for name in ["ann", "bob"] {
+            store
+                .register_agent(crate::RegisterAgent {
+                    name: name.into(),
+                    program: Program::Claude,
+                    project: None,
+                    model: None,
+                    description: None,
+                })
+                .unwrap();
+        }
+
+        let released = store
+            .queue_propose(
+                &QueueCaller::Owner,
+                ProposeItem {
+                    title: "released work".into(),
+                    scope: Some("M6".into()),
+                    done_when: Some("test completes".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .queue_admit(&QueueCaller::Owner, &released.label, AdmitItem::default())
+            .unwrap();
+        assert_eq!(
+            store.queue_next("ann").unwrap().claimed.unwrap().label,
+            released.label
+        );
+        store
+            .queue_release(
+                &QueueCaller::agent("ann"),
+                &released.label,
+                ReleaseItem::default(),
+            )
+            .unwrap();
+
+        let reserved = store
+            .queue_propose(
+                &QueueCaller::Owner,
+                ProposeItem {
+                    title: "reserved work".into(),
+                    scope: Some("M6".into()),
+                    done_when: Some("test completes".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .queue_admit(
+                &QueueCaller::Owner,
+                &reserved.label,
+                AdmitItem {
+                    for_agent: Some("bob".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert!(store.ready_work(None, 50).unwrap().is_empty());
+        now.fetch_add(SKIP_MS, Ordering::SeqCst);
+        let ready = store.ready_work(None, 50).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].item_id, released.item_id);
     }
 
     /// Q10 T18. The statements [`Store::queue_offer`] adds to a session start and a prompt

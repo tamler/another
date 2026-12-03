@@ -5,6 +5,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use another_core::test_support::{fake_checkout, fake_worktree};
+#[path = "common/cli.rs"]
+mod cli;
+
 use serde_json::{json, Value};
 
 struct Env {
@@ -13,11 +17,6 @@ struct Env {
     another_home: PathBuf,
     main: PathBuf,
     wt: PathBuf,
-}
-
-fn write(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
 }
 
 /// The temp dir as a client would report it. Canonicalizing resolves macOS's
@@ -37,15 +36,10 @@ impl Env {
         let dir = tempfile::tempdir().unwrap();
         let root = client_path(dir.path());
         let main = root.join("work").join("shop");
-        write(
-            &main.join(".git/config"),
-            "[remote \"origin\"]\n\turl = git@example.com:team/shop.git\n",
-        );
+        fake_checkout(&main, Some("git@example.com:team/shop.git"));
         std::fs::create_dir_all(main.join("src")).unwrap();
         let wt = root.join("work").join("shop-review");
-        let wt_git = main.join(".git/worktrees/shop-review");
-        write(&wt.join(".git"), &format!("gitdir: {}\n", wt_git.display()));
-        write(&wt_git.join("commondir"), "../..\n");
+        fake_worktree(&main, &wt);
         std::fs::create_dir_all(wt.join("src")).unwrap();
         let home = root.join("home");
         Env {
@@ -58,18 +52,10 @@ impl Env {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_another"));
-        c.args(args)
-            .env("HOME", &self.home)
-            .env("ANOTHER_HOME", &self.another_home)
-            .env_remove("ANOTHER_AGENT")
-            .env_remove("GROK_HOOK_EVENT")
-            .env_remove("ANOTHER_LOG")
-            .env_remove("HERDR_PANE_ID")
-            .env_remove("HERDR_BIN_PATH")
-            .env_remove("TMUX_PANE")
-            .env_remove("CMUX_SURFACE_ID")
-            .env_remove("TERM_PROGRAM");
+        let mut c = cli::another_cmd(&self.another_home);
+        c.arg("--unguarded-repair")
+            .args(args)
+            .env("HOME", &self.home);
         c
     }
 
@@ -153,6 +139,47 @@ fn board_needs_an_existing_database_and_creates_nothing() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("run `another init` first"), "{err}");
     assert!(!env.another_home.exists(), "board must not create a home");
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_edits_keep_the_registered_checkout_spelling() {
+    let env = Env::new();
+    let alias = env.main.with_file_name("linked-shop");
+    std::os::unix::fs::symlink(&env.main, &alias).unwrap();
+    env.start("claude", &alias);
+    assert_eq!(env.edit("claude", &alias, "src/a.rs"), "");
+
+    let board = env.json(&["board", "--project", "linked-shop"]);
+    let projects = board["projects"].as_array().unwrap();
+    let registered = projects
+        .iter()
+        .find(|p| p["project"] == "linked-shop")
+        .unwrap();
+    assert_eq!(registered["holds"][0]["agent"], "claude@linked-shop");
+    assert_eq!(registered["holds"][0]["pattern"], "src/a.rs");
+    assert_eq!(projects.len(), 1, "one checkout has one board section");
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_edit_through_a_second_spelling_respects_the_original_hold() {
+    for (first, second) in [("shop", "alias"), ("alias", "shop"), ("alias", "z-alias")] {
+        let env = Env::new();
+        for alias in ["alias", "z-alias"] {
+            std::os::unix::fs::symlink(&env.main, env.main.with_file_name(alias)).unwrap();
+        }
+        let owner = env.main.with_file_name(first);
+        let writer = env.main.with_file_name(second);
+        env.start("claude", &owner);
+        assert_eq!(env.edit("claude", &owner, "src/a.rs"), "");
+        env.start("codex", &writer);
+        let outcome = env.edit("codex", &writer, "src/a.rs");
+        assert!(
+            outcome.contains(&format!("held by claude@{first}")),
+            "{first} -> {second}: {outcome}"
+        );
+    }
 }
 
 #[test]
@@ -254,5 +281,5 @@ fn an_empty_board_says_so() {
     env.ok(&["init"]);
     let human = env.ok(&["board"]);
     assert!(human.contains("No live holds and no edits in this window."));
-    assert!(human.contains("none with holds, unread mail, acknowledgements or requests"));
+    assert!(human.contains("none with holds, unread messages, acknowledgements or requests"));
 }

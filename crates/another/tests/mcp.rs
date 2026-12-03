@@ -41,10 +41,64 @@ async fn call_err(client: &Client, tool: &str, args: Value) -> String {
 async fn in_process(store: Store) -> Client {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let server = AnotherMcp::new(store).serve(server_io).await.unwrap();
+        let server = AnotherMcp::legacy_repair(store)
+            .serve(server_io)
+            .await
+            .unwrap();
         let _ = server.waiting().await;
     });
     ClientConfig::default().serve(client_io).await.unwrap()
+}
+
+#[tokio::test]
+async fn heartbeat_rejects_start_and_end_without_releasing_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_path = dir.path().join("app");
+    let store = Store::open_in_memory(Clock::System).unwrap();
+    let client = in_process(store.clone()).await;
+    call_ok(&client, "ensure_project", json!({ "path": project_path })).await;
+    call_ok(
+        &client,
+        "register_agent",
+        json!({ "name": "codex-1", "program": "codex" }),
+    )
+    .await;
+    let started = call_ok(
+        &client,
+        "heartbeat",
+        json!({ "agent": "codex-1", "start": true }),
+    )
+    .await;
+    assert_eq!(started["status"], "active");
+    let held = call_ok(
+        &client,
+        "hold_paths",
+        json!({ "agent": "codex-1", "project": project_path, "paths": ["src/**"] }),
+    )
+    .await;
+    assert_eq!(held["granted"].as_array().unwrap().len(), 1);
+
+    let error = call_error(
+        &client,
+        "heartbeat",
+        json!({ "agent": "codex-1", "start": true, "end": true }),
+    )
+    .await;
+    assert_eq!(error["code"], "invalid");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("start") && message.contains("end"),
+        "{error}"
+    );
+    let holds = call_ok(
+        &client,
+        "hold_paths",
+        json!({ "agent": "codex-1", "action": "list" }),
+    )
+    .await;
+    assert_eq!(holds["holds"].as_array().unwrap().len(), 1);
+    assert_eq!(store.agent("codex-1").unwrap().status, "active");
+    client.cancel().await.unwrap();
 }
 
 #[tokio::test]
@@ -77,6 +131,8 @@ async fn exposes_the_tool_surface() {
             "acknowledge",
             "activity_feed",
             "activity_summarize",
+            "another_identity",
+            "another_lease",
             "claim_request",
             "ensure_project",
             "fetch_inbox",
@@ -240,7 +296,7 @@ async fn full_flow_over_mcp() {
     assert_eq!(listed["holds"].as_array().unwrap().len(), 1);
 
     let hb = call_ok(&client, "heartbeat", json!({ "agent": "claude-1" })).await;
-    assert_eq!(hb["renewed_holds"].as_array().unwrap().len(), 1);
+    assert!(hb["renewed_holds"].as_array().unwrap().is_empty());
     let end = call_ok(
         &client,
         "heartbeat",
@@ -480,6 +536,7 @@ async fn streamable_http_on_loopback() {
         store.clone(),
         ct.clone(),
         &another::serve::HttpOptions {
+            legacy_repair: true,
             bound_port: addr.port(),
             ..Default::default()
         },
@@ -507,6 +564,18 @@ async fn streamable_http_on_loopback() {
     assert_eq!(agent["address"], "grok-bot@site");
     // Written through HTTP, visible to any other connection on the same database.
     assert_eq!(store.agent("grok-bot").unwrap().program, "grok_bot");
+
+    let before = store.agent("grok-bot").unwrap();
+    let error = call_error(
+        &client,
+        "heartbeat",
+        json!({ "agent": "grok-bot", "start": true, "end": true }),
+    )
+    .await;
+    assert_eq!(error["code"], "invalid");
+    let after = store.agent("grok-bot").unwrap();
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.last_seen_at, before.last_seen_at);
 
     client.cancel().await.unwrap();
     ct.cancel();

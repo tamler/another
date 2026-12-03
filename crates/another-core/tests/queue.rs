@@ -49,7 +49,9 @@ impl Fx {
     fn new() -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let (clock, handle) = Clock::manual(T0);
-        let store = Store::open_with_clock(&dir.path().join("home"), clock).unwrap();
+        let store = Store::open_with_clock(&dir.path().join("home"), clock)
+            .unwrap()
+            .unguarded_repair();
         for name in ["ann", "bob", "cy", "arch"] {
             register(&store, name);
         }
@@ -198,7 +200,7 @@ fn retry<T>(mut f: impl FnMut() -> Result<T>) -> T {
 fn racing_home(items: usize) -> (tempfile::TempDir, Store, Vec<(String, Store)>) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let store = Store::open(&home).unwrap();
+    let store = Store::open(&home).unwrap().unguarded_repair();
     let names: Vec<String> = (0..50).map(|i| format!("w{i:02}")).collect();
     for name in &names {
         register(&store, name);
@@ -221,7 +223,7 @@ fn racing_home(items: usize) -> (tempfile::TempDir, Store, Vec<(String, Store)>)
     }
     let handles = names
         .into_iter()
-        .map(|n| (n, Store::open(&home).unwrap()))
+        .map(|n| (n, Store::open(&home).unwrap().unguarded_repair()))
         .collect();
     (dir, store, handles)
 }
@@ -341,7 +343,7 @@ fn a_proposed_item_is_never_handed_out() {
     let agents = ["ann", "bob", "cy"];
     for seed in 1..=500u64 {
         let (clock, _) = Clock::manual(T0);
-        let store = Store::open_in_memory(clock).unwrap();
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
         for name in agents {
             register(&store, name);
         }
@@ -502,7 +504,7 @@ fn the_table_refuses_a_ready_or_claimed_row_without_approval() {
            scope = NULL WHERE seq = ?1 AND ?2 = ?2",
         "a ready row with no scope",
     );
-    // A delegate-admitted row may be security or data-loss (D104). The other
+    // A delegate-admitted row may be security or data-loss (D115). The other
     // approval CHECKs still hold, including delegate authority with no admitted_by.
     let by_delegate = fx.propose("ann", "admitted by the delegate");
     let arch = fx.delegate();
@@ -1768,7 +1770,9 @@ fn queue_events_never_leave_the_node() {
     let dir = tempfile::tempdir().unwrap();
     let node = |name: &str| {
         let (clock, _) = Clock::manual(T0);
-        let store = Store::open_with_clock(&dir.path().join(name), clock).unwrap();
+        let store = Store::open_with_clock(&dir.path().join(name), clock)
+            .unwrap()
+            .unguarded_repair();
         store.set_node_name(name).unwrap();
         store
     };
@@ -1947,7 +1951,7 @@ fn table_counts(db: &Connection) -> Vec<(String, i64)> {
 fn migration_adds_only_queue_tables() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let store = Store::open(&home).unwrap();
+    let store = Store::open(&home).unwrap().unguarded_repair();
     for name in ["ann", "bob"] {
         register(&store, name);
     }
@@ -1975,7 +1979,19 @@ fn migration_adds_only_queue_tables() {
     }
     // The queue is schema v11. What later schemas added goes too, and comes back with them.
     db.execute_batch(
-        "DROP TABLE transport_sessions;
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
+         DROP TABLE native_codex_inbox_policy;
+         DROP TABLE native_outbox_grants;
+         DROP TABLE lease_projections;
+         DROP TABLE actor_operations;
+         DROP TABLE contract_receipts;
+         DROP TABLE right_leases;
+         DROP TABLE contract_actors;
+         DROP TABLE session_scopes;
+         DROP TABLE contract_participants;
+         DROP TABLE fed_request_nonces;
+         DROP TABLE transport_sessions;
          ALTER TABLE project_repos DROP COLUMN checkout;",
     )
     .unwrap();
@@ -1984,7 +2000,8 @@ fn migration_adds_only_queue_tables() {
     assert!(before.iter().all(|(n, _)| !n.starts_with("queue_")));
     drop(db);
 
-    let store = Store::open(&home).unwrap();
+    // The legacy name `ann` below proposes through the explicit repair handle.
+    let store = Store::open(&home).unwrap().unguarded_repair();
     let db = Connection::open(home.join(DB_FILE)).unwrap();
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -1993,10 +2010,25 @@ fn migration_adds_only_queue_tables() {
     let after = table_counts(&db);
     let kept: Vec<_> = after
         .iter()
-        .filter(|(n, _)| !n.starts_with("queue_") && n != "transport_sessions")
+        .filter(|(n, _)| before.iter().any(|(old, _)| old == n))
         .cloned()
         .collect();
     assert_eq!(kept, before, "every existing table keeps every row");
+    for name in [
+        "lease_projections",
+        "actor_operations",
+        "contract_receipts",
+        "right_leases",
+        "contract_actors",
+        "session_scopes",
+        "contract_participants",
+    ] {
+        assert_eq!(
+            after.iter().find(|(n, _)| n == name).unwrap().1,
+            0,
+            "no legacy actors or rights adopted"
+        );
+    }
     let added: Vec<(&str, i64)> = after
         .iter()
         .filter(|(n, _)| n.starts_with("queue_"))
@@ -2858,17 +2890,17 @@ fn no_item_text_reaches_the_activity_feed() {
         .queue_propose(
             &agent("ann"),
             ProposeItem {
-                title: "MARK-title".into(),
-                body: "MARK-body".into(),
+                title: "MARK_title".into(),
+                body: "MARK_body".into(),
                 scope: Some("M1".into()),
-                done_when: Some("MARK-done".into()),
+                done_when: Some("MARK_done".into()),
                 ..Default::default()
             },
         )
         .unwrap();
-    let rejected = fx.propose("ann", "MARK-title two");
+    let rejected = fx.propose("ann", "MARK_title two");
     fx.store
-        .queue_reject(&arch, &rejected.label, "MARK-reason")
+        .queue_reject(&arch, &rejected.label, "MARK_reason")
         .unwrap();
     fx.store
         .queue_admit(&arch, &item.label, AdmitItem::default())
@@ -2878,14 +2910,14 @@ fn no_item_text_reaches_the_activity_feed() {
             &arch,
             &item.label,
             EditItem {
-                done_when: Some("MARK-done again".into()),
+                done_when: Some("MARK_done again".into()),
                 ..Default::default()
             },
         )
         .unwrap();
     fx.claim("ann");
     fx.store
-        .queue_note("bob", &item.label, "MARK-note")
+        .queue_note("bob", &item.label, "MARK_note")
         .unwrap();
     fx.store
         .queue_release(
@@ -2893,19 +2925,19 @@ fn no_item_text_reaches_the_activity_feed() {
             &item.label,
             ReleaseItem {
                 to: Some("bob".into()),
-                note: Some("MARK-handoff".into()),
+                note: Some("MARK_handoff".into()),
                 ..Default::default()
             },
         )
         .unwrap();
     fx.claim("bob");
-    break_mail(&fx.db(), "MARK-error");
+    break_mail(&fx.db(), "MARK_error");
     fx.store
         .queue_release(
             &arch,
             &item.label,
             ReleaseItem {
-                reason: Some("MARK-reason".into()),
+                reason: Some("MARK_reason".into()),
                 ..Default::default()
             },
         )
@@ -2917,21 +2949,28 @@ fn no_item_text_reaches_the_activity_feed() {
             "cy",
             &item.label,
             DoneItem {
-                summary: "MARK-summary".into(),
+                summary: "MARK_summary".into(),
                 pointer_kind: PointerKind::File,
-                pointer: "MARK-pointer".into(),
+                pointer: "MARK_pointer".into(),
             },
         )
         .unwrap();
     fx.store.queue_delegate_remove(&owner(), "arch").unwrap();
     // A kind a later build adds must not fall through to the payload.
-    seed_event(
+    let future_id = seed_event(
         &fx.db(),
         &node_of(&fx),
         T0,
         "queue.future",
-        json!({ "item_id": item.item_id, "seq": item.seq, "title": "MARK-future" }),
+        json!({ "item_id": item.item_id, "seq": item.seq, "title": "MARK_future" }),
     );
+    // A valid event ID can contain the original privacy marker.
+    fx.db()
+        .execute(
+            "UPDATE events SET event_id = '01M8EKQ3GTMARK20CW00000000' WHERE event_id = ?1",
+            [&future_id],
+        )
+        .unwrap();
 
     let feed = fx
         .store
@@ -2950,7 +2989,7 @@ fn no_item_text_reaches_the_activity_feed() {
     for i in &feed.items {
         assert_eq!(i.category, ActivityKind::Queue);
         let text = serde_json::to_string(i).unwrap();
-        assert!(!text.contains("MARK"), "{text}");
+        assert!(!text.contains("MARK_"), "{text}");
         let refs = i.refs.as_object().expect("refs is an object");
         let no_item = [
             "queue.limit_set",
@@ -2990,7 +3029,7 @@ fn no_item_text_reaches_the_activity_feed() {
     assert_eq!(line("queue.future"), "seed: queue.future");
     // The summary of a window and the catch-up digest carry no marker either.
     let summary = fx.store.activity_summary(Some(Since::Time(0))).unwrap();
-    assert!(!serde_json::to_string(&summary).unwrap().contains("MARK"));
+    assert!(!serde_json::to_string(&summary).unwrap().contains("MARK_"));
     assert_eq!(
         summary.counts.get("queue"),
         Some(&(feed.items.len() as u32))

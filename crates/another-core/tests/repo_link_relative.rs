@@ -10,6 +10,7 @@
 use std::path::Path;
 
 use another_core::repo_link_for;
+use another_core::test_support::fake_checkout;
 
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -19,11 +20,7 @@ fn write(path: &Path, text: &str) {
 /// `main` (a normal checkout with `origin`) plus `wt-a`, a worktree added with
 /// `--relative-paths`.
 fn relative_worktree(root: &Path, origin: Option<&str>) {
-    let config = match origin {
-        Some(url) => format!("[remote \"origin\"]\n\turl = {url}\n"),
-        None => "[core]\n\tbare = false\n".to_string(),
-    };
-    write(&root.join("main/.git/config"), &config);
+    fake_checkout(&root.join("main"), origin);
     write(
         &root.join("wt-a/.git"),
         "gitdir: ../main/.git/worktrees/wt-a\n",
@@ -154,7 +151,7 @@ fn a_link_cached_under_the_old_key_rules_is_recomputed() {
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::os::unix::fs::symlink(dir.path().join("wt-a"), elsewhere.join("wt")).unwrap();
     let home = dir.path().join("home");
-    let store = Store::open(&home).unwrap();
+    let store = Store::open(&home).unwrap().unguarded_repair();
     let main = store
         .ensure_project("t", &dir.path().join("main").to_string_lossy())
         .unwrap();
