@@ -14,7 +14,10 @@ impl Node {
     fn new(root: &std::path::Path, name: &str) -> Self {
         let home = root.join(name);
         let (clock, _) = Clock::manual(T0);
-        let store = Store::open_with_clock(&home, clock).unwrap();
+        // These legacy hold fixtures exercise node ownership through named operator records.
+        let store = Store::open_with_clock(&home, clock)
+            .unwrap()
+            .unguarded_repair();
         store.set_node_name(name).unwrap();
         Self {
             store,
@@ -174,7 +177,8 @@ fn inconsistent_row_is_inert_and_kept() {
             .unwrap(),
         0
     );
-    hub.store.renew_holds("alice", &[]).unwrap();
+    let err = hub.store.renew_holds("alice", &[]).unwrap_err();
+    assert!(err.to_string().contains("renew must name exact hold ids"));
     hub.store.heartbeat("alice", false).unwrap();
     hub.store.heartbeat("alice", true).unwrap();
     assert!(hub

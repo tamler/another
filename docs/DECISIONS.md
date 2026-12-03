@@ -1,5 +1,9 @@
 # Another decisions
 
+## D113: Approved SPEC-B7 supersession
+
+SPEC-B7 replaces earlier identity, hook output, heartbeat, keep-resource and per-kind expiry defaults, including D3, D5, D6, D11, D13 and D96. Entries below are historical. Contract-minted actors and private adapter proofs authorize participating actions; names and environment variables do not. Every right uses a 120-second default TTL with requested bounds of 30 seconds through 24 hours. Exact file renewal changes only that file's deadline. Presence never renews files. Observed session end releases all session and dependent rights immediately, with no keep exception. Routine hooks are quiet except for conflicts and one idle reminder with no lease effect. Cursor remains installed and unguarded. Unconverted shell, MCP and transport carriage refuses authority. See [AGENT-CONTRACT.md](AGENT-CONTRACT.md) for coverage and limits. Schema versions 15 to 18 add the lease model (15), native outbox grants (16), the Codex inbox opt-in (17) and the native ready-work scope grant (18); their catalog digests are frozen in CATALOGS.
+
 Locked defaults for v1 (2026-10-28). See [SPEC.md](SPEC.md) for the full research and design.
 
 | Decision | Choice | Notes |
@@ -120,3 +124,9 @@ Design calls not covered by SPEC, recorded as they were made.
 | D109 | one lease (SPEC-B7) | **The one-lease model lands before the first tag.** Decided by the project owner on 27 Nov 2026 at 4:16 PM Manila, relayed by his coordinator agent: "commit to one lease model before the first tag." SPEC-B7, one lease unification, is required before the first tag: holds, resource leases and queue claims share one record, one renewal rule and one session-end rule. |
 | D110 | Hosted connector security, FLE-23 | **One OAuth authority and port helper set.** Resource identifiers, redirect URIs, public URLs, Host headers, origins and client metadata URLs use the same authority splitter and port grammar: one to five ASCII decimal digits starting with 1 to 9, value 1 through 65535. Empty ports, signs and leading zeroes are refused. URI defaults are still omitted when canonicalized; Host checks still require exact ports. Host userinfo and backslashes are refused. Clients stored with now-invalid redirect ports must register again, using the existing stored-client refusal. Stored grant and token resource identifiers already have canonical ports; no migration. Invalid operator allow-list entries do not match and remain silently ignored, documented in REMOTE.md. |
 | D111 | hold authority (M4, M9; #134) | **Hold authority follows the hold's node.** Local coverage, adoption, renewal, release and conflict checks ignore foreign-node hold rows. Legacy rows whose node disagrees with their agent or project are inert and reported by doctor only for v0.1.0; no automatic repair, release or owner command. Acquisition and update collisions remain rejected, unstored and unrelayed. Mixed lifecycle events still travel and apply only the origin's ids; ignored foreign ids appear in the sync report. Ownership audit rows are written on every refusal, including replay, capped at 20 per ingest call plus one summary row (PM Q1, matching D102). Accepted duplicates write no ownership audit. The additive `hold_refused` report count defaults to zero with older hubs and is ignored by older spokes. No schema change. **Kept limit (PM Q3):** a hold id stored but never projected, because its agent/project was unknown or its pattern refused, has no ownership row; another origin can later take that id without a collision signal. Closing that gap is deferred. |
+
+## Portable handoff candidate
+
+| Interface | Decision |
+|---|---|
+| Private host inbox | A poll returns the newest unread delivery selected by the caller's epoch proof. Reading leaves state untouched. Acknowledgement is explicit. |

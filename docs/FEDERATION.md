@@ -4,6 +4,8 @@ Several machines, such as a laptop, a remote runner and a GPU box, each run thei
 
 **Status:** Hub and spoke between the owner's Mac and VPS is in scope for v0.1.0 (M9) and required for the tag, including a tested hub backup restore. Fixes to this path are admitted case by case. Bearer-token remote peers and hosted OAuth connectors remain frozen and experimental; federation does not depend on them.
 
+**SPEC-B7 command boundary:** Federation transports signed events but does not authorize a participating actor. The name-based `send`, hold, renewal and repair commands shown in historical recovery examples require explicit `--unguarded-repair` when they mutate legacy records. That operator mode must not run alongside participating actors. Private actor mail through federation still needs its supported authenticated integration path; successful transport tests do not prove ordinary client handoff.
+
 ## Model
 
 Legacy hold rows whose node differs from their agent's or project's node are inert and reported by `another doctor`, along with orphan holds whose agent, project or referenced node is missing. They remain stored, without automatic repair or release. A refused acquisition or update naming another node's agent, project or hold writes a `federation hold ownership` audit row. A renewal, release or expiry naming another node's holds still travels, applies only its origin's ids, and reports the ignored ids under `not applied`. Ownership audits are capped at 20 rows per sync call plus one summary; a refused replay is audited again on the next call. Accepted duplicates add no ownership audit.
@@ -47,6 +49,7 @@ Each event audit uses `agent = node:<origin id>` for the node that signed that e
 | Activity: sessions, requests, holds, resources | nodes with `read_feed`, plus the owner of a resource being borrowed |
 | `sync.skipped` and `sync.skip_acked` (see "An event that is too large to send") | the nodes the skipped event would have reached. Through a hub on an earlier build, every spoke with `read_feed` (see "With an earlier build" in that section) |
 | Tokens, audit records, pairing records, push records, and transport wake and gone records (which name local terminals) | never |
+| Actor contract records: participant enrolment, actor registration, leases, edit outcomes, and an actor session's close and resume (`contract.*`, `actor.*`, `lease.*`, `edit.*`, `session.closed`, `session.resumed`), which name local paths and private ids. An actor's directory entry (`agent.registered`) is sent like any other | never |
 
 ## Permissions
 
@@ -241,6 +244,59 @@ From now on every change to a peer's name, permissions or revoked state is on re
 - **Resources**: `another resources` lists other nodes' resources with their `node` and whether this machine can **reach** them (a TCP connect to an IP-literal endpoint; hostnames are not resolved). A listing checks at most eight live foreign endpoints, with at most 100 ms per connect and a shared 500 ms connect budget. Hostnames, failed probes and entries skipped after either bound show `reachable: false`; that value does not prove an endpoint is down. Borrow checks its endpoint separately, outside the database write transaction, and refuses if the endpoint or owner changed before the lease is recorded. Resources can be borrowed only when reachable and when `borrow_resource` was granted, and the lease is reported back to the owning node. Loopback endpoints are reachable only from the same machine.
 - **Path holds**: holds stay node- and repo-local and are never distributed locks. When an agent acquires a hold that overlaps a live hold on another node, in a project with the **same name**, the result carries a **warning** (`warnings` in JSON, `warning:` lines in the CLI), never a conflict. The comparison with other nodes' holds is best effort: it runs after the acquire has been committed, within one fixed budget of work for the command (about 40 ms), lists at most ten overlapping holds and counts the rest, and when the budget is spent says in one line how many holds of which nodes were not compared (`not_compared` in JSON). A peer decides how many holds it sends and how costly their patterns are to compare, so this is what keeps its holds from slowing a command. A hold from another node whose stored pattern cannot be read (a glob that does not compile, or a row over the limit that an earlier build stored) warns on every acquire in that project until it ends, and the warning names the node and the hold. Details and measurements: [HOLDS.md](HOLDS.md#pattern-size-and-a-pattern-that-cannot-be-read).
 
+## Mac and Linux VPS field check
+
+On 30 November 2026 (Manila), a separate check paired two disposable homes
+on one Mac using the lease candidate's local federation listener. Each node
+enrolled its own private adapter and registered an actor. The spoke sent a
+message to the hub actor and the hub actor sent a message back. In each
+direction the recipient saw the exact message ID once after two syncs. The
+recipient address on the sending node was `ACTOR_ID@@NODE_NAME`; a bare
+remote ID did not resolve. This exercised private actor mail over the
+federation protocol.
+
+A second test used a temporary SSH tunnel between the Mac candidate hub and
+a disposable home on the Linux VPS. The installed VPS binary paired but its
+first sync was refused because it did not supply the v2 signed nonce. A
+fresh pairing using the checksummed Linux x86_64 archive from packaging PR
+#293 at `a6e9e41a` synced successfully. The Mac actor sent one message to
+the VPS agent, the VPS agent sent one back, and both inboxes contained their
+expected message ID once after repeated syncs. The archive ran from a
+temporary directory; both installed services kept their existing binaries
+and databases. Upgrade a pre-v2 spoke before switching its hub to a build
+that requires v2. This checked mixed-build delivery through the private
+adapter and CLI. The stock-client handoff remains a separate M6 check.
+
+On 29 November 2026, the installed pre-release binaries both reported version `0.1.0`. The check did not record their commit IDs. The Mac hub sent a message to a test agent on the Linux VPS. The agent acknowledged it on the VPS and replied in the original thread. The Mac inbox contained one matching reply with the original message as its parent. The VPS activity feed also showed a Mac path hold being acquired and released. Under the current federation rules, remote holds are advisory and each node assigns its own queue items.
+
+A private SQLite backup of the running production hub was copied into an isolated data directory. Integrity and foreign-key checks passed. The installed CLI opened the copy and read the original hub identity, the paired spoke and both messages. An older backup retained the hub identity but lacked the current spoke pairing. The copy stayed offline, so this inspection did not test service recovery.
+
+In a separate synthetic drill on 29 November, the installed pre-release `0.1.0` binaries paired fresh, disposable Mac hub and Linux VPS spoke homes over a temporary SSH reverse-forward. A private schema-13 SQLite snapshot passed integrity and foreign-key checks. After the spoke sent a synthetic message, the hub received it once. The test stopped its hub, restored the snapshot, and restarted the same endpoint. The spoke reported `hub_reset: true`, replayed one event, and received three hub events with no rejection or skip. The restored inbox contained the same message once. A new hub-to-spoke message then arrived once, and a repeated sync pulled zero events without duplicating it. The test used no production database, service or configuration.
+
+The 29 November restore used one synthetic spoke. Restoring the production snapshot with a reconnecting spoke, multi-spoke recovery and power-loss recovery remain unverified.
+
+### Lease candidate recovery drill
+
+On 30 November 2026, two disposable nodes on one Mac used the Apple Silicon binary from the [combined candidate build](https://github.com/tamler/another/actions/runs/46289299963) at `e457e442`. Its SHA-256 was `e5e5a4f61ab83af89bbcc5a4841ebf17058ae8a3800ad82360c5232e684e3248`. Its Rust source and lockfile matched PR #296 at `2314f367`. The nodes paired over loopback and registered actors through the private adapter contract.
+
+The actors exchanged one message in each direction before an online SQLite backup, one in each direction after the backup, and one in each direction after recovery. The backup passed SQLite's quick and foreign-key checks. After the hub stopped, its database was restored and the hub restarted at the same endpoint. The spoke resynced. The six returned message IDs each appeared once in the intended recipient's inbox after a repeated sync.
+
+On 1 December 2026, a Mac hub and a Linux VPS spoke ran the Apple Silicon and x86_64 Linux archives from the same build in disposable homes. Both archives passed their checksum checks. The Linux binary on the VPS had SHA-256 `4883b7bb545816591cc8a7b6f7ca32f4444211fe01b19b2445bf396d79c4d563`. The two nodes paired over a loopback SSH tunnel and each registered one actor. A clean restart at the same address reported `hub_reset: false` and moved zero events.
+
+An online SQLite backup passed integrity and foreign-key checks. After more mail arrived, the test stopped the hub and restored that backup. Before sync, the hub's inbox contained only the pre-backup delivery. The VPS then reported `hub_reset: true`, pushed two events and pulled seven. The actors exchanged one more message each. Two further syncs moved zero events. All six messages sent in those three exchanges appeared exactly once in their intended inboxes with matching IDs and bodies.
+
+Comparing the hub database files by message ID showed what the backup lost. The hub-originated message delivered to the VPS after the backup survived in the VPS inbox, but its row was missing from the restored hub. One additional hub message was sent after the backup and never synced. Its ID was absent from both the restored hub database and the VPS inbox. This drill used a clean stop, one spoke and a synthetic database. Production service recovery and recovery after power loss remain unverified.
+
+### Scheduled Mac hub backups
+
+The operator's Mac runs a per-user launchd job named `one.toanother.nightly-backup` at 22:05 local time. It takes an online SQLite snapshot of the running hub, checks database integrity, foreign keys and the local node identity, then publishes the snapshot in `~/.another/backups/nightly/`. After a successful run it keeps the newest seven completed snapshots. Manual and migration backups have separate paths.
+
+The snapshots and run log are readable only by the operator. Each snapshot contains private mail and the hub's signing key. These copies share the hub's disk. Recovery from disk loss requires a copy on another device.
+
+On this Mac, `launchctl print "gui/$(id -u)/one.toanother.nightly-backup"` shows the registered calendar interval, run count and last exit code. The job writes success or failure to `~/.another/logs/nightly-backup.log`. The schedule belongs to the operator's login session.
+
+On 1 December 2026, launchd fired at 22:05 Manila time and recorded exit code 0. Its first scheduled snapshot was 53,071,872 bytes. An isolated restore passed SQLite integrity and foreign-key checks and matched the live hub's node ID and signing key. The installed CLI opened the restored database and reported the expected node. The production service continued running throughout. In a separate disposable rehearsal, nine additional successful runs reduced the set to seven snapshots, and a subsequent failed backup preserved all seven.
+
 ## Restarts, restores and offline spokes
 
 - **Hub restart.** Everything is in the hub's database, so a restarted hub carries on where it stopped. Spokes resume from their cursors.
@@ -344,7 +400,7 @@ A value from a marker is put into a printed command only when it is what this so
 *An agent's registration (`agent.registered`).* Missing: what this registration changed: the agent's description and model. If it was the agent's first registration, other nodes do not know the agent at all: nobody there can address it; mail it sent them is stored and not delivered; they do not see its holds, so an agent there is not warned before it edits the same files; they do not see its leases, so a resource it owns shows no owner there and cannot be borrowed from another node, and a resource it borrowed on another node is not held for it there. Steps:
 
 1. `another agent register <name> --program <program> --model <model> --description "<4096 bytes or fewer>"` (add `--project <path>` if it has one; a model left out is cleared).
-2. Each hold it has (`another holds --agent <name>` lists them): `another hold acquire --agent <name> -p <project> <the same paths>`, with `--shared`, `--repo-wide`, `--reason` and `--ttl` as the hold has them. The same hold is sent again; without `-p` from another directory it is a different hold, and without `--shared` a shared hold becomes exclusive or is refused.
+2. Each hold it has (`another holds --agent <name>` lists them): `another hold release --agent <name> <hold id>`, then `another hold acquire --agent <name> -p <project> <the same paths>`, with `--shared`, `--repo-wide`, `--reason` and `--ttl` as the hold had them. This sends a fresh checkout; replaying a live checkout does not renew or resend it. Between release and checkout another actor may acquire the file, so resolve any new conflict. Without `-p` from another directory it is a different hold; preserve `--shared` for a shared hold.
 3. Each resource of this node it holds a lease on: `another release <resource id or kind:name> --agent <name>`, then at once `another borrow <the same> --agent <name>`. A borrow without the release only renews, and a renewal brings nothing to a node that never had the lease. Between the two commands the resource has no lease unless another agent holds one: another agent on this node that borrows it in that moment becomes its owner, and if the resource is exclusive this agent's borrow is then refused. If another agent already holds a lease, that agent becomes the owner at the release and this agent comes back as a borrower.
 4. Each resource of another node it borrowed: `another release <resource id> --agent <name>`, then `another borrow <resource id> --agent <name>`. If the borrow is refused, the release has already happened: it is refused when the hub does not grant borrowing, when the resource has no live owner, or when it cannot be reached from this machine.
 5. Messages it sent before step 1 stay undelivered on other nodes. Send them again.

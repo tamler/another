@@ -36,7 +36,12 @@
     <nav aria-label="Main"><a href="/docs/getting-started/">Get started</a> <a href="/docs/">Docs</a> <a href="/guides/">Guides</a> <a href="/compare/">Compare</a> <a href="/changelog/">Changelog</a></nav>
   </header>
   <main class="wrap" id="main" tabindex="-1">
-    <div class="guide-hero"><h1>Another on Windows</h1><p class="definition">Native source install and the WSL 2 route.</p><nav class="guide-nav" aria-label="Install by system"><a href="/docs/install/macos/">macOS</a> <a href="/docs/install/linux/">Linux</a> <a href="/docs/install/windows/" aria-current="page">Windows</a> <a href="/docs/install/">All install options</a></nav></div>
+    <div class="guide-hero"><h1>Another on Windows</h1><p class="definition">Native Windows remains experimental for v0.1.0. You can build from source in PowerShell or use WSL 2.</p><nav class="guide-nav" aria-label="Install by system"><a href="/docs/install/macos/">macOS</a> <a href="/docs/install/linux/">Linux</a> <a href="/docs/install/windows/" aria-current="page">Windows</a> <a href="/docs/install/">All install options</a></nav></div>
+    <section class="guide-section" aria-labelledby="archive-title">
+      <h2 id="archive-title">Windows zip from the first release</h2>
+      <p>No GitHub Release has been published yet. From the first release, download <code>another-VERSION-x86_64-pc-windows-msvc.zip</code> and its matching <code>.sha256</code> file from <a href="https://github.com/tamler/another/releases">GitHub Releases</a>. <code>VERSION</code> is the release number. <a href="https://github.com/tamler/another/blob/831b60d9b450643dd312cd138eaefbc60fd1a304/docs/VERIFY.md#windows">Verify the checksum in PowerShell</a> before unpacking and putting <code>another.exe</code> on your <code>PATH</code>.</p>
+      <p>The release smoke test covers the version, node initialization and agent registration.</p>
+    </section>
     <section class="guide-section" aria-labelledby="native-title">
       <h2 id="native-title">Install in PowerShell</h2>
       <p>Install Git for Windows, Rust 1.88 or newer with the MSVC toolchain, and Microsoft C++ Build Tools with the Windows SDK. Open a new terminal so Cargo is on your PATH.</p>

@@ -2,11 +2,11 @@
 
 > Several agents, one project, one machine. Another is a background messaging system that helps agents work in parallel, reduce file conflicts and share resources. It also works across machines.
 
-Another lets independently run coding agents exchange messages, coordinate file holds, claim node-local requests and borrow registered resources. Hooks deliver mid-task notices and a daemon can wake idle Herdr agents. The edit guard covers Claude Code, Codex and Grok CLI when installed and trusted, but shell edits bypass it, Cursor has no guard and it fails open if the database is unavailable. The resource registry helps agents share servers; it does not impose resource limits. Another does not launch agents. State is local SQLite by default. Remote peers use scoped tokens or OAuth; optional federation uses signed event-log sync through a self-hosted hub that can read relayed messages. End-to-end encryption is future work. Reaping requires human confirmation on the owning node and is never remote. Apache-2.0; no telemetry or paid tier.
+The public quickstart and ordinary guides describe installable `main`. Agents can exchange messages, coordinate file holds, claim node-local requests and borrow registered resources. Hooks deliver mid-task message notices and a daemon can wake idle Herdr agents. On the separate SPEC-B7 candidate, a Mac trial at `69109718` verified an operator-paired round trip between Claude Code and Codex root sessions. Each client also discovered admitted work in separate trials. The candidate guide covers isolated setup, native inboxes and outbox grants. Full release acceptance remains open. Shell edits are outside native edit admission; reaping remains an operator action on the owning node. State is local SQLite by default. Remote peers use scoped tokens or OAuth; optional federation uses signed event-log sync through a self-hosted hub that can read relayed messages. End-to-end encryption is future work. Apache-2.0; no telemetry or paid tier.
 
 ## Start here
 
-- [Home](https://toanother.one/): What it is, a one-minute setup, and a recorded handoff.
+- [Home](https://toanother.one/): Product overview and a recorded handoff using an untagged source build.
 - [Changelog](https://toanother.one/changelog/): What is on main, and what is not shipped.
 - [How I use it](https://toanother.one/building/): Running Claude Code and Codex on this repo.
 - [Getting started](https://toanother.one/docs/getting-started/): Send an agent-to-agent message, then connect hooks and MCP.
@@ -23,14 +23,14 @@ Another lets independently run coding agents exchange messages, coordinate file 
 ## Task guides
 
 - [All task guides](https://toanother.one/guides/): Which guide fits which coordination job.
-- [Coordinate Claude Code and Codex](https://toanother.one/guides/claude-code-codex/): Shared project identity, hooks and review handoffs.
-- [Multiple Claude Code sessions](https://toanother.one/guides/multiple-claude-code-sessions/): One client twice in one checkout; shared identity and how to split it.
+- [SPEC-B7 candidate: Claude Code and Codex](https://toanother.one/guides/claude-code-codex/): Pair two root sessions, send a reply, and find admitted work.
+- [Multiple Claude Code sessions](https://toanother.one/guides/multiple-claude-code-sessions/): Register and message separate sessions in one project.
 - [MCP agent messaging](https://toanother.one/guides/mcp-agent-messaging/): Send, fetch, acknowledge and claim with distinct state transitions.
 - [Avoid file conflicts](https://toanother.one/guides/avoid-agent-file-conflicts/): Path holds, the edit guard, conflict exit status and what a shell edit gets past.
 - [Agents in git worktrees](https://toanother.one/guides/git-worktrees/): Each worktree is a project; messages cross them, but holds never block across worktrees (holds are per checkout).
-- [Hand off a task](https://toanother.one/guides/hand-off-tasks/): Request ownership, completion, release and stale takeover, with a recorded run showing that an ack is receipt, not completion.
-- [Share a model server](https://toanother.one/guides/share-model-server/): Register, borrow, release and human-confirmed cleanup.
-- [Wake idle agents](https://toanother.one/guides/wake-idle-agents/): Nudge a tmux pane, and what can go wrong.
+- [Hand off a task](https://toanother.one/guides/hand-off-tasks/): Open, claim, complete or release a request.
+- [Share a model server](https://toanother.one/guides/share-model-server/): Register and borrow a resource, then review cleanup candidates.
+- [Wake idle agents](https://toanother.one/guides/wake-idle-agents/): Nudge an idle agent with optional transports.
 - [Agents on two machines](https://toanother.one/guides/agents-on-two-machines/): Self-hosted hub, what it shares and what stays local.
 - [Coordinate local agents](https://toanother.one/guides/coordinate-local-agents/): An isolated CLI exchange with recorded output (fetch, read, ack, reply, threads), data location and privacy boundaries.
 
@@ -40,12 +40,12 @@ Another lets independently run coding agents exchange messages, coordinate file 
 - [Inbox](https://github.com/tamler/another/blob/main/docs/INBOX.md): Recorded run of fetch, read, ack and reply, and what each one records.
 - [Hooks](https://github.com/tamler/another/blob/main/docs/HOOKS.md): User-global lifecycle hooks, mid-task notices, the edit guard and client trust steps.
 - [Path holds](https://github.com/tamler/another/blob/main/docs/HOLDS.md): Holds within one checkout, symlinks, letter case and whole-project holds.
-- [Daemon](https://github.com/tamler/another/blob/main/docs/DAEMON.md): The launchd daemon, waking idle Herdr agents, upgrading and another stats.
+- [Daemon](https://github.com/tamler/another/blob/main/docs/DAEMON.md): The launchd daemon, transport status and wake behavior.
 - [Dashboard](https://github.com/tamler/another/blob/main/docs/DASHBOARD.md): The loopback web view of one node.
-- [Resources](https://github.com/tamler/another/blob/main/docs/RESOURCES.md): Leases, borrowing and human-approved cleanup.
+- [Resources](https://github.com/tamler/another/blob/main/docs/RESOURCES.md): Resource leases, read-only inspection and human-approved cleanup.
 - [Remote peers](https://github.com/tamler/another/blob/main/docs/REMOTE.md): Scoped tokens, OAuth for ChatGPT and Claude, loopback auth and TLS tunnels.
 - [Federation](https://github.com/tamler/another/blob/main/docs/FEDERATION.md): Pairing, signed events and trust boundaries.
-- [Wake adapters](https://github.com/tamler/another/blob/main/docs/WAKE.md): Wake adapter interface (Herdr and a generic command adapter; tmux/cmux by configuration).
+- [Wake adapters](https://github.com/tamler/another/blob/main/docs/WAKE.md): Optional wake transports and adapter configuration.
 
 ## Optional
 

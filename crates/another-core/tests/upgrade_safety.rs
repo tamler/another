@@ -149,6 +149,34 @@ fn a_development_build_refuses_to_migrate_a_home_it_did_not_create() {
 }
 
 #[test]
+fn the_lease_migration_keeps_the_v14_hubs_request_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("hub");
+    let previous = test_support::older_home(&home, current() - 14);
+    assert_eq!(previous, 14);
+    let path = home.join(DB_FILE);
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO fed_request_nonces(node_id, nonce, request_time, seen_at) VALUES (?1, 'already-seen', 7, 8)",
+        [PEER],
+    ).unwrap();
+    drop(db);
+
+    drop(Store::open_as(&home, RELEASE).unwrap());
+    let saved = backups(&home);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(version(&saved[0]), 14);
+    assert_eq!(version(&path), current());
+    for copy in [&path, &saved[0]] {
+        let times: (i64, i64) = Connection::open(copy).unwrap().query_row(
+            "SELECT request_time, seen_at FROM fed_request_nonces WHERE node_id = ?1 AND nonce = 'already-seen'",
+            [PEER], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(times, (7, 8));
+    }
+}
+
+#[test]
 fn a_release_build_migrates_without_a_flag_and_leaves_a_backup_that_restores() {
     let dir = tempfile::tempdir().unwrap();
     let home = older_home(dir.path());
@@ -612,6 +640,70 @@ fn a_home_with_no_record_is_adopted_not_refused() {
     std::fs::remove_file(home.join(ORIGIN_FILE)).unwrap();
     Store::open_as(&home, DEVELOPMENT).unwrap();
     assert!(origin(&home).adopted.is_none());
+}
+
+#[test]
+fn schema_v16_upgrade_preserves_data_and_leaves_codex_inbox_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let store = Store::open(&home).unwrap();
+    let participant = store.enroll_participant().unwrap();
+    let sender = store
+        .register_actor(&participant, "migration-sender", "sender", None)
+        .unwrap();
+    let recipient = store
+        .register_actor(&participant, "migration-recipient", "recipient", None)
+        .unwrap();
+    let grant = store
+        .allow_native_outbox(&sender.actor.name, &recipient.actor.name, |_| Ok(()))
+        .unwrap();
+    let node_id = store.node_id().to_owned();
+    drop(store);
+
+    let db_path = home.join(DB_FILE);
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
+         DROP TABLE native_codex_inbox_policy;",
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", 16).unwrap();
+    drop(db);
+
+    let store = Store::open(&home).unwrap();
+    assert_eq!(version(&db_path), current());
+    let db = Connection::open(&db_path).unwrap();
+    let node_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM nodes WHERE node_id = ?1",
+            [&node_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let grant_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM native_outbox_grants WHERE grant_id = ?1",
+            [&grant],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let policy_count: i64 = db
+        .query_row("SELECT count(*) FROM native_codex_inbox_policy", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let latest_count: i64 = db
+        .query_row("SELECT count(*) FROM native_codex_inbox_latest", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(node_count, 1, "existing node data survives the migration");
+    assert_eq!(grant_count, 1, "existing v16 grants survive the migration");
+    assert_eq!(policy_count, 0, "fresh Codex inbox policy remains disabled");
+    assert_eq!(latest_count, 0, "no native inbox receipt is seeded");
+    drop(db);
+    drop(store);
 }
 
 /// O2: a home made by a development build and later taken over by a release build.
@@ -1110,7 +1202,7 @@ fn upgrade_drops_cross_checkout_blocks() {
     let db_path = home.join(DB_FILE);
     let path = |p: &Path| p.to_string_lossy().into_owned();
 
-    let store = Store::open_as(&home, RELEASE).unwrap();
+    let store = Store::open_as(&home, RELEASE).unwrap().unguarded_repair();
     for (name, program) in [
         ("alice", Program::Claude),
         ("bob", Program::Codex),
@@ -1161,10 +1253,20 @@ fn upgrade_drops_cross_checkout_blocks() {
     // Take the home back one schema: no checkout column, the older key rules, and the wait
     // from worktree B that the build of that schema recorded against the hold in A.
     let db = Connection::open(&db_path).unwrap();
-    // What later schemas added goes too, and comes back with them.
     db.execute_batch(
-        "ALTER TABLE project_repos DROP COLUMN checkout;
-         DROP TABLE fed_request_nonces;",
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
+        DROP TABLE native_codex_inbox_policy;
+        DROP TABLE native_outbox_grants;
+        DROP TABLE lease_projections;
+        DROP TABLE actor_operations;
+        DROP TABLE contract_receipts;
+        DROP TABLE right_leases;
+        DROP TABLE contract_actors;
+        DROP TABLE session_scopes;
+        DROP TABLE contract_participants;
+        DROP TABLE fed_request_nonces;
+        ALTER TABLE project_repos DROP COLUMN checkout",
     )
     .unwrap();
     db.pragma_update(None, "user_version", SCOPED - 1).unwrap();
@@ -1219,29 +1321,49 @@ fn upgrade_drops_cross_checkout_blocks() {
     let (hold_before, rows_before) = (hold_row(&db), row_counts(&db));
     drop(db);
 
-    // The upgrade: a backup of the old schema first, then one additive step.
-    let store = Store::open_as(&home, RELEASE).unwrap();
+    // The upgrade: a backup of the old schema first, then one additive step. The legacy
+    // names below act through the explicit operator repair handle.
+    let store = Store::open_as(&home, RELEASE).unwrap().unguarded_repair();
     let db = Connection::open(&db_path).unwrap();
     assert_eq!(version(&db_path), current());
     let saved = backups(&home);
     assert_eq!(saved.len(), 1, "{saved:?}");
     assert_eq!(version(&saved[0]), SCOPED - 1);
-    // The later schema's table comes back, empty.
-    let rows_after: Vec<_> = row_counts(&db)
-        .into_iter()
-        .filter(|(n, c)| !(n == "fed_request_nonces" && *c == 0))
-        .collect();
+    for (name, count) in &rows_before {
+        let expected = if name == "hold_waits" { 0 } else { *count };
+        assert_eq!(
+            row_counts(&db).iter().find(|(n, _)| n == name).unwrap().1,
+            expected,
+            "durable rows survive; legacy waits are disposed at contract cutover"
+        );
+    }
     assert_eq!(
-        rows_after, rows_before,
-        "holds, mail, requests, queue items and waits: every row is still there"
+        db.query_row("SELECT count(*) FROM fed_request_nonces", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
     );
-    assert_eq!(hold_row(&db), hold_before, "the hold is live and unchanged");
     assert_eq!(hold_before.4, None);
-    // Every wait lost its blocker list, so the next sweep rechecks it under the new rule.
+    let migrated_hold = hold_row(&db);
     assert_eq!(
-        blockers(&db),
-        [("bob".into(), "[]".into()), ("carol".into(), "[]".into())]
+        (
+            migrated_hold.0.clone(),
+            migrated_hold.1.clone(),
+            migrated_hold.2,
+            migrated_hold.3
+        ),
+        (
+            hold_before.0.clone(),
+            hold_before.1.clone(),
+            hold_before.2,
+            hold_before.3
+        )
     );
+    assert!(
+        migrated_hold.4.is_some(),
+        "legacy ownership is never adopted by name"
+    );
+    assert!(blockers(&db).is_empty());
     let checkouts = |db: &Connection| -> Vec<(String, String)> {
         db.prepare(
             "SELECT p.slug, r.checkout FROM project_repos r JOIN projects p USING (project_id)
@@ -1258,9 +1380,11 @@ fn upgrade_drops_cross_checkout_blocks() {
         "nothing is computed by the migration itself"
     );
 
-    // The first sweep: bob, in worktree B, is told the file is free without retrying, and
-    // his wait is gone. Carol's blocker is in her own checkout: her wait stays, with its
-    // blocker written back.
+    // A fresh checkout follows the checkout rule immediately. Cutover does not
+    // send notices for disposed legacy waits.
+    let held = edit(&store, "alice", &pa, "src/a.rs").held.remove(0);
+    assert_eq!(edit(&store, "carol", &pa, "src/a.rs").conflicts.len(), 1);
+    let one = format!("[\"{}\"]", held.hold_id);
     let unread = |agent: &str| {
         store
             .inbox(
@@ -1284,20 +1408,14 @@ fn upgrade_drops_cross_checkout_blocks() {
     };
     assert_eq!(pings(&db), 0, "opening the home sends nothing");
     store.sweep().unwrap();
-    assert_eq!(pings(&db), 1);
+    assert_eq!(pings(&db), 0);
     let mail = unread("bob");
-    assert_eq!(mail.len(), 1, "{mail:?}");
-    assert_eq!(mail[0].message.subject, "Hold free: src/a.rs");
-    assert_eq!(
-        mail[0].message.body,
-        "Another automatically checked wt-b:src/a.rs: no conflicting hold remains in this \
-         checkout. The file is not reserved; check again before editing."
-    );
+    assert!(mail.is_empty(), "{mail:?}");
     assert!(unread("carol").is_empty());
     assert_eq!(blockers(&db), [("carol".into(), one)]);
     store.sweep().unwrap();
-    assert_eq!(unread("bob").len(), 1, "one message, not one per sweep");
-    assert_eq!(hold_row(&db), hold_before);
+    assert!(unread("bob").is_empty());
+    assert_eq!(hold_row(&db), migrated_hold);
     // The new rule from the first command: bob edits in B, carol is still stopped in A.
     assert!(edit(&store, "bob", &pb, "src/a.rs").conflicts.is_empty());
     assert_eq!(edit(&store, "carol", &pa, "src/a.rs").conflicts.len(), 1);
