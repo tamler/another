@@ -881,3 +881,40 @@ fn a_link_and_its_target_are_one_subject_for_every_entry_point() {
         ),
     }
 }
+
+/// Gemini PR #329 review P1-4: a child's address is its label under its parent's, so two
+/// children of one parent with one label, or a grandchild and a child whose dotted
+/// labels spell the same address, would share a name. The second registration is a
+/// typed conflict, never a raw database error, and the first stays usable.
+#[test]
+fn a_child_label_that_repeats_an_actor_name_is_a_typed_conflict() {
+    let s = Store::open_in_memory(Clock::System).unwrap();
+    let p = s.enroll_participant().unwrap();
+    let parent = s.register_actor(&p, "root-1", "claude", None).unwrap();
+    let first = s
+        .register_actor(&p, "child-1", "worker", Some(&parent.proof))
+        .unwrap();
+    let taken = |result: Result<RegisteredActor>| match result {
+        Err(Error::Conflict(m)) => assert!(m.contains("different label"), "{m}"),
+        Err(e) => panic!("expected a typed conflict, got {e:?}"),
+        Ok(a) => panic!("registered a second actor named {}", a.actor.name),
+    };
+    taken(s.register_actor(&p, "child-2", "worker", Some(&parent.proof)));
+    // A grandchild `a` under child `b` and a child `a.b` share an address.
+    let b = s
+        .register_actor(&p, "child-b", "b", Some(&parent.proof))
+        .unwrap();
+    s.register_actor(&p, "grandchild-a", "a", Some(&b.proof))
+        .unwrap();
+    taken(s.register_actor(&p, "child-ab", "a.b", Some(&parent.proof)));
+    // Re-registering the first child's native key returns it unchanged.
+    let again = s
+        .register_actor(&p, "child-1", "worker", Some(&parent.proof))
+        .unwrap();
+    assert_eq!(again.actor.actor_id, first.actor.actor_id);
+    assert_eq!(
+        s.contract_actors().unwrap().len(),
+        4,
+        "a refused registration leaves no actor behind"
+    );
+}

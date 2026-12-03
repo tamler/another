@@ -910,6 +910,13 @@ impl Store {
                     Some(p) => format!("{label}.{}", p.name),
                     None => format!("{label}@{root}"),
                 };
+                // A child's address is its label under its parent's, so a repeated label
+                // under one parent, or dotted labels across depths, can spell a taken name.
+                if tx.query_row("SELECT 1 FROM contract_actors WHERE name = ?1", [&name], |_| Ok(())).optional()?.is_some() {
+                    return Err(Error::Conflict(format!(
+                        "actor name {name} is taken; register this child with a different label"
+                    )));
+                }
                 tx.execute("INSERT INTO session_scopes (scope_id, parent_scope_id, parent_epoch, epoch, opened_at) VALUES (?1, ?2, ?3, 1, ?4)",
                     params![scope, parent.as_ref().map(|p| &p.session_scope_id), parent.as_ref().map(|p| p.session_epoch), tx.now])?;
                 tx.execute("INSERT INTO contract_actors (actor_id, name, participant_id, native_key, parent_actor_id, session_scope_id, proof_hash, last_actor_activity_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

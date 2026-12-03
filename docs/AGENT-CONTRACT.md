@@ -61,6 +61,11 @@ Register/resolve returns canonical identity and private proof before admission.
 A public native id, display name, `ANOTHER_AGENT` or `--agent` cannot adopt
 or select an actor as mutation authority. Parent/child proofs are distinct.
 A public name/id remains usable as a recipient or read-only filter.
+A root's name is its label and a fresh id (`label@ROOT_ID`); a child's is its
+label followed by its parent's name (`label.parent@ROOT_ID`). A new child whose
+name is already taken, by a sibling with the same label or by an actor at
+another depth whose dotted labels spell the same name, is refused as a
+conflict; register it with a different label.
 
 ## Operations
 
