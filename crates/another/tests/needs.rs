@@ -20,10 +20,11 @@ use serde_json::{json, Value};
 
 const MIN: i64 = 60_000;
 const CANNOT_READ: &str = "needs: cannot read, run another doctor\n";
-const KINDS: [&str; 11] = [
+const KINDS: [&str; 12] = [
     "checks_stopped",
     "transport_config",
     "skipped_event",
+    "alert_failing",
     "decide_now",
     "blocked",
     "stuck",
@@ -154,6 +155,23 @@ impl Fx {
     /// Write this node's own marker for a skipped registration of agent `wordy` with the
     /// event id `event_id`, signed with the node's key, as a sync that stepped past the
     /// event writes it (Q26b).
+    /// An alert subscription whose deliveries have failed for two hours (docs/ALERTS.md).
+    fn alert_failing(&self) {
+        another_core::alerts::AlertStore::open(&self.home).unwrap();
+        let db = rusqlite::Connection::open(
+            self.home
+                .join(another_core::alerts::ALERTS_DIR)
+                .join(another_core::alerts::ALERTS_DB),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO delivery_log (at, sub_id, event_id, event, channel, attempt, outcome, http_status)
+             VALUES (?1, 'sub_bot', 'e1', 'queue.done', 'webhook', 1, 'retry', 503)",
+            [another_core::now_ms() - 120 * 60_000],
+        )
+        .unwrap();
+    }
+
     fn skip(&self, event_id: &str) {
         use another_core::crypto;
         let db = self.db();
@@ -544,8 +562,9 @@ fn sections_are_in_the_fixed_order() {
     let fx = Fx::new();
     fx.everything();
     fx.skip("01SK1PPED00000000000000000");
+    fx.alert_failing();
     let v = fx.json();
-    assert_eq!(v["total"], 11, "{v:#}");
+    assert_eq!(v["total"], 12, "{v:#}");
     let kinds: Vec<&str> = v["rows"]
         .as_array()
         .unwrap()
@@ -565,11 +584,12 @@ fn sections_are_in_the_fixed_order() {
             .unwrap_or_else(|| panic!("{needle:?} is not in:\n{human}"))
     };
     let order = [
-        at("11 need the owner ("),
-        at("\nAnother (3)\n"),
+        at("12 need the owner ("),
+        at("\nAnother (4)\n"),
         at("  checks stopped  "),
         at("  transports.json refused  "),
         at("  skipped event  01SK1PPED00000000000000000 (agent.registered, 9437500 bytes) in this node's log "),
+        at("  alert failing  sub_bot, no delivery since "),
         at("\nDecide now (1)\n"),
         at("\nAgents (4)\n"),
         at("  blocked      ann 7f3a..  herdr w1:p2  12m"),
@@ -592,7 +612,7 @@ fn sections_are_in_the_fixed_order() {
         "{human}"
     );
     // Every row has its own next block.
-    assert_eq!(human.matches("    next: ").count(), 11, "{human}");
+    assert_eq!(human.matches("    next: ").count(), 12, "{human}");
 }
 
 /// The steps `another needs` prints under a skipped registration of agent `wordy`, then the

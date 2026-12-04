@@ -99,7 +99,7 @@ Only kinds above zero are named, in the order of the sections. `checks_stopped` 
 
 | Section | Kinds, in order |
 |---|---|
-| `Another` | `checks_stopped`, `transport_config`, `skipped_event` |
+| `Another` | `checks_stopped`, `transport_config`, `skipped_event`, `alert_failing` |
 | `Decide now` | `decide_now` |
 | `Agents` | `blocked`, `stuck`, `unreachable`, `transport_silent` |
 | `Claims` | `quiet_claim`, `no_taker` |
@@ -114,6 +114,7 @@ A counted row exists only for a condition that stops agreed work or waits on a d
 | `checks_stopped` | Herdr sessions are live (a hook of each ran in the last 10 minutes) and none of them was checked in the last 5 minutes | A check reaches any live Herdr session, or every such session's hooks stop for 10 minutes | `another daemon status` |
 | `transport_config` | `transports.json` was refused | The file loads | `another doctor` |
 | `skipped_event` | A sync stepped past an event too large to send, in this node's log or in its hub's log, and the skip is not acknowledged ([FEDERATION.md](FEDERATION.md#an-event-that-is-too-large-to-send)) | `another sync ack <event-id> --owner` on the node whose log holds the event; on a spoke, when that acknowledgement arrives with a sync | The steps that get the information across, fixed per kind of event, then `another sync ack <event-id> --owner` |
+| `alert_failing` | An alert subscription has had no successful delivery for an hour or more while its deliveries fail ([ALERTS.md](ALERTS.md)). Read from `alerts/alerts.db` without writing | A delivery succeeds, or the subscription is removed | `another subscribe log --subscription <label>`, `another subscribe test <label>` |
 
 `checks_stopped` means the rows under `Agents` may be out of date. The daemon checks every 30 seconds, so the row can show for up to that long when the first Herdr session on a node starts or the machine wakes from sleep. A server started with `--no-wake` or `--auth` runs no checks. A node whose sessions are all on command transports gets no such row: whether those can be listed depends on your config.
 
