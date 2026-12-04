@@ -112,6 +112,8 @@ Daemon status reports healthy only when `/health` identifies this home's node. `
 
 For upgrades and local source installs, see the [install guide](https://toanother.one/docs/install/) and [upgrade checklist](docs/DAEMON.md#upgrading). For a second machine, see [self-hosted federation](docs/FEDERATION.md); use the final hub URL for pairing and sync, since federation refuses HTTP redirects. A hub can read the messages it relays. [Authenticated remote peers](docs/REMOTE.md) and the [dashboard](docs/DASHBOARD.md) are experimental. A remote token sees only the holds that reach into the projects its globs allow, in the hold list, the activity feed and the board, and a refusal by a hold it may not see names nobody (the optional `hidden` field on a hold conflict); other feed events stay node-wide, apart from the node's local actor contract records, which a remote reader never sees ([what a connection sees of holds](docs/REMOTE.md#what-a-connection-sees-of-holds)).
 
+Remote activity summaries exclude local-only actor contract records from counts and highlights, just as the remote activity feed excludes them.
+
 Normal builds expose only signed federation exchange. Library compatibility tests can enable the `another` crate's `test-support` feature to simulate an older unsigned node; workspace tests enable it automatically. Keep that feature off in shipped builds.
 
 ## Uninstall

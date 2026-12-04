@@ -613,6 +613,57 @@ fn feed_pages_and_summary_counts_cover_shown_holds_only() {
     assert_eq!(local.live_holds, 19);
 }
 
+#[test]
+fn remote_activity_summary_counts_only_shared_events() {
+    let fx = Fx::new();
+    let shared = fx.forge("session.started", json!({}));
+    let local = fx.forge("actor.registered", json!({ "actor_id": "local-actor" }));
+    let token = fx.sub_only();
+    let feed = fx
+        .store
+        .activity_scoped(
+            ActivityQuery {
+                since: Some(Since::Time(T0 - 1)),
+                ..Default::default()
+            },
+            Some(&token),
+        )
+        .unwrap();
+    let shared = feed
+        .items
+        .iter()
+        .find(|item| item.event_id == shared)
+        .unwrap();
+    assert!(feed.items.iter().all(|item| item.event_id != local));
+
+    let remote = fx
+        .store
+        .activity_summary_scoped(Some(Since::Time(T0 - 1)), Some(&token))
+        .unwrap();
+    assert_eq!(
+        remote.counts.values().sum::<u32>() as usize,
+        feed.items.len()
+    );
+    assert!(remote.highlights.contains(&shared.summary));
+    assert!(!remote
+        .highlights
+        .iter()
+        .any(|line| line.contains("contract actor")));
+
+    let local = fx
+        .store
+        .activity_summary(Some(Since::Time(T0 - 1)))
+        .unwrap();
+    assert_eq!(
+        local.counts.values().sum::<u32>(),
+        remote.counts.values().sum::<u32>() + 1
+    );
+    assert!(local
+        .highlights
+        .iter()
+        .any(|line| line.contains("contract actor")));
+}
+
 /// Every hold event kind, written as its producer writes it: a path the token may see is
 /// kept with hidden blockers and error text removed; a hidden path, an unknown `hold.*`
 /// kind and a payload of the wrong shape are left out. Local callers see all of them.

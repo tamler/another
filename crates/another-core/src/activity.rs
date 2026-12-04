@@ -1035,7 +1035,8 @@ impl Store {
 
     /// [`Store::activity_summary`] for a caller that may be remote (`scope`): hold events,
     /// their counts and highlights, and the live hold total cover only holds its token may
-    /// see. Agents and request totals stay node-wide.
+    /// see. Local-only actor contract events are excluded. Agents and request totals stay
+    /// node-wide.
     pub fn activity_summary_scoped(
         &self,
         since: Option<Since>,
@@ -1057,7 +1058,14 @@ impl Store {
                     .optional()?
                     .ok_or_else(|| Error::NotFound(format!("unknown event id {id:?}")))?,
             };
-            let rows = read_events(conn, Some(&since), &[], u32::MAX, false, view.as_ref())?;
+            let rows = read_events(
+                conn,
+                Some(&since),
+                &[],
+                u32::MAX,
+                scope.is_some(),
+                view.as_ref(),
+            )?;
             let mut counts: BTreeMap<String, u32> = BTreeMap::new();
             for r in &rows {
                 *counts
