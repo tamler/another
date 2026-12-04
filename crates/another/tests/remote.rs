@@ -390,7 +390,7 @@ async fn work_board_names_a_parent_holder_whose_hold_covers_the_project() {
     let text = res.structured_content.unwrap().to_string();
     assert!(!text.contains("private/plans.md"), "{text}");
     client.cancel().await.unwrap();
-    srv.ct.cancel();
+    srv.stop().await;
 }
 
 /// FLE-23 M-H end to end over `/mcp` and `GET /activity`: a token allowed on `work/shop`
@@ -399,7 +399,7 @@ async fn work_board_names_a_parent_holder_whose_hold_covers_the_project() {
 #[tokio::test]
 async fn remote_hold_reads_follow_the_checkout_rule() {
     let srv = start().await;
-    let top = srv._dir.path();
+    let top = srv.dir.path();
     std::fs::write(top.join("README"), "top\n").unwrap();
     std::fs::create_dir_all(top.join(".git")).unwrap();
     std::fs::write(
@@ -458,7 +458,7 @@ async fn remote_hold_reads_follow_the_checkout_rule() {
         .store
         .create_token("grok-bot", std::slice::from_ref(&srv.work_glob), None, None)
         .unwrap();
-    let client = connect(&srv.base, &token.secret).await;
+    let client = connect(srv.base(), &token.secret).await;
     let shows_only_covering = |what: &str, text: &str| {
         assert!(text.contains(&covering), "{what}: {text}");
         assert!(!text.contains(&elsewhere), "{what}: {text}");
@@ -508,7 +508,7 @@ async fn remote_hold_reads_follow_the_checkout_rule() {
     shows_only_covering("work_board", &board.structured_content.unwrap().to_string());
 
     let r = reqwest::Client::new()
-        .get(format!("{}/activity?kinds=hold", srv.base))
+        .get(format!("{}/activity?kinds=hold", srv.base()))
         .header("authorization", format!("Bearer {}", token.secret))
         .send()
         .await
