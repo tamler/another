@@ -446,8 +446,10 @@ mod tests {
             "settings.json.another-tmp.123.0.abcd",
             "settings.json.another-tmp.123.0.deadbee",
             "settings.json.another-tmp.123.0.deadbeef0",
-            "settings.json.another-tmp.123.0.DEADBEEF",
+            // Give the uppercase fixture a distinct sequence on case-insensitive filesystems.
+            "settings.json.another-tmp.123.1.DEADBEEF",
             "settings.json.another-tmp.123.0.deadbeef.bak",
+            #[cfg(not(windows))]
             "settings.json.another-tmp.123.0.deadbeef.",
             "settings.json.another-tmp.0123.0.deadbeef",
             "settings.json.another-tmp.123.01.deadbeef",
@@ -455,8 +457,13 @@ mod tests {
             "settings.json.another-tmp.4294967296.0.deadbeef",
             "settings.json.another-tmp.123.18446744073709551616.deadbeef",
             "settings.json.another-tmp.123.deadbeef",
+            #[cfg(not(windows))]
             "settings.json.another-tmp.",
         ];
+
+        // Windows normalizes trailing dots in ordinary paths. Check the exact suffixes here.
+        assert!(!is_valid_temp_suffix(b"123.0.deadbeef."));
+        assert!(!is_valid_temp_suffix(b""));
 
         std::fs::write(&valid_stale, "stale-1").unwrap();
         std::fs::write(&valid_max, "stale-2").unwrap();
