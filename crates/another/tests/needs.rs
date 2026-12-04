@@ -11,6 +11,7 @@ mod transports;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use another_core::now_ms;
 use another_core::{
     AdmitItem, Program, ProposeItem, QueueCaller, QueueItem, QueueKind, RegisterAgent, ReleaseItem,
     SendMessage, Store, TransportWake, WakeKind, WakeOutcome, DB_FILE,
@@ -33,19 +34,30 @@ const KINDS: [&str; 11] = [
     "proposal",
 ];
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-}
-
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+fn json_error(out: &Output) -> Value {
+    assert_eq!(out.status.code(), Some(1));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+        panic!(
+            "expected JSON error on stdout: {err}; stderr: {}",
+            text(&out.stderr)
+        )
+    });
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    assert!(body["error"]["code"].is_string(), "{body}");
+    assert!(body["error"]["message"].is_string(), "{body}");
+    body
+}
+
 fn another(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_another"));
+    let mut cmd = {
+        let mut legacy_fixture_command = Command::new(env!("CARGO_BIN_EXE_another"));
+        legacy_fixture_command.arg("--unguarded-repair");
+        legacy_fixture_command
+    };
     cmd.args(args)
         .env("ANOTHER_HOME", home)
         .env_remove("ANOTHER_AGENT")
@@ -105,7 +117,7 @@ impl Fx {
     fn empty() -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
-        let store = Store::open(&home).unwrap();
+        let store = Store::open(&home).unwrap().unguarded_repair();
         Fx {
             _dir: dir,
             home,
@@ -442,7 +454,8 @@ fn nothing_waiting_is_one_short_line() {
     assert_eq!(
         v["closing"],
         json!({ "gone_idle": 0, "failed_notices": [],
-                "self_admitted": { "recent": [], "total": 0 } })
+                "self_admitted": { "recent": [], "total": 0 },
+                "admitted_by_delegate": { "recent": [], "total": 0 } })
     );
 }
 
@@ -588,7 +601,7 @@ fn sections_are_in_the_fixed_order() {
 /// has its commands in backticks.
 const WORDY_STEPS: [&str; 7] = [
     "register the agent again: `another agent register wordy --program <program> --model <model> --description \"<4096 bytes or fewer>\"` (add `--project <path>` if it has one; a model left out is cleared)",
-    "each hold it has (`another holds --agent wordy` lists them): `another hold acquire --agent wordy -p <project> <the same paths>`, with --shared, --repo-wide, --reason and --ttl as the hold has them (the same hold is sent again; without -p from another directory it is a different hold, and without --shared a shared hold becomes exclusive or is refused)",
+    "each hold it has (`another holds --agent wordy` lists them): `another hold release --agent wordy <hold id>`, then `another hold acquire --agent wordy -p <project> <the same paths>`, with --shared, --repo-wide, --reason and --ttl as the hold has them (a fresh checkout is sent; without -p from another directory it is a different hold, and without --shared a shared hold becomes exclusive or is refused)",
     "each resource of this node it holds a lease on: `another release <resource id or kind:name> --agent wordy`, then at once `another borrow <the same> --agent wordy` (a borrow without the release only renews, and a renewal brings nothing to a node that never had the lease. Between the two commands the resource has no lease unless another agent holds one. Another agent on this node that borrows it in that moment becomes its owner, and if the resource is exclusive this agent's borrow is then refused. If another agent already holds a lease, that agent becomes the owner at the release and this agent comes back as a borrower)",
     "each resource of another node it borrowed: `another release <resource id> --agent wordy`, then `another borrow <resource id> --agent wordy` (the id is in brackets in `another resources`; kind:name names only this node's resources. If the borrow is refused, the release has already happened: it is refused when the hub does not grant borrowing, when the resource has no live owner, or when it cannot be reached from this machine)",
     "mail it sent to other nodes before step 1 is not delivered there and no command delivers it: send it again",
@@ -1423,6 +1436,37 @@ fn self_admitted_names_its_items_and_is_not_counted() {
 }
 
 #[test]
+fn admitted_by_delegate_is_a_closing_line_and_is_not_counted() {
+    let fx = Fx::new();
+    let arch = fx.delegate();
+    let item = fx.propose("ann", "A leaked token", QueueKind::Security);
+    fx.store
+        .queue_admit(
+            &arch,
+            &item.label,
+            AdmitItem {
+                reason: Some("the leak is real".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let v = fx.json();
+    assert_eq!(v["total"], 0, "{v:#}");
+    assert_eq!(
+        v["closing"]["admitted_by_delegate"],
+        json!({ "recent": [item.label], "total": 1 })
+    );
+    assert_eq!(
+        fx.text(),
+        format!(
+            "nothing needs the owner\n\n1 admitted by delegate in the last 7 days ({}), 1 in all: another queue list --needs-owner\n",
+            item.label
+        )
+    );
+    assert_eq!(fx.brief(), "");
+}
+
+#[test]
 fn quiet_claim_commands_follow_the_evidence() {
     // Reason 1: nothing from the whole name for 95 minutes.
     let fx = Fx::new();
@@ -1992,26 +2036,11 @@ fn brief_is_one_line_or_nothing() {
 
 /// A home as an earlier build left it, one schema behind. Returns the older version.
 fn older_home(home: &Path) -> i64 {
-    let current: i64 = {
-        let dir = tempfile::tempdir().unwrap();
-        Store::open(dir.path()).unwrap();
-        rusqlite::Connection::open(dir.path().join(DB_FILE))
-            .unwrap()
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap()
-    };
-    std::fs::create_dir_all(home).unwrap();
-    let c = rusqlite::Connection::open(home.join(DB_FILE)).unwrap();
-    c.pragma_update(None, "journal_mode", "WAL").unwrap();
-    another_core::apply_schema(&c, current - 1).unwrap();
-    current - 1
+    another_core::test_support::older_home(home, 1)
 }
 
 fn user_version(home: &Path) -> i64 {
-    rusqlite::Connection::open(home.join(DB_FILE))
-        .unwrap()
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .unwrap()
+    another_core::test_support::schema_version(&home.join(DB_FILE))
 }
 
 #[test]
@@ -2024,7 +2053,12 @@ fn brief_says_when_it_cannot_read() {
         ] {
             let out = another(home, args, &[]);
             assert_eq!(out.status.code(), Some(1), "{what} {args:?}");
-            assert_eq!(text(&out.stdout), CANNOT_READ, "{what} {args:?}");
+            if args.contains(&"--json") {
+                assert_eq!(json_error(&out)["error"]["hint"], "run another doctor");
+            } else {
+                assert_eq!(text(&out.stdout), CANNOT_READ, "{what} {args:?}");
+                assert!(text(&out.stderr).contains("run another doctor"));
+            }
         }
     };
 
@@ -2055,8 +2089,7 @@ fn brief_says_when_it_cannot_read() {
     assert_eq!(text(&out.stdout), CANNOT_READ);
     assert!(text(&out.stderr).contains("run another doctor"));
     let out = another(&home, &["--json", "needs", "--brief"], &[]);
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(text(&out.stdout), CANNOT_READ);
+    assert_eq!(json_error(&out)["error"]["hint"], "run another doctor");
     db.execute_batch("ROLLBACK").unwrap();
     drop(db);
     let out = another(&home, &["needs", "--brief"], &[]);
@@ -2203,14 +2236,21 @@ fn needs_writes_nothing() {
 fn needs_never_creates_or_migrates_a_home() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("nothing-here");
-    for args in [&["needs"][..], &["--json", "needs"][..]] {
-        let out = another(&missing, args, &[]);
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
-        assert_eq!(text(&out.stdout), "", "{args:?}");
-        let err = text(&out.stderr);
-        assert!(err.contains("run `another init` first"), "{err}");
-        assert!(err.contains("run another doctor"), "{err}");
-    }
+    let out = another(&missing, &["needs"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = text(&out.stderr);
+    assert!(err.contains("run `another init` first"), "{err}");
+    assert!(err.contains("run another doctor"), "{err}");
+    let needs = json_error(&another(&missing, &["--json", "needs"], &[]));
+    let board = json_error(&another(&missing, &["--json", "board"], &[]));
+    assert_eq!(needs, board);
+    assert_eq!(needs["error"]["code"], "error");
+    assert_eq!(needs["error"]["hint"], "run another doctor");
+    assert!(needs["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("run `another init` first"));
     assert!(!missing.exists(), "no home was created");
 
     let old = dir.path().join("old");

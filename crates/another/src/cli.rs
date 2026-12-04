@@ -11,17 +11,18 @@ use another_core::{
     RequestStatus, RequestUpdate, ResourceFilter, ResourceKind, ResourceRef, SendMessage,
     SessionInfo, SessionPhase, Since, Store,
 };
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
-use crate::hooks::{self, Client, HookEnv, HookEvent};
+use crate::hooks::{self, Client, HookEnv, HookEvent, HookInput};
 use crate::output;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "another",
     version,
-    about = "Local-first inbox, activity feed and resource registry for coding agents"
+    about = "Background messaging for coding agents working on one project on one machine"
 )]
 pub struct Cli {
     /// Data directory (default: $ANOTHER_HOME, else ~/.another).
@@ -33,6 +34,9 @@ pub struct Cli {
     /// Let a development build migrate a home it did not create. A backup is taken first.
     #[arg(long, global = true)]
     pub dev_migrate: bool,
+    /// Explicitly leave guarded participation to repair legacy records. Does not grant actor rights.
+    #[arg(long, global = true)]
+    pub unguarded_repair: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -46,15 +50,28 @@ pub struct AgentArg {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Use the private another.agent/1 integration channel.
+    #[command(subcommand)]
+    Adapter(AdapterCmd),
     /// Create the data directory and database if needed; show the local node.
     Init,
-    /// Show the local node, database location and registered agents.
-    Status,
+    /// Read actor scopes, exact operations and lease deadlines without changing them.
+    Status {
+        /// Limit to actors with file evidence in this directory and their scope parents.
+        #[arg(long, num_args = 0..=1, default_missing_value = ".")]
+        repo: Option<PathBuf>,
+    },
     /// Run the daemon: MCP over loopback streamable HTTP (default) or stdio.
     Serve {
         /// Serve MCP on stdin/stdout instead of HTTP (for MCP client configs).
         #[arg(long)]
         stdio: bool,
+        /// Opt in to the bounded read-only admitted-work catalog (requires --stdio).
+        #[arg(long, requires = "stdio", conflicts_with = "unguarded_repair")]
+        ready_work: bool,
+        /// Restrict ready-work discovery on this connection to one queue scope.
+        #[arg(long, requires = "ready_work", value_parser = parse_ready_scope)]
+        ready_scope: Option<String>,
         /// HTTP bind address. Loopback unless --auth and --allow-remote-bind are both given.
         #[arg(long, default_value = crate::serve::DEFAULT_BIND)]
         bind: String,
@@ -90,7 +107,7 @@ pub enum Command {
         /// (Both run only on a loopback server without --auth.)
         #[arg(long)]
         no_wake: bool,
-        /// Seconds between checks for new mail to wake idle Herdr agents for.
+        /// Seconds between checks for messages that can wake idle Herdr agents.
         #[arg(long, default_value_t = 2)]
         wake_secs: u64,
         /// Append log records to this file instead of stderr (the Windows daemon uses this;
@@ -181,7 +198,7 @@ pub enum Command {
         #[arg(long)]
         ack: bool,
     },
-    /// Show an agent's inbox and open requests.
+    /// List an agent's messages and open requests.
     Inbox {
         #[command(flatten)]
         agent: AgentArg,
@@ -248,7 +265,7 @@ pub enum Command {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// Session heartbeat: renew holds; with --end release them and go offline.
+    /// Observe presence; --end releases session rights immediately.
     Heartbeat {
         #[command(flatten)]
         agent: AgentArg,
@@ -257,7 +274,7 @@ pub enum Command {
         start: bool,
         #[arg(long)]
         end: bool,
-        /// With --end: keep resource leases (servers meant to outlive the session).
+        /// Deprecated compatibility flag. Session end always releases resources.
         #[arg(long, requires = "end")]
         keep: bool,
     },
@@ -279,7 +296,7 @@ pub enum Command {
         #[arg(long)]
         local: bool,
     },
-    /// Register a resource or renew resource leases.
+    /// Register a resource or explicitly renew selected leases through operator repair.
     #[command(subcommand)]
     Resource(ResourceCmd),
     /// Borrow a shared resource (id or kind:name).
@@ -287,7 +304,7 @@ pub enum Command {
         target: String,
         #[command(flatten)]
         agent: AgentArg,
-        /// Lease seconds (default 1800).
+        /// Checkout seconds (default 120, clamped to 30..86400).
         #[arg(long)]
         ttl: Option<i64>,
     },
@@ -353,7 +370,7 @@ pub enum Command {
         #[arg(long, default_value_t = 30)]
         every: u64,
     },
-    /// Wake agents that have mail waiting, through Herdr or a transport configured in
+    /// Wake agents with messages waiting, through Herdr or a transport configured in
     /// transports.json (tmux, cmux, ...).
     #[command(args_conflicts_with_subcommands = true)]
     Wake {
@@ -393,8 +410,8 @@ pub enum Command {
         #[arg(long)]
         summary: bool,
     },
-    /// Count coordination evidence: edits stopped by a hold, holds the edit hook took, mail
-    /// pushed into running sessions and whether it was acted on, requests claimed and done.
+    /// Count coordination evidence: edits stopped by a hold, holds the edit hook took, messages
+    /// pushed into running sessions and whether agents acted on them, requests claimed and done.
     Stats {
         /// Start point: a duration (bare seconds, 30m, 48h, 2d), an RFC 3339 time, or an event id.
         #[arg(long, default_value = "24h")]
@@ -410,7 +427,7 @@ pub enum Command {
     },
     /// Read-only work board, per project: who holds which paths and until when, which paths
     /// the edit hook claimed for each agent recently, edits it stopped, and what is waiting
-    /// on whom (unread mail, acknowledgements, pending requests). Writes nothing.
+    /// on whom (unread messages, acknowledgements, pending requests). Writes nothing.
     Board {
         /// Only this project (slug or path) and sibling checkouts of the same repository.
         #[arg(long, short = 'p')]
@@ -443,8 +460,7 @@ pub enum Command {
     /// Install, remove or run client hook packs.
     #[command(subcommand)]
     Hook(HookCmd),
-    /// Expire lapsed holds, mark overdue requests stale and release queue claims past the
-    /// grace period now.
+    /// Materialize common lease expiry and process historical repair maintenance.
     Sweep,
     /// Show the most recent event-log records.
     Events {
@@ -453,13 +469,84 @@ pub enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum AdapterCmd {
+    /// Create the harmless file a Claude session can explicitly Read to check its own inbox.
+    InboxMarker,
+    /// Manage operator-approved native inbox delivery grants.
+    #[command(subcommand)]
+    Outbox(OutboxCmd),
+    /// Manage the home-wide native Codex inbox hook policy.
+    #[command(subcommand)]
+    CodexInbox(CodexInboxCmd),
+    /// Manage guarded native discovery of one queue scope for this home (Unix).
+    #[command(subcommand)]
+    NativeReady(NativeReadyCmd),
+    /// Enroll a local integration; write its grant privately and print only its location.
+    Enroll,
+    /// Run a bounded NDJSON adapter for one process-scoped actor.
+    Stdio {
+        /// Public actor label shown to other local agents.
+        #[arg(long)]
+        label: String,
+    },
+    /// Read one proof-bearing another.agent/1 envelope from stdin. Never put proof in argv.
+    Event,
+    /// Read actors, lease history and adapter coverage without updating them.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NativeReadyCmd {
+    /// Allow participating native sessions to request summaries in this queue scope.
+    Enable {
+        #[arg(long, value_parser = parse_ready_scope)]
+        scope: String,
+        /// Also share this scope with guarded Codex sessions using the native inbox.
+        #[arg(long)]
+        include_codex: bool,
+    },
+    /// Revoke the scope for subsequent reads.
+    Disable,
+    /// Inspect the grant without creating a database or upgrading its schema.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OutboxCmd {
+    /// Allow one exact live actor to deliver native inbox messages to another.
+    Allow {
+        /// Exact canonical sender actor address.
+        #[arg(long)]
+        from: String,
+        /// Exact canonical recipient actor address.
+        #[arg(long)]
+        to: String,
+    },
+    /// Revoke a native inbox delivery grant by its ID.
+    Revoke {
+        /// Grant ID returned by `adapter outbox allow`.
+        grant_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CodexInboxCmd {
+    /// Enable private native Codex inbox reads for this Another home.
+    Enable,
+    /// Disable native Codex inbox reads and discard pending read pointers.
+    Disable,
+    /// Show the native Codex inbox policy state.
+    Status,
+}
+
 #[derive(Debug, Args)]
 pub struct WakeRun {
     /// Agent to wake (default: $ANOTHER_AGENT); or use --all.
     #[arg(long, short = 'a', env = "ANOTHER_AGENT", conflicts_with = "all")]
     agent: Option<String>,
     /// One wake pass for every agent, by the daemon's rules: an idle Herdr session that
-    /// Another can identify, with mail no hook has announced yet.
+    /// Another can identify, with messages no hook has announced yet.
     #[arg(long)]
     all: bool,
     /// Transport: herdr, or a name configured in transports.json (default: the agent's
@@ -470,7 +557,7 @@ pub struct WakeRun {
     /// a cmux surface id.
     #[arg(long)]
     target: Option<String>,
-    /// Text to send (default: a one-line inbox summary).
+    /// Text to send (default: a one-line message summary).
     #[arg(long)]
     message: Option<String>,
     /// Wake even when nothing is unread. It does not override a wake that is refused
@@ -660,7 +747,8 @@ pub enum OauthCmd {
         /// The agent this grant acts as. Register it first.
         #[arg(long, short = 'a')]
         agent: String,
-        /// Project path or slug glob this grant may touch (repeatable). Omit for mailbox and feed only.
+        /// Project path or slug glob this grant may touch (repeatable).
+        /// Omit for agent messaging, heartbeat and feed access only.
         #[arg(long = "project", short = 'p')]
         projects: Vec<String>,
         /// A note to recognise the grant by.
@@ -691,6 +779,11 @@ pub enum RemoteCmd {
     },
 }
 
+fn parse_ready_scope(raw: &str) -> another_core::Result<String> {
+    another_core::validate_queue_scope(raw)?;
+    Ok(raw.to_owned())
+}
+
 pub(crate) fn parse_secs(raw: &str) -> anyhow::Result<i64> {
     another_core::parse_duration(raw, true).map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -719,7 +812,7 @@ pub enum ResourceCmd {
         /// Refuse borrowers.
         #[arg(long)]
         exclusive: bool,
-        /// Lease seconds (default 1800, max 86400).
+        /// Checkout seconds (default 120, clamped to 30..86400).
         #[arg(long)]
         ttl: Option<i64>,
         /// Metadata as key=value (repeatable). Keys are trimmed, nonempty and unique;
@@ -854,7 +947,7 @@ pub enum HoldCmd {
         /// Files or globs.
         #[arg(required = true)]
         paths: Vec<String>,
-        /// Lease seconds (default 1800).
+        /// Checkout seconds (default 120, clamped to 30..86400).
         #[arg(long)]
         ttl: Option<i64>,
         /// Shared instead of exclusive.
@@ -954,6 +1047,8 @@ pub fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => code,
         Err(err) => {
+            let open_error = err.downcast_ref::<ReadOnlyOpenError>();
+            let err = open_error.map_or(&err, |error| &error.0);
             let usage = err.is::<crate::templates::UsageError>();
             let body = match err.downcast_ref::<another_core::Error>() {
                 Some(e) => e.body(),
@@ -962,7 +1057,11 @@ pub fn main() -> ExitCode {
                     message: format!("{err:#}"),
                 },
             };
-            let hint = cli_hint(body.code, &body.message);
+            let hint = if json && open_error.is_some() {
+                Some("run another doctor")
+            } else {
+                cli_hint(body.code, &body.message)
+            };
             if json {
                 let mut out = serde_json::json!({ "error": body });
                 if let Some(hint) = hint {
@@ -1017,6 +1116,11 @@ fn cli_hint(code: &str, message: &str) -> Option<&'static str> {
     }
     if code == "db" && message.contains("database is locked") {
         return Some("Another process is writing to the database; run the command again.");
+    }
+    if code == "db"
+        && (message.contains("disk I/O error") || message.contains("database or disk is full"))
+    {
+        return Some("Another could not write its database. Check free space and write access where the Another home is (for example with `df -h`), then run the command again.");
     }
     None
 }
@@ -1106,8 +1210,34 @@ fn project_dir(store: &Store, path: &Path) -> anyhow::Result<String> {
     Ok(real)
 }
 
-/// `another board`. Opens the database the way hooks do: nothing is created, migrated or
-/// swept, so reading the board leaves the database as it was.
+/// Marks database open failures so the JSON error can add a doctor hint.
+#[derive(Debug)]
+struct ReadOnlyOpenError(anyhow::Error);
+
+impl std::fmt::Display for ReadOnlyOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for ReadOnlyOpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// Open an initialized database for a read-only CLI report without migrating or sweeping.
+pub(crate) fn open_read_only(home: &Path, busy: Duration) -> anyhow::Result<Store> {
+    if !home.join(another_core::DB_FILE).exists() {
+        let error = anyhow::anyhow!(
+            "no Another database in {}; run `another init` first",
+            home.display()
+        );
+        return Err(ReadOnlyOpenError(error).into());
+    }
+    Ok(Store::open_read_only(home, busy).map_err(|error| ReadOnlyOpenError(error.into()))?)
+}
+
 fn board_command(
     home: &Path,
     json: bool,
@@ -1115,13 +1245,7 @@ fn board_command(
     since: &str,
     limit: u32,
 ) -> anyhow::Result<ExitCode> {
-    if !home.join(another_core::DB_FILE).exists() {
-        anyhow::bail!(
-            "no Another database in {}; run `another init` first",
-            home.display()
-        );
-    }
-    let store = Store::open_quick(home, Duration::from_secs(5))?;
+    let store = open_read_only(home, Duration::from_secs(5))?;
     let since_ms = Since::parse_time(since, store.now())?;
     let project = match project {
         Some(p) if looks_like_path(p) => Some(abs(Path::new(p))?),
@@ -1345,6 +1469,27 @@ pub(crate) fn emit<T: Serialize>(
 /// for layout becomes `?` (the D75 rule, applied where text reaches a terminal). `--json`
 /// output keeps the exact text: JSON escapes C0 controls, but DEL, C1 and bidi characters
 /// stay raw UTF-8, for the reading program to handle (D97).
+/// Make relative file subjects in a contract envelope absolute from `cwd`, the folder
+/// the caller ran `another adapter event` in.
+fn absolutize_file_targets(envelope: &mut another_core::AgentEnvelope, cwd: &Path) {
+    let absolute = |p: &mut String| {
+        if !Path::new(p.as_str()).is_absolute() {
+            *p = cwd.join(p.as_str()).to_string_lossy().into_owned();
+        }
+    };
+    match &mut envelope.operation {
+        another_core::AgentOperation::Checkout { checkout, .. }
+            if checkout.subject_kind == another_core::SubjectKind::File =>
+        {
+            absolute(&mut checkout.subject_key);
+        }
+        another_core::AgentOperation::EditBegin { targets, .. } => {
+            targets.iter_mut().for_each(absolute);
+        }
+        _ => {}
+    }
+}
+
 fn terminal_safe(text: &str) -> String {
     text.chars()
         .map(|c| match c {
@@ -1384,6 +1529,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     if let Command::Serve {
         stdio,
+        ready_work,
+        ready_scope,
         bind,
         auth,
         allow_remote_bind,
@@ -1398,6 +1545,27 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         log_file: _,
     } = &cli.command
     {
+        if *ready_work {
+            let home = match home {
+                Some(home) => home.to_path_buf(),
+                None => another_core::default_home()?,
+            };
+            if !home.join(another_core::DB_FILE).is_file() {
+                anyhow::bail!(
+                    "--ready-work requires an existing Another database at {}",
+                    home.display()
+                );
+            }
+            let store = Store::open_read_only(&home, Duration::from_secs(5))?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(crate::serve::serve_stdio_ready_work_scoped(
+                store,
+                ready_scope.clone(),
+            ))?;
+            return Ok(ExitCode::SUCCESS);
+        }
         let store = open(home)?;
         let every = Duration::from_secs((*sweep_secs).max(1));
         let oauth = match public_url {
@@ -1417,9 +1585,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         let result = rt.block_on(async {
             if *stdio {
-                crate::serve::serve_stdio(store, every).await
+                crate::serve::serve_stdio_with_policy(store, every, cli.unguarded_repair).await
             } else {
                 let opts = crate::serve::HttpOptions {
+                    legacy_repair: cli.unguarded_repair,
                     auth: *auth,
                     allow_remote_bind: *allow_remote_bind,
                     allowed_hosts: allowed_hosts.clone(),
@@ -1485,7 +1654,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         })
     };
     if let Command::Hook(cmd) = &cli.command {
-        return hook_command(cmd, json, another_home);
+        return hook_command(cmd, json, another_home, cli.unguarded_repair);
     }
     if let Command::Daemon(cmd) = &cli.command {
         return daemon_command(cmd, json, another_home()?);
@@ -1500,7 +1669,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     if let Command::Needs { brief, limit } = &cli.command {
         // Before any Store::open, which would create the home and migrate the database.
-        return Ok(crate::needs::run(&another_home()?, json, *brief, *limit));
+        return crate::needs::run(&another_home()?, json, *brief, *limit);
     }
     if let Command::Doctor { bind } = &cli.command {
         // Before any Store::open, which would create the home and migrate the database.
@@ -1516,8 +1685,229 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         });
     }
 
-    let store = open(home)?;
+    if let Command::Adapter(cmd) = &cli.command {
+        if let AdapterCmd::NativeReady(action) = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "native ready discovery requires guarded participation"
+            );
+            anyhow::ensure!(cfg!(unix), "guarded native ready discovery requires Unix");
+            let home = another_home()?;
+            let state = match action {
+                NativeReadyCmd::Enable {
+                    scope,
+                    include_codex,
+                } => {
+                    let store = open(Some(&home))?;
+                    let grant = store.enable_native_ready(scope)?;
+                    let marker = crate::native_ready::install(&home, &grant.generation)?;
+                    if *include_codex {
+                        store.allow_codex_native_ready(&grant)?;
+                    }
+                    serde_json::json!({"enabled":true,"scope":grant.scope,"marker":marker})
+                }
+                NativeReadyCmd::Disable => {
+                    let store = open(Some(&home))?;
+                    if let Some(grant) = store.disable_native_ready()? {
+                        crate::native_ready::remove(&home, &grant.generation).context(
+                            "discovery revoked, but its retired marker could not be removed",
+                        )?;
+                    }
+                    serde_json::json!({"enabled":false})
+                }
+                NativeReadyCmd::Status => {
+                    let busy = Duration::from_millis(300);
+                    let (grant, codex_grant) = match Store::inspect(&home, busy) {
+                        Err(another_core::Error::NotFound(_)) => (None, None),
+                        Ok(db) if db.known && db.version < 18 => (None, None),
+                        Ok(_) => {
+                            let store = Store::open_read_only(&home, busy)?;
+                            (
+                                store.native_ready_grant()?,
+                                store.codex_native_ready_grant()?,
+                            )
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    let include_codex = grant
+                        .as_ref()
+                        .zip(codex_grant.as_ref())
+                        .is_some_and(|(g, c)| g.generation == c.generation && g.scope == c.scope);
+                    serde_json::json!({"enabled":grant.is_some(),"scope":grant.map(|g| g.scope),"include_codex":include_codex})
+                }
+            };
+            println!("{state}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let AdapterCmd::Stdio { label } = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "stdio adapter refuses --unguarded-repair"
+            );
+            crate::adapter_stdio::run(open(home)?, label)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        if matches!(cmd, AdapterCmd::Enroll) {
+            let home = another_home()?;
+            println!(
+                "{}",
+                crate::native_hooks::enroll(&open(Some(&home))?, &home)?
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let AdapterCmd::Outbox(action) = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "native outbox grants refuse --unguarded-repair"
+            );
+            let home = another_home()?;
+            let store = open(Some(&home))?;
+            let result = match action {
+                OutboxCmd::Allow { from, to } => {
+                    crate::native_outbox::allow(&store, &home, from, to)?
+                }
+                OutboxCmd::Revoke { grant_id } => crate::native_outbox::revoke(&store, grant_id)?,
+            };
+            println!("{}", result);
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let AdapterCmd::CodexInbox(action) = cmd {
+            anyhow::ensure!(
+                !cli.unguarded_repair,
+                "native Codex inbox policy refuses --unguarded-repair"
+            );
+            anyhow::ensure!(cfg!(unix), "native Codex inbox requires Unix");
+            let home = another_home()?;
+            let store = if matches!(action, CodexInboxCmd::Status) {
+                Store::open_quick(&home, Duration::from_millis(300))?
+            } else {
+                open(Some(&home))?
+            };
+            let state = match action {
+                CodexInboxCmd::Enable => {
+                    let generation = crate::codex_inbox::enable(&store, &home)?;
+                    serde_json::json!({"enabled": true, "generation": generation})
+                }
+                CodexInboxCmd::Disable => {
+                    store.disable_codex_inbox()?;
+                    serde_json::json!({"enabled": false, "generation": serde_json::Value::Null})
+                }
+                CodexInboxCmd::Status => {
+                    let generation = store.codex_inbox_generation()?;
+                    serde_json::json!({"enabled": generation.is_some(), "generation": generation})
+                }
+            };
+            println!("{state}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        let envelope = match cmd {
+            AdapterCmd::InboxMarker => {
+                anyhow::ensure!(!cli.unguarded_repair, "inbox marker requires guarded hooks");
+                let path = crate::native_inbox::install(&another_home()?)?;
+                if json {
+                    println!("{}", serde_json::json!({"path":path}));
+                } else {
+                    println!("{}", path.display());
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            AdapterCmd::Outbox(_) => unreachable!("handled above"),
+            AdapterCmd::CodexInbox(_) => unreachable!("handled above"),
+            AdapterCmd::NativeReady(_) => unreachable!("handled above"),
+            AdapterCmd::Enroll => unreachable!("handled above"),
+            AdapterCmd::Stdio { .. } => unreachable!("handled above"),
+            AdapterCmd::Event => {
+                let mut raw = String::new();
+                std::io::stdin()
+                    .take(1024 * 1024 + 1)
+                    .read_to_string(&mut raw)?;
+                anyhow::ensure!(raw.len() <= 1024 * 1024, "contract envelope exceeds 1 MiB");
+                // Serde errors can quote input values from this private channel.
+                let mut envelope = serde_json::from_str::<another_core::AgentEnvelope>(&raw)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "invalid contract envelope at line {}, column {}",
+                            e.line(),
+                            e.column()
+                        )
+                    })?;
+                // This process runs in its caller's working folder; core never guesses one.
+                absolutize_file_targets(&mut envelope, &std::env::current_dir()?);
+                envelope
+            }
+            AdapterCmd::Status => another_core::AgentEnvelope {
+                major: 1,
+                minor: 0,
+                request_id: "status".into(),
+                required_features: Vec::new(),
+                operation: another_core::AgentOperation::Status,
+            },
+        };
+        let store = match envelope.operation {
+            another_core::AgentOperation::Inbox { .. } => {
+                Store::open_read_only(&another_home()?, Duration::from_millis(300))?
+            }
+            another_core::AgentOperation::Status => {
+                Store::open_quick(&another_home()?, Duration::from_millis(300))?
+            }
+            _ => open(home)?,
+        };
+        let response = store.agent_contract(envelope)?;
+        println!("{response}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let store = if matches!(cli.command, Command::Status { .. }) {
+        Store::open_quick(&another_home()?, Duration::from_millis(300))?
+    } else {
+        open(home)?
+    };
+    // Core refuses name-selected mutation unless the handle is the explicit repair one.
+    let store = if cli.unguarded_repair {
+        store.unguarded_repair()
+    } else {
+        store
+    };
+    let requires_actor = match &cli.command {
+        Command::Send { .. }
+        | Command::Reply { .. }
+        | Command::Ack { .. }
+        | Command::Request { .. }
+        | Command::Heartbeat { .. }
+        | Command::Borrow { .. }
+        | Command::Release { .. }
+        | Command::Resource(_)
+        | Command::Wake { .. }
+        | Command::Hold(
+            HoldCmd::Acquire { .. }
+            | HoldCmd::Renew { .. }
+            | HoldCmd::Release { .. }
+            | HoldCmd::RequestRelease { .. },
+        ) => true,
+        Command::Queue(cmd) => crate::queue_cli::requires_actor(cmd),
+        _ => false,
+    };
+    if requires_actor && !cli.unguarded_repair {
+        let mut message = String::from("NO_ACTOR: names and --agent are not authority. Use the private another.agent/1 channel. An operator may explicitly leave guarded participation with --unguarded-repair for legacy records");
+        // next, note and done reject --owner: they are run as an agent.
+        if matches!(
+            cli.command,
+            Command::Queue(
+                crate::queue_cli::QueueCmd::Propose { .. }
+                    | crate::queue_cli::QueueCmd::Admit { .. }
+                    | crate::queue_cli::QueueCmd::Reject { .. }
+                    | crate::queue_cli::QueueCmd::Edit { .. }
+                    | crate::queue_cli::QueueCmd::Release { .. }
+            )
+        ) {
+            message.push_str(
+                ". To act as the owner at a terminal, add --owner (it asks you to type yes)",
+            );
+        }
+        return Err(another_core::Error::Forbidden(message).into());
+    }
     let code = match cli.command {
+        Command::Adapter(_) => unreachable!("handled above"),
         Command::Serve { .. }
         | Command::Dashboard { .. }
         | Command::Hook(_)
@@ -1528,8 +1918,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         | Command::Remote(_) => {
             unreachable!("handled above")
         }
-        Command::Init | Command::Status => {
-            let status = output::Status {
+        command @ (Command::Init | Command::Status { .. }) => {
+            let mut status = output::Status {
                 node: store.node()?,
                 db_path: store
                     .db_path()
@@ -1537,7 +1927,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     .unwrap_or_default(),
                 projects: store.projects()?,
                 agents: store.agents()?,
+                actors: store.contract_actors()?,
+                leases: store.right_leases()?,
+                operations: store.actor_operations()?,
+                authority_now: store.now(),
             };
+            if let Command::Status { repo: Some(repo) } = command {
+                status.retain_repo(&repo)?;
+            }
             emit(json, &status, output::status)
         }
         Command::Project(ProjectCmd::Ensure { path }) => {
@@ -2489,18 +2886,40 @@ fn hook_command(
     cmd: &HookCmd,
     json: bool,
     another_home: impl Fn() -> anyhow::Result<PathBuf>,
+    unguarded_repair: bool,
 ) -> anyhow::Result<ExitCode> {
     match cmd {
         HookCmd::Run { event, client } => {
-            // Print what we have and exit 0 (the wrapper also exits 0). post-tool and
-            // session hooks fail open. pre-edit may print a deny after a bounded lock wait.
+            if unguarded_repair {
+                eprintln!("Another: UNGUARDED REPAIR of legacy observations; no contract actor rights are granted.");
+                let home = another_home()?;
+                let store = Store::open(&home)?.unguarded_repair();
+                let env = HookEnv::detect(home)?;
+                let input = HookInput::read_stdin();
+                let text = match crate::legacy_repair::event(&store, &env, *client, *event, &input)
+                {
+                    Err(e) if *event == HookEvent::PreEdit => crate::native_hooks::deny(
+                        *client,
+                        &format!("Another stopped this edit: {e}"),
+                    ),
+                    result => result?,
+                };
+                if !text.is_empty() {
+                    println!("{text}");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            // Native JSON carries admission refusal; bookkeeping failures stay quiet.
             let home = another_home().ok();
             // Tool hooks open without migrating, with a short first lock wait, so a missing
             // database costs milliseconds. pre-edit then waits longer if the database is
             // locked, and denies when that bound expires.
             let store = match &home {
                 Some(h) if event.is_tool_event() && *event != HookEvent::PreEdit => {
-                    Store::open_quick(h, event.busy_timeout()).map_err(anyhow::Error::from)
+                    let deadline = std::time::Instant::now() + event.busy_timeout();
+                    Store::open_quick(h, event.busy_timeout())
+                        .map(|store| store.with_io_deadline(deadline))
+                        .map_err(anyhow::Error::from)
                 }
                 Some(h) if *event != HookEvent::PreEdit => {
                     Store::open(h).map_err(anyhow::Error::from)
@@ -2512,7 +2931,7 @@ fn hook_command(
             let text = if *event == HookEvent::PreEdit {
                 hooks::run_pre_edit(home.as_deref(), env, *client)
             } else {
-                hooks::run_fail_open(store, env, home.as_deref(), *event, *client)
+                hooks::run_hook(store, env, home.as_deref(), *event, *client)
             };
             if !text.is_empty() {
                 println!("{text}");
@@ -2527,16 +2946,19 @@ fn hook_command(
         }
         HookCmd::Status => {
             let env = HookEnv::detect(another_home()?)?;
+            let missing_bin = hooks::missing_recorded_bin_note(&env);
             let rows: Vec<output::HookStatus> = Client::ALL
                 .iter()
                 .map(|c| {
                     let path = c.config_path(&env.home);
+                    let installed =
+                        std::fs::read_to_string(&path).is_ok_and(|t| t.contains(hooks::MARKER));
                     output::HookStatus {
                         client: c.as_str().to_string(),
-                        installed: std::fs::read_to_string(&path)
-                            .is_ok_and(|t| t.contains(hooks::MARKER)),
+                        installed,
                         config: path.display().to_string(),
                         trust_note: (*c == Client::Codex).then_some(hooks::CODEX_TRUST_NOTE),
+                        note: installed.then(|| missing_bin.clone()).flatten(),
                     }
                 })
                 .collect();

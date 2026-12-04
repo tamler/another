@@ -11,8 +11,9 @@ use another_core::{Error, Store};
 use serde::Serialize;
 
 use crate::hooks::{self, Client, HookEnv};
+use crate::http_client::HttpClient;
 
-/// How long the database may stay locked, and how long `/health` may take.
+/// How long doctor waits for a locked database.
 const WAIT: Duration = Duration::from_secs(2);
 /// A hub not synced for this long is worth a warning.
 const HUB_STALE_MS: i64 = 24 * 60 * 60 * 1000;
@@ -417,6 +418,10 @@ fn hook_check(another_home: &Path) -> Check {
             )
             .fix(format!("another hook install --client {}", client.as_str()));
         }
+        if let Some(note) = hooks::missing_recorded_bin_note(&env) {
+            return check("hooks", Level::Warn, note)
+                .fix(format!("another hook install --client {}", client.as_str()));
+        }
         if let Some(other) = paths.iter().find(|p| !same_file(p, &ours)) {
             return check(
                 "hooks",
@@ -509,14 +514,7 @@ fn server(bind: &str, local_node: Option<&str>) -> (Check, bool) {
             false,
         );
     }
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(WAIT))
-            .build(),
-    );
+    let agent = ureq::Agent::new_with_config(HttpClient::Doctor.config());
     match agent.get(&format!("http://{bind}/health")).call() {
         Ok(mut r) if r.status().is_success() => {
             // `another serve` names its node. A server for another home (another node) is
@@ -694,6 +692,11 @@ fn daemon_check(
 }
 
 fn peers(store: &Store) -> Check {
+    let inconsistent = match store.inconsistent_holds(5) {
+        Ok((0, _)) => None,
+        Ok((count, sample)) => Some(format!("{count} inconsistent holds: {}; inert since this build; not removed; ends when it expires or its node releases it", sample.join("; "))),
+        Err(e) => Some(format!("could not check inconsistent holds: {e}")),
+    };
     let peers = match store.peers() {
         Ok(p) => p,
         Err(e) => return check("peers", Level::Warn, format!("could not list peers: {e}")),
@@ -709,9 +712,15 @@ fn peers(store: &Store) -> Check {
         .filter(|p| p.revoked_at.is_none() && p.node_id != store.node_id())
         .collect();
     if live.is_empty() {
-        return match own_row {
-            Some(text) => check("peers", Level::Warn, text),
-            None => check("peers", Level::Info, "no paired nodes"),
+        let warnings: Vec<_> = own_row
+            .map(str::to_owned)
+            .into_iter()
+            .chain(inconsistent)
+            .collect();
+        return if warnings.is_empty() {
+            check("peers", Level::Info, "no paired nodes")
+        } else {
+            check("peers", Level::Warn, warnings.join("; "))
         };
     }
     let now = std::time::SystemTime::now()
@@ -752,6 +761,7 @@ fn peers(store: &Store) -> Check {
     }
     // What is known about how this node reaches its hub. Neither stops a sync.
     let mut warnings = Vec::new();
+    warnings.extend(inconsistent);
     let unchecked = crate::fed::hub_with_unchecked_address(store).map(|p| p.node_id);
     for p in live.iter().filter(|p| p.role == "hub") {
         let Some(url) = p.url.as_deref() else {

@@ -22,7 +22,7 @@ For each project with live holds, recent edits or stopped edits, most recently a
 
 Then, for the whole node or the filtered project:
 
-- **Agents.** Each agent with a hold, unread mail, a message waiting for its acknowledgement, or a pending request. Presence (`live`, `idle`, `offline`) follows the same rule as the dashboard.
+- **Agents.** Each agent with a hold, unread messages, a message waiting for its acknowledgement, or a pending request. Presence (`live`, `idle`, `offline`) follows the same rule as the dashboard.
 - **Pending requests.** Open, claimed and stale requests, oldest first, with sender, recipients and owner. Claimed work counts against its owner; open or stale work counts against its recipients.
 
 No message bodies are included.
@@ -67,16 +67,18 @@ Pending requests
   open  Review the parser change  from claude@shop to codex@shop-review, opened 0s ago  [01M7H3C0K20TE0AY0CTEW62YT8]
 ```
 
-## It writes nothing
+## Read-only access requires an existing database
 
-`another board` opens the database the way the hooks do: it does not create a data directory, run a migration or sweep. No event is written. If there is no database yet it says to run `another init`.
+`another board` and `another needs` open the database read-only. They do not create a data directory, migrate, sweep or write events. SQLite may create WAL side files in a writable directory. If there is no database yet, both commands say to run `another init` first.
+
+If the database cannot be opened, both commands exit 1. With `--json`, the CLI error object includes the hint `run another doctor`.
 
 Because nothing is swept, a hold past its expiry is left out by its expiry time, and a request past its due time that no sweep has marked `stale` yet is shown with `overdue: true` (`overdue` in the text output).
 
 ## Limits
 
 - **Edits are the edit hook's record, not a diff.** The hook writes an event when it takes a hold. Later edits under a hold the agent already has write nothing, so the board shows the first edit of each file per hold, not every edit, and never line counts. Edits made without the hook (an agent with no hook pack, a human in an editor) are not on the board.
-- **This node only.** Holds and edit events are node-local, like `another holds`. Requests and mail stored on this node are included.
+- **This node only.** Holds and edit events are node-local, like `another holds`. Requests and messages stored on this node are included.
 - **Sibling checkouts** come from the repository cache Another fills in as projects are used (the edit hook, hold commands, `another holds`). The board reads that cache and never refreshes it, so a checkout no command has touched yet is not grouped with its siblings.
 - **History scan cap.** One read scans at most 5,000 edit-hook and stopped-edit events, newest first. Only events that can appear on the board count: they must be in the window and in a project in view, and manual hold changes don't count. If there are more, the oldest ones in the window are left out and the board says so: `history_truncated: true` in JSON, and a closing note in the text output. A narrower `--since` or `--project` brings them back.
 
