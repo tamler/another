@@ -1,22 +1,22 @@
 //! `another send --template`: a templated request through the real CLI.
 
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 use serde_json::Value;
 
+#[path = "common/cli.rs"]
+mod cli;
+
+use cli::another_cmd;
+
 fn another(home: &Path, args: &[&str]) -> Output {
-    {
-        let mut legacy_fixture_command = Command::new(env!("CARGO_BIN_EXE_another"));
-        legacy_fixture_command.arg("--unguarded-repair");
-        legacy_fixture_command
-    }
-    .args(args)
-    .env("ANOTHER_HOME", home)
-    .env_remove("ANOTHER_AGENT")
-    .stdin(Stdio::null())
-    .output()
-    .unwrap()
+    another_cmd(home)
+        .arg("--unguarded-repair")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
 }
 
 fn setup() -> tempfile::TempDir {

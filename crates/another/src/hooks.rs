@@ -16,14 +16,25 @@ use serde_json::{json, Map, Value};
 
 /// Substring that identifies hook entries Another owns inside client configs.
 pub const MARKER: &str = "another-hook.sh";
-/// Hook script and Grok file names used before the project was renamed to Another
-/// (see DECISIONS D35). They are recognised only so `hook install` / `hook uninstall`
-/// replace or remove entries left by development builds; nothing new is written with them.
-const LEGACY_MARKERS: &[&str] = &["wyres-hook.sh"];
+/// Pre-rename wrapper and Grok config names (see DECISIONS D35).
+pub(crate) const LEGACY_MARKER: &str = "wyres-hook.sh";
+pub(crate) const WRAPPER_MARKERS: [&str; 2] = [MARKER, LEGACY_MARKER];
 const LEGACY_GROK_FILE: &str = "wyres.json";
 
 fn mentions_ours(text: &str) -> bool {
-    text.contains(MARKER) || LEGACY_MARKERS.iter().any(|m| text.contains(m))
+    WRAPPER_MARKERS
+        .into_iter()
+        .any(|marker| text.contains(marker))
+}
+
+fn read_ours(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .filter(|text| mentions_ours(text))
+}
+
+fn legacy_grok_path(home: &Path) -> PathBuf {
+    home.join(".grok").join("hooks").join(LEGACY_GROK_FILE)
 }
 /// Upper bound on injected digest text.
 pub const MAX_DIGEST_CHARS: usize = 1500;
@@ -58,6 +69,13 @@ impl Client {
             Client::Grok => home.join(".grok").join("hooks").join("another.json"),
             Client::Cursor => home.join(".cursor").join("hooks.json"),
         }
+    }
+
+    /// Configs that reference either Another wrapper, with the current config first.
+    pub(crate) fn installed_configs(self, home: &Path) -> impl Iterator<Item = (PathBuf, String)> {
+        std::iter::once(self.config_path(home))
+            .chain((self == Client::Grok).then(|| legacy_grok_path(home)))
+            .filter_map(|path| read_ours(&path).map(|text| (path, text)))
     }
 
     /// The hook entries Another installs for this client.
@@ -218,11 +236,38 @@ impl HookEnv {
     }
 }
 
+/// The mode `hook install` gives the wrapper.
+#[cfg(unix)]
+const WRAPPER_MODE: u32 = 0o755;
+
+/// More than any wrapper `hook install` writes.
+const WRAPPER_READ_LIMIT: u64 = 64 * 1024;
+
+/// Reads at most [`WRAPPER_READ_LIMIT`] bytes of a wrapper. `Ok(None)` when the path is not
+/// a regular file. Opened non-blocking first, so a FIFO there cannot stall `hook status`
+/// waiting for a writer.
+fn read_regular(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(WRAPPER_READ_LIMIT).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
 /// When the wrapper exists but the recorded `another` path is gone, a short
 /// note for `hook status` (and the same condition doctor reports).
 pub fn missing_recorded_bin_note(env: &HookEnv) -> Option<String> {
     let path = env.script_path();
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = String::from_utf8(read_regular(&path).ok()??).ok()?;
     let bin = crate::bin_path::recorded_bin_from_wrapper(&text)?;
     if crate::bin_path::is_runnable_exe(&bin) {
         return None;
@@ -549,6 +594,229 @@ fn contains_ours(root: &Map<String, Value>) -> bool {
     serde_json::to_string(root).is_ok_and(|s| mentions_ours(&s))
 }
 
+/// The wrapper scripts that Another's current-name hook commands in the managed event
+/// entries of `root` run: the first word of each command, undoing the single quoting
+/// `command_for` writes. Command-valued keys outside those events are ignored, matching
+/// what `install_into` inspects.
+fn wrapper_paths(client: Client, root: &Map<String, Value>) -> Vec<PathBuf> {
+    fn walk(v: &Value, out: &mut Vec<PathBuf>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::String(c)) = m.get("command") {
+                    if let Some(p) = first_sh_word(c).filter(|p| p.ends_with(MARKER)) {
+                        let p = PathBuf::from(p);
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
+                }
+                m.values().for_each(|x| walk(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let Some(hooks) = root.get("hooks").and_then(Value::as_object) else {
+        return out;
+    };
+    for spec in client.specs() {
+        if let Some(v) = hooks.get(spec.key) {
+            walk(v, &mut out);
+        }
+    }
+    out
+}
+
+/// The first word of a shell command: a `'...'` word as `sh_quote` writes it (with `'\''`
+/// for a quote inside), or a plain word up to the first space.
+fn first_sh_word(command: &str) -> Option<String> {
+    let command = command.trim_start();
+    let Some(mut rest) = command.strip_prefix('\'') else {
+        return command.split_whitespace().next().map(str::to_string);
+    };
+    let mut word = String::new();
+    loop {
+        let end = rest.find('\'')?;
+        word.push_str(&rest[..end]);
+        rest = &rest[end + 1..];
+        match rest.strip_prefix("\\''") {
+            Some(after) => {
+                word.push('\'');
+                rest = after;
+            }
+            None => return Some(word),
+        }
+    }
+}
+
+/// How an installed hook pack differs from what `hook install` would write now: missing
+/// events, changed entries (command, timeout, matcher, labels), a missing, stale or
+/// non-executable wrapper, an invalid managed-event shape, and a leftover pre-rename
+/// Grok hook file. Empty when the client has no Another hooks, or none differ. Uses the
+/// same detection as `Client::installed_configs`, so a pack `hook status` calls "not
+/// installed" never has drift.
+/// Compares parsed JSON, so formatting alone is never drift. Reads only.
+pub fn drift(env: &HookEnv, client: Client) -> Vec<String> {
+    let path = client.config_path(&env.home);
+    let legacy = legacy_grok_path(&env.home);
+    let current_ours = read_ours(&path).is_some();
+    let legacy_ours = client == Client::Grok && read_ours(&legacy).is_some();
+    if !current_ours && !legacy_ours {
+        return Vec::new();
+    }
+
+    let install = format!("another hook install --client {}", client.as_str());
+    let mut out = Vec::new();
+    if legacy_ours {
+        out.push(format!(
+            "a pre-rename Grok hook file {} is still present; `{install}` or `another hook uninstall --client grok` removes it",
+            legacy.display()
+        ));
+    }
+    if !current_ours {
+        return out;
+    }
+
+    let root = match read_json(&path) {
+        Ok(Some((_, root))) => root,
+        _ => {
+            out.push(format!(
+                "{} is not a JSON object; fix it, then run `{install}`",
+                path.display()
+            ));
+            return out;
+        }
+    };
+
+    // Hooks installed for another Another home run that home's wrapper. Comparing them with
+    // this home would advise a reinstall that silently moves them here (#163 F2).
+    let here = env.script_path();
+    let used = wrapper_paths(client, &root);
+    let foreign = used
+        .iter()
+        .find(|p| **p != here)
+        .filter(|_| !used.contains(&here));
+    let foreign_env = foreign.map(|theirs| {
+        let home = theirs
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(theirs.as_path());
+        HookEnv {
+            home: env.home.clone(),
+            another_home: home.to_path_buf(),
+            exe: env.exe.clone(),
+        }
+    });
+    if let (Some(theirs), Some(foreign_env)) = (foreign, foreign_env.as_ref()) {
+        out.push(format!(
+            "these hooks run {} (Another home {}), not this one ({})",
+            theirs.display(),
+            foreign_env.another_home.display(),
+            env.another_home.display()
+        ));
+    }
+    let compare = foreign_env.as_ref().unwrap_or(env);
+    // The install to run once a hand-fixed config is valid again; it keeps a foreign home.
+    let after_fix = match foreign_env.as_ref() {
+        Some(f) => format!(
+            "ANOTHER_HOME={} {install}",
+            sh_quote(&f.another_home.display().to_string())
+        ),
+        None => install.clone(),
+    };
+
+    let hooks = root.get("hooks");
+    let mut shape_bad = false;
+    if matches!(hooks, Some(value) if !value.is_object()) {
+        shape_bad = true;
+        out.push(format!(
+            "\"hooks\" is not an object; fix the config, then run `{after_fix}`"
+        ));
+    }
+    let hooks_obj = hooks.and_then(Value::as_object);
+    for spec in client.specs() {
+        match hooks_obj.and_then(|h| h.get(spec.key)) {
+            None => out.push(format!("no Another hook for {}", spec.key)),
+            Some(v) if !v.is_array() => {
+                shape_bad = true;
+                out.push(format!(
+                    "hooks.{} is not an array; fix the config, then run `{after_fix}`",
+                    spec.key
+                ));
+            }
+            Some(v) if !mentions_ours(&v.to_string()) => {
+                out.push(format!("no Another hook for {}", spec.key));
+            }
+            Some(_) => {}
+        }
+    }
+
+    let mut wanted = root.clone();
+    match install_into(client, compare, &mut wanted) {
+        Err(error) => {
+            if !shape_bad {
+                out.push(format!("{error}; fix the config, then run `{after_fix}`"));
+            }
+        }
+        Ok(()) if wanted != root => out.push(format!(
+            "Another's entries differ from what `{install}` writes (command, timeout, matcher or label)"
+        )),
+        Ok(()) => {}
+    }
+
+    let script = compare.script_path();
+    match read_regular(&script) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            out.push(format!("the wrapper {} is missing", script.display()))
+        }
+        Err(e) => out.push(format!(
+            "the wrapper {} cannot be read: {e}",
+            script.display()
+        )),
+        Ok(None) => out.push(format!(
+            "the wrapper {} is not a regular file",
+            script.display()
+        )),
+        Ok(Some(t)) => {
+            if t != script_text(compare).as_bytes() {
+                out.push(format!(
+                    "the wrapper {} calls a different another binary or home than this one",
+                    script.display()
+                ));
+            }
+            // Compare with the mode install sets: an execute bit for group or other does
+            // not let the owner, who runs the hooks, execute it.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&script) {
+                    let mode = meta.permissions().mode() & 0o7777;
+                    if mode != WRAPPER_MODE {
+                        out.push(format!(
+                            "the wrapper {} has mode {mode:04o}, not the {WRAPPER_MODE:04o} that install sets",
+                            script.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if !out.is_empty() && !shape_bad {
+        if let Some(foreign_env) = foreign_env.as_ref() {
+            out.push(format!(
+                "to keep that home, run `ANOTHER_HOME={} {install}`; `{install}` from here moves the hooks to {}",
+                sh_quote(&foreign_env.another_home.display().to_string()),
+                env.another_home.display()
+            ));
+        } else {
+            out.push(format!("run `{install}` to repair"));
+        }
+    }
+    out
+}
+
 fn render(root: &Map<String, Value>) -> Result<String> {
     Ok(serde_json::to_string_pretty(root)? + "\n")
 }
@@ -579,7 +847,7 @@ fn plan_config(client: Client, env: &HookEnv, install: bool) -> Result<FileChang
         match &before {
             None => (ChangeKind::Unchanged, None),
             Some(b) => {
-                let pre = if client == Client::Grok || !contains_ours_text(b) {
+                let pre = if client == Client::Grok || !mentions_ours(b) {
                     None
                 } else {
                     pre_install_copy(&path)
@@ -608,7 +876,7 @@ fn plan_config(client: Client, env: &HookEnv, install: bool) -> Result<FileChang
                     (ChangeKind::Delete, None)
                 } else {
                     let after = render(&root)?;
-                    if b.trim() == after.trim() || !contains_ours_text(b) {
+                    if b.trim() == after.trim() || !mentions_ours(b) {
                         (ChangeKind::Unchanged, None)
                     } else {
                         (ChangeKind::Update, Some(after))
@@ -623,10 +891,6 @@ fn plan_config(client: Client, env: &HookEnv, install: bool) -> Result<FileChang
         backup: None,
         after,
     })
-}
-
-fn contains_ours_text(text: &str) -> bool {
-    mentions_ours(text)
 }
 
 fn timestamp() -> String {
@@ -736,15 +1000,20 @@ pub fn install(
         && Client::ALL
             .iter()
             .filter(|c| !clients.contains(c))
-            .any(|c| {
-                std::fs::read_to_string(c.config_path(&env.home))
-                    .is_ok_and(|t| contains_ours_text(&t))
+            .flat_map(|c| c.installed_configs(&env.home))
+            .any(|(_, config)| {
+                serde_json::from_str::<Value>(&config).is_ok_and(|config| {
+                    configured_commands(&config["hooks"])
+                        .into_iter()
+                        .filter_map(command_executable)
+                        .any(|path| path.file_name().is_some_and(|name| name == MARKER))
+                })
             });
     let script = plan_script(env, install, still_used);
     // A Grok hook file left by a pre-rename build would run alongside the new one.
     if clients.contains(&Client::Grok) {
-        let legacy = env.home.join(".grok").join("hooks").join(LEGACY_GROK_FILE);
-        if std::fs::read_to_string(&legacy).is_ok_and(|t| mentions_ours(&t)) {
+        let legacy = legacy_grok_path(&env.home);
+        if read_ours(&legacy).is_some() {
             changes.push(FileChange {
                 path: legacy.display().to_string(),
                 change: ChangeKind::Delete,
@@ -769,7 +1038,7 @@ pub fn install(
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(
                     env.script_path(),
-                    std::fs::Permissions::from_mode(0o755),
+                    std::fs::Permissions::from_mode(WRAPPER_MODE),
                 )?;
             }
         }
@@ -951,19 +1220,128 @@ pub(crate) fn project_root(dir: &Path) -> PathBuf {
     another_core::git_root(dir, true).unwrap_or_else(|| dir.to_path_buf())
 }
 
-/// Grok also executes Claude/Cursor hook files. When the Grok pack is installed, those
-/// copies stand down so each event runs once; otherwise they act on Grok's behalf.
-pub(crate) fn effective_client(client: Client, env: &HookEnv) -> Option<Client> {
+#[cfg(unix)]
+pub(crate) fn runnable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn runnable(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Read the executable from an installed command, including apostrophes escaped by sh_quote.
+pub(crate) fn command_executable(command: &str) -> Option<PathBuf> {
+    let command = command.trim_start();
+    if let Some(mut rest) = command.strip_prefix('\'') {
+        let mut executable = String::new();
+        while let Some((part, tail)) = rest.split_once('\'') {
+            executable.push_str(part);
+            if let Some(next) = tail.strip_prefix(r"\''") {
+                executable.push('\'');
+                rest = next;
+            } else {
+                return (tail.is_empty() || tail.starts_with(char::is_whitespace))
+                    .then(|| PathBuf::from(executable));
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = command.strip_prefix('"') {
+        let mut executable = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    return chars
+                        .peek()
+                        .is_none_or(|ch| ch.is_whitespace())
+                        .then(|| PathBuf::from(executable));
+                }
+                '\\' if cfg!(unix) && matches!(chars.peek(), Some('\\' | '"' | '$' | '\x60')) => {
+                    executable.push(chars.next()?);
+                }
+                ch => executable.push(ch),
+            }
+        }
+        return None;
+    }
+    command.split_whitespace().next().map(PathBuf::from)
+}
+
+pub(crate) fn configured_commands(config: &Value) -> Vec<&str> {
+    fn collect<'a>(value: &'a Value, commands: &mut Vec<&'a str>) {
+        match value {
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    if key == "command" {
+                        commands.extend(field.as_str());
+                    } else {
+                        collect(field, commands);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, commands);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut commands = Vec::new();
+    collect(config, &mut commands);
+    commands
+}
+
+fn runnable_wrapper(command: &str) -> bool {
+    let Some(path) = command_executable(command) else {
+        return false;
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !WRAPPER_MARKERS.contains(&name) {
+        return false;
+    }
+    if path == Path::new(name) {
+        return std::env::var_os("PATH")
+            .is_some_and(|dirs| std::env::split_paths(&dirs).any(|dir| runnable(&dir.join(name))));
+    }
+    runnable(&path)
+}
+
+/// Grok also executes Claude/Cursor hook files. Keep their fallback for any event
+/// whose Grok configuration lacks a runnable wrapper.
+pub(crate) fn effective_client(client: Client, env: &HookEnv, event: HookEvent) -> Option<Client> {
     if client == Client::Grok || std::env::var_os("GROK_HOOK_EVENT").is_none() {
         return Some(client);
     }
-    let grok_pack = std::fs::read_to_string(Client::Grok.config_path(&env.home))
-        .is_ok_and(|t| contains_ours_text(&t));
-    if grok_pack {
-        None
-    } else {
-        Some(Client::Grok)
-    }
+    let grok_runs_event = Client::Grok
+        .specs()
+        .into_iter()
+        .find(|spec| spec.event == event)
+        .is_some_and(|spec| {
+            Client::Grok
+                .installed_configs(&env.home)
+                .any(|(_, config)| {
+                    let Ok(config) = serde_json::from_str::<Value>(&config) else {
+                        return false;
+                    };
+                    config["hooks"][spec.key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|group| group["hooks"].as_array())
+                        .flatten()
+                        .filter(|hook| hook["type"] == "command")
+                        .filter_map(|hook| hook["command"].as_str())
+                        .any(runnable_wrapper)
+                })
+        });
+    (!grok_runs_event).then_some(Client::Grok)
 }
 
 fn truncate(mut s: String, max: usize) -> String {
@@ -1394,7 +1772,7 @@ pub fn run(
     client: Client,
     input: HookInput,
 ) -> Result<String> {
-    let Some(client) = effective_client(client, env) else {
+    let Some(client) = effective_client(client, env, event) else {
         return Ok(String::new());
     };
     match run_event(store, env, event, client, input) {
@@ -1933,6 +2311,7 @@ mod tests {
             path: "src/a.rs".into(),
             held: held.clone(),
             unreadable: None,
+            hidden: None,
         };
         let msg = deny_message("claude@shop", std::slice::from_ref(&conflict), true, 30);
         assert_eq!(
@@ -1966,6 +2345,7 @@ mod tests {
                     ..held.clone()
                 },
                 unreadable: None,
+                hidden: None,
             })
             .collect();
         let msg = deny_message("claude@shop", &many, true, 30);
@@ -1987,6 +2367,7 @@ mod tests {
                 path: "long/".repeat(300),
                 held,
                 unreadable: None,
+                hidden: None,
             }],
             true,
             30,
@@ -2014,6 +2395,7 @@ mod tests {
                 expires_at: "2026-11-10T10:30:00.000Z".into(),
             },
             unreadable: None,
+            hidden: None,
         };
         let msg = deny_message(
             "claude\"\u{e0001}hidden",
@@ -2044,5 +2426,37 @@ mod tests {
                 _ => assert_eq!(guard.unwrap().matcher, None),
             }
         }
+    }
+
+    #[test]
+    fn the_wrapper_path_is_read_back_from_a_quoted_command() {
+        for path in [
+            "/home/a/.another/hooks/another-hook.sh",
+            "/home/o'brien/my home/.another/hooks/another-hook.sh",
+        ] {
+            let command = format!("{} session-start --client claude", sh_quote(path));
+            assert_eq!(first_sh_word(&command).as_deref(), Some(path), "{command}");
+        }
+        assert_eq!(
+            first_sh_word("/usr/bin/fmt.sh --check").as_deref(),
+            Some("/usr/bin/fmt.sh")
+        );
+        assert_eq!(first_sh_word("'unterminated"), None);
+        let config = json!({ "hooks": {
+            "SessionStart": [{ "hooks": [
+                { "command": "'/x/hooks/another-hook.sh' session-start --client claude" },
+                { "command": "'/x/hooks/wyres-hook.sh' session-start --client claude" },
+                { "command": "notify.sh" },
+            ] }],
+            // Not an event Another manages, so not inspected (as in `install_into`).
+            "Stop": [{ "hooks": [
+                { "command": "'/y/hooks/another-hook.sh' prompt --client claude" },
+            ] }],
+        } });
+        assert_eq!(
+            wrapper_paths(Client::Claude, config.as_object().unwrap()),
+            vec![PathBuf::from("/x/hooks/another-hook.sh")],
+            "only current-name wrappers in managed events count"
+        );
     }
 }

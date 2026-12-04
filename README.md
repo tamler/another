@@ -79,6 +79,8 @@ another hook install --client claude,codex
 another hook status
 ```
 
+`another hook status` reads each client as installed, not installed or out of date. Out of date means the pack differs from what `hook install` would write now: a missing event, a changed entry, a wrapper problem, an invalid config shape, a leftover pre-rename Grok file, or a missing install-managed default such as Cursor `version` or a blank Codex `description`. Each difference gets its own line, followed by the `hook install` command that repairs it; an invalid config shape must be fixed by hand first. For a pack that belongs to another Another home, the repair command, including the one to run after a hand fix, shell-quotes that `ANOTHER_HOME`. A wrapper whose mode is not the 0755 that install sets is out of date. Status does not check Codex trust or whether hooks ran.
+
 `another hook uninstall --client claude,codex` removes them. A file you have not changed since install gets its backup back byte for byte. A file you have changed keeps your hooks and keys, and only Another's entries come out. See [client setup](docs/HOOKS.md) for the details.
 
 In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Hooks register client-based identities and show messages at session start, at prompts, and after a tool call. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
@@ -108,7 +110,9 @@ On macOS and Linux, `another doctor` also reads `ANOTHER_HOME` from the installe
 
 Daemon status reports healthy only when `/health` identifies this home's node. `another doctor` checks the service manager on both macOS and Linux.
 
-For upgrades and local source installs, see the [install guide](https://toanother.one/docs/install/) and [upgrade checklist](docs/DAEMON.md#upgrading). For a second machine, see [self-hosted federation](docs/FEDERATION.md); use the final hub URL for pairing and sync, since federation refuses HTTP redirects. A hub can read the messages it relays. [Authenticated remote peers](docs/REMOTE.md) and the [dashboard](docs/DASHBOARD.md) are experimental.
+For upgrades and local source installs, see the [install guide](https://toanother.one/docs/install/) and [upgrade checklist](docs/DAEMON.md#upgrading). For a second machine, see [self-hosted federation](docs/FEDERATION.md); use the final hub URL for pairing and sync, since federation refuses HTTP redirects. A hub can read the messages it relays. [Authenticated remote peers](docs/REMOTE.md) and the [dashboard](docs/DASHBOARD.md) are experimental. A remote token sees only the holds that reach into the projects its globs allow, in the hold list, the activity feed and the board, and a refusal by a hold it may not see names nobody (the optional `hidden` field on a hold conflict); other feed events stay node-wide, apart from the node's local actor contract records, which a remote reader never sees ([what a connection sees of holds](docs/REMOTE.md#what-a-connection-sees-of-holds)).
+
+Remote activity summaries exclude local-only actor contract records from counts and highlights, just as the remote activity feed excludes them.
 
 Normal builds expose only signed federation exchange. Library compatibility tests can enable the `another` crate's `test-support` feature to simulate an older unsigned node; workspace tests enable it automatically. Keep that feature off in shipped builds.
 
@@ -198,7 +202,9 @@ registered agent. [Upgrade safety](docs/DOCTOR.md).
 
 In explicit operator repair mode, edit hooks match the physical checkout while
 keeping its registered path spelling. If both a symlink and its resolved path
-are registered, the resolved-path row is preferred to preserve older holds.
+are registered, the resolved-path row is preferred to preserve older holds. A
+checkout the repair hook registers for the first time is stored under its
+resolved path, as `project ensure` and `agent register --project` store it.
 
 After upgrading, a missing working directory used in a weak wake match is
 resolved through its existing physical parent, including on Windows where that
@@ -333,7 +339,7 @@ Logs go to stderr: `info` and above for `another serve`, `warn` and above for ev
 | What needs the owner | `another needs [--brief] [--limit N] [--json]` (read-only, exits 1 when the list cannot be read and prints a CLI error object with `--json`. Database open failures include the hint `run another doctor`. [docs/NEEDS.md](docs/NEEDS.md)) |
 | Holds | `another hold acquire\|check\|renew\|release\|request-release`, `another holds` (conflicts exit with status 3; `--repo-wide` for a whole-project hold) |
 | Sessions and feed | `another heartbeat [--start\|--end [--keep]]`, `another activity [--since 3600] [--kinds mail,request] [--summary]`, `another stats [--since 48h]` (an unknown `--since` event id is a `not_found` error), `another board [--project P] [--since 24h]` (`--since` accepts bare seconds. The board requires an existing database and opens it read-only. [docs/ACTIVITY.md](docs/ACTIVITY.md), [docs/BOARD.md](docs/BOARD.md)) |
-| Hooks | `another hook install\|uninstall --client <c>\|all [--dry-run]`, `another hook status` |
+| Hooks | `another hook install\|uninstall --client <c>\|all [--dry-run]`, `another hook status` (installed vs out of date, including drift) |
 | Daemon | `another daemon install\|uninstall\|status\|restart` (launchd, systemd user unit, Task Scheduler), `another serve [--no-wake]`, and `another doctor` to check the whole installation without changing it ([docs/DOCTOR.md](docs/DOCTOR.md)) |
 | Resources | `another resources`, `another resource register`, `another borrow`, `another release`, `another orphans`, `another reap <target> [--confirm]` |
 | Remote peers | `another serve --auth`, `another remote up`, `another token create\|list\|revoke`, `another oauth approve\|deny\|list\|revoke`, `another audit` |
@@ -348,7 +354,7 @@ Logs go to stderr: `info` and above for `another serve`, `warn` and above for ev
 
 - **Agents** are unique per project and addressed as `name@project`, or `name@project@node` on other nodes. A bare `name` works when it is unambiguous; once a second project registers the same name it stops resolving, and [docs/ADDRESSING.md](docs/ADDRESSING.md) shows the error and the fix.
 - **Messages** are immutable and grouped in threads, with per-recipient read and ack state. **Requests** go `open → claimed → done`; claiming assigns an owner. They become `stale` past their due time and anyone may take them over. An ack records receipt, not completion: [docs/REQUESTS.md](docs/REQUESTS.md) walks through a worker that acks, claims, and crashes.
-- **Path holds** are expiring leases on project-relative globs of at most 4,096 bytes. Exclusive holds conflict with overlapping holds inside the same checkout (working directory); other worktrees and clones of the repository are separate and never block each other. The edit hook enforces them for client file edits; across machines, a clash is a warning, never a lock.
+- **Path holds** are expiring leases on project-relative globs of at most 4,096 bytes. Exclusive holds conflict with overlapping holds inside the same checkout (working directory); other worktrees and clones of the repository are separate and never block each other. Nested registered directories outside Git compare holds from the outer directory, and Git checkout boundaries still apply. The edit hook enforces them for client file edits; across machines, a clash is a warning, never a lock.
 - **Resources** are model and dev servers, ports, GPUs, containers and jobs, held by owner and borrower leases with TTLs. Orphans are listed, and only a human can reap them (`another reap … --confirm`); reaping is never remote.
 - **Event log**: every change is appended to a signed, chained, append-only log, and the query tables are projections of it. That log is what federation syncs.
 - [docs/GLOSSARY.md](docs/GLOSSARY.md) defines every term and sets the easily confused pairs side by side: an ack versus request ownership, a path hold versus a resource lease, and what expiry means for each.
@@ -394,12 +400,15 @@ and sources. Both scanners reject unsound, unmaintained, and yanked dependencies
 including transitive ones. Cargo-deny also rejects unknown sources and warns about
 duplicate versions. No advisories are ignored.
 
-For Rust callers, `another_core` exports `now_ms`, `fmt_ts`, `parse_ts` and
-`parse_duration`. The duration helper returns seconds and lets the caller choose
-whether to accept bare numbers. CLI durations, including `--since`, accept bare
-seconds or a suffix (`s`, `m`, `h`, `d` or `w`). Federation
+For Rust callers, `another_core` exports `now_ms`, `fmt_ts`, `parse_ts`,
+`parse_duration`, and `Since::parse` / `Since::parse_time`. The duration helper
+returns seconds and lets the caller choose whether to accept bare numbers.
+`Since::parse_time` accepts bare seconds, a duration with a suffix, or an
+RFC 3339 time, and rejects event IDs. CLI durations, including `--since`, accept
+bare seconds or a suffix (`s`, `m`, `h`, `d` or `w`). Federation
 requests use the store's clock, including a manual clock supplied by a caller.
-MCP `since` inputs also accept bare seconds. An unknown `--since` event id for
+MCP `since` inputs and dashboard timeline `since` / `until` filters also accept
+bare seconds, durations, or RFC 3339 times. An unknown `--since` event id for
 `another stats` is a `not_found` error, as for `activity`.
 
 Bearer-token creation and OAuth approval reject project globs that cannot compile
