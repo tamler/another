@@ -265,3 +265,80 @@ async fn an_explicit_cli_project_path_is_resolved_too() {
         "{board}"
     );
 }
+
+/// `agent register --project PATH` and then the repair hook run from the same directory
+/// under the other spelling: one git checkout stays one project and one agent. The repair
+/// hook used to register the checkout lexically, so a symlink (or on Windows a short name)
+/// split it into `shop` and `shop-link` (or `shop-2`), each with its own `claude@...`.
+#[test]
+fn an_alias_registration_and_the_repair_hook_agree_on_one_project() {
+    use std::io::Write;
+    let s = spellings();
+    let given = s.given.to_string_lossy().into_owned();
+    std::fs::create_dir_all(s.given.join(".git")).unwrap();
+    let elsewhere = s.home.parent().unwrap().to_path_buf();
+    let registered = cli(
+        &s.home,
+        &elsewhere,
+        &[
+            "agent",
+            "register",
+            "claude",
+            "--program",
+            "claude",
+            "--project",
+            &given,
+        ],
+    );
+    let user_home = elsewhere.join("user");
+    std::fs::create_dir_all(&user_home).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
+        .args([
+            "--unguarded-repair",
+            "hook",
+            "run",
+            "session-start",
+            "--client",
+            "claude",
+        ])
+        .current_dir(&elsewhere)
+        .env("ANOTHER_HOME", &s.home)
+        .env("HOME", &user_home)
+        .env_remove("ANOTHER_AGENT")
+        .env_remove("GROK_HOOK_EVENT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({ "session_id": "s1", "cwd": given })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let paths = project_paths(&s.home);
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    let agents: Vec<String> = Store::open(&s.home)
+        .unwrap()
+        .agents()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.address)
+        .collect();
+    assert_eq!(
+        agents,
+        vec![registered["address"].as_str().unwrap().to_string()]
+    );
+}
