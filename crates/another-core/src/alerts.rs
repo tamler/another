@@ -2016,7 +2016,10 @@ impl Dispatcher<'_> {
                 }
             };
             let sub = subs.iter().find(|s| s.id == row.sub_id);
-            if sub.is_some_and(|s| s.paused) {
+            // Paused now: not sent. Active now but not when claimed: the claim took no
+            // slot of the rate caps, so it is given back and the next claim, made against
+            // the file as it is now, reserves one or defers the row.
+            if sub.is_some_and(|s| s.paused || !active.contains(&s.id)) {
                 alerts.release(&row, &token)?;
                 continue;
             }
