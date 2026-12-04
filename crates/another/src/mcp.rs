@@ -24,6 +24,26 @@ use serde::{Deserialize, Serialize};
 pub struct AnotherMcp {
     store: Store,
     tool_router: ToolRouter<Self>,
+    policy: McpPolicy,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum McpPolicy {
+    Guarded,
+    ReadyWork { scope: Option<String> },
+    LegacyRepair,
+}
+
+impl McpPolicy {
+    fn allows(&self, name: &str) -> bool {
+        match self {
+            Self::Guarded => matches!(name, "another_identity" | "another_lease"),
+            Self::ReadyWork { .. } => {
+                matches!(name, "another_identity" | "another_lease" | "another_ready")
+            }
+            Self::LegacyRepair => name != "another_ready",
+        }
+    }
 }
 
 type ToolResult<T> = Result<Json<T>, String>;
@@ -62,9 +82,47 @@ fn tool_error(e: &another_core::Error) -> String {
 
 impl AnotherMcp {
     pub fn new(store: Store) -> Self {
+        Self::with_policy(store, false)
+    }
+
+    /// Explicit operator repair surface for legacy records, outside guarded participation.
+    pub fn legacy_repair(store: Store) -> Self {
+        Self::with_policy(store, true)
+    }
+
+    pub fn with_policy(store: Store, legacy_repair: bool) -> Self {
+        Self::with_surface(
+            store,
+            if legacy_repair {
+                McpPolicy::LegacyRepair
+            } else {
+                McpPolicy::Guarded
+            },
+        )
+    }
+
+    /// Read-only catalog used only by the explicit local stdio ready-work mode.
+    pub(crate) fn ready_work_stdio(store: Store, scope: Option<String>) -> Self {
+        Self::with_surface(store, McpPolicy::ReadyWork { scope })
+    }
+
+    fn with_surface(store: Store, policy: McpPolicy) -> Self {
+        let mut tool_router = Self::tool_router();
+        // Name-selected mutation needs the explicit repair handle in core too.
+        let store = if policy == McpPolicy::LegacyRepair {
+            store.unguarded_repair()
+        } else {
+            store
+        };
+        for tool in tool_router.list_all() {
+            if !policy.allows(tool.name.as_ref()) {
+                tool_router.disable_route(tool.name);
+            }
+        }
         Self {
             store,
-            tool_router: Self::tool_router(),
+            tool_router,
+            policy,
         }
     }
 
@@ -226,7 +284,7 @@ pub struct HoldPathsArgs {
     /// Renew/release only these holds (default: all of the agent's holds).
     #[serde(default)]
     pub hold_ids: Vec<String>,
-    /// Lease length in seconds (default 1800, clamped to 60..14400).
+    /// Checkout seconds (default 120, clamped to 30..86400).
     pub ttl_seconds: Option<i64>,
     /// Exclusive holds (default) conflict with any overlapping hold; shared ones only with exclusive.
     pub exclusive: Option<bool>,
@@ -270,7 +328,7 @@ pub struct HeartbeatArgs {
     /// Session is starting: records a session.started event.
     #[serde(default)]
     pub start: bool,
-    /// With end: keep resource leases (for servers meant to outlive the session).
+    /// Deprecated compatibility field. Session end always releases resource leases.
     #[serde(default)]
     pub keep_resources: bool,
     /// Session is ending: release all holds and mark the agent offline.
@@ -330,7 +388,7 @@ pub struct ResourceRegisterArgs {
     /// Exclusive resources cannot be borrowed by others (default: shared).
     #[serde(default)]
     pub exclusive: bool,
-    /// Lease length in seconds (default 1800, clamped to 60..86400); renew with resource_heartbeat.
+    /// Checkout seconds (default 120, clamped to 30..86400); renew exact subjects explicitly.
     pub ttl_seconds: Option<i64>,
     /// Free-form object: model, backend (metal|mlx|cpu|cuda), estimated_bytes, cmdline, ...
     /// At most 64 KiB as JSON.
@@ -419,7 +477,7 @@ pub struct QueueProposeArgs {
     pub scope: Option<String>,
     /// The done condition: what must be true for the item to be finished.
     pub done_when: Option<String>,
-    /// work (default) | security | data_loss. The last two are decided by the owner personally.
+    /// work (default) | security | data_loss. A keyed delegate may admit the last two; they are listed for the owner afterwards.
     pub kind: Option<QueueKind>,
 }
 
@@ -478,18 +536,96 @@ pub struct QueueListOut {
     pub items: Vec<QueueItem>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadyWorkArgs {
+    /// Optional queue scope. A connection restricted by the operator uses its configured scope.
+    pub scope: Option<String>,
+    /// Maximum summaries to return (default 20; valid range 1..=50).
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReadyWorkOut {
+    pub items: Vec<another_core::ReadyWorkSummary>,
+}
+
 fn resource_ref(raw: &str) -> another_core::Result<ResourceRef> {
     ResourceRef::parse(raw)
 }
 
+/// A project named by a **local** caller, spelled the way the CLI and hooks store it: an
+/// absolute path is resolved through symlinks and to its on-disk form (macOS `/var` is
+/// `/private/var`; Windows short names and `\\?\`), so one directory stays one project
+/// whichever entry point names it. A slug, or a path that cannot be resolved, is kept.
+///
+/// A remote caller's (`scope` set) project is kept exactly as given: `remote::authorize`
+/// checked that string against the token's project globs, and following a symlink could
+/// lead outside them.
+fn local_project(store: &Store, raw: String, remote: bool) -> String {
+    if remote || !std::path::Path::new(&raw).is_absolute() {
+        return raw;
+    }
+    crate::cli::project_dir(store, std::path::Path::new(&raw)).unwrap_or(raw)
+}
+
 #[tool_router(router = tool_router)]
 impl AnotherMcp {
+    #[tool(description = "Show this connection's actor coverage. No name can select an actor.")]
+    async fn another_identity(&self) -> ToolResult<serde_json::Value> {
+        Ok(Json(
+            serde_json::json!({"contract":"another.agent/1", "actor":null, "coverage":"NO_ACTOR: this MCP connection has no private per-actor binding; use the authenticated integration channel"}),
+        ))
+    }
+
+    #[tool(
+        description = "Lease operations require an authenticated per-actor connection binding. Refuses without it."
+    )]
+    async fn another_lease(&self) -> ToolResult<serde_json::Value> {
+        Err(tool_error(&another_core::Error::Forbidden(
+            "NO_ACTOR: this MCP connection has no private per-actor binding".into(),
+        )))
+    }
+
+    #[tool(
+        description = "List a bounded set of admitted, ready work summaries. Read-only and available only in local stdio --ready-work mode."
+    )]
+    async fn another_ready(
+        &self,
+        Parameters(args): Parameters<ReadyWorkArgs>,
+    ) -> ToolResult<ReadyWorkOut> {
+        let limit = args.limit.unwrap_or(20);
+        let scope = match &self.policy {
+            McpPolicy::ReadyWork { scope: Some(fixed) } => {
+                if args
+                    .scope
+                    .as_ref()
+                    .is_some_and(|requested| requested != fixed)
+                {
+                    return Err("ready-work scope is fixed for this connection".into());
+                }
+                Some(fixed.clone())
+            }
+            McpPolicy::ReadyWork { scope: None } => args.scope,
+            _ => return Err("another_ready requires local stdio --ready-work".into()),
+        };
+        self.run(move |store| {
+            store
+                .ready_work(scope.as_deref(), limit)
+                .map(|items| ReadyWorkOut { items })
+        })
+        .await
+    }
+
     #[tool(description = "Register a project by its absolute path (idempotent). Returns its slug.")]
     async fn ensure_project(
         &self,
         Parameters(a): Parameters<EnsureProjectArgs>,
     ) -> ToolResult<Project> {
-        self.run(move |s| s.ensure_project("mcp", &a.path)).await
+        let remote = crate::remote::current_scope().is_some();
+        self.run(move |s| s.ensure_project("mcp", &local_project(s, a.path, remote)))
+            .await
     }
 
     #[tool(
@@ -499,11 +635,12 @@ impl AnotherMcp {
         &self,
         Parameters(a): Parameters<RegisterAgentArgs>,
     ) -> ToolResult<Agent> {
+        let remote = crate::remote::current_scope().is_some();
         self.run(move |s| {
             s.register_agent(RegisterAgent {
                 name: a.name,
                 program: a.program,
-                project: a.project,
+                project: a.project.map(|p| local_project(s, p, remote)),
                 model: a.model,
                 description: a.description,
             })
@@ -651,20 +788,32 @@ impl AnotherMcp {
     ) -> ToolResult<HoldPathsOut> {
         let scope = crate::remote::current_scope();
         self.run(move |s| {
+            let remote = scope.is_some();
+            let project = a.project.clone().map(|p| local_project(s, p, remote));
             let need_project = || {
-                a.project.clone().ok_or_else(|| {
+                project.clone().ok_or_else(|| {
                     another_core::Error::Invalid("project is required for this action".into())
                 })
+            };
+            // A local caller's paths are resolved like the CLI's (symlinked spellings of
+            // the project, links inside it); a remote caller's are left as authorized.
+            let paths = |project: &str| {
+                if remote {
+                    a.paths.clone()
+                } else {
+                    crate::cli::resolve_hold_paths(s, project, a.paths.clone())
+                }
             };
             let mut out = HoldPathsOut::default();
             match a.action {
                 // A remote caller's refusals name no directory outside its own request.
                 HoldAction::Acquire => {
+                    let project = need_project()?;
                     let report = s.acquire_holds_scoped(
                         AcquireHolds {
                             agent: a.agent.clone(),
-                            project: need_project()?,
-                            paths: a.paths.clone(),
+                            paths: paths(&project),
+                            project,
                             ttl_seconds: a.ttl_seconds,
                             exclusive: a.exclusive.unwrap_or(true),
                             reason: a.reason.clone(),
@@ -679,10 +828,11 @@ impl AnotherMcp {
                     out.not_compared = report.not_compared;
                 }
                 HoldAction::Check => {
+                    let project = need_project()?;
                     out.conflicts = s.check_holds_scoped(
                         &a.agent,
-                        &need_project()?,
-                        &a.paths,
+                        &project,
+                        &paths(&project),
                         a.exclusive.unwrap_or(true),
                         scope.as_ref(),
                     )?;
@@ -721,11 +871,16 @@ impl AnotherMcp {
                     out.released.extend(done.released);
                     out.notes = done.notes;
                 }
+                // Remote callers: only holds their token may see (no sibling checkout
+                // outside its globs).
                 HoldAction::List => {
-                    out.holds = s.holds(HoldFilter {
-                        project: a.project.clone(),
-                        agent: None,
-                    })?
+                    out.holds = s.holds_scoped(
+                        HoldFilter {
+                            project: project.clone(),
+                            agent: None,
+                        },
+                        scope.as_ref(),
+                    )?
                 }
             }
             Ok(out)
@@ -767,6 +922,7 @@ impl AnotherMcp {
         &self,
         Parameters(a): Parameters<ResourceRegisterArgs>,
     ) -> ToolResult<LeaseOutcome> {
+        let remote = crate::remote::current_scope().is_some();
         self.run(move |s| {
             s.register_resource(RegisterResource {
                 agent: a.agent,
@@ -775,7 +931,7 @@ impl AnotherMcp {
                 endpoint: a.endpoint,
                 port: a.port,
                 pid: a.pid,
-                project: a.project,
+                project: a.project.map(|p| local_project(s, p, remote)),
                 purpose: a.purpose,
                 mode: if a.exclusive {
                     LeaseMode::Exclusive
@@ -797,12 +953,13 @@ impl AnotherMcp {
         &self,
         Parameters(a): Parameters<ResourceFindArgs>,
     ) -> ToolResult<ResourcesOut> {
+        let remote = crate::remote::current_scope().is_some();
         self.run(move |s| {
             Ok(ResourcesOut {
                 resources: s.find_resources(ResourceFilter {
                     kind: a.kind,
                     query: a.query,
-                    project: a.project,
+                    project: a.project.map(|p| local_project(s, p, remote)),
                     include_released: a.include_released,
                     local_only: a.local_only,
                 })?,
@@ -902,6 +1059,7 @@ impl AnotherMcp {
         &self,
         Parameters(a): Parameters<WhatsNewArgs>,
     ) -> ToolResult<another_core::WhatsNew> {
+        let scope = crate::remote::current_scope();
         self.run(move |s| {
             let agent = a.agent.ok_or_else(|| {
                 another_core::Error::Invalid(
@@ -912,7 +1070,8 @@ impl AnotherMcp {
                 Some(v) => Some(Since::parse(&v, s.now())?),
                 None => None,
             };
-            s.whats_new(&agent, since, a.limit.unwrap_or(10))
+            // Remote callers: hold activity only for holds their token may see.
+            s.whats_new_scoped(&agent, since, a.limit.unwrap_or(10), scope.as_ref())
         })
         .await
     }
@@ -926,13 +1085,19 @@ impl AnotherMcp {
         &self,
         Parameters(a): Parameters<ActivityFeedArgs>,
     ) -> ToolResult<ActivityFeed> {
+        let scope = crate::remote::current_scope();
         self.run(move |s| {
             let since = a.since.map(|v| Since::parse(&v, s.now())).transpose()?;
-            s.activity(ActivityQuery {
-                since,
-                limit: a.limit.unwrap_or(50),
-                kinds: a.kinds,
-            })
+            // A remote caller never reads the node's actor contract records, and sees hold
+            // events only for holds its token may see.
+            s.activity_scoped(
+                ActivityQuery {
+                    since,
+                    limit: a.limit.unwrap_or(50),
+                    kinds: a.kinds,
+                },
+                scope.as_ref(),
+            )
         })
         .await
     }
@@ -945,9 +1110,10 @@ impl AnotherMcp {
         &self,
         Parameters(a): Parameters<ActivitySummarizeArgs>,
     ) -> ToolResult<ActivitySummary> {
+        let scope = crate::remote::current_scope();
         self.run(move |s| {
             let since = a.since.map(|v| Since::parse(&v, s.now())).transpose()?;
-            s.activity_summary(since)
+            s.activity_summary_scoped(since, scope.as_ref())
         })
         .await
     }
@@ -963,9 +1129,10 @@ impl AnotherMcp {
         Parameters(a): Parameters<WorkBoardArgs>,
     ) -> ToolResult<another_core::Board> {
         // A remote caller is held to the one project its globs allowed (checked before this
-        // runs). Its board is confined: no sibling checkouts, and agent names, projects and
-        // patterns from other projects are hidden.
-        let remote = crate::remote::current_scope().is_some();
+        // runs). Its board is confined: agents and requests of that project only, holds of
+        // its checkout only when the token may see them, other names hidden.
+        let scope = crate::remote::current_scope();
+        let remote = scope.is_some();
         self.run(move |s| {
             let since_ms = match a.since {
                 None => None,
@@ -979,8 +1146,9 @@ impl AnotherMcp {
                 },
             };
             s.board(another_core::BoardQuery {
-                project: a.project,
+                project: a.project.map(|p| local_project(s, p, remote)),
                 confined: remote,
+                scope,
                 since_ms,
                 limit: a.limit.unwrap_or(0),
             })
@@ -1116,21 +1284,24 @@ impl AnotherMcp {
     }
 }
 
-#[tool_handler(router = self.tool_router, name = "another", instructions = "Another coordinates agents on this node, including hosted chat apps, through messaging, holds and shared resources. \
-Call whats_new first and follow its next field; if nothing is waiting, stop. \
-Send mail with send_message, acknowledge messages you have handled, and claim_request before \
-working a request. hold_paths before editing files another agent in the same directory might touch. Before starting \
-a server or job, call resource_find and borrow what is already running. Local agents take work \
-with queue_next, finish it with queue_update, and record work nobody asked for with \
-queue_propose instead of starting it. A hosted connection \
-acts as exactly one agent: omit the agent field and it is filled in. Reaping is never remote. \
-Errors are {\"error\":{\"code\",\"message\",\"hint\"}}; follow hint.")]
+#[tool_handler(router = self.tool_router, name = "another", instructions = "Default MCP exposes identity and lease diagnostics only. Names are not actor authority. Participating mutations require the private another.agent/1 adapter channel; unsupported carriage refuses NO_ACTOR. Explicit operator repair is outside guarded participation. Reaping is never remote.")]
 impl ServerHandler for AnotherMcp {
     async fn call_tool(
         &self,
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if !self.policy.allows(request.name.as_ref()) {
+            let reason = if request.name.as_ref() == "another_ready" {
+                "another_ready is available only with local stdio --ready-work"
+            } else {
+                "NO_ACTOR: legacy MCP mutations require explicit operator repair mode; names are not actor proof"
+            };
+            return Ok(CallToolResult::error(vec![ContentBlock::text(tool_error(
+                &another_core::Error::Forbidden(reason.into()),
+            ))])
+            .into());
+        }
         let peer = context
             .extensions
             .get::<axum::http::request::Parts>()
@@ -1197,5 +1368,87 @@ impl ServerHandler for AnotherMcp {
         }
         remote::audit(&self.store, record).await;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tools a remote connection is denied by `remote::authorize`'s catch-all arm, on
+    /// purpose: the queue is the owner's and the node's agents' (QUEUE.md), and the actor
+    /// contract tools belong to this node's local actors, never a remote reader (SPEC-B7);
+    /// `another_ready` is offered only on the local stdio ready-work surface.
+    const DENIED_BY_DEFAULT: &[&str] = &[
+        "another_identity",
+        "another_lease",
+        "another_ready",
+        "queue_list",
+        "queue_next",
+        "queue_propose",
+        "queue_update",
+    ];
+
+    /// FLE-23 I3 (folded into M-H): every tool this server offers has a decision for remote
+    /// callers. A tool reaches `authorize`'s catch-all arm only if it is listed above, so a
+    /// new tool cannot become remote-denied, or remote-allowed, by accident; the list holds
+    /// no stale names.
+    #[test]
+    fn every_tool_has_a_remote_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let scope = another_core::TokenScope {
+            token_id: "t".into(),
+            agent_id: "a".into(),
+            agent: "bot".into(),
+            project_globs: Vec::new(),
+        };
+        // The whole router, before any policy disables a route: every tool this server
+        // defines, whichever surface offers it.
+        let tools: Vec<String> = AnotherMcp::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert!(tools.len() > DENIED_BY_DEFAULT.len(), "{tools:?}");
+        for name in DENIED_BY_DEFAULT {
+            assert!(tools.iter().any(|t| t == name), "{name} is not a tool");
+        }
+        for tool in &tools {
+            let mut args = serde_json::Map::new();
+            let fell_through = match remote::authorize(&store, &scope, tool, &mut args) {
+                Err(reason) => reason.starts_with(&format!("tool {tool:?} is not available")),
+                Ok(()) => false,
+            };
+            assert_eq!(
+                fell_through,
+                DENIED_BY_DEFAULT.contains(&tool.as_str()),
+                "{tool}: give it an arm in remote::authorize, or list it in DENIED_BY_DEFAULT"
+            );
+        }
+    }
+
+    /// A remote caller's project is used exactly as authorized; a local caller's absolute
+    /// path is resolved through symlinks the way the CLI resolves it.
+    #[cfg(unix)]
+    #[test]
+    fn only_local_callers_get_project_paths_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let store = Store::open_in_memory(another_core::Clock::System).unwrap();
+        let given = link.to_string_lossy().into_owned();
+
+        assert_eq!(local_project(&store, given.clone(), true), given);
+        let local = local_project(&store, given.clone(), false);
+        assert_ne!(local, given);
+        assert_eq!(
+            std::path::Path::new(&local),
+            real.canonicalize().unwrap().as_path()
+        );
+        // Slugs pass through either way.
+        assert_eq!(local_project(&store, "shop".into(), false), "shop");
     }
 }

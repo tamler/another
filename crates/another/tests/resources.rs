@@ -13,13 +13,17 @@ use rmcp::ServiceExt;
 use serde_json::{json, Value};
 
 fn another(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_another"))
-        .args(args)
-        .env("ANOTHER_HOME", home)
-        .env_remove("ANOTHER_AGENT")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+    {
+        let mut legacy_fixture_command = Command::new(env!("CARGO_BIN_EXE_another"));
+        legacy_fixture_command.arg("--unguarded-repair");
+        legacy_fixture_command
+    }
+    .args(args)
+    .env("ANOTHER_HOME", home)
+    .env_remove("ANOTHER_AGENT")
+    .stdin(Stdio::null())
+    .output()
+    .unwrap()
 }
 
 fn json(home: &Path, args: &[&str]) -> Value {
@@ -129,9 +133,9 @@ fn resource_cli_flow() {
     assert_eq!(rel["outcome"], "transferred");
     assert_eq!(rel["resource"]["owner"], "bob");
 
-    // Session end releases resource leases unless --keep.
+    // The old keep flag no longer delays session release.
     json(home, &["heartbeat", "--agent", "bob", "--end", "--keep"]);
-    assert_eq!(json(home, &["resources"])[0]["status"], "live");
+    assert_eq!(json(home, &["resources"])[0]["status"], "lapsed");
     json(home, &["heartbeat", "--agent", "bob", "--end"]);
     assert_eq!(json(home, &["resources"])[0]["status"], "lapsed");
 
@@ -216,6 +220,103 @@ fn reap_requires_lapse_grace_and_confirmation() {
         .any(|i| i["kind"] == "resource.reaped"));
 }
 
+/// #336 review P1-2: a pid recorded before the v20 upgrade may name a different process
+/// now, so the plan names that and a confirmed reap does not signal it, even past grace.
+#[test]
+fn reap_refuses_a_pid_recorded_before_the_v20_upgrade() {
+    #[cfg(windows)]
+    hosted_ci::require_hosted_runner();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    setup(home);
+    let mut child = sleeper();
+    let pid = child.id().to_string();
+    let reg = json(
+        home,
+        &[
+            "resource", "register", "long_job", "old-run", "--agent", "alice", "--pid", &pid,
+        ],
+    );
+    let id = reg["resource"]["resource_id"].as_str().unwrap().to_string();
+    json(home, &["release", &id, "--agent", "alice"]);
+    rusqlite::Connection::open(home.join(another_core::DB_FILE))
+        .unwrap()
+        .execute(
+            "UPDATE resources SET pid_unverified = 1 WHERE resource_id = ?1",
+            [&id],
+        )
+        .unwrap();
+
+    let plan = json(home, &["reap", &id, "--grace", "0"]);
+    assert_eq!(plan["eligible"], false, "{plan}");
+    assert!(
+        plan["blockers"].as_array().unwrap().iter().any(|b| b
+            .as_str()
+            .unwrap()
+            .contains("recorded before the v20 upgrade")),
+        "{plan}"
+    );
+    let refused = another(home, &["reap", &id, "--grace", "0", "--confirm"]);
+    assert!(!refused.status.success());
+    assert!(child.try_wait().unwrap().is_none(), "still running");
+    drop(child.stdin.take());
+    child.wait().unwrap();
+
+    // #336 rv3 P1-2: the recovery command the blocker prints runs as written, once a
+    // registered agent fills its placeholder, with no flag added by this test's helper.
+    let blocker = plan["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|b| b.contains("recorded before the v20 upgrade"))
+        .unwrap();
+    let command = blocker
+        .split('`')
+        .nth(1)
+        .unwrap_or_else(|| panic!("no command in {blocker:?}"));
+    let words: Vec<&str> = command.split_whitespace().collect();
+    assert_eq!(words[0], "another", "{command}");
+    assert!(words.contains(&"--unguarded-repair"), "{command}");
+    assert!(words.contains(&"<agent>"), "{command}");
+    let args: Vec<&str> = words[1..]
+        .iter()
+        .map(|w| if *w == "<agent>" { "bob" } else { *w })
+        .collect();
+    let without_repair: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|w| *w != "--unguarded-repair")
+        .collect();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_another"))
+            .args(args)
+            .env("ANOTHER_HOME", home)
+            .env_remove("ANOTHER_AGENT")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    assert!(
+        !run(&without_repair).status.success(),
+        "the repair flag is required"
+    );
+    let out = run(&args);
+    assert!(
+        out.status.success(),
+        "{command}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = json(home, &["reap", &id, "--grace", "0"]);
+    assert_eq!(after["eligible"], false, "{after}");
+    let orphans = json(home, &["orphans", "--no-scan"]);
+    assert!(
+        !orphans.to_string().contains(&id),
+        "a resource marked stopped is no longer an orphan: {orphans}"
+    );
+}
+
 #[tokio::test]
 async fn mcp_reap_never_terminates() {
     hosted_ci::require_hosted_runner();
@@ -240,10 +341,13 @@ async fn mcp_reap_never_terminates() {
     let id = reg["resource"]["resource_id"].as_str().unwrap().to_string();
     json(&home, &["release", &id, "--agent", "alice"]);
 
-    let store = Store::open(&home).unwrap();
+    let store = Store::open(&home).unwrap().unguarded_repair();
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let server = AnotherMcp::new(store).serve(server_io).await.unwrap();
+        let server = AnotherMcp::legacy_repair(store)
+            .serve(server_io)
+            .await
+            .unwrap();
         let _ = server.waiting().await;
     });
     let client = ClientConfig::default().serve(client_io).await.unwrap();

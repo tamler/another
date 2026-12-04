@@ -36,7 +36,7 @@ impl Node {
     fn at(dir: &Path, home: &str, name: &str) -> Node {
         let home = dir.join(home);
         let (clock, _) = Clock::manual(T0);
-        let test_support::Node { store, db } = test_support::Node::open(&home, name, clock);
+        let test_support::Node { store, db } = test_support::Node::open_repair(&home, name, clock);
         Node { store, db }
     }
 

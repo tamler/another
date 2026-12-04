@@ -26,7 +26,9 @@ struct Node {
 fn node(name: &str) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let (clock, handle) = Clock::manual(T0);
-    let store = Store::open_with_clock(dir.path(), clock).unwrap();
+    let store = Store::open_with_clock(dir.path(), clock)
+        .unwrap()
+        .unguarded_repair();
     store.set_node_name(name).unwrap();
     Node {
         dir,
@@ -146,6 +148,386 @@ fn pair_with(hub: &Node, spoke: &Node, perms: &[Perm]) {
 
 fn pair(hub: &Node, spoke: &Node) {
     pair_with(hub, spoke, &Perm::ALL);
+}
+
+#[test]
+fn last_pushed_event_id_tracks_the_last_accepted_event() {
+    let hub = node("hub");
+    let spoke = node("spoke");
+    pair(&hub, &spoke);
+    let hub_id = hub.id();
+    assert_eq!(spoke.store.last_pushed_event_id().unwrap(), None);
+    spoke.register("worker");
+    let (events, _, _) = spoke
+        .store
+        .outbound_events_within(0, 500, PUSH_BATCH_BUDGET_BYTES)
+        .unwrap();
+    let accepted = events.last().unwrap().event_id.as_str();
+    assert_eq!(push(&hub, &spoke).accepted, events.len());
+    assert_eq!(
+        spoke.store.last_pushed_event_id().unwrap().as_deref(),
+        Some(accepted)
+    );
+    let cursors = spoke.store.push_cursor(&hub_id).unwrap();
+    let Node { dir, store, .. } = spoke;
+    drop(store);
+    let reopened = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.last_pushed_event_id().unwrap().as_deref(),
+        Some(accepted)
+    );
+    assert_eq!(
+        reopened.pull_anchors().unwrap().pushed.as_deref(),
+        Some(accepted)
+    );
+    assert_eq!(reopened.push_cursor(&hub_id).unwrap(), cursors);
+}
+
+#[test]
+fn record_sync_complete_updates_only_the_hub_after_both_halves() {
+    let hub = node("hub");
+    let spoke = node("spoke");
+    pair(&hub, &spoke);
+    sync(&hub, &spoke);
+    assert_eq!(spoke.store.peers().unwrap()[0].last_sync_at, None);
+    hub.store.record_sync_complete(&spoke.id()).unwrap();
+    assert_eq!(hub.store.peers().unwrap()[0].last_sync_at, None);
+
+    spoke.store.record_sync_complete(&hub.id()).unwrap();
+    let first = spoke.store.peers().unwrap()[0].last_sync_at.clone();
+    assert!(first.is_some());
+    spoke.clock.store(T0 + 1000, Ordering::SeqCst);
+    sync(&hub, &spoke);
+    assert_eq!(spoke.store.peers().unwrap()[0].last_sync_at, first);
+    spoke.store.record_sync_complete(&hub.id()).unwrap();
+    let reopened = Store::open(spoke.dir.path()).unwrap();
+    assert!(reopened.peers().unwrap()[0].last_sync_at > first);
+    assert_eq!(
+        reopened.peers().unwrap()[0].last_sync_at,
+        spoke.store.peers().unwrap()[0].last_sync_at
+    );
+}
+
+#[test]
+fn record_resync_replaces_and_clears_both_anchors_after_reset() {
+    let hub = node("hub");
+    let spoke = node("spoke");
+    pair(&hub, &spoke);
+    spoke.register("worker");
+    sync(&hub, &spoke);
+    let hub_id = hub.id();
+    let old = spoke.store.pull_anchors().unwrap();
+    let before = spoke.store.push_cursor(&hub_id).unwrap();
+    assert!(before.0 > 0 && before.1 > 0);
+    spoke.store.reset_sync_cursors(&hub_id).unwrap();
+    spoke.store.reset_sync_cursors(&hub_id).unwrap();
+    assert_eq!(spoke.store.push_cursor(&hub_id).unwrap(), (0, 0));
+    assert_eq!(spoke.store.pull_anchors().unwrap(), old);
+
+    hub.register("after-reset");
+    let replay = hub.store.pull_for(&spoke.id(), 0, 500).unwrap();
+    let received = replay.events.last().unwrap();
+    assert_ne!(Some(&received.event_id), old.received.as_ref());
+    let report = spoke
+        .store
+        .ingest(&hub_id, &replay.events, &replay.nodes)
+        .unwrap();
+    assert!(report.duplicates > 0);
+    assert_eq!(report.accepted, 1);
+    let pushed = old.pushed.as_deref().unwrap();
+    spoke
+        .store
+        .advance_pull(&hub_id, replay.cursor, None)
+        .unwrap();
+    spoke.store.advance_push(&hub_id, before.0, None).unwrap();
+    spoke
+        .store
+        .record_resync(
+            &hub_id,
+            Some((&received.event_id, received.seq)),
+            Some(pushed),
+        )
+        .unwrap();
+    let spoke_id = spoke.id();
+    let Node { dir, store, .. } = spoke;
+    drop(store);
+    let reopened = Store::open(dir.path()).unwrap();
+    let anchors = reopened.pull_anchors().unwrap();
+    assert_eq!(
+        anchors.received.as_deref(),
+        Some(received.event_id.as_str())
+    );
+    assert_eq!(anchors.received_seq, Some(received.seq));
+    assert_eq!(anchors.pushed.as_deref(), Some(pushed));
+    assert_eq!(
+        reopened.push_cursor(&hub_id).unwrap(),
+        (before.0, replay.cursor)
+    );
+    assert!(
+        !hub.store
+            .pull_for_from(&spoke_id, replay.cursor, &anchors, 500)
+            .unwrap()
+            .reset
+    );
+
+    reopened.record_resync(&hub_id, None, None).unwrap();
+    assert_eq!(reopened.last_relayed_event_id().unwrap(), None);
+    assert_eq!(reopened.last_pushed_event_id().unwrap(), None);
+    assert_eq!(reopened.pull_anchors().unwrap().received_seq, None);
+}
+
+#[test]
+fn pull_page_boundaries_and_reset_checks() {
+    let hub = node("hub");
+    let spoke = node("spoke");
+    pair(&hub, &spoke);
+    let peer = spoke.id();
+    let none = PullAnchors::default();
+    let page = |after, anchors: &PullAnchors, limit, budget| {
+        let (page, skipped) = hub
+            .store
+            .pull_page(&peer, after, anchors, limit, budget)
+            .unwrap();
+        assert!(skipped.is_empty());
+        page
+    };
+
+    // Keep the pairing rows but model a hub whose event log was lost.
+    hub.sql().execute("DELETE FROM events", []).unwrap();
+    let empty = page(0, &none, 1, usize::MAX);
+    assert!(empty.events.is_empty() && !empty.more && !empty.reset);
+    assert_eq!(empty.cursor, 0);
+    assert!(page(1, &none, 1, usize::MAX).reset);
+
+    hub.register("first");
+    hub.register("last");
+    let events = wire_events_of(&hub.sql(), &hub.id());
+    let [first, last] = events.as_slice() else {
+        panic!("expected two registration events");
+    };
+    for (limit, budget) in [(1, usize::MAX), (2, 0)] {
+        let one = page(0, &none, limit, budget);
+        assert!(one.more && !one.reset);
+        assert_eq!(one.cursor, first.seq);
+        assert_eq!(one.events.len(), 1);
+        assert_eq!(one.events[0].event_id, first.event_id);
+    }
+    let both = page(0, &none, 2, usize::MAX);
+    assert_eq!(both.events.len(), 2);
+    assert_eq!(both.events[1].event_id, last.event_id);
+    assert_eq!(both.cursor, last.seq);
+    // A count-saturated page asks for one follow-up even at the end of the log.
+    assert!(both.more);
+    let tail = page(first.seq, &none, 2, usize::MAX);
+    assert_eq!(tail.events.len(), 1);
+    assert_eq!(tail.events[0].event_id, last.event_id);
+    assert_eq!(tail.cursor, last.seq);
+    assert!(!tail.more);
+    let end = page(last.seq, &none, 2, usize::MAX);
+    assert!(end.events.is_empty() && !end.more && !end.reset);
+    assert_eq!(end.cursor, last.seq);
+
+    let anchors = PullAnchors {
+        received: Some(last.event_id.clone()),
+        received_seq: Some(last.seq),
+        pushed: None,
+    };
+    assert!(!page(last.seq, &anchors, 2, usize::MAX).reset);
+    let moved = PullAnchors {
+        received_seq: Some(first.seq),
+        ..anchors
+    };
+    let missing_received = PullAnchors {
+        received: Some("missing".into()),
+        ..PullAnchors::default()
+    };
+    let missing_pushed = PullAnchors {
+        pushed: Some("missing".into()),
+        ..PullAnchors::default()
+    };
+    for (after, anchors) in [
+        (last.seq + 1, &none),
+        (last.seq, &moved),
+        (last.seq, &missing_received),
+        (0, &missing_pushed),
+    ] {
+        let reset = page(after, anchors, 2, usize::MAX);
+        assert!(reset.reset && reset.events.is_empty() && !reset.more);
+        assert_eq!(reset.cursor, 0);
+    }
+    assert!(!page(0, &missing_received, 2, usize::MAX).reset);
+}
+
+#[test]
+fn advance_pull_keeps_the_received_anchor_on_empty_and_repeated_pages() {
+    let hub = node("hub");
+    let spoke = node("spoke");
+    pair(&hub, &spoke);
+    let hub_id = hub.id();
+    let spoke_id = spoke.id();
+    assert_eq!(spoke.store.last_relayed_event_id().unwrap(), None);
+    assert_eq!(spoke.store.pull_anchors().unwrap(), PullAnchors::default());
+    hub.register("worker");
+    let page = hub.store.pull_for(&spoke_id, 0, 500).unwrap();
+    let last = page.events.last().unwrap();
+    let report = spoke
+        .store
+        .ingest(&hub_id, &page.events, &page.nodes)
+        .unwrap();
+    assert_eq!(report.accepted, page.events.len());
+    assert!(report.rejected.is_empty());
+    let received = Some(last.event_id.clone());
+    assert_eq!(spoke.store.last_relayed_event_id().unwrap(), received);
+    assert_eq!(spoke.store.pull_anchors().unwrap().received_seq, None);
+
+    let anchor = Some((last.event_id.as_str(), last.seq));
+    for cursor in [page.cursor, page.cursor + 1, page.cursor] {
+        spoke.store.advance_pull(&hub_id, cursor, anchor).unwrap();
+    }
+    spoke
+        .store
+        .advance_pull(&hub_id, page.cursor + 2, None)
+        .unwrap();
+    spoke.store.advance_pull(&hub_id, 0, None).unwrap();
+    assert_eq!(spoke.stored("peer.anchored", &spoke_id).len(), 1);
+    let Node { dir, store, .. } = spoke;
+    drop(store);
+    let reopened = Store::open(dir.path()).unwrap();
+    assert_eq!(reopened.push_cursor(&hub_id).unwrap(), (0, page.cursor + 2));
+    assert_eq!(reopened.last_relayed_event_id().unwrap(), received);
+    assert_eq!(
+        reopened.pull_anchors().unwrap(),
+        PullAnchors {
+            received,
+            received_seq: Some(last.seq),
+            pushed: None
+        }
+    );
+}
+
+#[test]
+fn advance_push_past_rolls_back_cursor_and_marker_when_audit_fails() {
+    let hub = node("hub");
+    let spoke = node("spoke");
+    pair(&hub, &spoke);
+    let hub_id = hub.id();
+    let spoke_id = spoke.id();
+    spoke.register("first");
+    push(&hub, &spoke);
+    let prior = spoke.store.push_cursor(&hub_id).unwrap();
+    let prior_anchor = spoke.store.last_pushed_event_id().unwrap();
+    assert!(prior.0 > 0 && prior_anchor.is_some());
+    spoke.register("oversized");
+    let oversized = spoke.grow_last("agent.registered", "description", 9 * MIB);
+    spoke.register("last");
+    let (events, high, skipped) = spoke
+        .store
+        .outbound_events_within(prior.0, 500, usize::MAX)
+        .unwrap();
+    assert_eq!(skipped.len(), 1);
+    let last = events.last().unwrap();
+    assert!(last.seq > oversized.seq);
+    let report = hub.store.ingest(&spoke_id, &events, &[]).unwrap();
+    assert_eq!(report.accepted, events.len());
+    let accepted = Some(last.event_id.as_str());
+    let conn = spoke.sql();
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_skip_audit BEFORE INSERT ON audit_log
+         WHEN NEW.operation = 'sync skip'
+         BEGIN SELECT RAISE(ABORT, 'test audit failure'); END;",
+    )
+    .unwrap();
+    let err = spoke
+        .store
+        .advance_push_past(&hub_id, high, accepted, &skipped)
+        .unwrap_err();
+    assert!(err.to_string().contains("test audit failure"), "{err}");
+    assert_eq!(spoke.store.push_cursor(&hub_id).unwrap(), prior);
+    assert_eq!(spoke.store.last_pushed_event_id().unwrap(), prior_anchor);
+    assert!(spoke.named("sync.skipped", &spoke_id).is_empty());
+    conn.execute_batch("DROP TRIGGER refuse_skip_audit")
+        .unwrap();
+    drop(conn);
+
+    for cursor in [high, high, prior.0] {
+        spoke
+            .store
+            .advance_push_past(&hub_id, cursor, accepted, &skipped)
+            .unwrap();
+    }
+    spoke.store.advance_push(&hub_id, high, accepted).unwrap();
+    spoke.store.advance_push(&hub_id, 0, None).unwrap();
+    assert_eq!(spoke.named("sync.skipped", &spoke_id), [oversized.event_id]);
+    assert_eq!(spoke.stored("peer.pushed", &spoke_id).len(), 2);
+    assert_eq!(
+        spoke.count("SELECT count(*) FROM audit_log WHERE operation = 'sync skip'"),
+        1
+    );
+    let Node { dir, store, .. } = spoke;
+    drop(store);
+    let reopened = Store::open(dir.path()).unwrap();
+    assert_eq!(reopened.push_cursor(&hub_id).unwrap(), (high, prior.1));
+    assert_eq!(
+        reopened.last_pushed_event_id().unwrap().as_deref(),
+        accepted
+    );
+}
+
+#[test]
+fn pull_answer_persists_the_skip_before_returning_and_retries_idempotently() {
+    let hub = node("hub");
+    let spoke = node("spoke");
+    pair(&hub, &spoke);
+    let peer = spoke.id();
+    let none = PullAnchors::default();
+    let start = hub.store.pull_for(&peer, 0, 500).unwrap().cursor;
+    hub.register("oversized");
+    let oversized = hub.grow_last("agent.registered", "description", PULL_BODY_LIMIT_BYTES);
+    let (scan, skipped) = hub
+        .store
+        .pull_page(&peer, start, &none, 500, usize::MAX)
+        .unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(scan.cursor, oversized.seq);
+    assert!(scan.events.is_empty() && scan.more && !scan.reset);
+    assert!(hub.named("sync.skipped", &hub.id()).is_empty());
+
+    let conn = hub.sql();
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_skip_audit BEFORE INSERT ON audit_log
+         WHEN NEW.operation = 'sync skip'
+         BEGIN SELECT RAISE(ABORT, 'test audit failure'); END;",
+    )
+    .unwrap();
+    let err = hub
+        .store
+        .pull_answer(&peer, start, &none, 500, usize::MAX)
+        .unwrap_err();
+    assert!(err.to_string().contains("test audit failure"), "{err}");
+    assert!(hub.named("sync.skipped", &hub.id()).is_empty());
+    conn.execute_batch("DROP TRIGGER refuse_skip_audit")
+        .unwrap();
+
+    let answer = hub
+        .store
+        .pull_answer(&peer, start, &none, 500, usize::MAX)
+        .unwrap();
+    assert_eq!(answer.cursor, scan.cursor);
+    assert!(answer.events.is_empty() && answer.more && !answer.reset);
+    for after in [answer.cursor, start] {
+        let follow_up = hub
+            .store
+            .pull_answer(&peer, after, &none, 500, usize::MAX)
+            .unwrap();
+        assert_eq!(follow_up.events.len(), 1);
+        assert_eq!(follow_up.events[0].kind, "sync.skipped");
+        assert_eq!(follow_up.cursor, follow_up.events[0].seq);
+    }
+    assert_eq!(hub.named("sync.skipped", &hub.id()), [oversized.event_id]);
+    assert_eq!(
+        hub.count("SELECT count(*) FROM audit_log WHERE operation = 'sync skip'"),
+        1
+    );
 }
 
 fn add(total: &mut IngestReport, r: IngestReport) {

@@ -398,9 +398,13 @@ pub struct IngestReport {
     pub accepted: usize,
     pub duplicates: usize,
     pub rejected: Vec<Rejected>,
+    /// Refused hold events that named an object owned by another node.
+    #[serde(default)]
+    pub hold_refused: u32,
     /// Events that were accepted, stored and relayed, but not applied to this node's read
-    /// models: a hold whose pattern is over the limit or does not compile. Counted in
-    /// `accepted`. Absent when empty, and from older builds.
+    /// models: an oversized hold pattern, or lifecycle ids owned by another node.
+    /// A mixed lifecycle event still applies its owned ids. Counted in `accepted`.
+    /// Absent when empty, and from older builds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_applied: Vec<Rejected>,
 }
@@ -488,6 +492,11 @@ fn classify(kind: &str, payload: &Value, origin: &str) -> Share {
         //   they are evidence for this node's `another stats` only.
         "token" | "peer" | "oauth" | "queue" | "push" | "transport" => return Share::Never,
         _ => {}
+    }
+    // The actor contract's private records (SPEC-B7) name local paths, outbox grants and
+    // participant ids. An actor's `agent.registered` directory entry still federates.
+    if crate::activity::is_local_only(kind) {
+        return Share::Never;
     }
     match kind {
         "node.created" | "node.renamed" | "project.ensured" | "agent.registered" => {
@@ -757,7 +766,7 @@ fn upsert_node(tx: &Tx<'_>, node: &NodeEntry) -> Result<()> {
     }
 }
 
-fn wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WireEvent> {
+pub(crate) fn wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WireEvent> {
     Ok(WireEvent {
         seq: r.get(0)?,
         event_id: r.get(1)?,
@@ -860,6 +869,48 @@ fn peer_row(conn: &Connection, node_id: &str) -> Result<Option<PeerRow>> {
         )
         .optional()?
         .map(|(role, perms, revoked)| (role, perms_of(&perms), revoked)))
+}
+
+/// How far a signed request's time may be from the hub's clock, either way.
+const REQUEST_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// A hub keeps the nonces of a node's signed requests whose time is at most this far below
+/// the highest time it accepted from that node, and refuses a request older than that.
+/// Twice the window: a spoke whose clock steps back by less than this is still served.
+pub const REPLAY_RETAIN_MS: i64 = 2 * REQUEST_WINDOW_MS;
+/// The most nonces a hub keeps for one node. A node at it is refused until older ones
+/// age out; a spoke syncing normally makes a few requests a minute.
+pub const REPLAY_ROWS_PER_NODE: i64 = 65_536;
+
+fn request_denied() -> Error {
+    Error::Forbidden("request not signed by a paired node".into())
+}
+
+/// `time_ms` comes from an unauthenticated header: compare without overflow, so an extreme
+/// value can neither panic nor wrap past the window.
+fn request_time_in_window(now: i64, time_ms: i64) -> Result<()> {
+    if now.abs_diff(time_ms) > REQUEST_WINDOW_MS as u64 {
+        return Err(Error::Forbidden(
+            "request time is more than 5 minutes off; check the clocks".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The perms and pinned key of `node_id` when it is a paired, unrevoked spoke with a key.
+fn paired_spoke_key(conn: &Connection, node_id: &str) -> Result<(String, String)> {
+    let row: Option<(String, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT p.perms, p.revoked_at, n.public_key FROM peers p
+             JOIN nodes n ON n.node_id = p.node_id
+             WHERE p.node_id = ?1 AND p.role = 'spoke' AND n.is_local = 0",
+            [node_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match row {
+        Some((perms, None, Some(key))) => Ok((perms, key)),
+        _ => Err(request_denied()),
+    }
 }
 
 /// Refuses to join `node_id` as a hub when this node already has it paired in another role.
@@ -1121,13 +1172,119 @@ fn owner_of(conn: &Connection, table: &str, column: &str, id: &str) -> Result<Op
         .optional()?)
 }
 
-/// A signature proves only who sent an event. Before a foreign event is stored, check that
-/// every agent, project, message, hold and resource it would create or change belongs to
-/// its origin node. An object this node does not know yet cannot be rewritten, so it
-/// passes; the projection then records it under the origin. Mail may name recipients and
-/// a borrow may name a resource on any node: those are the cross-node operations
-/// federation exists for, and the permission checks in `spoke_may_publish` cover them.
-fn foreign_authority(conn: &Connection, origin: &str, kind: &str, p: &Value) -> Result<()> {
+/// Lifecycle events can mix owned and foreign ids. Apply the owned subset and report
+/// the ignored subset without refusing legitimate renewals from an older build.
+fn foreign_hold_ids(
+    conn: &Connection,
+    origin: &str,
+    kind: &str,
+    p: &Value,
+) -> Result<Option<String>> {
+    let mut ids = match kind {
+        "hold.renewed" | "hold.released" => strings(p, "hold_ids"),
+        "hold.expired" => p
+            .get("hold_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
+        _ => return Ok(None),
+    };
+    ids.sort();
+    ids.dedup();
+    let mut count = 0;
+    let mut sample = Vec::new();
+    for chunk in ids.chunks(900) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let mut stmt = conn.prepare(&format!("SELECT h.hold_id, h.node_id, coalesce(n.display_name, 'unknown') FROM holds h LEFT JOIN nodes n ON n.node_id = h.node_id WHERE h.node_id != ? AND h.hold_id IN ({marks}) ORDER BY h.hold_id"))?;
+        let args = std::iter::once(origin).chain(chunk.iter().map(String::as_str));
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, node, name) = row?;
+            count += 1;
+            if sample.len() < 5 {
+                sample.push(format!("{id} owned by node {name} ({node})"));
+            }
+        }
+    }
+    Ok((count > 0).then(|| {
+        crate::mail::display_line(
+            &format!(
+                "{kind} ignored {count} hold ids owned by other nodes: {}; owned ids still applied",
+                sample.join(", ")
+            ),
+            700,
+        )
+    }))
+}
+
+struct HoldCollision {
+    object: &'static str,
+    id: String,
+    owner: String,
+}
+
+impl HoldCollision {
+    fn reason(&self, conn: &Connection, origin: &str, kind: &str) -> Result<String> {
+        let name = |id: &str| -> Result<String> {
+            Ok(conn
+                .query_row(
+                    "SELECT display_name FROM nodes WHERE node_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| "unknown".into()))
+        };
+        Ok(format!(
+            "{kind} from node {} ({origin}) names {} {} owned by node {} ({})",
+            name(origin)?,
+            self.object,
+            self.id,
+            name(&self.owner)?,
+            self.owner
+        ))
+    }
+}
+
+/// A signature proves only who sent an event. Before storage, check the ownership of
+/// every object it would change. Unknown objects pass; mail recipients and borrowed
+/// resources may belong to other nodes, within `spoke_may_publish` permissions.
+fn foreign_authority(
+    conn: &Connection,
+    origin: &str,
+    kind: &str,
+    p: &Value,
+) -> Result<Option<HoldCollision>> {
+    if matches!(kind, "hold.acquired" | "hold.updated") {
+        for (object, table, key) in [
+            ("agent", "agents", "agent_id"),
+            ("project", "projects", "project_id"),
+            ("hold", "holds", "hold_id"),
+        ] {
+            if let Some(id) = p.get(key).and_then(Value::as_str) {
+                if let Some(owner) = owner_of(conn, table, key, id)?.filter(|n| n != origin) {
+                    return Ok(Some(HoldCollision {
+                        object,
+                        id: id.into(),
+                        owner,
+                    }));
+                }
+            }
+        }
+        return Ok(None);
+    }
+    check_foreign_authority(conn, origin, kind, p)?;
+    Ok(None)
+}
+
+fn check_foreign_authority(conn: &Connection, origin: &str, kind: &str, p: &Value) -> Result<()> {
     let owned = |what: &str, table: &str, column: &str, key: &str| -> Result<()> {
         let Some(id) = p.get(key).and_then(Value::as_str) else {
             return Ok(());
@@ -1190,11 +1347,6 @@ fn foreign_authority(conn: &Connection, origin: &str, kind: &str, p: &Value) -> 
                 Some(_) => return Err(Error::Invalid("message body must be text".into())),
             }
             owned("message", "messages", "message_id", "message_id")
-        }
-        "hold.acquired" | "hold.updated" => {
-            agent("agent_id")?;
-            project()?;
-            owned("hold", "holds", "hold_id", "hold_id")
         }
         "resource.registered" => {
             agent("owner_id")?;
@@ -1459,7 +1611,10 @@ fn project_foreign(tx: &Tx<'_>, ev: &WireEvent, p: &Value) -> Result<()> {
             else {
                 return Ok(());
             };
-            if !project_exists(tx, &project)? || !agent_exists(tx, &agent)? {
+            if owner_of(tx, "projects", "project_id", &project)?.as_deref() != Some(origin)
+                || owner_of(tx, "agents", "agent_id", &agent)?.as_deref() != Some(origin)
+            {
+                tracing::warn!(event = %ev.event_id, node = %origin, "foreign hold projection ownership mismatch");
                 return Ok(());
             }
             let ttl = p
@@ -1816,33 +1971,137 @@ impl Store {
         body: &[u8],
         signature: &str,
     ) -> Result<Vec<Perm>> {
-        let denied = || Error::Forbidden("request not signed by a paired node".into());
-        // `time_ms` comes from an unauthenticated header: compare without overflow, so an
-        // extreme value can neither panic nor wrap past the window.
-        if self.now().abs_diff(time_ms) > 5 * 60 * 1000 {
-            return Err(Error::Forbidden(
-                "request time is more than 5 minutes off; check the clocks".into(),
-            ));
-        }
+        request_time_in_window(self.now(), time_ms)?;
         self.read(|conn| {
-            let row: Option<(String, Option<i64>, Option<String>)> = conn
-                .query_row(
-                    "SELECT p.perms, p.revoked_at, n.public_key FROM peers p
-                     JOIN nodes n ON n.node_id = p.node_id
-                     WHERE p.node_id = ?1 AND p.role = 'spoke' AND n.is_local = 0",
-                    [node_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            let Some((perms, None, Some(key))) = row else {
-                return Err(denied());
-            };
+            let (perms, key) = paired_spoke_key(conn, node_id)?;
             let msg = crypto::request_message(method, path_and_query, time_ms, body);
             if crypto::verify_strict(&key, &msg, signature) {
                 Ok(perms_of(&perms))
             } else {
-                Err(denied())
+                Err(request_denied())
             }
+        })
+    }
+
+    /// Spoke side: sign a node-to-node request with the version 2 signature, for the hub
+    /// `hub_node_id` and the request's `nonce`.
+    pub fn sign_request_v2(
+        &self,
+        hub_node_id: &str,
+        method: &str,
+        path_and_query: &str,
+        time_ms: i64,
+        nonce: &str,
+        body: &[u8],
+    ) -> String {
+        crypto::sign(
+            self.signing_key(),
+            &crypto::request_message_v2(
+                hub_node_id,
+                self.node_id(),
+                method,
+                path_and_query,
+                time_ms,
+                nonce,
+                body,
+            ),
+        )
+    }
+
+    /// Hub side: check a version 2 signed request from a paired node and use up its nonce,
+    /// in one write transaction, so each signed request is served once. Returns the node's
+    /// granted perms. Refused, with nothing written: a time outside the window, a malformed
+    /// nonce, a node that is not a paired spoke, a signature that is not the node's over
+    /// this request to this hub, a time below what this hub already accepted from the
+    /// node by more than [`REPLAY_RETAIN_MS`], a node with [`REPLAY_ROWS_PER_NODE`] nonces
+    /// kept, and a nonce already used. The rule and why it holds are in docs/FEDERATION.md.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_consume_peer_request(
+        &self,
+        node_id: &str,
+        method: &str,
+        path_and_query: &str,
+        time_ms: i64,
+        nonce: &str,
+        body: &[u8],
+        signature: &str,
+    ) -> Result<Vec<Perm>> {
+        request_time_in_window(self.now(), time_ms)?;
+        if !crypto::is_request_nonce(nonce) {
+            return Err(Error::Invalid(
+                "x-another-nonce must be 32 lowercase hex characters".into(),
+            ));
+        }
+        // Verify in a read so a bad signature does not take the write lock.
+        let (_perms, key) = self.read(|conn| paired_spoke_key(conn, node_id))?;
+        let msg = crypto::request_message_v2(
+            self.node_id(),
+            node_id,
+            method,
+            path_and_query,
+            time_ms,
+            nonce,
+            body,
+        );
+        if !crypto::verify_strict(&key, &msg, signature) {
+            return Err(request_denied());
+        }
+        self.write(|tx| {
+            let (perms, key) = paired_spoke_key(tx, node_id)?;
+            let msg = crypto::request_message_v2(
+                tx.node_id,
+                node_id,
+                method,
+                path_and_query,
+                time_ms,
+                nonce,
+                body,
+            );
+            if !crypto::verify_strict(&key, &msg, signature) {
+                return Err(request_denied());
+            }
+            let highest: Option<i64> = tx.query_row(
+                "SELECT MAX(request_time) FROM fed_request_nonces WHERE node_id = ?1",
+                [node_id],
+                |r| r.get(0),
+            )?;
+            if highest.is_some_and(|h| time_ms < h.saturating_sub(REPLAY_RETAIN_MS)) {
+                return Err(Error::Forbidden(
+                    "request time is older than requests this hub already accepted from this                      node by more than 10 minutes; check the clocks"
+                        .into(),
+                ));
+            }
+            let floor = highest
+                .unwrap_or(time_ms)
+                .max(time_ms)
+                .saturating_sub(REPLAY_RETAIN_MS);
+            tx.execute(
+                "DELETE FROM fed_request_nonces WHERE node_id = ?1 AND request_time < ?2",
+                params![node_id, floor],
+            )?;
+            let kept: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM fed_request_nonces WHERE node_id = ?1",
+                [node_id],
+                |r| r.get(0),
+            )?;
+            if kept >= REPLAY_ROWS_PER_NODE {
+                return Err(Error::Forbidden(
+                    "too many signed requests from this node in the last 10 minutes; try again                      later"
+                        .into(),
+                ));
+            }
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO fed_request_nonces (node_id, nonce, request_time, seen_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![node_id, nonce, time_ms, tx.now],
+            )?;
+            if inserted == 0 {
+                return Err(Error::Forbidden(
+                    "request already seen: its nonce was used; a signed request is served once"
+                        .into(),
+                ));
+            }
+            Ok(perms_of(&perms))
         })
     }
 
@@ -3018,6 +3277,7 @@ impl Store {
                 }
             }
             let mut report = IngestReport::default();
+            let mut ownership_events = 0usize;
             for ev in events {
                 let reject = |reason: String| Rejected {
                     event_id: ev.event_id.clone(),
@@ -3044,9 +3304,23 @@ impl Store {
                     report.rejected.push(reject(e.to_string()));
                     continue;
                 }
-                if let Err(e) = foreign_authority(tx, &ev.node_id, &ev.kind, &payload) {
-                    report.rejected.push(reject(e.to_string()));
-                    continue;
+                match foreign_authority(tx, &ev.node_id, &ev.kind, &payload) {
+                    Ok(Some(collision)) => {
+                        let reason = collision.reason(tx, &ev.node_id, &ev.kind)?;
+                        ownership_events += 1;
+                        report.hold_refused += 1;
+                        if ownership_events <= 20 {
+                            crate::holds::audit_foreign_ownership(tx, &ev.node_id, "refused", &format!("event {}: {reason}", ev.event_id))?;
+                        }
+                        tracing::warn!(event = %ev.event_id, node = %ev.node_id, %reason, "foreign hold refused");
+                        report.rejected.push(reject(reason));
+                        continue;
+                    }
+                    Err(e) => {
+                        report.rejected.push(reject(e.to_string()));
+                        continue;
+                    }
+                    Ok(None) => {}
                 }
                 let inserted = tx.execute(
                     "INSERT OR IGNORE INTO events (event_id, node_id, ts, actor, kind, payload, prev_id, sig)
@@ -3056,6 +3330,13 @@ impl Store {
                 if inserted == 0 {
                     report.duplicates += 1;
                     continue;
+                }
+                if let Some(reason) = foreign_hold_ids(tx, &ev.node_id, &ev.kind, &payload)? {
+                    ownership_events += 1;
+                    if ownership_events <= 20 {
+                        crate::holds::audit_foreign_ownership(tx, &ev.node_id, "ignored", &format!("event {}: {reason}", ev.event_id))?;
+                    }
+                    report.not_applied.push(reject(reason));
                 }
                 if let Some(reason) = crate::holds::refuse_foreign_pattern(
                     tx,
@@ -3070,6 +3351,9 @@ impl Store {
                     tracing::warn!(event = %ev.event_id, kind = %ev.kind, error = %e, "could not project foreign event");
                 }
                 report.accepted += 1;
+            }
+            if ownership_events > 20 {
+                crate::holds::audit_foreign_ownership(tx, from, "summary", &format!("batch received via peer {from}: and {} more refused or ignored hold events in this batch; event origins are recorded in the individual event rows", ownership_events - 20))?;
             }
             Ok(report)
         })
@@ -3155,7 +3439,7 @@ mod tests {
     #[test]
     fn foreign_hold_update_cannot_rewrite_a_local_hold() {
         let (clock, _) = crate::Clock::manual(1_000_000);
-        let store = Store::open_in_memory(clock).unwrap();
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().to_str().unwrap().to_owned();
         let actor = store
@@ -3195,6 +3479,15 @@ mod tests {
             let actual: (i64, bool) = tx.query_row("SELECT expires_at, exclusive FROM holds WHERE hold_id=?1",
                 [&hold_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             assert_eq!(actual, (expiry, true));
+            // Bypass ingest entirely with a fresh id and a local agent/project.
+            // The projection must refuse to create this inconsistent legacy shape.
+            let mut payload = payload;
+            payload["hold_id"] = json!("fresh-foreign");
+            let mut acquired = event;
+            acquired.kind = "hold.acquired".into();
+            project_foreign(tx, &acquired, &payload)?;
+            let count: i64 = tx.query_row("SELECT count(*) FROM holds WHERE hold_id = 'fresh-foreign'", [], |r| r.get(0))?;
+            assert_eq!(count, 0);
             Ok(())
         }).unwrap();
     }
@@ -3204,7 +3497,7 @@ mod tests {
     #[test]
     fn foreign_stop_cannot_end_local_leases() {
         let (clock, _) = crate::Clock::manual(1_000_000);
-        let store = Store::open_in_memory(clock).unwrap();
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
         store
             .register_agent(crate::RegisterAgent {
                 name: "owner".into(),
@@ -3259,9 +3552,11 @@ mod tests {
     #[test]
     fn signed_peer_collision_cannot_rewrite_local_hold() {
         let (clock, store_now) = crate::Clock::manual(1_000_000);
-        let store = Store::open_in_memory(clock).unwrap();
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
         let (peer_clock, peer_now) = crate::Clock::manual(1_000_000);
-        let peer = Store::open_in_memory(peer_clock).unwrap();
+        let peer = Store::open_in_memory(peer_clock)
+            .unwrap()
+            .unguarded_repair();
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().to_str().unwrap().to_owned();
         let actor = store
@@ -3417,7 +3712,7 @@ mod tests {
                 )?)
             })
             .unwrap();
-        assert_eq!(peer_expiry, 2_801_000);
+        assert_eq!(peer_expiry, 2_800_000, "checkout replay does not renew");
     }
 
     #[test]

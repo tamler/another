@@ -15,7 +15,7 @@ const T0: i64 = 1_800_000_000_000;
 
 fn node(dir: &Path, name: &str) -> Node {
     let (clock, _) = Clock::manual(T0);
-    Node::open(&dir.join(name), name, clock)
+    Node::open_repair(&dir.join(name), name, clock)
 }
 
 fn pair(hub: &Node, spoke: &Node) {
@@ -111,10 +111,7 @@ fn a_peer_agent_name_follows_the_local_name_rule() {
             reason.len()
         );
         if let Some((len, address)) = stored(&hub, n) {
-            kept.push(format!(
-                "case {n}: {len}-byte name, address {:.40}",
-                address
-            ));
+            kept.push(format!("case {n}: {len}-byte name, address {address:.40}"));
         }
     }
     assert!(

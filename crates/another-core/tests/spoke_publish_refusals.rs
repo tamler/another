@@ -18,7 +18,8 @@ struct Node {
 impl Node {
     fn new(dir: &Path, name: &str) -> Node {
         let home = dir.join(name);
-        let test_support::Node { store, db } = test_support::Node::open(&home, name, Clock::System);
+        let test_support::Node { store, db } =
+            test_support::Node::open_repair(&home, name, Clock::System);
         Node { store, db }
     }
 
