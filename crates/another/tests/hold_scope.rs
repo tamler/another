@@ -1132,7 +1132,7 @@ fn two_projects_of_one_checkout_block_each_other_through_the_hook() {
     assert!(env.holds().iter().all(|h| h["project"] == "shop"));
     // Now a project is registered at `src`, so the hook files edits below it there. Codex
     // works in it through a symlinked spelling of the directory above the checkout, which
-    // the hook takes for a project of its own (`shop-2`) and names the agent after.
+    // the hook resolves to the registered `shop` (D60) and names the agent after.
     env.ok(&["project", "ensure", &s(&shop.join("src"))]);
     let link = env.root.join("link");
     std::os::unix::fs::symlink(env.root.join("work"), &link).unwrap();
@@ -1141,7 +1141,7 @@ fn two_projects_of_one_checkout_block_each_other_through_the_hook() {
     let held = env.holds();
     let own = held
         .iter()
-        .find(|h| h["agent"] == "codex@shop-2")
+        .find(|h| h["agent"] == "codex@shop" && h["pattern"] == "free.rs")
         .unwrap_or_else(|| panic!("{held:?}"));
     assert_eq!(
         (&own["project"], &own["pattern"]),
