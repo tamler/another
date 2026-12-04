@@ -7,6 +7,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use another_core::test_support::{fake_checkout, fake_worktree};
+#[path = "common/cli.rs"]
+mod cli;
+
 use serde_json::{json, Value};
 
 struct Env {
@@ -42,36 +46,23 @@ impl Env {
     fn repo(&self, rel: &str) -> PathBuf {
         let main = self.root.join(rel);
         let name = main.file_name().unwrap().to_string_lossy().into_owned();
-        write(
-            &main.join(".git/config"),
-            &format!("[remote \"origin\"]\n\turl = git@example.com:team/{name}.git\n"),
-        );
+        fake_checkout(&main, Some(&format!("git@example.com:team/{name}.git")));
         std::fs::create_dir_all(main.join("src")).unwrap();
         main
     }
 
     /// A linked worktree of `main` at `at`, as `git worktree add` lays it out.
     fn worktree(&self, main: &Path, at: &Path) -> PathBuf {
-        let name = at.file_name().unwrap().to_string_lossy().into_owned();
-        let wt_git = main.join(".git/worktrees").join(&name);
-        write(&at.join(".git"), &format!("gitdir: {}\n", wt_git.display()));
-        write(&wt_git.join("commondir"), "../..\n");
+        fake_worktree(main, at);
         std::fs::create_dir_all(at.join("src")).unwrap();
         at.to_path_buf()
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_another"));
-        c.args(args)
-            .env("HOME", &self.home)
-            .env("ANOTHER_HOME", &self.another_home)
-            .env_remove("ANOTHER_AGENT")
-            .env_remove("GROK_HOOK_EVENT")
-            .env_remove("ANOTHER_LOG")
-            .env_remove("HERDR_PANE_ID")
-            .env_remove("TMUX_PANE")
-            .env_remove("CMUX_SURFACE_ID")
-            .env_remove("TERM_PROGRAM");
+        let mut c = cli::another_cmd(&self.another_home);
+        c.arg("--unguarded-repair")
+            .args(args)
+            .env("HOME", &self.home);
         c
     }
 
@@ -261,8 +252,8 @@ fn three_workers_in_three_worktrees_never_block_each_other() {
             assert_eq!(env.edit(client, dir, file), "", "{client} editing {file}");
         }
     }
-    // An hour of work: each session keeps making tool calls, which renews its holds, and
-    // goes back to the shared files now and then.
+    // Intervening tool activity does not renew the old files. Each round checks
+    // out only the file actually edited, after the prior deadlines have passed.
     for round in 0..4 {
         env.pass_minutes(16);
         for (client, dir) in &seats {
@@ -274,19 +265,19 @@ fn three_workers_in_three_worktrees_never_block_each_other() {
     assert!(env.events("hold.blocked").is_empty());
     assert!(env.events("hold.waiting").is_empty());
     let holds = env.holds();
-    assert_eq!(holds.len(), 15, "{holds:?}");
+    assert_eq!(holds.len(), 3, "{holds:?}");
     for (client, dir) in &seats {
         let slug = dir.file_name().unwrap().to_string_lossy().into_owned();
         let own: Vec<&Value> = holds
             .iter()
             .filter(|h| h["agent"] == format!("{client}@{slug}"))
             .collect();
-        assert_eq!(own.len(), 5, "{client}: {holds:?}");
+        assert_eq!(own.len(), 1, "{client}: {holds:?}");
         assert!(own.iter().all(|h| h["project"] == slug.as_str()), "{own:?}");
     }
     assert!(
-        !env.events("hold.renewed").is_empty(),
-        "the sessions' tool calls kept the holds alive, as on main"
+        env.events("hold.renewed").is_empty(),
+        "generic tool activity never renews files"
     );
 }
 
@@ -344,8 +335,7 @@ fn two_clones_on_one_branch_do_not_block() {
     assert_eq!(env.holds().len(), 4);
 }
 
-/// A3. Inside one checkout nothing changed: the second agent is stopped, a hold lasts 1800
-/// seconds, and the holder's tool calls keep renewing it. Only the text is new.
+/// A3. Inside one checkout the second actor is stopped until release or expiry.
 #[test]
 fn two_agents_in_one_checkout_block_on_the_same_file() {
     let env = Env::new();
@@ -355,7 +345,7 @@ fn two_agents_in_one_checkout_block_on_the_same_file() {
     assert_eq!(env.edit("claude", &shop, "src/api/routes.rs"), "");
     let hold = env.holds().remove(0);
     assert_eq!(hold["agent"], "claude@shop");
-    assert_eq!(hold["ttl_seconds"], 1800);
+    assert_eq!(hold["ttl_seconds"], 120);
     let (id, until) = (
         hold["hold_id"].as_str().unwrap(),
         hold["expires_at"].as_str().unwrap(),
@@ -379,10 +369,8 @@ fn two_agents_in_one_checkout_block_on_the_same_file() {
     // A different file passes.
     assert_eq!(env.edit("codex", &shop, "src/api/other.rs"), "");
 
-    // Renewal as on main: nothing before half the hold's life, then every tool call of the
-    // holder's session renews it, so the second agent stays stopped for as long as the
-    // holder works.
-    env.pass_minutes(10);
+    // Presence leaves the original checkout deadline unchanged.
+    env.pass_minutes(1);
     assert_eq!(env.tool_call("claude", &shop), "");
     assert!(env.events("hold.renewed").is_empty());
     let expiry = |env: &Env| -> String {
@@ -394,17 +382,13 @@ fn two_agents_in_one_checkout_block_on_the_same_file() {
             .unwrap()
             .to_string()
     };
-    for _ in 0..4 {
-        env.pass_minutes(16);
-        let before = expiry(&env);
-        assert_eq!(env.tool_call("claude", &shop), "");
-        assert!(expiry(&env) > before, "the keepalive renewed the hold");
-        assert!(env
-            .edit("codex", &shop, "src/api/routes.rs")
-            .contains("still blocked"));
-    }
-    // And it lapses 30 minutes after the holder's last renewal, as on main.
-    env.pass_minutes(31);
+    let before = expiry(&env);
+    assert_eq!(env.tool_call("claude", &shop), "");
+    assert_eq!(expiry(&env), before);
+    assert!(env
+        .edit("codex", &shop, "src/api/routes.rs")
+        .contains("still blocked"));
+    env.pass_minutes(2);
     assert_eq!(env.edit("codex", &shop, "src/api/routes.rs"), "");
 }
 
@@ -1148,7 +1132,7 @@ fn two_projects_of_one_checkout_block_each_other_through_the_hook() {
     assert!(env.holds().iter().all(|h| h["project"] == "shop"));
     // Now a project is registered at `src`, so the hook files edits below it there. Codex
     // works in it through a symlinked spelling of the directory above the checkout, which
-    // the hook takes for a project of its own (`shop-2`) and names the agent after.
+    // the hook resolves to the registered `shop` (D60) and names the agent after.
     env.ok(&["project", "ensure", &s(&shop.join("src"))]);
     let link = env.root.join("link");
     std::os::unix::fs::symlink(env.root.join("work"), &link).unwrap();
@@ -1157,7 +1141,7 @@ fn two_projects_of_one_checkout_block_each_other_through_the_hook() {
     let held = env.holds();
     let own = held
         .iter()
-        .find(|h| h["agent"] == "codex@shop-2")
+        .find(|h| h["agent"] == "codex@shop" && h["pattern"] == "free.rs")
         .unwrap_or_else(|| panic!("{held:?}"));
     assert_eq!(
         (&own["project"], &own["pattern"]),

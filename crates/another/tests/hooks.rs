@@ -1,8 +1,24 @@
 //! Hook packs: install/uninstall against a temporary HOME, and `another hook run`.
-
+#[test]
+fn participating_pre_edit_refuses_an_unavailable_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_another"))
+        .args(["hook", "run", "pre-edit", "--client", "claude"])
+        .env("ANOTHER_HOME", dir.path().join("absent"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(!dir.path().join("absent/another.db").exists());
+}
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+#[path = "common/cli.rs"]
+mod cli;
 
 use serde_json::{json, Value};
 
@@ -30,19 +46,10 @@ impl Env {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_another"));
-        c.args(args)
-            .env("HOME", &self.home)
-            .env("ANOTHER_HOME", &self.another_home)
-            .env_remove("ANOTHER_AGENT")
-            .env_remove("GROK_HOOK_EVENT")
-            .env_remove("ANOTHER_LOG")
-            // Tests may run inside a multiplexer; keep its pane out of captured targets.
-            .env_remove("HERDR_PANE_ID")
-            .env_remove("HERDR_BIN_PATH")
-            .env_remove("TMUX_PANE")
-            .env_remove("CMUX_SURFACE_ID")
-            .env_remove("TERM_PROGRAM");
+        let mut c = cli::another_cmd(&self.another_home);
+        c.arg("--unguarded-repair")
+            .args(args)
+            .env("HOME", &self.home);
         c
     }
 
@@ -140,7 +147,7 @@ fn installed(rel: &str) -> usize {
     if rel.contains(".cursor") {
         4
     } else {
-        5
+        7
     }
 }
 
@@ -180,7 +187,7 @@ fn claude_install_preserves_existing_config_and_is_idempotent() {
     let pre = after["hooks"]["PreToolUse"].as_array().unwrap();
     assert_eq!(pre[0], original["hooks"]["PreToolUse"][0]);
     assert_eq!(pre.len(), 2);
-    assert_eq!(pre[1]["matcher"], "Edit|Write|MultiEdit|NotebookEdit");
+    assert!(pre[1].get("matcher").is_none());
     assert!(pre[1]["hooks"][0]["command"]
         .as_str()
         .unwrap()
@@ -202,7 +209,7 @@ fn claude_install_preserves_existing_config_and_is_idempotent() {
     );
     assert_eq!(
         ours(&after),
-        5,
+        7,
         "SessionStart, UserPromptSubmit, SessionEnd, PostToolUse, PreToolUse"
     );
     assert!(commands(&after)
@@ -212,6 +219,12 @@ fn claude_install_preserves_existing_config_and_is_idempotent() {
     let script = env.another_home.join("hooks/another-hook.sh");
     let text = std::fs::read_to_string(&script).unwrap();
     assert!(text.starts_with("#!/bin/sh"));
+    assert!(
+        !text.contains("command -v another"),
+        "PATH search can pick a hijacked another"
+    );
+    assert!(text.contains("$HOME/.local/bin/another"));
+    assert!(text.contains("$HOME/.cargo/bin/another"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -276,27 +289,21 @@ fn installs_every_client_format() {
         .any(|n| n.as_str().unwrap().contains("/hooks")));
 
     let codex = env.read(".codex/hooks.json");
-    assert_eq!(ours(&codex), 5);
+    assert_eq!(ours(&codex), 7);
     assert!(codex["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
         .ends_with("prompt --client codex"));
     // Codex edits files through apply_patch.
-    assert_eq!(
-        codex["hooks"]["PreToolUse"][0]["matcher"],
-        "apply_patch|Edit|Write"
-    );
+    assert_eq!(codex["hooks"]["PreToolUse"][0]["matcher"], Value::Null);
 
     let grok = env.read(".grok/hooks/another.json");
-    assert_eq!(ours(&grok), 5);
+    assert_eq!(ours(&grok), 7);
     assert_eq!(
         grok["hooks"]["SessionEnd"][0]["hooks"][0]["type"],
         "command"
     );
-    assert_eq!(
-        grok["hooks"]["PreToolUse"][0]["matcher"],
-        "Edit|Write|MultiEdit|NotebookEdit"
-    );
+    assert_eq!(grok["hooks"]["PreToolUse"][0]["matcher"], Value::Null);
 
     let cursor = env.read(".cursor/hooks.json");
     assert_eq!(cursor["version"], 1);
@@ -439,11 +446,7 @@ fn cursor_and_grok_specifics() {
         &json!({ "conversation_id": "c1", "workspace_roots": [env.repo] }),
         &[],
     );
-    let v: Value = serde_json::from_str(start.trim()).unwrap();
-    assert!(v["additional_context"]
-        .as_str()
-        .unwrap()
-        .contains("cursor@shop"));
+    assert!(start.trim().is_empty());
     let prompt = env.hook("prompt", "cursor", &json!({}), &[]);
     assert_eq!(
         serde_json::from_str::<Value>(prompt.trim()).unwrap()["continue"],
@@ -471,23 +474,69 @@ fn cursor_and_grok_specifics() {
 }
 
 #[test]
-fn hook_run_fails_open() {
+fn grok_uses_shared_hook_when_its_wrapper_cannot_run() {
     let env = Env::new();
-    // Garbage stdin, an explicit unknown agent, and an unwritable home all exit 0.
-    let out = env.hook(
-        "session-start",
-        "codex",
-        &json!("garbage"),
-        &[("ANOTHER_AGENT", "nobody-registered")],
+    env.ok(&["hook", "install", "--client", "grok"]);
+    let wrapper = env.another_home.join("hooks/another-hook.sh");
+    let fallback = || {
+        let out = env.hook(
+            "session-start",
+            "claude",
+            &json!({ "sessionId": "g1", "workspaceRoot": env.repo }),
+            &[("GROK_HOOK_EVENT", "SessionStart")],
+        );
+        assert!(out.contains("grok@shop"), "{out}");
+    };
+    let mut config = env.read(".grok/hooks/another.json");
+    let start = config["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("SessionStart");
+    env.write(".grok/hooks/another.json", &config);
+    fallback();
+    config["hooks"]["SessionStart"] = start.unwrap();
+    let grok_home = env.home.join("Grok's hook home");
+    std::fs::create_dir(&grok_home).unwrap();
+    let grok_wrapper = grok_home.join("another-hook.sh");
+    std::fs::copy(&wrapper, &grok_wrapper).unwrap();
+    let executable = grok_wrapper.to_string_lossy().replace('\'', r"'\''");
+    config["hooks"]["SessionStart"][0]["hooks"][0]["command"] =
+        json!(format!("'{executable}' session-start --client grok"));
+    env.write(".grok/hooks/another.json", &config);
+    assert_eq!(
+        env.hook(
+            "session-start",
+            "claude",
+            &json!({ "sessionId": "g1", "workspaceRoot": env.repo }),
+            &[("GROK_HOOK_EVENT", "SessionStart")],
+        ),
+        ""
     );
-    assert_eq!(out, "");
-    let mut cmd = env.cmd(&["hook", "run", "prompt", "--client", "claude"]);
-    let status = cmd
-        .env("ANOTHER_HOME", "/dev/null/not-a-dir")
-        .stdin(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&grok_wrapper, std::fs::Permissions::from_mode(0o600)).unwrap();
+        fallback();
+    }
+    std::fs::remove_file(&grok_wrapper).unwrap();
+    fallback();
+}
+
+#[test]
+fn uninstall_removes_wrapper_when_other_configs_do_not_name_it() {
+    let env = Env::new();
+    env.ok(&["hook", "install", "--client", "claude,codex"]);
+    let wrapper = env.another_home.join("hooks/another-hook.sh");
+    env.ok(&["hook", "uninstall", "--client", "claude"]);
+    assert!(wrapper.is_file());
+    env.write(
+        ".cursor/hooks.json",
+        &json!({"description": "another formerly used another-hook.sh", "hooks": {
+            "sessionStart": [{"command": "'/old/.wyres/hooks/wyres-hook.sh' session-start"}]
+        }}),
+    );
+    env.ok(&["hook", "uninstall", "--client", "codex"]);
+    assert!(!wrapper.exists());
 }
 
 #[cfg(unix)]
@@ -520,9 +569,79 @@ fn installed_wrapper_script_runs_under_sh() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("Another: codex@shop has"), "{text}");
+    assert!(text.trim().is_empty(), "{text}");
     // ANOTHER_HOME baked in at install time was used.
     assert!(env.another_home.join("another.db").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn deleted_recorded_exe_does_not_run_a_path_decoy() {
+    let env = Env::new();
+    env.ok(&["hook", "install", "--client", "codex"]);
+    let script = env.another_home.join("hooks/another-hook.sh");
+    let text = std::fs::read_to_string(&script).unwrap();
+    let gone = env.home.join("gone-another");
+    std::fs::write(&gone, "#!/bin/sh\necho GONE\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gone, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let quoted = format!("'{}'", gone.display());
+    let mut patched = String::new();
+    let mut replaced = false;
+    for line in text.lines() {
+        if !replaced && line.starts_with("ANOTHER_BIN=") {
+            patched.push_str(&format!("ANOTHER_BIN={quoted}\n"));
+            replaced = true;
+        } else {
+            patched.push_str(line);
+            patched.push('\n');
+        }
+    }
+    assert!(replaced, "wrapper had no ANOTHER_BIN assignment");
+    std::fs::write(&script, patched).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+
+    let decoy_dir = env.home.join("decoy-bin");
+    std::fs::create_dir_all(&decoy_dir).unwrap();
+    let decoy = decoy_dir.join("another");
+    let marker = env.home.join("decoy-ran");
+    std::fs::write(
+        &decoy,
+        format!("#!/bin/sh\necho DECOY > '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = format!("{}:/usr/bin:/bin", decoy_dir.display());
+    let out = Command::new("/bin/sh")
+        .arg(&script)
+        .env_clear()
+        .env("HOME", &env.home)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "wrapper must still exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "PATH decoy must not run when the recorded exe is gone"
+    );
+    let status: Value = serde_json::from_str(&env.ok(&["--json", "hook", "status"])).unwrap();
+    let notes: Vec<String> = status
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.get("note").and_then(|n| n.as_str()).map(str::to_string))
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("missing or not executable")),
+        "{status}"
+    );
 }
 
 #[cfg(unix)]
@@ -979,12 +1098,14 @@ fn install_and_uninstall_clean_up_pre_rename_hooks() {
     assert!(!env.home.join(".grok/hooks/wyres.json").exists());
 }
 
-const CODEX_LABELS: [(&str, &str); 5] = [
+const CODEX_LABELS: [(&str, &str); 7] = [
     ("SessionStart", "Another: registering this session"),
-    ("UserPromptSubmit", "Another: checking for new messages"),
-    ("PostToolUse", "Another: delivering messages mid-task"),
+    ("UserPromptSubmit", "Another: recording actor presence"),
+    ("PostToolUse", "Another: recording the tool outcome"),
     ("PreToolUse", "Another: checking file holds before an edit"),
     ("SessionEnd", "Another: closing this session"),
+    ("SubagentStart", "Another: registering this child"),
+    ("PostToolUseFailure", "Another: recording the tool outcome"),
 ];
 const CODEX_DESCRIPTION: &str =
     "Another coordination hooks (toanother.one): messages and file holds between coding agents";
@@ -1037,7 +1158,7 @@ fn codex_install_and_status_distinguish_configuration_from_trust() {
     let before = std::fs::read(env.home.join(".codex/hooks.json")).unwrap();
     let status = env.ok(&["hook", "status"]);
     assert!(status.contains("Codex trust is not checked"));
-    assert!(status.contains("no automatic mail or edit-hold coverage"));
+    assert!(status.contains("no automatic message or edit-hold coverage"));
     assert!(status.contains("--dangerously-bypass-hook-trust"));
     let json: Value = serde_json::from_str(&env.ok(&["--json", "hook", "status"])).unwrap();
     let codex = json
@@ -1088,12 +1209,212 @@ fn codex_hooks_are_named_for_the_trust_dialog() {
     assert_eq!(env.read(".codex/hooks.json"), after);
     assert_eq!(env.backups(".codex/hooks.json"), 1);
 
-    // Uninstall removes only Another's hooks; the description and Herdr's hook stay.
+    // Uninstall removes Another's hooks and the description it filled; Herdr's hook stays.
     env.ok(&["hook", "uninstall", "--client", "codex"]);
     let left = env.read(".codex/hooks.json");
     assert_eq!(ours(&left), 0);
-    assert_eq!(left["description"], CODEX_DESCRIPTION);
-    assert_eq!(left["hooks"]["SessionStart"], json!([herdr]));
+    assert_eq!(left, json!({ "hooks": { "SessionStart": [herdr] } }));
+}
+
+/// Write `text` byte for byte (no reformatting) at `rel` under HOME.
+fn write_raw(env: &Env, rel: &str, text: &str) {
+    let path = env.home.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn read_raw(env: &Env, rel: &str) -> String {
+    std::fs::read_to_string(env.home.join(rel)).unwrap()
+}
+
+#[test]
+fn uninstall_restores_an_unedited_file_byte_for_byte() {
+    let env = Env::new();
+    let files = [
+        (
+            ".claude/settings.json",
+            "{\"theme\":\"dark\",\n  \"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo mine\"}]}]}}",
+        ),
+        (
+            ".codex/hooks.json",
+            "{ \"hooks\": { \"SessionStart\": [ { \"hooks\": [ { \"type\": \"command\", \"command\": \"herdr hook session-start\" } ] } ] } }\n",
+        ),
+        (
+            ".cursor/hooks.json",
+            "{\"hooks\":{\"afterFileEdit\":[{\"command\":\"fmt.sh\"}]}}",
+        ),
+    ];
+    for (rel, text) in files {
+        write_raw(&env, rel, text);
+    }
+    env.ok(&["hook", "install", "--client", "claude,codex,cursor"]);
+    assert_eq!(
+        env.read(".codex/hooks.json")["description"],
+        CODEX_DESCRIPTION
+    );
+    assert_eq!(env.read(".cursor/hooks.json")["version"], 1);
+    // A second install that changes nothing keeps the exact restore possible.
+    env.ok(&["hook", "install", "--client", "claude,codex,cursor"]);
+
+    env.ok(&["hook", "uninstall", "--client", "claude,codex,cursor"]);
+    for (rel, text) in files {
+        assert_eq!(read_raw(&env, rel), text, "{rel}");
+    }
+}
+
+#[test]
+fn uninstall_after_user_edits_keeps_them_and_drops_installer_keys() {
+    let env = Env::new();
+    write_raw(
+        &env,
+        ".codex/hooks.json",
+        "{\"theme\":\"x\",\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"herdr hook session-start\"}]}]}}",
+    );
+    write_raw(
+        &env,
+        ".cursor/hooks.json",
+        "{\"hooks\":{\"afterFileEdit\":[{\"command\":\"fmt.sh\"}]}}",
+    );
+    env.ok(&["hook", "install", "--client", "codex,cursor"]);
+
+    // The user adds hooks after install; a stale backup must not wipe them.
+    let mut codex = env.read(".codex/hooks.json");
+    codex["hooks"]["Stop"] = json!([{ "hooks": [{ "type": "command", "command": "notify.sh" }] }]);
+    env.write(".codex/hooks.json", &codex);
+    let mut cursor = env.read(".cursor/hooks.json");
+    cursor["hooks"]["stop"] = json!([{ "command": "bell.sh" }]);
+    env.write(".cursor/hooks.json", &cursor);
+
+    env.ok(&["hook", "uninstall", "--client", "codex,cursor"]);
+    assert_eq!(
+        env.read(".codex/hooks.json"),
+        json!({
+            "theme": "x",
+            "hooks": {
+                "SessionStart": [{ "hooks": [{ "type": "command", "command": "herdr hook session-start" }] }],
+                "Stop": [{ "hooks": [{ "type": "command", "command": "notify.sh" }] }]
+            }
+        })
+    );
+    // Cursor requires `version` while any hooks remain, so the one install added stays.
+    assert_eq!(
+        env.read(".cursor/hooks.json"),
+        json!({ "version": 1, "hooks": { "afterFileEdit": [{ "command": "fmt.sh" }], "stop": [{ "command": "bell.sh" }] } })
+    );
+}
+
+#[test]
+fn uninstall_drops_an_added_cursor_version_only_when_no_hooks_remain() {
+    let env = Env::new();
+    write_raw(&env, ".cursor/hooks.json", "{}");
+    env.ok(&["hook", "install", "--client", "cursor"]);
+    let mut cursor = env.read(".cursor/hooks.json");
+    cursor["hooks"]["stop"] = json!([{ "command": "bell.sh" }]);
+    env.write(".cursor/hooks.json", &cursor);
+    env.ok(&["hook", "uninstall", "--client", "cursor"]);
+    assert_eq!(
+        env.read(".cursor/hooks.json"),
+        json!({ "version": 1, "hooks": { "stop": [{ "command": "bell.sh" }] } })
+    );
+
+    let env = Env::new();
+    write_raw(&env, ".cursor/hooks.json", "{}");
+    env.ok(&["hook", "install", "--client", "cursor"]);
+    let mut cursor = env.read(".cursor/hooks.json");
+    cursor["note"] = json!("edited");
+    env.write(".cursor/hooks.json", &cursor);
+    env.ok(&["hook", "uninstall", "--client", "cursor"]);
+    assert_eq!(env.read(".cursor/hooks.json"), json!({ "note": "edited" }));
+}
+
+#[test]
+fn uninstall_keeps_a_codex_description_that_matched_ours_before_install() {
+    let env = Env::new();
+    env.write(
+        ".codex/hooks.json",
+        &json!({ "description": CODEX_DESCRIPTION, "hooks": {} }),
+    );
+    env.ok(&["hook", "install", "--client", "codex"]);
+    let mut codex = env.read(".codex/hooks.json");
+    codex["hooks"]["Stop"] = json!([{ "hooks": [{ "type": "command", "command": "notify.sh" }] }]);
+    env.write(".codex/hooks.json", &codex);
+    env.ok(&["hook", "uninstall", "--client", "codex"]);
+    assert_eq!(
+        env.read(".codex/hooks.json"),
+        json!({
+            "description": CODEX_DESCRIPTION,
+            "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "notify.sh" }] }] }
+        })
+    );
+}
+
+#[test]
+fn uninstall_drops_a_codex_description_install_filled() {
+    // Filled into a blank value: the blank value comes back.
+    let env = Env::new();
+    env.write(
+        ".codex/hooks.json",
+        &json!({ "description": "", "theme": "x" }),
+    );
+    env.ok(&["hook", "install", "--client", "codex"]);
+    let mut codex = env.read(".codex/hooks.json");
+    codex["note"] = json!("edited");
+    env.write(".codex/hooks.json", &codex);
+    env.ok(&["hook", "uninstall", "--client", "codex"]);
+    assert_eq!(
+        env.read(".codex/hooks.json"),
+        json!({ "description": "", "theme": "x", "note": "edited" })
+    );
+
+    // A file install created has no backup; the description install wrote goes.
+    let env = Env::new();
+    env.ok(&["hook", "install", "--client", "codex"]);
+    let mut codex = env.read(".codex/hooks.json");
+    codex["note"] = json!("edited");
+    env.write(".codex/hooks.json", &codex);
+    env.ok(&["hook", "uninstall", "--client", "codex"]);
+    assert_eq!(
+        env.read(".codex/hooks.json"),
+        json!({ "hooks": {}, "note": "edited" })
+    );
+}
+
+#[test]
+fn uninstall_keeps_a_cursor_version_and_codex_description_the_user_had() {
+    let env = Env::new();
+    env.write(
+        ".codex/hooks.json",
+        &json!({ "description": "My own hooks", "hooks": {} }),
+    );
+    env.write(".cursor/hooks.json", &json!({ "version": 1, "hooks": {} }));
+    env.ok(&["hook", "install", "--client", "codex,cursor"]);
+    // An edit after install forces the key-by-key path rather than an exact restore.
+    for rel in [".codex/hooks.json", ".cursor/hooks.json"] {
+        let mut v = env.read(rel);
+        v["note"] = json!("edited");
+        env.write(rel, &v);
+    }
+    env.ok(&["hook", "uninstall", "--client", "codex,cursor"]);
+    assert_eq!(
+        env.read(".codex/hooks.json"),
+        json!({ "description": "My own hooks", "hooks": {}, "note": "edited" })
+    );
+    assert_eq!(
+        env.read(".cursor/hooks.json"),
+        json!({ "version": 1, "hooks": {}, "note": "edited" })
+    );
+}
+
+#[test]
+fn uninstall_refuses_a_config_that_is_not_strict_json() {
+    let env = Env::new();
+    env.ok(&["hook", "install", "--client", "claude"]);
+    let jsonc = format!("// comment\n{}", read_raw(&env, ".claude/settings.json"));
+    write_raw(&env, ".claude/settings.json", &jsonc);
+    let out = env.run(&["hook", "uninstall", "--client", "claude"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not valid JSON"));
+    assert_eq!(read_raw(&env, ".claude/settings.json"), jsonc);
 }
 
 #[test]
@@ -1101,7 +1422,7 @@ fn codex_fresh_install_writes_labels_and_description() {
     let env = Env::new();
     assert_eq!(install_changes(&env, "codex"), ["create"]);
     let after = env.read(".codex/hooks.json");
-    assert_eq!(ours(&after), 5);
+    assert_eq!(ours(&after), 7);
     for (event, label) in CODEX_LABELS {
         assert_eq!(our_handler(&after, event)["statusMessage"], label);
     }
@@ -1150,7 +1471,7 @@ fn codex_refresh_labels_hooks_installed_before_labels() {
     assert!(!has_key(&old, "statusMessage"));
     assert_eq!(install_changes(&env, "codex"), ["update"]);
     let after = env.read(".codex/hooks.json");
-    assert_eq!(ours(&after), 5);
+    assert_eq!(ours(&after), 7);
     for (event, label) in CODEX_LABELS {
         assert_eq!(our_handler(&after, event)["statusMessage"], label);
     }
@@ -1171,4 +1492,542 @@ fn only_codex_gets_labels_and_a_description() {
         assert!(v.get("description").is_none(), "{rel}: {v}");
     }
     assert!(has_key(&env.read(".codex/hooks.json"), "statusMessage"));
+}
+
+/// `hook status` drift for one client, from the JSON output.
+fn drift(env: &Env, client: &str) -> Vec<String> {
+    let rows: Value = serde_json::from_str(&env.ok(&["--json", "hook", "status"])).unwrap();
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == client)
+        .unwrap()["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn status_reports_drift_and_reinstall_repairs_it() {
+    let env = Env::new();
+    env.write(
+        ".claude/settings.json",
+        &json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "notify.sh" }] }] } }),
+    );
+    env.ok(&["hook", "install", "--client", "claude,codex"]);
+    for client in ["claude", "codex", "grok", "cursor"] {
+        assert!(drift(&env, client).is_empty(), "{client}");
+    }
+    assert!(!env.ok(&["hook", "status"]).contains("out of date"));
+
+    // Formatting alone is not drift.
+    let claude = env.read(".claude/settings.json");
+    std::fs::write(
+        env.home.join(".claude/settings.json"),
+        serde_json::to_string(&claude).unwrap(),
+    )
+    .unwrap();
+    assert!(drift(&env, "claude").is_empty());
+
+    // A removed event and an edited matcher are reported, each for its own client.
+    let mut claude = env.read(".claude/settings.json");
+    claude["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PreToolUse");
+    env.write(".claude/settings.json", &claude);
+    let mut codex = env.read(".codex/hooks.json");
+    codex["hooks"]["PreToolUse"][0]["matcher"] = json!("Edit");
+    env.write(".codex/hooks.json", &codex);
+    let d = drift(&env, "claude");
+    assert!(
+        d.iter().any(|l| l == "no Another hook for PreToolUse"),
+        "{d:?}"
+    );
+    assert!(d
+        .last()
+        .unwrap()
+        .contains("another hook install --client claude"));
+    let d = drift(&env, "codex");
+    assert!(d.iter().any(|l| l.contains("differ from what")), "{d:?}");
+    let text = env.ok(&["hook", "status"]);
+    assert!(
+        text.contains("out of date") && text.contains("no Another hook for PreToolUse"),
+        "{text}"
+    );
+    assert!(drift(&env, "grok").is_empty(), "not installed is not drift");
+
+    // A re-install repairs both and keeps the user's own hook; a second one changes nothing.
+    env.ok(&["hook", "install", "--client", "claude,codex"]);
+    assert!(drift(&env, "claude").is_empty());
+    assert!(drift(&env, "codex").is_empty());
+    assert_eq!(
+        env.read(".claude/settings.json")["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "notify.sh"
+    );
+    let out: Value =
+        serde_json::from_str(&env.ok(&["--json", "hook", "install", "--client", "claude,codex"]))
+            .unwrap();
+    assert!(
+        out["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["change"] == "unchanged"),
+        "{out}"
+    );
+
+    // The wrapper: rewritten, then missing. Both clients share it.
+    let script = env.another_home.join("hooks/another-hook.sh");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    for client in ["claude", "codex"] {
+        let d = drift(&env, client);
+        assert!(
+            d.iter().any(|l| l.contains("different another binary")),
+            "{d:?}"
+        );
+    }
+    std::fs::remove_file(&script).unwrap();
+    assert!(drift(&env, "claude")
+        .iter()
+        .any(|l| l.contains("is missing")));
+    env.ok(&["hook", "install", "--client", "claude"]);
+    assert!(drift(&env, "claude").is_empty());
+    assert!(drift(&env, "codex").is_empty());
+
+    // A config that is no longer JSON but still names the wrapper.
+    std::fs::write(
+        env.home.join(".codex/hooks.json"),
+        "{ another-hook.sh broken",
+    )
+    .unwrap();
+    let d = drift(&env, "codex");
+    assert!(d[0].contains("is not a JSON object"), "{d:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reports_a_wrapper_that_lost_its_execute_bit() {
+    let env = Env::new();
+    env.ok(&["hook", "install", "--client", "codex"]);
+    let script = env.another_home.join("hooks/another-hook.sh");
+    // 0645 and 0654 keep an execute bit for another class, but the owner (who runs the
+    // hooks) still gets EACCES, so neither may read as current (Codex review of 63836cec).
+    for mode in [0o644, 0o645, 0o654] {
+        set_mode(&script, mode);
+        let d = drift(&env, "codex");
+        let want = format!("has mode {mode:04o}");
+        assert!(d.iter().any(|l| l.contains(&want)), "{mode:o}: {d:?}");
+        env.ok(&["hook", "install", "--client", "codex"]);
+        assert!(drift(&env, "codex").is_empty(), "{mode:o}");
+    }
+}
+
+/// A FIFO where the configured wrapper should be must not block `hook status`, whether the
+/// pack belongs to the status home or to a foreign home named only by the config (Codex
+/// review of 63836cec).
+#[cfg(unix)]
+#[test]
+fn status_does_not_open_a_wrapper_that_is_not_a_regular_file() {
+    use std::os::unix::fs::OpenOptionsExt;
+    for foreign in [false, true] {
+        let env = Env::new();
+        let used_home = if foreign {
+            env.home.join("other home")
+        } else {
+            env.another_home.clone()
+        };
+        std::fs::create_dir_all(&used_home).unwrap();
+        let out = env
+            .cmd(&["hook", "install", "--client", "codex"])
+            .env("ANOTHER_HOME", &used_home)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{foreign}");
+        let script = used_home.join("hooks/another-hook.sh");
+        std::fs::remove_file(&script).unwrap();
+        let made = Command::new("mkfifo").arg(&script).status().unwrap();
+        assert!(made.success());
+        let mut child = env
+            .cmd(&["--json", "hook", "status"])
+            .env("ANOTHER_HOME", &env.another_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let mut blocked = false;
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(20) {
+                // Open the write end, repeatedly, so every blocked open returns and the
+                // child exits on its own.
+                blocked = true;
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&script);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            !blocked,
+            "{foreign}: hook status blocked on the FIFO wrapper"
+        );
+        assert!(
+            out.status.success(),
+            "{foreign}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let text = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["client"] == "codex")
+            .unwrap()["drift"]
+            .to_string();
+        assert!(text.contains("is not a regular file"), "{foreign}: {text}");
+    }
+}
+
+/// Adversarial F1 (#163): a pack installed under the pre-rename name (`wyres-hook.sh`) is
+/// drift that `hook status` reports, so it must not also call the client "not installed";
+/// `installed: false` with a non-empty `drift` contradicts itself for scripts.
+#[test]
+fn adv163_a_legacy_pack_is_out_of_date_not_not_installed() {
+    let env = Env::new();
+    env.write(
+        ".claude/settings.json",
+        &json!({ "hooks": { "SessionStart": [{ "hooks": [{
+            "type": "command", "command": legacy_command("session-start", "claude") }] }] } }),
+    );
+    let rows: Value = serde_json::from_str(&env.ok(&["--json", "hook", "status"])).unwrap();
+    let claude = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "claude")
+        .unwrap();
+    let drift = claude["drift"].as_array().unwrap();
+    assert!(!drift.is_empty(), "{claude}");
+    assert_eq!(
+        claude["installed"], true,
+        "drift listed for a client called not installed: {claude}"
+    );
+    assert!(env.ok(&["hook", "status"]).contains("out of date"));
+}
+
+/// Adversarial F2 (#163): run with a different `ANOTHER_HOME`, a healthy pack is reported
+/// with "the wrapper … is missing" for the *current* home and told to reinstall, which
+/// would repoint every client at the current home. Drift must name the home the client's
+/// hooks actually use, so the repair is not a silent home switch.
+#[test]
+fn adv163_drift_names_the_home_the_hooks_use() {
+    let env = Env::new();
+    env.ok(&["hook", "install", "--client", "claude"]);
+    let other = env.home.join("other-home");
+    let out = env
+        .cmd(&["--json", "hook", "status"])
+        .env("ANOTHER_HOME", &other)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let claude = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "claude")
+        .unwrap();
+    // The lines as text: JSON would double each `\` in a Windows path.
+    let text = claude["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let used = env.another_home.to_string_lossy().into_owned();
+    assert!(
+        text.contains(&used),
+        "drift does not say the hooks use {used}: {text}"
+    );
+}
+
+#[test]
+fn status_reports_a_malformed_event_value_and_does_not_call_it_current() {
+    let env = Env::new();
+    env.ok(&["hook", "install", "--client", "claude"]);
+    let mut claude = env.read(".claude/settings.json");
+    let command = claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    claude["hooks"]["PreToolUse"] = json!(command);
+    env.write(".claude/settings.json", &claude);
+    let d = drift(&env, "claude");
+    assert!(
+        d.iter()
+            .any(|l| l.contains("hooks.PreToolUse is not an array")),
+        "{d:?}"
+    );
+    assert!(d.iter().any(|l| l.contains("fix the config")), "{d:?}");
+    assert!(
+        !d.iter()
+            .any(|l| l == "run `another hook install --client claude` to repair"),
+        "must not recommend a reinstall that still refuses: {d:?}"
+    );
+
+    // The same invalid shape without the wrapper marker also has to name the
+    // prerequisite fix: install refuses either way.
+    claude["hooks"]["PreToolUse"] = json!("not-an-array");
+    env.write(".claude/settings.json", &claude);
+    let d = drift(&env, "claude");
+    assert!(
+        d.iter()
+            .any(|l| l.contains("hooks.PreToolUse is not an array")),
+        "{d:?}"
+    );
+    assert!(d.iter().any(|l| l.contains("fix the config")), "{d:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reports_foreign_home_event_and_mode_drift_and_quotes_the_home() {
+    let env = Env::new();
+    let used_home = env.home.join("Jacob's other home");
+    std::fs::create_dir_all(&used_home).unwrap();
+    let out = env
+        .cmd(&["hook", "install", "--client", "claude"])
+        .env("ANOTHER_HOME", &used_home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut claude = env.read(".claude/settings.json");
+    claude["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PreToolUse");
+    env.write(".claude/settings.json", &claude);
+    let script = used_home.join("hooks/another-hook.sh");
+    set_mode(&script, 0o644);
+
+    let other = env.home.join("status-home");
+    let out = env
+        .cmd(&["--json", "hook", "status"])
+        .env("ANOTHER_HOME", &other)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let claude = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "claude")
+        .unwrap();
+    let text = claude["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let used = used_home.to_string_lossy().into_owned();
+    assert!(
+        text.contains(&used),
+        "drift does not say the hooks use {used}: {text}"
+    );
+    assert!(text.contains("no Another hook for PreToolUse"), "{text}");
+    assert!(text.contains("has mode 0644"), "{text}");
+    let quoted = format!("ANOTHER_HOME='{}'", used.replace('\'', r"'\''"));
+    assert!(
+        text.contains(&quoted),
+        "repair command does not quote the home: {text}"
+    );
+}
+
+#[test]
+fn status_reports_a_legacy_grok_file_whether_or_not_the_new_pack_is_present() {
+    let env = Env::new();
+    let legacy = json!({ "hooks": { "SessionStart": [{ "hooks": [{
+        "type": "command", "command": legacy_command("session-start", "grok") }] }] } });
+    env.write(".grok/hooks/wyres.json", &legacy);
+    let rows: Value = serde_json::from_str(&env.ok(&["--json", "hook", "status"])).unwrap();
+    let grok = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "grok")
+        .unwrap();
+    assert_eq!(
+        grok["installed"], true,
+        "a leftover Grok file must not look uninstalled: {grok}"
+    );
+    let d = grok["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(d.iter().any(|l| l.contains("wyres.json")), "{d:?}");
+    assert!(env.ok(&["hook", "status"]).contains("out of date"));
+
+    env.ok(&["hook", "install", "--client", "grok"]);
+    assert!(
+        !env.home.join(".grok/hooks/wyres.json").exists(),
+        "install should still remove the leftover file"
+    );
+    env.write(".grok/hooks/wyres.json", &legacy);
+    let d = drift(&env, "grok");
+    assert!(
+        d.iter().any(|l| l.contains("wyres.json")),
+        "a healthy new pack must still report the leftover file: {d:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reports_malformed_foreign_home_pack_without_a_reinstall_command() {
+    let env = Env::new();
+    let used_home = env.home.join("Jacob's other home");
+    std::fs::create_dir_all(&used_home).unwrap();
+    let out = env
+        .cmd(&["hook", "install", "--client", "claude"])
+        .env("ANOTHER_HOME", &used_home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut claude = env.read(".claude/settings.json");
+    let command = claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    claude["hooks"]["PreToolUse"] = json!(command);
+    env.write(".claude/settings.json", &claude);
+
+    let other = env.home.join("status-home");
+    let out = env
+        .cmd(&["--json", "hook", "status"])
+        .env("ANOTHER_HOME", &other)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "claude")
+        .unwrap()["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("hooks.PreToolUse is not an array"), "{text}");
+    // The follow-up after the hand fix names the home the hooks use: a bare install from
+    // the status home would move them there (Codex review of 63836cec).
+    let used = used_home.to_string_lossy().into_owned();
+    let deferred = format!(
+        "fix the config, then run `ANOTHER_HOME='{}' another hook install --client claude`",
+        used.replace('\'', r"'\''")
+    );
+    assert!(text.contains(&deferred), "{text}");
+    assert!(
+        !text.contains("then run `another hook install"),
+        "a bare follow-up install would move the hooks: {text}"
+    );
+    assert!(
+        !text.contains("to keep that home"),
+        "must not recommend a reinstall that still refuses: {text}"
+    );
+    assert!(
+        !text.contains("to repair"),
+        "must not recommend a reinstall that still refuses: {text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reports_stale_foreign_wrapper_contents_and_a_lost_execute_bit() {
+    let env = Env::new();
+    let used_home = env.home.join("Jacob's other home");
+    std::fs::create_dir_all(&used_home).unwrap();
+    let out = env
+        .cmd(&["hook", "install", "--client", "claude"])
+        .env("ANOTHER_HOME", &used_home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut claude = env.read(".claude/settings.json");
+    claude["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PreToolUse");
+    env.write(".claude/settings.json", &claude);
+    let script = used_home.join("hooks/another-hook.sh");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    set_mode(&script, 0o644);
+
+    let other = env.home.join("status-home");
+    let out = env
+        .cmd(&["--json", "hook", "status"])
+        .env("ANOTHER_HOME", &other)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "claude")
+        .unwrap()["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("no Another hook for PreToolUse"), "{text}");
+    assert!(text.contains("different another binary or home"), "{text}");
+    assert!(text.contains("has mode 0644"), "{text}");
 }

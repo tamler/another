@@ -10,9 +10,10 @@ use std::time::Duration;
 use another_core::{Error, Store};
 use serde::Serialize;
 
-use crate::hooks::{self, Client, HookEnv};
+use crate::hooks::{self, runnable, Client, HookEnv};
+use crate::http_client::HttpClient;
 
-/// How long the database may stay locked, and how long `/health` may take.
+/// How long doctor waits for a locked database.
 const WAIT: Duration = Duration::from_secs(2);
 /// A hub not synced for this long is worth a warning.
 const HUB_STALE_MS: i64 = 24 * 60 * 60 * 1000;
@@ -95,7 +96,7 @@ pub fn run(inputs: &Inputs) -> Report {
     }
     checks.push(hook_check(&inputs.another_home));
 
-    // launchd and the plist only; the one `/health` call is the server check's, and the
+    // Service manager and definition only; the one `/health` call is the server check's, and the
     // daemon row reuses its answer when both name the same address.
     let daemon = daemon_status(&inputs.another_home);
     let bind = inputs
@@ -384,16 +385,18 @@ fn hook_check(another_home: &Path) -> Check {
     let Ok(env) = HookEnv::detect(another_home.to_path_buf()) else {
         return check("hooks", Level::Skip, "HOME is not set");
     };
-    // Each installed client config names the wrapper it runs, by absolute path.
-    let mut installed: Vec<(Client, Vec<PathBuf>)> = Vec::new();
-    for c in Client::ALL {
-        if let Ok(text) = std::fs::read_to_string(c.config_path(&env.home)) {
-            if text.contains(hooks::MARKER) {
-                installed.push((c, wrapper_paths(&text)));
-            }
-        }
-    }
-    let clients: Vec<Client> = installed.iter().map(|(c, _)| *c).collect();
+    let installed: Vec<_> = Client::ALL
+        .into_iter()
+        .flat_map(|client| {
+            client
+                .installed_configs(&env.home)
+                .map(move |(_, config)| (client, config))
+        })
+        .collect();
+    let clients: Vec<Client> = Client::ALL
+        .into_iter()
+        .filter(|c| installed.iter().any(|(client, _)| client == c))
+        .collect();
     let missing: Vec<&str> = Client::ALL
         .into_iter()
         .filter(|c| !clients.contains(c))
@@ -404,7 +407,8 @@ fn hook_check(another_home: &Path) -> Check {
             .fix("another hook install --client claude (or codex, grok, cursor, all)");
     }
     let ours = env.script_path();
-    for (client, paths) in &installed {
+    for (client, config) in &installed {
+        let paths = wrapper_paths(config);
         if let Some(broken) = paths.iter().find(|p| !runnable(p)) {
             return check(
                 "hooks",
@@ -416,6 +420,22 @@ fn hook_check(another_home: &Path) -> Check {
                 ),
             )
             .fix(format!("another hook install --client {}", client.as_str()));
+        }
+        if config.contains(hooks::LEGACY_MARKER) {
+            return check(
+                "hooks",
+                Level::Warn,
+                format!(
+                    "{} has legacy {} hooks",
+                    client.as_str(),
+                    hooks::LEGACY_MARKER
+                ),
+            )
+            .fix(format!("another hook install --client {}", client.as_str()));
+        }
+        if let Some(note) = hooks::missing_recorded_bin_note(&env) {
+            return check("hooks", Level::Warn, note)
+                .fix(format!("another hook install --client {}", client.as_str()));
         }
         if let Some(other) = paths.iter().find(|p| !same_file(p, &ours)) {
             return check(
@@ -447,17 +467,48 @@ fn hook_check(another_home: &Path) -> Check {
 }
 
 /// The wrapper paths a client config runs. The installer writes each command as the
-/// single-quoted absolute path of `another-hook.sh` followed by its arguments.
+/// single-quoted absolute path of the wrapper followed by its arguments.
 fn wrapper_paths(config: &str) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = Vec::new();
-    for (at, _) in config.match_indices(hooks::MARKER) {
-        let end = at + hooks::MARKER.len();
-        let Some(start) = config[..at].rfind(['\'', '"']) else {
-            continue;
+    let mut found = Vec::new();
+    let mut add = |command: &str| {
+        let Some(path) = hooks::command_executable(command) else {
+            return;
         };
-        let path = PathBuf::from(&config[start + 1..end]);
-        if path.is_absolute() && !found.contains(&path) {
+        let Some(text) = path.to_str() else {
+            return;
+        };
+        let windows_absolute = matches!(
+            text.as_bytes(),
+            [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\' | b'/', ..] | [b'\\', b'\\', ..]
+        );
+        let name = if windows_absolute {
+            text.rsplit(['/', '\\']).next()
+        } else {
+            path.file_name().and_then(|name| name.to_str())
+        };
+        if (path.is_absolute() || windows_absolute)
+            && name.is_some_and(|name| hooks::WRAPPER_MARKERS.contains(&name))
+            && !found.contains(&path)
+        {
             found.push(path);
+        }
+    };
+    if let Ok(config) = serde_json::from_str(config) {
+        hooks::configured_commands(&config)
+            .into_iter()
+            .for_each(add);
+    } else {
+        // Read the single-line string assignments used by TOML hook commands.
+        for (key, value) in config.lines().filter_map(|line| line.split_once('=')) {
+            if key.trim() != "command" {
+                continue;
+            }
+            let value = value.trim();
+            if let Some(literal) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+                add(literal);
+            } else if let Ok(command) = serde_json::from_str::<String>(value) {
+                add(&command);
+            }
         }
     }
     found
@@ -472,17 +523,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 fn names(cs: &[Client]) -> String {
     cs.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
-}
-
-#[cfg(unix)]
-fn runnable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn runnable(p: &Path) -> bool {
-    p.is_file()
 }
 
 /// Enough for `/health`'s small JSON object.
@@ -509,14 +549,7 @@ fn server(bind: &str, local_node: Option<&str>) -> (Check, bool) {
             false,
         );
     }
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(WAIT))
-            .build(),
-    );
+    let agent = ureq::Agent::new_with_config(HttpClient::Doctor.config());
     match agent.get(&format!("http://{bind}/health")).call() {
         Ok(mut r) if r.status().is_success() => {
             // `another serve` names its node. A server for another home (another node) is
@@ -568,15 +601,15 @@ fn server(bind: &str, local_node: Option<&str>) -> (Check, bool) {
                 Level::Info,
                 format!("nothing answering on {bind}"),
             )
-            .fix("another daemon install (macOS) or run another serve"),
+            .fix("another daemon install or run another serve"),
             false,
         ),
     }
 }
 
 fn daemon_status(another_home: &Path) -> anyhow::Result<crate::daemon::DaemonStatus> {
-    if !cfg!(target_os = "macos") {
-        anyhow::bail!("not macOS");
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        anyhow::bail!("daemon check supports macOS and Linux");
     }
     let env = crate::daemon::DaemonEnv::detect(
         another_home.to_path_buf(),
@@ -605,22 +638,28 @@ fn daemon_check(
     another_home: &Path,
     answered: Option<&str>,
 ) -> Check {
-    if !cfg!(target_os = "macos") {
-        return check("daemon", Level::Skip, "the launchd daemon is macOS only");
-    }
     let s = match status {
         Ok(s) => s,
-        Err(e) => return check("daemon", Level::Skip, format!("could not ask launchd: {e}")),
+        Err(e) => {
+            return check(
+                "daemon",
+                Level::Skip,
+                format!("could not ask service manager: {e}"),
+            )
+        }
     };
     if !s.installed {
         return check("daemon", Level::Info, "not installed")
             .fix("another daemon install, if you want another serve running in the background");
     }
-    // macOS only (`daemon_status`): `file` is the launchd plist.
     let served = std::fs::read_to_string(&s.file)
         .ok()
         .as_deref()
-        .and_then(plist_home);
+        .and_then(|text| match s.manager {
+            crate::daemon::Manager::Launchd => plist_home(text),
+            crate::daemon::Manager::Systemd => crate::daemon::systemd_home(text),
+            crate::daemon::Manager::TaskScheduler => None,
+        });
     if let Some(served) = served.filter(|h| !same_file(h, another_home)) {
         return check(
             "daemon",
@@ -632,6 +671,9 @@ fn daemon_check(
                 another_home.display()
             ),
         );
+    }
+    if let Some(detail) = &s.detail {
+        return check("daemon", Level::Warn, detail.clone());
     }
     if !s.loaded {
         return check(
@@ -646,9 +688,12 @@ fn daemon_check(
         return check(
             "daemon",
             Level::Warn,
-            format!("{} loaded{pid}, but its plist names no --bind", s.label),
+            format!(
+                "{} loaded{pid}, but its definition names no --bind",
+                s.label
+            ),
         )
-        .fix("another daemon install (rewrites the plist)");
+        .fix("another daemon install (rewrites the definition)");
     };
     match answered {
         Some(a) if a == bind => {}
@@ -682,6 +727,11 @@ fn daemon_check(
 }
 
 fn peers(store: &Store) -> Check {
+    let inconsistent = match store.inconsistent_holds(5) {
+        Ok((0, _)) => None,
+        Ok((count, sample)) => Some(format!("{count} inconsistent holds: {}; inert since this build; not removed; ends when it expires or its node releases it", sample.join("; "))),
+        Err(e) => Some(format!("could not check inconsistent holds: {e}")),
+    };
     let peers = match store.peers() {
         Ok(p) => p,
         Err(e) => return check("peers", Level::Warn, format!("could not list peers: {e}")),
@@ -697,9 +747,15 @@ fn peers(store: &Store) -> Check {
         .filter(|p| p.revoked_at.is_none() && p.node_id != store.node_id())
         .collect();
     if live.is_empty() {
-        return match own_row {
-            Some(text) => check("peers", Level::Warn, text),
-            None => check("peers", Level::Info, "no paired nodes"),
+        let warnings: Vec<_> = own_row
+            .map(str::to_owned)
+            .into_iter()
+            .chain(inconsistent)
+            .collect();
+        return if warnings.is_empty() {
+            check("peers", Level::Info, "no paired nodes")
+        } else {
+            check("peers", Level::Warn, warnings.join("; "))
         };
     }
     let now = std::time::SystemTime::now()
@@ -740,6 +796,7 @@ fn peers(store: &Store) -> Check {
     }
     // What is known about how this node reaches its hub. Neither stops a sync.
     let mut warnings = Vec::new();
+    warnings.extend(inconsistent);
     let unchecked = crate::fed::hub_with_unchecked_address(store).map(|p| p.node_id);
     for p in live.iter().filter(|p| p.role == "hub") {
         let Some(url) = p.url.as_deref() else {
@@ -1039,4 +1096,89 @@ pub fn render(r: &Report) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::{DaemonEnv, DaemonStatus, Manager};
+
+    #[test]
+    fn wrapper_paths_decode_json_escaped_windows_path() {
+        let config =
+            r#"{"command":"'C:\\Users\\Grok'\\''s Hook Home\\another-hook.sh' session-start"}"#;
+        assert_eq!(
+            wrapper_paths(config),
+            [PathBuf::from(r"C:\Users\Grok's Hook Home\another-hook.sh")]
+        );
+    }
+
+    #[test]
+    fn wrapper_paths_read_toml_commands() {
+        let home = if cfg!(windows) {
+            "C:/hook home"
+        } else {
+            "/hook home"
+        };
+        let config = format!(
+            r#"
+[[hooks.SessionStart]]
+command = "'{home}/another-hook.sh' session-start"
+[[hooks.SessionStart]]
+command = '"{home}/wyres-hook.sh" session-start'
+"#
+        );
+        assert_eq!(
+            wrapper_paths(&config),
+            [
+                PathBuf::from(format!("{home}/another-hook.sh")),
+                PathBuf::from(format!("{home}/wyres-hook.sh")),
+            ]
+        );
+    }
+
+    #[test]
+    fn daemon_check_reads_the_home_from_a_systemd_unit_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = DaemonEnv {
+            manager: Manager::Systemd,
+            home: dir.path().join("user"),
+            config_home: None,
+            another_home: dir.path().join("other home % with \\\"quotes\""),
+            exe: PathBuf::from("/work/another"),
+            path: None,
+            user: None,
+            label: "one.toanother.fixture".into(),
+            bind: "127.0.0.1:7466".into(),
+        };
+        let unit = dir.path().join("fixture.service");
+        std::fs::write(&unit, crate::daemon::systemd_unit(&env).unwrap()).unwrap();
+        let status = DaemonStatus {
+            manager: Manager::Systemd,
+            label: env.label.clone(),
+            file: unit.display().to_string(),
+            plist: None,
+            installed: true,
+            loaded: true,
+            detail: None,
+            pid: Some(4242),
+            bind: Some(env.bind.clone()),
+            healthy: false,
+            log: "fixture.log".into(),
+        };
+        let current = dir.path().join("current");
+        let row = daemon_check(Ok(status.clone()), &current, Some(&env.bind));
+        assert_eq!(row.status, Level::Info);
+        assert_eq!(
+            row.detail,
+            format!(
+                "{} serves {}, not {}",
+                env.label,
+                env.another_home.display(),
+                current.display()
+            )
+        );
+        let row = daemon_check(Ok(status), &env.another_home, Some(&env.bind));
+        assert_eq!(row.status, Level::Ok);
+    }
 }
