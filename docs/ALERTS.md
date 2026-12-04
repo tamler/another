@@ -92,7 +92,7 @@ A subscription has an id, a label, a subscriber (who the alerts are for), event 
 }
 ```
 
-A hand-written entry needs `id`, `label`, `subscriber`, `events`, `scopes` and `channels`. An entry without `created_by` is shown as `config`. A file that does not parse stops all delivery until it is fixed; `another doctor` fails its `alerts` row and says which file.
+A hand-written entry needs `id`, `label`, `subscriber`, `events`, `scopes` and `channels`. An entry without `created_by` is shown as `config`. A file that does not parse stops all queueing and delivery until it is fixed (waiting deliveries stay queued and are not failed); `another doctor` fails its `alerts` row and says which file.
 
 | Command | What it does |
 |---|---|
@@ -165,14 +165,14 @@ It never carries a message body, an item's title or text, a URL or a secret. Ver
 | Other 4xx | Failed at once |
 | Secret file unreadable or loosened | Retried, so it can be fixed in time; nothing is sent |
 
-Retries wait 5 seconds, then double each time up to 5 minutes, with jitter (each wait is between half and all of that). After 8 attempts the delivery is failed and an `alert.delivery_failed` event is recorded with the subscription, the event, the attempts and the last HTTP status. One attempt has a 10-second deadline.
+Retries wait 5 seconds, then double each time up to 5 minutes, with jitter (each wait is between half and all of that). After 8 attempts the delivery is failed and an `alert.delivery_failed` event is recorded with the subscription, the event, the attempts and the last HTTP status. One attempt has a 10-second deadline, and the wait before a retry counts from the answer.
 
-At most 30 deliveries per subscription and 120 in all go out in any minute. More wait for the next minute; nothing is dropped. An event is queued once per subscription and channel, so re-reading the log never sends it twice.
+At most 30 deliveries per subscription and 120 in all go out in any minute. More wait for the next minute; nothing is dropped. An event is queued once per subscription and channel, so re-reading the log never sends it twice. A delivery being sent is claimed by the dispatcher sending it, so two dispatchers on one home (the daemon and `another subscribe flush`) never send the same one; a claim lapses a minute after the attempt's deadline, so a dispatcher that stopped mid-send leaves the delivery to the next pass, and its late answer, if any, changes nothing. A paused subscription's waiting deliveries hold no place in the queue.
 
 ## Security notes
 
 - **Secrets stay in files.** A subscription names a secret file, never the secret. The file must be an absolute path to a regular file of 16 bytes to 4 KiB; one trailing line break is not part of the secret. On Unix a file that group or others can read is refused when subscribing, and a delivery that finds it loosened is not sent. Errors and the doctor row give the mode, never the contents. Another never prints or logs a secret.
-- **HTTPS only**, except to a loopback host (`127.0.0.1`, `::1`, `localhost`). A URL with a user name or password is refused; put credentials in the secret file. `list` and `show` hide a URL's query.
+- **HTTPS only**, except to a loopback host (`127.0.0.1`, `::1`, `localhost`). A URL with a user name or password is refused; put credentials in the secret file. Everything that shows a URL (`list`, `show`, the owner confirmation) shows only its scheme, host, port and path; a user name, password or query is never shown, and errors about a URL never quote it. Any HTTPS host is accepted, including private addresses the machine can reach: subscribing is for the owner and for agents on this machine, and there is no destination allowlist in the beta.
 - **No redirects.** Webhooks use the shared HTTP client policy that refuses redirects (the same as federation since #318).
 - **Private files.** `alerts/` is `0700`; `subscriptions.json` and `alerts.db` are `0600`.
 - **Local only.** Subscriptions, the outbox, `alert.*` records and emitted `external.*` facts stay on the node that has them; none of them federate.

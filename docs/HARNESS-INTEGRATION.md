@@ -711,22 +711,37 @@ ANOTHER_EMIT_KEY=... another event emit pr.ci_changed --pr OWNER/REPO#336 --head
 
 `X-Hub-Signature-256` is `sha256=` and the hex HMAC-SHA256 of the raw request body, keyed with the secret file's contents (one trailing line break is not part of the secret). Check it over the exact bytes received, before parsing, with a constant-time compare. Then deduplicate on `event_id` and `subscription`: delivery is at least once.
 
-Shell, with the body saved to `body.json` and the header value in `$SIG`:
-
-```bash
-secret=$(head -c 4096 ~/.config/another/coordinator-webhook.secret | tr -d '\n')
-want="sha256=$(openssl dgst -sha256 -hmac "$secret" < body.json | sed 's/^.*= //')"
-[ "$want" = "$SIG" ] && echo verified || echo REJECT
-```
-
-`openssl dgst -hmac` takes the key as text, so this form fits a text secret such as the hex one above. Python handles any bytes:
+The secret is read from its file and never passed on a command line, where other users of the machine can see it in the process list. Strip exactly what Another strips: one trailing `\n`, and a `\r` just before it.
 
 ```python
-import hashlib, hmac
+import hashlib, hmac, pathlib
+
+def read_secret(path: str) -> bytes:
+    secret = pathlib.Path(path).read_bytes()
+    if secret.endswith(b"\n"):
+        secret = secret[:-1]
+        if secret.endswith(b"\r"):
+            secret = secret[:-1]
+    return secret
 
 def verify(secret: bytes, body: bytes, header: str) -> bool:
     want = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(want, header or "")
+```
+
+From a shell script, with the body saved to `body.json` and the header value in `$SIG` (the secret file path is an argument; the secret itself is not):
+
+```bash
+python3 - ~/.config/another/coordinator-webhook.secret body.json "$SIG" <<'PY' && echo verified || echo REJECT
+import hashlib, hmac, pathlib, sys
+s = pathlib.Path(sys.argv[1]).read_bytes()
+if s.endswith(b"\n"):
+    s = s[:-1]
+    if s.endswith(b"\r"):
+        s = s[:-1]
+want = "sha256=" + hmac.new(s, pathlib.Path(sys.argv[2]).read_bytes(), hashlib.sha256).hexdigest()
+sys.exit(0 if hmac.compare_digest(want, sys.argv[3]) else 1)
+PY
 ```
 
 ### An example subscriber
@@ -739,7 +754,9 @@ A loopback listener that verifies each alert and prints it. Plain `http` is acce
 import hashlib, hmac, json, pathlib, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-SECRET = pathlib.Path(sys.argv[1]).read_bytes().rstrip(b"\r\n")
+SECRET = pathlib.Path(sys.argv[1]).read_bytes()
+if SECRET.endswith(b"\n"):  # one line break, as Another strips it
+    SECRET = SECRET[:-1].removesuffix(b"\r")
 seen = set()
 
 class Hook(BaseHTTPRequestHandler):

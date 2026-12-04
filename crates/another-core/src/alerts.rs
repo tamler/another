@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -387,12 +387,10 @@ fn valid_text(what: &str, text: &str, max: usize) -> Result<()> {
 /// The URL a webhook may use: `https://`, or `http://` to a loopback host only. No user
 /// name or password in it (it would be printed by `list`), no fragment.
 pub fn check_webhook_url(url: &str) -> Result<()> {
-    let uri: http::Uri = url.parse().map_err(|_| {
-        invalid(format!(
-            "invalid webhook URL {:?}",
-            crate::mail::single_line(url, 200)
-        ))
-    })?;
+    // Errors never quote the URL: it may carry a token or a password.
+    let uri: http::Uri = url
+        .parse()
+        .map_err(|_| invalid("invalid webhook URL: it does not parse as an absolute URL"))?;
     let host = uri.host().unwrap_or_default();
     if host.is_empty() {
         return Err(invalid("a webhook URL needs a host"));
@@ -415,18 +413,18 @@ pub fn check_webhook_url(url: &str) -> Result<()> {
     }
 }
 
-/// A webhook URL as printed: scheme, host and path, without a query (which may carry a token).
+/// A webhook URL as printed: scheme, host, port and path only. A user name or password
+/// and the query (which may carry a token) are never shown.
 pub fn display_url(url: &str) -> String {
-    match url.parse::<http::Uri>() {
-        Ok(u) => format!(
-            "{}://{}{}{}",
-            u.scheme_str().unwrap_or("?"),
-            u.authority().map(|a| a.as_str()).unwrap_or(""),
-            u.path(),
-            if u.query().is_some() { "?..." } else { "" }
-        ),
-        Err(_) => "(invalid URL)".into(),
-    }
+    let Ok(u) = url.parse::<http::Uri>() else {
+        return "(invalid URL)".into();
+    };
+    let (Some(scheme), Some(host)) = (u.scheme_str(), u.host()) else {
+        return "(invalid URL)".into();
+    };
+    let port = u.port_u16().map(|p| format!(":{p}")).unwrap_or_default();
+    let query = if u.query().is_some() { "?..." } else { "" };
+    format!("{scheme}://{host}{port}{}{query}", u.path())
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -1111,7 +1109,7 @@ impl Store {
 // The alerts database
 // ---------------------------------------------------------------------------------------
 
-const ALERTS_SCHEMA: i64 = 1;
+const ALERTS_SCHEMA: i64 = 2;
 const ALERTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -1131,6 +1129,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     updated_at   INTEGER NOT NULL,
     last_status  INTEGER,
     last_error   TEXT,
+    claim_token  TEXT,
+    claimed_until INTEGER,
     UNIQUE (sub_id, event_id, channel)
 );
 CREATE INDEX IF NOT EXISTS outbox_due ON outbox(state, next_at);
@@ -1242,6 +1242,13 @@ impl AlertStore {
             )));
         }
         conn.execute_batch(ALERTS_SQL)?;
+        if version == 1 {
+            // v2: a delivery being sent is claimed until a deadline.
+            conn.execute_batch(
+                "ALTER TABLE outbox ADD COLUMN claim_token TEXT;
+                 ALTER TABLE outbox ADD COLUMN claimed_until INTEGER;",
+            )?;
+        }
         conn.pragma_update(None, "user_version", ALERTS_SCHEMA)?;
         Ok(AlertStore {
             conn: std::sync::Mutex::new(conn),
@@ -1314,6 +1321,27 @@ impl AlertStore {
         Ok(n == 1)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_claimed(
+        &self,
+        sub_id: &str,
+        ev: &AlertEvent,
+        channel: &str,
+        body: &[u8],
+        now: i64,
+        token: &str,
+        until: i64,
+    ) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO outbox
+               (sub_id, event_id, event, channel, body, state, attempts, next_at, created_at, updated_at,
+                claim_token, claimed_until)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6, ?6, ?7, ?8)",
+            params![sub_id, ev.event_id, ev.event, channel, body, now, token, until],
+        )?;
+        Ok(())
+    }
+
     fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
         let next_ms: i64 = r.get(7)?;
         let created_ms: i64 = r.get(8)?;
@@ -1361,14 +1389,68 @@ impl AlertStore {
             .optional()?)
     }
 
-    fn due(&self, now: i64, limit: usize) -> Result<Vec<OutboxRow>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {} FROM outbox WHERE state = 'pending' AND next_at <= ?1 ORDER BY next_at, id LIMIT ?2",
-            Self::COLUMNS
-        ))?;
-        let rows = stmt.query_map(params![now, limit as i64], Self::row)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    /// Claim the next due delivery for one sender until `now + lease_ms`, in one
+    /// immediate transaction, so two dispatchers never send the same row. Rows of a
+    /// subscription in `paused` are not looked at. A row of a subscription in `active`
+    /// takes one slot of the rate caps (attempts logged in the last minute plus live
+    /// claims); over a cap it is put off a minute instead. Rows of any other subscription
+    /// are claimed so the caller can fail them.
+    fn claim(
+        &self,
+        now: i64,
+        lease_ms: i64,
+        active: &[String],
+        paused: &[String],
+    ) -> Result<Claim> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let paused_json = serde_json::to_string(paused).unwrap_or_else(|_| "[]".into());
+        let row = tx
+            .query_row(
+                &format!(
+                    "SELECT {} FROM outbox
+                     WHERE state = 'pending' AND next_at <= ?1
+                       AND (claimed_until IS NULL OR claimed_until <= ?1)
+                       AND sub_id NOT IN (SELECT value FROM json_each(?2))
+                     ORDER BY next_at, id LIMIT 1",
+                    Self::COLUMNS
+                ),
+                params![now, paused_json],
+                Self::row,
+            )
+            .optional()?;
+        let Some(row) = row else {
+            return Ok(Claim::Nothing);
+        };
+        if active.contains(&row.sub_id) {
+            let window = now - 60_000;
+            let in_use = |sub: Option<&str>| -> Result<u32> {
+                let n: i64 = tx.query_row(
+                    "SELECT (SELECT COUNT(*) FROM delivery_log
+                              WHERE at >= ?1 AND (?3 IS NULL OR sub_id = ?3))
+                          + (SELECT COUNT(*) FROM outbox
+                              WHERE claimed_until > ?2 AND (?3 IS NULL OR sub_id = ?3))",
+                    params![window, now, sub],
+                    |r| r.get(0),
+                )?;
+                Ok(u32::try_from(n).unwrap_or(u32::MAX))
+            };
+            if in_use(Some(&row.sub_id))? >= RATE_PER_SUBSCRIPTION || in_use(None)? >= RATE_GLOBAL {
+                tx.execute(
+                    "UPDATE outbox SET next_at = ?2 WHERE id = ?1",
+                    params![row.id, now + 60_000],
+                )?;
+                tx.commit()?;
+                return Ok(Claim::Deferred);
+            }
+        }
+        let token = random_hex(16)?;
+        tx.execute(
+            "UPDATE outbox SET claim_token = ?2, claimed_until = ?3 WHERE id = ?1",
+            params![row.id, token, now + lease_ms],
+        )?;
+        tx.commit()?;
+        Ok(Claim::Row(Box::new(row), token))
     }
 
     fn attempts_since(&self, sub_id: Option<&str>, since: i64) -> Result<u32> {
@@ -1388,43 +1470,43 @@ impl AlertStore {
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
     }
 
-    /// Record one attempt: `delivered`, `retry` (pending again at `next_at`) or `failed`.
+    /// Record one attempt under the claim `token`: `delivered`, `retry` (pending again at
+    /// `next_at`) or `failed`. Returns false, changing nothing, when the claim is no longer
+    /// this sender's (it lapsed and another dispatcher took the row over).
+    #[allow(clippy::too_many_arguments)]
     fn settle(
         &self,
         row: &OutboxRow,
+        token: &str,
         now: i64,
         next_at: i64,
         outcome: &str,
         status: Option<u16>,
         error: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let state = match outcome {
             "delivered" => "delivered",
             "retry" => "pending",
             _ => "failed",
         };
-        let conn = self.lock();
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE outbox SET state = ?2, attempts = attempts + 1, next_at = ?3, updated_at = ?4,
-               last_status = ?5, last_error = ?6 WHERE id = ?1",
-            params![row.id, state, next_at, now, status, error],
+               last_status = ?5, last_error = ?6, claim_token = NULL, claimed_until = NULL
+             WHERE id = ?1 AND claim_token = ?7",
+            params![row.id, state, next_at, now, status, error, token],
         )?;
+        if changed == 0 {
+            return Ok(false);
+        }
         tx.execute(
             "INSERT INTO delivery_log (at, sub_id, event_id, event, channel, attempt, outcome, http_status)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![now, row.sub_id, row.event_id, row.event, row.channel, row.attempts + 1, outcome, status],
         )?;
         tx.commit()?;
-        Ok(())
-    }
-
-    fn defer(&self, row: &OutboxRow, until: i64) -> Result<()> {
-        self.lock().execute(
-            "UPDATE outbox SET next_at = ?2 WHERE id = ?1",
-            params![row.id, until],
-        )?;
-        Ok(())
+        Ok(true)
     }
 
     /// The delivery log, newest first.
@@ -1642,6 +1724,16 @@ pub fn system_jitter() -> f64 {
     f64::from(u16::from_le_bytes([bytes[0], bytes[1]])) / f64::from(u16::MAX)
 }
 
+/// What [`AlertStore::claim`] found.
+enum Claim {
+    /// This row is the caller's to send until the claim deadline, under this token.
+    Row(Box<OutboxRow>, String),
+    /// A row was over a rate cap and was put off a minute.
+    Deferred,
+    /// Nothing is due.
+    Nothing,
+}
+
 /// What one dispatcher pass did.
 #[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 pub struct PassReport {
@@ -1674,14 +1766,15 @@ impl Dispatcher<'_> {
         let subs = match load_subscriptions(self.home) {
             Ok(subs) => subs,
             Err(e) => {
+                // Without the subscriptions nothing can be matched or delivered, and a
+                // missing subscription must not be read as a removed one: the file may be
+                // mid-edit. Everything waits for the next pass.
                 report.problems.push(e.to_string());
-                Vec::new()
+                return Ok(report);
             }
         };
-        if report.problems.is_empty() {
-            self.fan_out(store, &alerts, &subs, now, &mut report)?;
-        }
-        self.deliver(store, &alerts, &subs, now, &mut report)?;
+        self.fan_out(store, &alerts, &subs, now, &mut report)?;
+        self.deliver(store, &alerts, &subs, &mut report)?;
         alerts.prune(now)?;
         Ok(report)
     }
@@ -1818,54 +1911,92 @@ impl Dispatcher<'_> {
         Ok(out)
     }
 
+    /// How long a claimed delivery is the claimant's: one POST's deadline plus a minute.
+    /// A dispatcher that stops mid-send leaves the row to the next one after this.
+    fn lease_ms(&self) -> i64 {
+        i64::try_from(self.policy.timeout.as_millis()).unwrap_or(i64::MAX / 2) + 60_000
+    }
+
     fn deliver(
         &self,
         store: &Store,
         alerts: &AlertStore,
         subs: &[Subscription],
-        now: i64,
         report: &mut PassReport,
     ) -> Result<()> {
-        let window = now - 60_000;
-        let mut global = alerts.attempts_since(None, window)?;
-        let mut per_sub: BTreeMap<String, u32> = BTreeMap::new();
-        for row in alerts.due(now, DELIVERIES_PER_PASS)? {
+        let active: Vec<String> = subs
+            .iter()
+            .filter(|s| !s.paused)
+            .map(|s| s.id.clone())
+            .collect();
+        let paused: Vec<String> = subs
+            .iter()
+            .filter(|s| s.paused)
+            .map(|s| s.id.clone())
+            .collect();
+        for _ in 0..DELIVERIES_PER_PASS {
+            let (row, token) = match alerts.claim(store.now(), self.lease_ms(), &active, &paused)? {
+                Claim::Row(row, token) => (*row, token),
+                Claim::Deferred => {
+                    report.deferred += 1;
+                    continue;
+                }
+                Claim::Nothing => break,
+            };
             let Some(sub) = subs.iter().find(|s| s.id == row.sub_id) else {
                 // The subscription was removed: nothing to deliver to.
-                alerts.settle(&row, now, now, "failed", None, Some("subscription removed"))?;
-                report.failed += 1;
+                let now = store.now();
+                if alerts.settle(
+                    &row,
+                    &token,
+                    now,
+                    now,
+                    "failed",
+                    None,
+                    Some("subscription removed"),
+                )? {
+                    report.failed += 1;
+                }
                 continue;
             };
-            if sub.paused {
-                continue;
-            }
-            let used = match per_sub.get(&row.sub_id) {
-                Some(n) => *n,
-                None => alerts.attempts_since(Some(&row.sub_id), window)?,
-            };
-            if used >= RATE_PER_SUBSCRIPTION || global >= RATE_GLOBAL {
-                alerts.defer(&row, now + 60_000)?;
-                report.deferred += 1;
-                continue;
-            }
-            per_sub.insert(row.sub_id.clone(), used + 1);
-            global += 1;
             let Some(channel) = sub.channels.iter().find(|c| c.name() == row.channel) else {
-                alerts.settle(&row, now, now, "failed", None, Some("channel removed"))?;
-                report.failed += 1;
+                let now = store.now();
+                if alerts.settle(
+                    &row,
+                    &token,
+                    now,
+                    now,
+                    "failed",
+                    None,
+                    Some("channel removed"),
+                )? {
+                    report.failed += 1;
+                }
                 continue;
             };
             let (outcome, status, error, retry) = self.attempt(channel, &row);
+            // Times from the answer, not the start of the pass: a slow answer does not
+            // use up the wait before the retry.
+            let now = store.now();
             let attempt = row.attempts + 1;
             if outcome == "delivered" {
-                alerts.settle(&row, now, now, "delivered", status, None)?;
-                report.delivered += 1;
+                if alerts.settle(&row, &token, now, now, "delivered", status, None)? {
+                    report.delivered += 1;
+                }
             } else if retry && attempt < self.policy.max_attempts {
                 let wait = self.policy.backoff(attempt, (self.jitter)());
-                alerts.settle(&row, now, now + wait, "retry", status, error.as_deref())?;
-                report.retried += 1;
-            } else {
-                alerts.settle(&row, now, now, "failed", status, error.as_deref())?;
+                if alerts.settle(
+                    &row,
+                    &token,
+                    now,
+                    now + wait,
+                    "retry",
+                    status,
+                    error.as_deref(),
+                )? {
+                    report.retried += 1;
+                }
+            } else if alerts.settle(&row, &token, now, now, "failed", status, error.as_deref())? {
                 report.failed += 1;
                 // The failure is an event, not an error of the command that caused the alert.
                 let _ = store.emit_alert_record(
@@ -1957,12 +2088,31 @@ impl Dispatcher<'_> {
             .first()
             .ok_or_else(|| invalid("the subscription has no channel"))?;
         let body = webhook_body(&sub.id, &ev);
-        alerts.enqueue(&sub.id, &ev, channel.name(), &body, now)?;
+        // Queued already claimed, so no dispatcher sends it too.
+        let token = random_hex(16)?;
+        alerts.enqueue_claimed(
+            &sub.id,
+            &ev,
+            channel.name(),
+            &body,
+            now,
+            &token,
+            now + self.lease_ms(),
+        )?;
         let row = alerts
             .queued(&sub.id, &ev.event_id)?
             .ok_or_else(|| invalid("the test delivery was not queued"))?;
         let (outcome, status, error, _) = self.attempt(channel, &row);
-        alerts.settle(&row, now, now, outcome, status, error.as_deref())?;
+        let after = store.now();
+        alerts.settle(
+            &row,
+            &token,
+            after,
+            after,
+            outcome,
+            status,
+            error.as_deref(),
+        )?;
         let mut line = alerts
             .log(Some(&sub.id), 1)?
             .into_iter()

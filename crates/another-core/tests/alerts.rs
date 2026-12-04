@@ -1089,3 +1089,27 @@ fn a_url_credential_is_never_stored_or_reported() {
         "https://hooks.example.test:8443/a/b?..."
     );
 }
+
+/// An alerts database from the first beta build (schema v1, no claim columns) is upgraded
+/// in place and its waiting deliveries still go out.
+#[test]
+fn a_v1_alerts_database_is_upgraded() {
+    let fx = Fx::new();
+    let sub = fx.owner_sub("old", &["queue.proposed"], &["all"]);
+    queue_row(&fx, &sub.id, "ev_old", T0);
+    let db = rusqlite::Connection::open(fx.home.join(ALERTS_DIR).join(ALERTS_DB)).unwrap();
+    db.execute_batch(
+        "ALTER TABLE outbox DROP COLUMN claim_token;
+         ALTER TABLE outbox DROP COLUMN claimed_until;
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    drop(db);
+    let report = fx.pass(&FakeSender::default());
+    assert_eq!(report.delivered, 1, "{report:?}");
+    let db = rusqlite::Connection::open(fx.home.join(ALERTS_DIR).join(ALERTS_DB)).unwrap();
+    let v: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2);
+}
