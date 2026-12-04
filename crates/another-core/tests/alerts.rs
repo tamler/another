@@ -1347,3 +1347,67 @@ fn inspect_reports_a_missing_file_while_deliveries_wait() {
         .file_problem
         .is_none());
 }
+
+/// Review rv4 P2: a subscription missing from the file when its row is claimed takes no
+/// slot of the rate caps. If the file lists it, active, by the time the row is decided,
+/// the row must not be sent on that claim: over the global cap nothing goes out.
+/// The subscription file is a named pipe here, so each read sees what the test says.
+#[cfg(unix)]
+#[test]
+fn a_subscription_that_appears_after_the_claim_still_respects_the_caps() {
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+    let fx = Fx::new();
+    let late = fx.owner_sub("late", &["queue.proposed"], &["all"]);
+    let path = alerts::subscriptions_path(&fx.home);
+    let with_late = std::fs::read_to_string(&path).unwrap();
+    let without = r#"{"subscriptions": []}"#.to_string();
+    queue_row(&fx, &late.id, "ev_late", T0);
+    let db = rusqlite::Connection::open(fx.home.join(ALERTS_DIR).join(ALERTS_DB)).unwrap();
+    for i in 0..RATE_GLOBAL {
+        db.execute(
+            "INSERT INTO delivery_log (at, sub_id, event_id, event, channel, attempt, outcome, http_status)
+             VALUES (?1, 'sub_other', ?2, 'queue.done', 'webhook', 1, 'delivered', 204)",
+            rusqlite::params![T0 - 1_000, format!("ev_{i}")],
+        )
+        .unwrap();
+    }
+    drop(db);
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    // Read 1 is the pass's own, read 2 is the one before the claim: neither lists the
+    // subscription. Every later read lists it, active.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (path, stop) = (path.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut reads = 0;
+            while !stop.load(Ordering::SeqCst) {
+                let Ok(mut pipe) = std::fs::OpenOptions::new().write(true).open(&path) else {
+                    return;
+                };
+                reads += 1;
+                let text = if reads <= 2 { &without } else { &with_late };
+                let _ = pipe.write_all(text.as_bytes());
+            }
+        })
+    };
+    let sender = FakeSender::default();
+    let report = fx.pass(&sender);
+    stop.store(true, Ordering::SeqCst);
+    // Unblock the writer if it waits for another reader.
+    let _ = std::fs::read_to_string(&path);
+    writer.join().unwrap();
+    assert!(sender.sent.borrow().is_empty(), "sent over the global cap");
+    assert_eq!(report.delivered, 0, "{report:?}");
+    let row = outbox_row(&fx, "ev_late");
+    assert_eq!(
+        (row.state.as_str(), row.attempts),
+        ("pending", 0),
+        "{row:?}"
+    );
+}
