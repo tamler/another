@@ -13,7 +13,9 @@ fn setup(git: bool) -> (tempfile::TempDir, Store, String, String) {
         std::fs::create_dir_all(parent.join(".git")).unwrap();
     }
     std::fs::write(parent.join("sub/f.md"), "x\n").unwrap();
-    let store = Store::open_in_memory(Clock::System).unwrap();
+    let store = Store::open_in_memory(Clock::System)
+        .unwrap()
+        .unguarded_repair();
     for name in ["alpha", "beta"] {
         store
             .register_agent(RegisterAgent {
@@ -86,7 +88,9 @@ fn outside_git_the_edit_guard_in_a_child_project_sees_the_parent_hold() {
 
 fn plain_projects(dirs: &[&str]) -> (tempfile::TempDir, Store, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open_in_memory(Clock::System).unwrap();
+    let store = Store::open_in_memory(Clock::System)
+        .unwrap()
+        .unguarded_repair();
     for name in ["alpha", "beta"] {
         store
             .register_agent(RegisterAgent {
@@ -175,7 +179,9 @@ fn a_paired_nodes_project_at_a_nested_path_is_not_related() {
     let work = dir.path().join("work");
     std::fs::create_dir_all(work.join("sub")).unwrap();
     let open = |name: &str| {
-        let store = Store::open(&dir.path().join(name)).unwrap();
+        let store = Store::open(&dir.path().join(name))
+            .unwrap()
+            .unguarded_repair();
         store.set_node_name(name).unwrap();
         store
     };
