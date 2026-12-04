@@ -5,7 +5,7 @@
 //! Nothing is written either way.
 
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 use another::mcp::AnotherMcp;
 use another_core::*;
@@ -13,11 +13,15 @@ use rmcp::model::{CallToolRequestParams, ClientConfig};
 use rmcp::ServiceExt;
 use serde_json::{json, Value};
 
+#[path = "common/cli.rs"]
+mod cli;
+
+use cli::another_cmd;
+
 fn another(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_another"))
+    another_cmd(home)
+        .arg("--unguarded-repair")
         .args(args)
-        .env("ANOTHER_HOME", home)
-        .env_remove("ANOTHER_AGENT")
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -131,7 +135,10 @@ async fn the_mcp_tools_refuse_each_field_over_its_limit_as_invalid() {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let served = store.clone();
     tokio::spawn(async move {
-        let server = AnotherMcp::new(served).serve(server_io).await.unwrap();
+        let server = AnotherMcp::legacy_repair(served)
+            .serve(server_io)
+            .await
+            .unwrap();
         let _ = server.waiting().await;
     });
     let client = ClientConfig::default().serve(client_io).await.unwrap();

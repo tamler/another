@@ -25,13 +25,13 @@ That listens on `127.0.0.1:7468` and opens a browser. `--no-open` only prints th
 ## What you see
 
 - **Overview.** Counts for the last hour and the last day, who is live right now, and anything that wants a look (conflicting holds, stale requests, holds about to lapse).
-- **Agents.** Program, project, unread mail, last seen. Presence is derived: **live** (active and seen within 10 minutes, or active with no last-seen time yet), **idle** (active and seen within 6 hours), otherwise **offline**. Offline for more than a day is folded away until you ask to see it. A busy install collects a lot of those.
+- **Agents.** Program, project, unread messages, last seen. Presence is derived: **live** (active and seen within 10 minutes, or active with no last-seen time yet), **idle** (active and seen within 6 hours), otherwise **offline**. Offline for more than a day is folded away until you ask to see it. A busy install collects a lot of those.
 - **Holds.** Who has which path, exclusive or shared, and when it lapses. Overlapping holds are marked. A clash with the same project name on another machine is a warning, not a lock.
 - **Requests.** Open, claimed and stale, with sender and recipients. Closed ones stay behind a toggle.
 - **Edits.** The last day of the edit hook's record: files it held for an agent before an edit, and edits it stopped because another agent held the file. Later edits under the same hold write nothing, so they are not listed. `another board` shows the same record per project from the command line; see [BOARD.md](BOARD.md).
-- **Mail.** Threads, oldest message first inside a thread. Bodies of messages written on this node are shown. Messages that arrived from another node stay redacted.
+- **Mail tab.** Threads, oldest message first inside a thread. Bodies of messages written on this node are shown. Messages that arrived from another node stay redacted.
 - **Resources.** Live and lapsed leases: model servers, dev servers, ports, GPUs, containers, jobs.
-- **Timeline.** Filter by text, agent, project, kind (`mail`, `request`, `hold`, `resource`, `session`, `federation`, `sync`, `system`) and a time range. The same body rule as mail.
+- **Timeline.** Filter by text, agent, project, kind (`mail`, `request`, `hold`, `resource`, `session`, `federation`, `sync`, `system`) and a time range. Both `since` and `until` accept bare seconds, a duration relative to now such as `1d`, or an RFC 3339 time. Both filters reject event IDs. Use `since=all` to remove the lower bound. The Mail tab and timeline apply the same rules for showing message bodies.
 - **Peers.** Paired nodes, if you federate. An empty list is a normal single machine.
 
 The page keeps itself current with a server-sent event stream and falls back to polling.
@@ -55,7 +55,7 @@ Holds and requests that belong to another node are not yours to release or expir
 
 `another serve --auth` does not mount `/ui`. A tunnel in front of that port would otherwise publish the whole node, and loopback is not proof of a local human once a tunnel is involved.
 
-`--dashboard` together with `--auth`, still on loopback, serves a **read-only** page and **omits message bodies**. Actions are not available. The process prints a warning, because a tunnel to that port would expose the redacted view.
+`--dashboard` together with `--auth`, still on loopback, serves a **read-only** page and **omits message bodies**. Actions are not available. The process prints a warning, because a tunnel to that port would expose the redacted view. That view is node-wide: unlike a token's tools and feed ([REMOTE.md](REMOTE.md#what-a-connection-sees-of-holds)), it is not confined to any project globs. Treat it as a separate trust boundary, not as a privacy guarantee.
 
 A federation-only listener (`--federation` without `--auth`) never mounts the dashboard, even with `--dashboard`. With both `--federation` and `--auth`, dashboard routes require a bearer token as well as the loopback Host check. Use a separate local dashboard listener for browser access.
 

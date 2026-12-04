@@ -82,7 +82,7 @@ another token list
 another token revoke <token-id>
 ```
 
-Project globs match a project's absolute path and its slug (`*` stays within one path segment, `**` crosses segments). With no `--project`, the token can still use its own mailbox, heartbeat and the activity feed, but every project-scoped call is denied.
+Project globs match a project's absolute path and its slug (`*` stays within one path segment, `**` crosses segments). With no `--project`, the token can still read and send messages, send a heartbeat and read the activity feed, but every project-scoped call is denied.
 
 ### 2. Run an authenticated server on loopback
 
@@ -111,6 +111,8 @@ Tunnels usually forward the public hostname in the `Host` header. Another reject
 
 The canonical resource is `{public-url}/mcp`. That is the URL you paste into the app. `--public-url` is an origin with no path (`https://another.example.com`). `http://` is accepted only for a loopback host, so tests can run without TLS. A real connector needs HTTPS, which the tunnel provides. Another does not terminate TLS.
 
+OAuth URI and HTTP Host/Origin ports must be 1 to 65535 written in ASCII decimal without a sign or leading zero; an empty port after `:` is refused. This includes `--public-url`, redirect URIs, resource identifiers and client metadata URLs. A client stored with a port such as `+80` or `0080` must register again before authorization. Previously stored grant and token resource identifiers already have canonical ports and need no migration. Invalid operator Host or origin allow-list entries, including entries with these port spellings, never match and are ignored without a warning; replace them with canonical decimal ports. Host headers containing userinfo (`@`) or a backslash are refused.
+
 ### A person approves each client, on this machine
 
 There is no HTTP request that approves a client. When an app starts the OAuth flow, the browser opens a page that shows the client name, the redirect host, and a short code. The page cannot grant access. On the machine running Another:
@@ -123,7 +125,7 @@ another oauth pending
 another oauth approve abcd-efgh --agent chatgpt --project '/path/to/work/*'
 ```
 
-Register the agent first (`another agent register chatgpt --program other`). `--project` repeats, and uses the same globs as bearer tokens. Omit it and the grant can use its mailbox, heartbeat and the feed, and nothing project-scoped.
+Register the agent first (`another agent register chatgpt --program other`). `--project` repeats, and uses the same globs as bearer tokens. Omit it and the grant can read and send messages, send a heartbeat and read the feed, and nothing project-scoped.
 
 ```bash
 another oauth deny abcd-efgh
@@ -291,14 +293,26 @@ Bearer tokens and OAuth grants follow the same rules.
 | Tools | Rule |
 |---|---|
 | `whats_new`, `fetch_inbox`, `acknowledge`, `claim_request`, `heartbeat`, `send_message` (`from`), `resource_borrow` / `release` / `heartbeat` | Must act as the connection's agent; the agent is filled in when omitted |
-| `hold_paths` | That agent, and a `project` matching the globs (required) |
+| `hold_paths` | That agent, and a `project` matching the globs (required). `list` shows only holds the connection may see ([below](#what-a-connection-sees-of-holds)) |
 | `ensure_project`, `resource_register` (with a project) | Project must match the globs |
 | `register_agent` | Only the connection's own identity |
 | `threads` | Only threads the agent sent or received in |
-| `activity_feed`, `activity_summarize`, `resource_find` | Node-wide, read-only awareness (no message bodies) |
-| `work_board` | A `project` matching the globs (required). Returns a confined board: that one project, no sibling checkouts, and agents, projects and hold patterns from other projects hidden ([BOARD.md](BOARD.md#remote-connections)) |
+| `activity_feed`, `activity_summarize`, `resource_find` | Read-only awareness, no message bodies. Hold events and hold counts cover only holds the connection may see; everything else is node-wide ([below](#what-a-connection-sees-of-holds)) |
+| `work_board` | A `project` matching the globs (required). Returns a confined board: agents and requests of that one project, holds of its checkout that the connection may see, other names hidden ([BOARD.md](BOARD.md#remote-connections)) |
 | `orphans_list` | Lapsed registrations only; the process scan is never run for remote peers |
 | `resource_reap` | **Never** (remote reaping is disabled) |
+
+### What a connection sees of holds
+
+A connection sees a hold when the hold reaches into a project its globs allow. Both are read from the top of their checkout. A hold in the project itself counts, and so does a hold in a parent project of the same checkout that covers some of the project's files, such as `**` or `sub/src/**` over a project at `sub`. A hold elsewhere in that parent does not. A parent's hold is shown only when it is known to reach the project: `su*.md` and `sub[0-9]/**` start like `sub` but name nothing in it, so they stay hidden, and so does a glob too costly to compare within the walk budget. Those still refuse a conflicting edit, as possible overlaps always have. Directory names in the checkout are read as they are spelled on disk, never as glob syntax, so a project at `s[u]b` is not the project at `sub`. A hold in another checkout of the same repository (a worktree or a clone) is not shown unless the globs allow that checkout too. Letter case follows the volume, as it does for conflicts. A stored pattern that cannot be read counts as covering all of its project. Holds of other nodes are never shown. The rule reads the repository cache as it is, like the board, and never refreshes it. A project that no command has linked to its checkout yet, or one linked by an older build, sees only its own holds until it is used (an edit or a hold command fills the cache). A parent's covering hold stays hidden from it until then. That errs toward showing less.
+
+The rule applies to `hold_paths` `list`, `activity_feed`, `GET /activity`, `activity_summarize` (hold counts, highlights and `live_holds`), the activity list in `whats_new`, and `work_board`. A hold event the connection may not see is left out before `limit` is applied, so a page and `next_since` hold only what it may see. Within a shown event, other hold ids, the holder of a hidden hold, and error text are removed. A hold event that the server does not recognize, or whose payload it cannot read, is left out.
+
+Conflicts are still judged against every hold of the checkout: `acquire` and `check` refuse exactly as before. When the blocking hold is one the connection may not see, the conflict names nothing. It carries the requested `path`, empty `held` fields, and `hidden`: "the requested path is held by another agent in this checkout". `hidden` is a new optional field of each conflict and warning, absent unless set. `held.exclusive` is kept, because it names nobody and tells the caller whether a shared hold could still be taken beside the blocker.
+
+A "Hold free" notice, which the edit hook's wait sends when a blocker ends, follows the same rule, judged from the waiting agent's project. When an ended blocker is one that project may not see, the notice names no hold ids, and it is addressed from the waiting agent to itself instead of from the holder (Another has no system mailbox). Otherwise it comes from the holder of an ended blocker the project may see. That holder is never one whose hold was not judged: a blocker that ended earlier, while another still blocked, does not name the sender, and a wait with no blocker on record is addressed from the waiting agent. A warning about another node's hold carries `hidden`: "the requested path overlaps a hold on another node", with no names. Holds of other nodes that were not compared are one count with an empty node name.
+
+Everything else in the feed and the summary is still node-wide: the agents list, request totals, and mail, request, session, resource and project events (`project.ensured` prints each project's path). The redacted dashboard (`--dashboard` with `--auth`) is node-wide too, and a tunnel can make remote traffic look like loopback ([DASHBOARD.md](DASHBOARD.md#authenticated-and-remote-servers)). Keep tokens to agents you would show those.
 
 `whats_new` is the call a chat app should make first. It returns unread subjects, open requests and a short activity list for that one agent, and a `next` field. Message bodies are not included. If nothing is waiting, `next` says so and the app should stop.
 
@@ -308,7 +322,7 @@ A client that is not using MCP can still poll the feed with a bearer token or an
 curl -H "Authorization: Bearer $ANOTHER_TOKEN" "https://another.example.com/activity?since=1h&kinds=mail,request"
 ```
 
-`GET /activity` takes `since` (bare seconds like `3600`, a duration like `30m`, an RFC 3339 time, or an event-id cursor), `limit` and `kinds`. The kinds are `mail`, `request`, `hold`, `resource`, `session`, `system`, `federation`, `queue` and `sync`; `sync` holds the events a sync skipped as too large to send and their acknowledgements ([FEDERATION.md](FEDERATION.md#an-event-that-is-too-large-to-send)). It never includes message bodies.
+`GET /activity` takes `since` (bare seconds like `3600`, a duration like `30m`, an RFC 3339 time, or an event-id cursor), `limit` and `kinds`. The kinds are `mail`, `request`, `hold`, `resource`, `session`, `system`, `federation`, `queue` and `sync`; `sync` holds the events a sync skipped as too large to send and their acknowledgements ([FEDERATION.md](FEDERATION.md#an-event-that-is-too-large-to-send)). It never includes message bodies. A token holder, over `GET /activity` or `activity_feed`, never sees the node's actor contract records (enrolment, actor registration, leases, edit outcomes, and an actor session's close and resume); `another activity` on the node lists them as one line each, without paths.
 
 ## Audit log
 
@@ -324,7 +338,7 @@ Unknown `Host` values are rejected on every HTTP route except `/fed`, including 
 
 **Proxy Host rewriting:** reverse proxies may replace the public `Host` with the loopback upstream address. Host checks cannot identify a remote caller in that setup, nor can a loopback peer IP. Expose only an `--auth` listener for MCP/activity access, or a federation-only listener (`--federation` without `--auth`), which has just `/fed/*` and `/health`. A dashboard explicitly enabled with both `--federation` and `--auth` also requires a token and stays redacted. Plain local listeners must stay private.
 
-Unauthenticated failures on bearer and federation routes share a fixed in-memory audit budget of 32 rows per server store per 60 seconds, including across cloned handles. Excess failures are refused without an audit write. The budget resets on restart. Authenticated operations retain their audit records. Invalid bearer and OAuth token candidates are checked without a SQLite write transaction; a valid candidate is checked again within the transaction that updates its last-use time.
+Unauthenticated failures on bearer and federation routes share a fixed in-memory audit budget of 32 rows per server store per 60 seconds, including across cloned handles; summary rows count toward that 32. Excess failures are refused and counted. After 60 seconds have passed since the first omitted refusal, or since the last summary, the next audit write records one summary of how many were omitted in the last 60 seconds, at most once per 60 seconds. The in-memory budget resets on restart. Authenticated operations retain their audit records. Invalid bearer and OAuth token candidates are checked without a SQLite write transaction; a valid candidate is checked again within the transaction that updates its last-use time.
 
 ## What still needs a live check
 

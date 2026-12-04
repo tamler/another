@@ -1,51 +1,13 @@
 //! MCP tools exercised through real rmcp clients: in-process and over loopback HTTP.
 
-use another::mcp::AnotherMcp;
+#[path = "common/mcp_http.rs"]
+mod mcp_http;
+
 use another_core::{Clock, Store};
-use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
-use rmcp::service::RunningService;
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::{RoleClient, ServiceExt};
+use mcp_http::{call_err, call_error, call_ok, connect_unauth, in_process, start_http};
+use rmcp::model::CallToolRequestParams;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
-
-type Client = RunningService<RoleClient, ClientConfig>;
-
-async fn call(client: &Client, tool: &str, args: Value) -> CallToolResult {
-    let args = args.as_object().cloned().expect("object args");
-    client
-        .call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(args))
-        .await
-        .expect("tool call")
-}
-
-async fn call_ok(client: &Client, tool: &str, args: Value) -> Value {
-    let res = call(client, tool, args).await;
-    assert_ne!(res.is_error, Some(true), "{tool} failed: {res:?}");
-    res.structured_content.expect("structured output")
-}
-
-/// Error results carry `{"error": {"code", "message"}}` as text.
-async fn call_err(client: &Client, tool: &str, args: Value) -> String {
-    let res = call(client, tool, args).await;
-    assert_eq!(res.is_error, Some(true), "{tool} should fail: {res:?}");
-    let text = serde_json::to_value(&res.content).unwrap()[0]["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let body: Value = serde_json::from_str(&text).unwrap();
-    body["error"]["code"].as_str().unwrap().to_string()
-}
-
-async fn in_process(store: Store) -> Client {
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
-        let server = AnotherMcp::new(store).serve(server_io).await.unwrap();
-        let _ = server.waiting().await;
-    });
-    ClientConfig::default().serve(client_io).await.unwrap()
-}
 
 #[tokio::test]
 async fn heartbeat_rejects_start_and_end_without_releasing_holds() {
@@ -128,6 +90,8 @@ async fn exposes_the_tool_surface() {
             "acknowledge",
             "activity_feed",
             "activity_summarize",
+            "another_identity",
+            "another_lease",
             "claim_request",
             "ensure_project",
             "fetch_inbox",
@@ -291,7 +255,7 @@ async fn full_flow_over_mcp() {
     assert_eq!(listed["holds"].as_array().unwrap().len(), 1);
 
     let hb = call_ok(&client, "heartbeat", json!({ "agent": "claude-1" })).await;
-    assert_eq!(hb["renewed_holds"].as_array().unwrap().len(), 1);
+    assert!(hb["renewed_holds"].as_array().unwrap().is_empty());
     let end = call_ok(
         &client,
         "heartbeat",
@@ -346,15 +310,44 @@ async fn full_flow_over_mcp() {
         .unwrap()
         .len();
     assert_eq!(before, after);
-    assert_eq!(
-        call_err(
-            &client,
-            "work_board",
-            json!({ "since": "01ARZ3NDEKTSV4RRFFQ69G5FAV" })
-        )
-        .await,
-        "invalid"
-    );
+    let board_secs = call_ok(
+        &client,
+        "work_board",
+        json!({ "project": "site", "since": "3600" }),
+    )
+    .await;
+    assert_eq!(board_secs["project"], "site");
+    for bad in ["01ARZ3NDEKTSV4RRFFQ69G5FAV", "nonsense", "since", "agent"] {
+        let err = call_error(&client, "work_board", json!({ "since": bad })).await;
+        assert_eq!(err["code"], "invalid", "{bad}: {err}");
+        let msg = err["message"].as_str().unwrap_or("");
+        assert!(msg.contains("bare seconds"), "{bad}: {err}");
+        assert!(msg.contains("not an event id"), "{bad}: {err}");
+        if let Some(hint) = err["hint"].as_str() {
+            assert!(
+                !hint.contains("next_since"),
+                "work_board must not tell callers to pass an event id: {err}"
+            );
+            assert!(
+                !hint.contains("name@project"),
+                "work_board time error must not give an agent hint: {err}"
+            );
+        }
+    }
+    for (tool, args) in [
+        ("activity_feed", json!({ "since": "nonsense" })),
+        ("activity_feed", json!({ "since": "agent" })),
+        ("activity_summarize", json!({ "since": "nonsense" })),
+        ("whats_new", json!({ "agent": "codex-1", "since": "agent" })),
+    ] {
+        let err = call_error(&client, tool, args).await;
+        assert_eq!(err["code"], "invalid", "{tool}: {err}");
+        let hint = err["hint"].as_str().unwrap_or("");
+        assert!(
+            hint.contains("next_since"),
+            "{tool} should keep the cursor hint: {err}"
+        );
+    }
     assert_eq!(
         call_err(&client, "work_board", json!({ "project": "nope" })).await,
         "not_found"
@@ -524,31 +517,9 @@ async fn streamable_http_on_loopback() {
     let dir = tempfile::tempdir().unwrap();
     let project_path = dir.path().join("site");
     let store = Store::open(dir.path()).unwrap();
-    let ct = CancellationToken::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = another::serve::http_router(
-        store.clone(),
-        ct.clone(),
-        &another::serve::HttpOptions {
-            bound_port: addr.port(),
-            ..Default::default()
-        },
-    );
-    let server = tokio::spawn({
-        let ct = ct.clone();
-        async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
-                .await
-                .unwrap();
-        }
-    });
+    let srv = start_http(store.clone(), CancellationToken::new(), |_, _| {}).await;
 
-    let transport = StreamableHttpClientTransport::from_config(
-        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),
-    );
-    let client = ClientConfig::default().serve(transport).await.unwrap();
+    let client = connect_unauth(&srv.base).await;
     let agent = call_ok(
         &client,
         "register_agent",
@@ -572,19 +543,7 @@ async fn streamable_http_on_loopback() {
     assert_eq!(after.last_seen_at, before.last_seen_at);
 
     client.cancel().await.unwrap();
-    ct.cancel();
-    server.await.unwrap();
-}
-
-/// The whole error body of a failed call: `{"code", "message", "hint"?}`.
-async fn call_error(client: &Client, tool: &str, args: Value) -> Value {
-    let res = call(client, tool, args).await;
-    assert_eq!(res.is_error, Some(true), "{tool} should fail: {res:?}");
-    let text = serde_json::to_value(&res.content).unwrap()[0]["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    serde_json::from_str::<Value>(&text).unwrap()["error"].clone()
+    srv.stop().await;
 }
 
 /// Q20: a resource's endpoint, purpose and metadata are size limited. Over MCP, in process
@@ -766,4 +725,128 @@ async fn one_line_fields_are_described_and_their_refusal_has_a_fitting_hint() {
         }
     }
     client.cancel().await.unwrap();
+}
+
+#[test]
+fn stdio_work_board_never_gives_cursor_hint_for_time_filter() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut legacy_fixture_command = Command::new(env!("CARGO_BIN_EXE_another"));
+    let mut child = legacy_fixture_command
+        .args(["--unguarded-repair", "serve", "--stdio"])
+        .env("ANOTHER_HOME", dir.path())
+        .env_remove("ANOTHER_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "stdio-test", "version": "0.1.0" }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut init_line = String::new();
+    stdout.read_line(&mut init_line).unwrap();
+    let init: Value = serde_json::from_str(init_line.trim()).unwrap();
+    assert_eq!(init["id"], 1, "initialize response: {init}");
+    assert!(init.get("error").is_none(), "initialize failed: {init}");
+
+    for msg in [
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "work_board", "arguments": { "since": "since" } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "work_board", "arguments": { "since": "agent" } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "activity_feed", "arguments": { "since": "nonsense" } }
+        }),
+    ] {
+        writeln!(stdin, "{msg}").unwrap();
+    }
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let mut responses = std::collections::BTreeMap::<i64, Value>::new();
+    for line in stdout.lines() {
+        let line = line.unwrap();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        if let Some(id) = msg["id"].as_i64() {
+            responses.insert(id, msg);
+        }
+    }
+
+    let status = child.wait().unwrap();
+    assert!(status.success(), "another serve --stdio exited {status}");
+
+    let extract_error = |id: i64| -> Value {
+        let resp = responses
+            .get(&id)
+            .unwrap_or_else(|| panic!("missing response for id {id}: {responses:?}"));
+        let result = &resp["result"];
+        assert_eq!(result["isError"], true, "id {id} should fail: {resp}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str::<Value>(text).unwrap()["error"].clone()
+    };
+
+    let since_err = extract_error(2);
+    assert_eq!(since_err["code"], "invalid", "{since_err}");
+    let since_msg = since_err["message"].as_str().unwrap_or("");
+    assert!(since_msg.contains("bare seconds"), "{since_err}");
+    assert!(since_msg.contains("not an event id"), "{since_err}");
+    if let Some(hint) = since_err["hint"].as_str() {
+        assert!(
+            !hint.contains("next_since") && !hint.contains("event id"),
+            "work_board({{\"since\":\"since\"}}) must not recommend an event id: {since_err}"
+        );
+    }
+
+    let agent_err = extract_error(3);
+    assert_eq!(agent_err["code"], "invalid", "{agent_err}");
+    if let Some(hint) = agent_err["hint"].as_str() {
+        assert!(
+            !hint.contains("next_since") && !hint.contains("name@project"),
+            "work_board({{\"since\":\"agent\"}}) must not give cursor or agent hint: {agent_err}"
+        );
+    }
+
+    let feed_err = extract_error(4);
+    assert_eq!(feed_err["code"], "invalid", "{feed_err}");
+    let feed_hint = feed_err["hint"].as_str().unwrap_or("");
+    assert!(
+        feed_hint.contains("next_since"),
+        "activity_feed must keep cursor hint: {feed_err}"
+    );
 }
