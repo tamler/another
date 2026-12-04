@@ -2962,9 +2962,9 @@ fn hook_command(
             let rows: Vec<output::HookStatus> = Client::ALL
                 .iter()
                 .map(|c| {
-                    let path = c.config_path(&env.home);
-                    let installed =
-                        std::fs::read_to_string(&path).is_ok_and(|t| t.contains(hooks::MARKER));
+                    let config = c.installed_configs(&env.home).next();
+                    let installed = config.is_some();
+                    let path = config.map_or_else(|| c.config_path(&env.home), |(path, _)| path);
                     output::HookStatus {
                         client: c.as_str().to_string(),
                         installed,
