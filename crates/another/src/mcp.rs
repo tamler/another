@@ -48,31 +48,51 @@ impl McpPolicy {
 
 type ToolResult<T> = Result<Json<T>, String>;
 
-fn tool_error(e: &another_core::Error) -> String {
-    let mut body = serde_json::json!({ "error": e.body() });
+enum ToolErr {
+    Core(another_core::Error),
+    SinceCursor(another_core::Error),
+    SinceTime(another_core::Error),
+}
+
+impl From<another_core::Error> for ToolErr {
+    fn from(err: another_core::Error) -> Self {
+        Self::Core(err)
+    }
+}
+
+fn tool_error(e: &ToolErr) -> String {
+    let core = match e {
+        ToolErr::Core(err) | ToolErr::SinceCursor(err) | ToolErr::SinceTime(err) => err,
+    };
+    let mut body = serde_json::json!({ "error": core.body() });
     let hint = match e {
-        another_core::Error::Ambiguous(_) => {
-            Some("Pass the agent as name@project so it is unambiguous.")
-        }
-        another_core::Error::NotFound(m) if m.contains("agent") || m.contains("no client") => {
-            Some("Register the agent with register_agent, or check the name. Hosted grants are approved with `another oauth approve`.")
-        }
-        another_core::Error::Invalid(m) if m.contains("since") => {
+        ToolErr::SinceCursor(_) => {
             Some("Pass since as bare seconds like 3600, a duration like 1h or 1d, an RFC 3339 time, or an event id from next_since.")
         }
+        ToolErr::SinceTime(_) => {
+            Some("Pass since as bare seconds like 3600, a duration like 24h, or an RFC 3339 time.")
+        }
+        ToolErr::Core(another_core::Error::Ambiguous(_)) => {
+            Some("Pass the agent as name@project so it is unambiguous.")
+        }
+        ToolErr::Core(another_core::Error::NotFound(m))
+            if m.contains("agent") || m.contains("no client") =>
+        {
+            Some("Register the agent with register_agent, or check the name. Hosted grants are approved with `another oauth approve`.")
+        }
         // Before the agent hint: "an agent description must be one line" names no address.
-        another_core::Error::Invalid(m)
+        ToolErr::Core(another_core::Error::Invalid(m))
             if m.contains("must be one line of text") || m.contains("text-direction") =>
         {
             Some("Send this field as one line: no line breaks, tabs, other control characters or text-direction characters.")
         }
-        another_core::Error::Invalid(m) if m.contains("agent") => {
+        ToolErr::Core(another_core::Error::Invalid(m)) if m.contains("agent") => {
             Some("Pass agent as name or name@project. On a hosted connection, omit agent.")
         }
-        another_core::Error::Forbidden(_) => {
+        ToolErr::Core(another_core::Error::Forbidden(_)) => {
             Some("This connection can only act as its own agent, inside its project globs.")
         }
-        _ => None,
+        ToolErr::Core(_) => None,
     };
     if let Some(hint) = hint {
         body["error"]["hint"] = serde_json::json!(hint);
@@ -131,6 +151,15 @@ impl AnotherMcp {
     where
         T: Send + 'static,
         F: FnOnce(&Store) -> another_core::Result<T> + Send + 'static,
+    {
+        self.run_tool(move |s| f(s).map_err(ToolErr::Core)).await
+    }
+
+    /// Run a tool handler with typed error context so hints key off the failing parser/field.
+    async fn run_tool<T, F>(&self, f: F) -> ToolResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Store) -> Result<T, ToolErr> + Send + 'static,
     {
         let store = self.store.clone();
         match tokio::task::spawn_blocking(move || f(&store)).await {
@@ -583,9 +612,9 @@ impl AnotherMcp {
         description = "Lease operations require an authenticated per-actor connection binding. Refuses without it."
     )]
     async fn another_lease(&self) -> ToolResult<serde_json::Value> {
-        Err(tool_error(&another_core::Error::Forbidden(
+        Err(tool_error(&ToolErr::Core(another_core::Error::Forbidden(
             "NO_ACTOR: this MCP connection has no private per-actor binding".into(),
-        )))
+        ))))
     }
 
     #[tool(
@@ -1060,18 +1089,19 @@ impl AnotherMcp {
         Parameters(a): Parameters<WhatsNewArgs>,
     ) -> ToolResult<another_core::WhatsNew> {
         let scope = crate::remote::current_scope();
-        self.run(move |s| {
+        self.run_tool(move |s| {
             let agent = a.agent.ok_or_else(|| {
                 another_core::Error::Invalid(
                     "pass agent (name or name@project). On a hosted connection, omit agent and this grant's agent is used".into(),
                 )
             })?;
-            let since = match a.since {
-                Some(v) => Some(Since::parse(&v, s.now())?),
-                None => None,
-            };
+            let since = a
+                .since
+                .as_deref()
+                .map(|v| Since::parse(v, s.now()).map_err(ToolErr::SinceCursor))
+                .transpose()?;
             // Remote callers: hold activity only for holds their token may see.
-            s.whats_new_scoped(&agent, since, a.limit.unwrap_or(10), scope.as_ref())
+            Ok(s.whats_new_scoped(&agent, since, a.limit.unwrap_or(10), scope.as_ref())?)
         })
         .await
     }
@@ -1086,18 +1116,22 @@ impl AnotherMcp {
         Parameters(a): Parameters<ActivityFeedArgs>,
     ) -> ToolResult<ActivityFeed> {
         let scope = crate::remote::current_scope();
-        self.run(move |s| {
-            let since = a.since.map(|v| Since::parse(&v, s.now())).transpose()?;
+        self.run_tool(move |s| {
+            let since = a
+                .since
+                .as_deref()
+                .map(|v| Since::parse(v, s.now()).map_err(ToolErr::SinceCursor))
+                .transpose()?;
             // A remote caller never reads the node's actor contract records, and sees hold
             // events only for holds its token may see.
-            s.activity_scoped(
+            Ok(s.activity_scoped(
                 ActivityQuery {
                     since,
                     limit: a.limit.unwrap_or(50),
                     kinds: a.kinds,
                 },
                 scope.as_ref(),
-            )
+            )?)
         })
         .await
     }
@@ -1111,9 +1145,13 @@ impl AnotherMcp {
         Parameters(a): Parameters<ActivitySummarizeArgs>,
     ) -> ToolResult<ActivitySummary> {
         let scope = crate::remote::current_scope();
-        self.run(move |s| {
-            let since = a.since.map(|v| Since::parse(&v, s.now())).transpose()?;
-            s.activity_summary_scoped(since, scope.as_ref())
+        self.run_tool(move |s| {
+            let since = a
+                .since
+                .as_deref()
+                .map(|v| Since::parse(v, s.now()).map_err(ToolErr::SinceCursor))
+                .transpose()?;
+            Ok(s.activity_summary_scoped(since, scope.as_ref())?)
         })
         .await
     }
@@ -1133,25 +1171,19 @@ impl AnotherMcp {
         // its checkout only when the token may see them, other names hidden.
         let scope = crate::remote::current_scope();
         let remote = scope.is_some();
-        self.run(move |s| {
-            let since_ms = match a.since {
-                None => None,
-                Some(v) => match Since::parse(&v, s.now())? {
-                    Since::Time(t) => Some(t),
-                    Since::After(_) => {
-                        return Err(another_core::Error::Invalid(
-                            "work_board since takes bare seconds like 3600, a duration like 24h or an RFC 3339 time".into(),
-                        ))
-                    }
-                },
-            };
-            s.board(another_core::BoardQuery {
+        self.run_tool(move |s| {
+            let since_ms = a
+                .since
+                .as_deref()
+                .map(|v| Since::parse_time(v, s.now()).map_err(ToolErr::SinceTime))
+                .transpose()?;
+            Ok(s.board(another_core::BoardQuery {
                 project: a.project.map(|p| local_project(s, p, remote)),
                 confined: remote,
                 scope,
                 since_ms,
                 limit: a.limit.unwrap_or(0),
-            })
+            })?)
         })
         .await
     }
@@ -1298,7 +1330,7 @@ impl ServerHandler for AnotherMcp {
                 "NO_ACTOR: legacy MCP mutations require explicit operator repair mode; names are not actor proof"
             };
             return Ok(CallToolResult::error(vec![ContentBlock::text(tool_error(
-                &another_core::Error::Forbidden(reason.into()),
+                &ToolErr::Core(another_core::Error::Forbidden(reason.into())),
             ))])
             .into());
         }

@@ -1259,12 +1259,7 @@ fn board_command(
     limit: u32,
 ) -> anyhow::Result<ExitCode> {
     let store = open_read_only(home, Duration::from_secs(5))?;
-    let since_ms = match Since::parse(since, store.now())? {
-        Since::Time(t) => t,
-        Since::After(_) => anyhow::bail!(
-            "board --since takes bare seconds like 3600, a duration like 24h or an RFC 3339 time, not an event id"
-        ),
-    };
+    let since_ms = Since::parse_time(since, store.now())?;
     let project = match project {
         Some(p) if looks_like_path(p) => Some(project_dir(&store, Path::new(p))?),
         Some(p) => Some(p.to_string()),
@@ -3000,6 +2995,7 @@ fn hook_command(
                         config: path.display().to_string(),
                         trust_note: (*c == Client::Codex).then_some(hooks::CODEX_TRUST_NOTE),
                         note: installed.then(|| missing_bin.clone()).flatten(),
+                        drift: hooks::drift(&env, *c),
                     }
                 })
                 .collect();

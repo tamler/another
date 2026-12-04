@@ -1211,3 +1211,541 @@ fn only_codex_gets_labels_and_a_description() {
     }
     assert!(has_key(&env.read(".codex/hooks.json"), "statusMessage"));
 }
+
+/// `hook status` drift for one client, from the JSON output.
+fn drift(env: &Env, client: &str) -> Vec<String> {
+    let rows: Value = serde_json::from_str(&env.ok(&["--json", "hook", "status"])).unwrap();
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == client)
+        .unwrap()["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn status_reports_drift_and_reinstall_repairs_it() {
+    let env = Env::new();
+    env.write(
+        ".claude/settings.json",
+        &json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "notify.sh" }] }] } }),
+    );
+    env.ok(&["hook", "install", "--client", "claude,codex"]);
+    for client in ["claude", "codex", "grok", "cursor"] {
+        assert!(drift(&env, client).is_empty(), "{client}");
+    }
+    assert!(!env.ok(&["hook", "status"]).contains("out of date"));
+
+    // Formatting alone is not drift.
+    let claude = env.read(".claude/settings.json");
+    std::fs::write(
+        env.home.join(".claude/settings.json"),
+        serde_json::to_string(&claude).unwrap(),
+    )
+    .unwrap();
+    assert!(drift(&env, "claude").is_empty());
+
+    // A removed event and an edited matcher are reported, each for its own client.
+    let mut claude = env.read(".claude/settings.json");
+    claude["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PreToolUse");
+    env.write(".claude/settings.json", &claude);
+    let mut codex = env.read(".codex/hooks.json");
+    codex["hooks"]["PreToolUse"][0]["matcher"] = json!("Edit");
+    env.write(".codex/hooks.json", &codex);
+    let d = drift(&env, "claude");
+    assert!(
+        d.iter().any(|l| l == "no Another hook for PreToolUse"),
+        "{d:?}"
+    );
+    assert!(d
+        .last()
+        .unwrap()
+        .contains("another hook install --client claude"));
+    let d = drift(&env, "codex");
+    assert!(d.iter().any(|l| l.contains("differ from what")), "{d:?}");
+    let text = env.ok(&["hook", "status"]);
+    assert!(
+        text.contains("out of date") && text.contains("no Another hook for PreToolUse"),
+        "{text}"
+    );
+    assert!(drift(&env, "grok").is_empty(), "not installed is not drift");
+
+    // A re-install repairs both and keeps the user's own hook; a second one changes nothing.
+    env.ok(&["hook", "install", "--client", "claude,codex"]);
+    assert!(drift(&env, "claude").is_empty());
+    assert!(drift(&env, "codex").is_empty());
+    assert_eq!(
+        env.read(".claude/settings.json")["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "notify.sh"
+    );
+    let out: Value =
+        serde_json::from_str(&env.ok(&["--json", "hook", "install", "--client", "claude,codex"]))
+            .unwrap();
+    assert!(
+        out["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["change"] == "unchanged"),
+        "{out}"
+    );
+
+    // The wrapper: rewritten, then missing. Both clients share it.
+    let script = env.another_home.join("hooks/another-hook.sh");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    for client in ["claude", "codex"] {
+        let d = drift(&env, client);
+        assert!(
+            d.iter().any(|l| l.contains("different another binary")),
+            "{d:?}"
+        );
+    }
+    std::fs::remove_file(&script).unwrap();
+    assert!(drift(&env, "claude")
+        .iter()
+        .any(|l| l.contains("is missing")));
+    env.ok(&["hook", "install", "--client", "claude"]);
+    assert!(drift(&env, "claude").is_empty());
+    assert!(drift(&env, "codex").is_empty());
+
+    // A config that is no longer JSON but still names the wrapper.
+    std::fs::write(
+        env.home.join(".codex/hooks.json"),
+        "{ another-hook.sh broken",
+    )
+    .unwrap();
+    let d = drift(&env, "codex");
+    assert!(d[0].contains("is not a JSON object"), "{d:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reports_a_wrapper_that_lost_its_execute_bit() {
+    let env = Env::new();
+    env.ok(&["hook", "install", "--client", "codex"]);
+    let script = env.another_home.join("hooks/another-hook.sh");
+    // 0645 and 0654 keep an execute bit for another class, but the owner (who runs the
+    // hooks) still gets EACCES, so neither may read as current (Codex review of 63836cec).
+    for mode in [0o644, 0o645, 0o654] {
+        set_mode(&script, mode);
+        let d = drift(&env, "codex");
+        let want = format!("has mode {mode:04o}");
+        assert!(d.iter().any(|l| l.contains(&want)), "{mode:o}: {d:?}");
+        env.ok(&["hook", "install", "--client", "codex"]);
+        assert!(drift(&env, "codex").is_empty(), "{mode:o}");
+    }
+}
+
+/// A FIFO where the configured wrapper should be must not block `hook status`, whether the
+/// pack belongs to the status home or to a foreign home named only by the config (Codex
+/// review of 63836cec).
+#[cfg(unix)]
+#[test]
+fn status_does_not_open_a_wrapper_that_is_not_a_regular_file() {
+    use std::os::unix::fs::OpenOptionsExt;
+    for foreign in [false, true] {
+        let env = Env::new();
+        let used_home = if foreign {
+            env.home.join("other home")
+        } else {
+            env.another_home.clone()
+        };
+        std::fs::create_dir_all(&used_home).unwrap();
+        let out = env
+            .cmd(&["hook", "install", "--client", "codex"])
+            .env("ANOTHER_HOME", &used_home)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{foreign}");
+        let script = used_home.join("hooks/another-hook.sh");
+        std::fs::remove_file(&script).unwrap();
+        let made = Command::new("mkfifo").arg(&script).status().unwrap();
+        assert!(made.success());
+        let mut child = env
+            .cmd(&["--json", "hook", "status"])
+            .env("ANOTHER_HOME", &env.another_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let mut blocked = false;
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(20) {
+                // Open the write end, repeatedly, so every blocked open returns and the
+                // child exits on its own.
+                blocked = true;
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&script);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            !blocked,
+            "{foreign}: hook status blocked on the FIFO wrapper"
+        );
+        assert!(
+            out.status.success(),
+            "{foreign}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let text = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["client"] == "codex")
+            .unwrap()["drift"]
+            .to_string();
+        assert!(text.contains("is not a regular file"), "{foreign}: {text}");
+    }
+}
+
+/// Adversarial F1 (#163): a pack installed under the pre-rename name (`wyres-hook.sh`) is
+/// drift that `hook status` reports, so it must not also call the client "not installed";
+/// `installed: false` with a non-empty `drift` contradicts itself for scripts.
+#[test]
+fn adv163_a_legacy_pack_is_out_of_date_not_not_installed() {
+    let env = Env::new();
+    env.write(
+        ".claude/settings.json",
+        &json!({ "hooks": { "SessionStart": [{ "hooks": [{
+            "type": "command", "command": legacy_command("session-start", "claude") }] }] } }),
+    );
+    let rows: Value = serde_json::from_str(&env.ok(&["--json", "hook", "status"])).unwrap();
+    let claude = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "claude")
+        .unwrap();
+    let drift = claude["drift"].as_array().unwrap();
+    assert!(!drift.is_empty(), "{claude}");
+    assert_eq!(
+        claude["installed"], true,
+        "drift listed for a client called not installed: {claude}"
+    );
+    assert!(env.ok(&["hook", "status"]).contains("out of date"));
+}
+
+/// Adversarial F2 (#163): run with a different `ANOTHER_HOME`, a healthy pack is reported
+/// with "the wrapper … is missing" for the *current* home and told to reinstall, which
+/// would repoint every client at the current home. Drift must name the home the client's
+/// hooks actually use, so the repair is not a silent home switch.
+#[test]
+fn adv163_drift_names_the_home_the_hooks_use() {
+    let env = Env::new();
+    env.ok(&["hook", "install", "--client", "claude"]);
+    let other = env.home.join("other-home");
+    let out = env
+        .cmd(&["--json", "hook", "status"])
+        .env("ANOTHER_HOME", &other)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let claude = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "claude")
+        .unwrap();
+    // The lines as text: JSON would double each `\` in a Windows path.
+    let text = claude["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let used = env.another_home.to_string_lossy().into_owned();
+    assert!(
+        text.contains(&used),
+        "drift does not say the hooks use {used}: {text}"
+    );
+}
+
+#[test]
+fn status_reports_a_malformed_event_value_and_does_not_call_it_current() {
+    let env = Env::new();
+    env.ok(&["hook", "install", "--client", "claude"]);
+    let mut claude = env.read(".claude/settings.json");
+    let command = claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    claude["hooks"]["PreToolUse"] = json!(command);
+    env.write(".claude/settings.json", &claude);
+    let d = drift(&env, "claude");
+    assert!(
+        d.iter()
+            .any(|l| l.contains("hooks.PreToolUse is not an array")),
+        "{d:?}"
+    );
+    assert!(d.iter().any(|l| l.contains("fix the config")), "{d:?}");
+    assert!(
+        !d.iter()
+            .any(|l| l == "run `another hook install --client claude` to repair"),
+        "must not recommend a reinstall that still refuses: {d:?}"
+    );
+
+    // The same invalid shape without the wrapper marker also has to name the
+    // prerequisite fix: install refuses either way.
+    claude["hooks"]["PreToolUse"] = json!("not-an-array");
+    env.write(".claude/settings.json", &claude);
+    let d = drift(&env, "claude");
+    assert!(
+        d.iter()
+            .any(|l| l.contains("hooks.PreToolUse is not an array")),
+        "{d:?}"
+    );
+    assert!(d.iter().any(|l| l.contains("fix the config")), "{d:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reports_foreign_home_event_and_mode_drift_and_quotes_the_home() {
+    let env = Env::new();
+    let used_home = env.home.join("Jacob's other home");
+    std::fs::create_dir_all(&used_home).unwrap();
+    let out = env
+        .cmd(&["hook", "install", "--client", "claude"])
+        .env("ANOTHER_HOME", &used_home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut claude = env.read(".claude/settings.json");
+    claude["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PreToolUse");
+    env.write(".claude/settings.json", &claude);
+    let script = used_home.join("hooks/another-hook.sh");
+    set_mode(&script, 0o644);
+
+    let other = env.home.join("status-home");
+    let out = env
+        .cmd(&["--json", "hook", "status"])
+        .env("ANOTHER_HOME", &other)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let claude = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "claude")
+        .unwrap();
+    let text = claude["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let used = used_home.to_string_lossy().into_owned();
+    assert!(
+        text.contains(&used),
+        "drift does not say the hooks use {used}: {text}"
+    );
+    assert!(text.contains("no Another hook for PreToolUse"), "{text}");
+    assert!(text.contains("has mode 0644"), "{text}");
+    let quoted = format!("ANOTHER_HOME='{}'", used.replace('\'', r"'\''"));
+    assert!(
+        text.contains(&quoted),
+        "repair command does not quote the home: {text}"
+    );
+}
+
+#[test]
+fn status_reports_a_legacy_grok_file_whether_or_not_the_new_pack_is_present() {
+    let env = Env::new();
+    let legacy = json!({ "hooks": { "SessionStart": [{ "hooks": [{
+        "type": "command", "command": legacy_command("session-start", "grok") }] }] } });
+    env.write(".grok/hooks/wyres.json", &legacy);
+    let rows: Value = serde_json::from_str(&env.ok(&["--json", "hook", "status"])).unwrap();
+    let grok = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "grok")
+        .unwrap();
+    assert_eq!(
+        grok["installed"], true,
+        "a leftover Grok file must not look uninstalled: {grok}"
+    );
+    let d = grok["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(d.iter().any(|l| l.contains("wyres.json")), "{d:?}");
+    assert!(env.ok(&["hook", "status"]).contains("out of date"));
+
+    env.ok(&["hook", "install", "--client", "grok"]);
+    assert!(
+        !env.home.join(".grok/hooks/wyres.json").exists(),
+        "install should still remove the leftover file"
+    );
+    env.write(".grok/hooks/wyres.json", &legacy);
+    let d = drift(&env, "grok");
+    assert!(
+        d.iter().any(|l| l.contains("wyres.json")),
+        "a healthy new pack must still report the leftover file: {d:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reports_malformed_foreign_home_pack_without_a_reinstall_command() {
+    let env = Env::new();
+    let used_home = env.home.join("Jacob's other home");
+    std::fs::create_dir_all(&used_home).unwrap();
+    let out = env
+        .cmd(&["hook", "install", "--client", "claude"])
+        .env("ANOTHER_HOME", &used_home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut claude = env.read(".claude/settings.json");
+    let command = claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    claude["hooks"]["PreToolUse"] = json!(command);
+    env.write(".claude/settings.json", &claude);
+
+    let other = env.home.join("status-home");
+    let out = env
+        .cmd(&["--json", "hook", "status"])
+        .env("ANOTHER_HOME", &other)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "claude")
+        .unwrap()["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("hooks.PreToolUse is not an array"), "{text}");
+    // The follow-up after the hand fix names the home the hooks use: a bare install from
+    // the status home would move them there (Codex review of 63836cec).
+    let used = used_home.to_string_lossy().into_owned();
+    let deferred = format!(
+        "fix the config, then run `ANOTHER_HOME='{}' another hook install --client claude`",
+        used.replace('\'', r"'\''")
+    );
+    assert!(text.contains(&deferred), "{text}");
+    assert!(
+        !text.contains("then run `another hook install"),
+        "a bare follow-up install would move the hooks: {text}"
+    );
+    assert!(
+        !text.contains("to keep that home"),
+        "must not recommend a reinstall that still refuses: {text}"
+    );
+    assert!(
+        !text.contains("to repair"),
+        "must not recommend a reinstall that still refuses: {text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reports_stale_foreign_wrapper_contents_and_a_lost_execute_bit() {
+    let env = Env::new();
+    let used_home = env.home.join("Jacob's other home");
+    std::fs::create_dir_all(&used_home).unwrap();
+    let out = env
+        .cmd(&["hook", "install", "--client", "claude"])
+        .env("ANOTHER_HOME", &used_home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut claude = env.read(".claude/settings.json");
+    claude["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PreToolUse");
+    env.write(".claude/settings.json", &claude);
+    let script = used_home.join("hooks/another-hook.sh");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    set_mode(&script, 0o644);
+
+    let other = env.home.join("status-home");
+    let out = env
+        .cmd(&["--json", "hook", "status"])
+        .env("ANOTHER_HOME", &other)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["client"] == "claude")
+        .unwrap()["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("no Another hook for PreToolUse"), "{text}");
+    assert!(text.contains("different another binary or home"), "{text}");
+    assert!(text.contains("has mode 0644"), "{text}");
+}

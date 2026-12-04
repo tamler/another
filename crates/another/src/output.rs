@@ -442,28 +442,27 @@ pub struct HookStatus {
     /// Set when the wrapper is installed but the recorded `another` binary is missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// How the installed pack differs from what `hook install` writes now (empty: current).
+    pub drift: Vec<String>,
 }
 
 pub fn hook_status(rows: &[HookStatus]) -> String {
     rows.iter()
         .map(|r| {
-            format!(
-                "{:<7} {:<13} {}\n{}{}",
-                r.client,
-                if r.installed {
-                    "installed"
-                } else {
-                    "not installed"
-                },
-                r.config,
-                r.trust_note
-                    .map(|note| format!("  {note}\n"))
-                    .unwrap_or_default(),
-                r.note
-                    .as_deref()
-                    .map(|note| format!("  {note}\n"))
-                    .unwrap_or_default()
-            )
+            // Drift means Another hooks are there: never "not installed" next to a repair.
+            let state = match (r.installed, r.drift.is_empty()) {
+                (_, false) => "out of date",
+                (true, true) => "installed",
+                (false, true) => "not installed",
+            };
+            let mut out = format!("{:<7} {:<13} {}\n", r.client, state, r.config);
+            for d in &r.drift {
+                out.push_str(&format!("  {d}\n"));
+            }
+            for note in r.trust_note.into_iter().chain(r.note.as_deref()) {
+                out.push_str(&format!("  {note}\n"));
+            }
+            out
         })
         .collect()
 }
