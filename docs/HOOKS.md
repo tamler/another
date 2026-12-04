@@ -177,3 +177,18 @@ the experimental legacy catalogue. Its requested views are not native hook
 injections, and its advisory records cannot mint or adopt contract rights.
 It cannot mutate a minted actor by selecting its name. No installed hook uses
 it; no internal error selects it automatically.
+
+### Waiting for a held file
+
+The legacy edit guard records a wait when a hold blocks an edit. Repeat attempts
+against the same blockers use a backoff from 30 to 300 seconds. Release of the
+blocking hold or an expiry sweep rechecks the checkout, including replacement
+holds. Once every blocker clears, the waiter receives one `Hold free` inbox
+message and the wait is cleared. The notice leaves the file free for another
+agent to claim. If Another cannot record the wait, the denial says that no ping
+will follow.
+
+A legacy session end cancels the waiter's waits before it sweeps expired holds
+or releases the waiter's own holds. A remote end cancels waits only within the
+token's projects. Each cancellation records `hold.wait.finished` with reason
+`session_end`, so the next conflict starts a fresh wait. See [Path holds](HOLDS.md).
