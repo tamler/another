@@ -411,6 +411,126 @@ fn a_project_outside_any_repository_sees_its_own_holds() {
     assert!(all.contains(&post) && !all.contains(&star), "{all}");
 }
 
+fn listed_for(fx: &Fx, dir: &Path, token: &TokenScope) -> Vec<String> {
+    let listed = fx
+        .store
+        .holds_scoped(
+            HoldFilter {
+                project: Some(path(dir)),
+                agent: None,
+            },
+            Some(token),
+        )
+        .unwrap();
+    ids(&listed)
+}
+
+/// Showing a hold needs positive evidence that it reaches the token's tree. Two globs that
+/// share a literal start are not that: `su*.md` names files at the top of the checkout and
+/// `sub[0-9]/**` names `sub1` and the like, and neither names anything in `sub`. A glob too
+/// costly to compare within the walk budget is not that either. Conflicts still treat every
+/// one of them as possible overlap, so each still refuses an exclusive edit in `sub`, with
+/// no names.
+#[test]
+fn a_parent_glob_is_shown_only_when_it_is_known_to_reach_the_tree() {
+    let fx = Fx::new();
+    let near_md = fx.hold("alice@shop", &fx.shop, "su*.md", false);
+    let near_dir = fx.hold("alice@shop", &fx.shop, "sub[0-9]/**", false);
+    // Fourteen alternations, each tried with `a` first, spend the walk budget before the
+    // spelling that names `sub/x.rs` is reached: the answer is unknown, not yes.
+    let costly_pattern = format!("{}sub/x.rs", "{a,}".repeat(14));
+    let costly = fx.hold("alice@shop", &fx.shop, &costly_pattern, false);
+    let inside = fx.hold("alice@shop", &fx.shop, "s?b/*.rs", false);
+    let token = fx.sub_only();
+
+    assert_eq!(listed_for(&fx, &fx.sub, &token), vec![inside.clone()]);
+    let all = text(&fx.feed(Some(&token)));
+    assert!(all.contains(&inside), "{all}");
+    for hidden in [&near_md, &near_dir, &costly] {
+        assert!(!all.contains(hidden.as_str()), "{hidden} in {all}");
+    }
+    let b = fx.board(&fx.sub, Some(token.clone()));
+    assert_eq!(board_hold_ids(&b), vec![inside.clone()]);
+
+    // Write protection stays conservative: the costly glob still refuses an exclusive
+    // request for the path it may name, and the refusal names nothing.
+    fx.sql()
+        .execute(
+            "UPDATE holds SET released_at = ?1 WHERE hold_id IN (?2, ?3, ?4)",
+            rusqlite::params![T0, near_md, near_dir, inside],
+        )
+        .unwrap();
+    let conflicts = fx
+        .store
+        .check_holds_scoped(
+            "bob@sub",
+            &path(&fx.sub),
+            &["x.rs".to_string()],
+            true,
+            Some(&token),
+        )
+        .unwrap();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(conflicts[0].hidden.as_deref(), Some(HIDDEN));
+    assert!(conflicts[0].held.hold_id.is_empty());
+}
+
+/// Checkout directory names are literal. A project at `s[u]b` is not the project at `sub`,
+/// though `s[u]b` read as a glob matches `sub`, and a project at `sub` is not inside it. A
+/// hold that names the bracketed directory as it is spelled on disk still reaches it.
+#[test]
+fn checkout_directory_names_with_glob_characters_stay_literal() {
+    let fx = Fx::new();
+    let odd = fx.shop.join("s[u]b");
+    std::fs::create_dir_all(&odd).unwrap();
+    let olga = fx
+        .store
+        .register_agent(RegisterAgent {
+            name: "olga".into(),
+            program: Program::Claude,
+            project: Some(path(&odd)),
+            model: None,
+            description: None,
+        })
+        .unwrap()
+        .address;
+    let olga = olga.as_str();
+    fx.store
+        .check_holds(olga, &path(&odd), &["warm-up".to_string()], true)
+        .unwrap();
+
+    let in_sub = fx.hold("alice@shop", &fx.shop, "sub/**", false);
+    let in_odd_escaped = fx.hold("alice@shop", &fx.shop, "s[[]u[]]b/a.rs", false);
+    let olga_star = fx.hold(olga, &odd, "**", true);
+    let bob_star = fx.hold("bob@sub", &fx.sub, "**", true);
+
+    // A token on `s[u]b`: its own hold and the parent's hold spelled for it, not `sub/**`
+    // and not bob's hold in `sub`. Token project globs are globs, so the token spells the
+    // brackets as escapes.
+    let odd_glob = path(&fx.shop.join("s[[]u[]]b"));
+    let odd_token = scope(&[odd_glob]);
+    assert_eq!(
+        listed_for(&fx, &odd, &odd_token),
+        sorted(vec![in_odd_escaped.clone(), olga_star.clone()])
+    );
+    let all = text(&fx.feed(Some(&odd_token)));
+    assert!(!all.contains(&in_sub) && !all.contains(&bob_star), "{all}");
+
+    // A token on `sub`: nothing of `s[u]b`.
+    let sub_token = fx.sub_only();
+    assert_eq!(
+        listed_for(&fx, &fx.sub, &sub_token),
+        sorted(vec![in_sub.clone(), bob_star.clone()])
+    );
+    let all = text(&fx.feed(Some(&sub_token)));
+    assert!(
+        !all.contains(&olga_star) && !all.contains(&in_odd_escaped),
+        "{all}"
+    );
+    let b = fx.board(&fx.sub, Some(sub_token));
+    assert_eq!(board_hold_ids(&b), sorted(vec![in_sub, bob_star]));
+}
+
 /// Counts and pages: hidden events neither appear nor take a place in a page, and a release
 /// of a shown and a hidden hold counts the shown one.
 #[test]

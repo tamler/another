@@ -3,8 +3,11 @@
 //!
 //! One rule, used by the hold list, the activity feed and its summary, the confined work
 //! board, and the text of refusals and warnings returned to a remote caller. A hold is shown
-//! when, in checkout-relative form, its pattern overlaps the whole tree of some local project
-//! the token's globs allow, on that project's volume rules for letter case. A pattern that
+//! when, in checkout-relative form, its pattern is known to reach the tree of some local
+//! project the token's globs allow, on that project's volume rules for letter case. Known
+//! means a definite answer: the possible overlap that is enough to refuse an edit (shared
+//! literal starts of two globs, a comparison that ran out of budget) is not enough to show
+//! a hold. Directory names in a checkout are literal, never glob syntax. A pattern that
 //! cannot be read stands for every path of its project. Holds of other nodes are never shown.
 //!
 //! Conflict checks never use this: acquire, check and the edit guard compare against every
@@ -23,8 +26,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::error::Result;
-use crate::holds::{folds_case, overlap_on_volume, pattern_unreadable, Hold, HoldConflict};
-use crate::repo::in_repo;
+use crate::holds::{folds_case, known_to_reach, pattern_unreadable, Hold, HoldConflict};
 use crate::tokens::{scope_allows_project, TokenScope};
 
 /// What a remote caller is told in place of a blocking hold it may not see.
@@ -51,6 +53,37 @@ pub(crate) struct HoldView {
     /// [`HoldView::shows_hold`] answers by hold id, for the one request this view serves:
     /// a feed or board names the same holds many times.
     shown: RefCell<HashMap<String, bool>>,
+}
+
+/// A hold on `pattern` in the project at `prefix` is known to reach the project at
+/// `tree_prefix` of the same checkout. Both prefixes are literal directory paths from the
+/// top of the checkout, compared as paths and never read as globs: a directory named `s[u]b`
+/// is not `sub`. When the tree is the hold's project or inside it, every path the hold
+/// names is in the tree. When the hold's project is a parent, the pattern must be known to
+/// reach the tree's directory below it ([`known_to_reach`]). Otherwise the two projects
+/// share no files.
+fn reaches_tree(prefix: &str, pattern: &str, tree_prefix: &str, fold: bool) -> bool {
+    let (prefix, tree_prefix) = if fold {
+        (prefix.to_lowercase(), tree_prefix.to_lowercase())
+    } else {
+        (prefix.to_string(), tree_prefix.to_string())
+    };
+    if below(&prefix, &tree_prefix).is_some() {
+        return true;
+    }
+    below(&tree_prefix, &prefix).is_some_and(|rest| known_to_reach(pattern, rest, fold))
+}
+
+/// The literal directory `dir` relative to the literal directory `top`, when `dir` is `top`
+/// (then empty) or inside it.
+fn below<'a>(dir: &'a str, top: &str) -> Option<&'a str> {
+    if top.is_empty() {
+        Some(dir)
+    } else if dir == top {
+        Some("")
+    } else {
+        dir.strip_prefix(top)?.strip_prefix('/')
+    }
 }
 
 /// The cached link of `project_id`, only when it is current and names a checkout. The cache
@@ -153,18 +186,14 @@ impl HoldView {
         for tree in &self.trees {
             // Within one project both sides are project-relative: this is how a project with
             // no repository link is judged.
-            if tree.project_id == project_id && overlap_on_volume(pattern, "**", tree.fold) {
+            if tree.project_id == project_id {
                 return Ok(true);
             }
             if let (Some((checkout, prefix)), Some((tree_checkout, tree_prefix))) =
                 (&link, &tree.link)
             {
                 if checkout == tree_checkout
-                    && overlap_on_volume(
-                        &in_repo(prefix, pattern),
-                        &in_repo(tree_prefix, "**"),
-                        tree.fold,
-                    )
+                    && reaches_tree(prefix, pattern, tree_prefix, tree.fold)
                 {
                     return Ok(true);
                 }

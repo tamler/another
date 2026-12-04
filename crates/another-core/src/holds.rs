@@ -522,6 +522,34 @@ pub(crate) fn overlap_on_volume(a: &str, b: &str, fold: bool) -> bool {
             && patterns_overlap(&a.to_lowercase(), &b.to_lowercase()))
 }
 
+/// The project-relative pattern `pattern` is known to name `dir` or something below it,
+/// where `dir` is a literal directory path relative to the same project, read as it is
+/// spelled on disk: its `[`, `*` and the rest are plain characters. Unlike
+/// [`patterns_overlap`] this is for showing a hold, not for refusing an edit, so only a
+/// definite answer counts: a walk that runs out of budget, or a glob over the size limit,
+/// is not evidence. The readings are the ones a conflict uses against a literal path, so a
+/// hold shown here is one that would refuse some path in `dir`. An empty `dir` is the whole
+/// project. Letter case follows the volume (`fold`), as in [`overlap_on_volume`].
+pub(crate) fn known_to_reach(pattern: &str, dir: &str, fold: bool) -> bool {
+    let reach = |pattern: &str, dir: &str| {
+        if dir.is_empty() || pattern == "**" {
+            return true;
+        }
+        match literal_pattern(pattern) {
+            Some(lit) => covers(&lit, dir) || covers(dir, &lit),
+            None if pattern.len() > MAX_HOLD_PATTERN_BYTES => false,
+            None => {
+                let mut budget = WALK_BUDGET;
+                glob_walk(pattern, dir, true, &mut budget) == Touch::Yes
+            }
+        }
+    };
+    reach(pattern, dir)
+        || (fold
+            && (literal_pattern(pattern).is_some() || !pattern.contains('['))
+            && reach(&pattern.to_lowercase(), &dir.to_lowercase()))
+}
+
 /// Whether the volume holding the existing directory `dir` treats names that differ only
 /// in letter case as the same entry (APFS and NTFS by default, ext4 not). Found without
 /// writing: the last name of `dir` with letters is respelled in the other case, and the
