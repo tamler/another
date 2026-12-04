@@ -16,9 +16,16 @@ use crate::mcp::AnotherMcp;
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7466";
 
+pub(crate) const LOCAL_LISTENER_WARNING: &str =
+    "another: warning: do not tunnel or reverse-proxy this port; it checks no token. \
+     A proxy that rewrites Host to loopback makes remote callers look local, so they could \
+     read the feed and act as any agent. Use a separate authenticated or federation-only listener for remote access.";
+
 /// HTTP serving options.
 #[derive(Debug, Clone, Default)]
 pub struct HttpOptions {
+    /// Explicit operator repair of legacy records; false for ordinary participation.
+    pub legacy_repair: bool,
     /// Require bearer tokens on `/mcp` and `/activity`.
     pub auth: bool,
     /// Explicitly allow a non-loopback bind (only together with `auth`).
@@ -202,10 +209,39 @@ async fn shutdown_signal() {
 }
 
 pub async fn serve_stdio(store: Store, sweep_every: Duration) -> Result<()> {
+    serve_stdio_with_policy(store, sweep_every, false).await
+}
+
+/// Serve the isolated ready-work catalog without sweeper or wake background tasks.
+pub async fn serve_stdio_ready_work(store: Store) -> Result<()> {
+    serve_stdio_ready_work_scoped(store, None).await
+}
+
+pub(crate) async fn serve_stdio_ready_work_scoped(
+    store: Store,
+    scope: Option<String>,
+) -> Result<()> {
+    tracing::info!(
+        node_id = store.node_id(),
+        "serving read-only admitted work on stdio"
+    );
+    let service = AnotherMcp::ready_work_stdio(store, scope)
+        .serve(rmcp::transport::stdio())
+        .await
+        .context("starting ready-work stdio MCP server")?;
+    service.waiting().await?;
+    Ok(())
+}
+
+pub async fn serve_stdio_with_policy(
+    store: Store,
+    sweep_every: Duration,
+    legacy_repair: bool,
+) -> Result<()> {
     let ct = CancellationToken::new();
     spawn_sweeper(store.clone(), sweep_every, ct.clone());
     tracing::info!(node_id = store.node_id(), "serving MCP on stdio");
-    let service = AnotherMcp::new(store)
+    let service = AnotherMcp::with_policy(store, legacy_repair)
         .serve(rmcp::transport::stdio())
         .await
         .context("starting stdio MCP server")?;
@@ -224,6 +260,7 @@ pub const HTTP_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 /// `GET /health`. With `auth`, `/mcp` and `/activity` require a bearer token.
 pub fn http_router(store: Store, ct: CancellationToken, opts: &HttpOptions) -> axum::Router {
     let factory_store = store.clone();
+    let legacy_repair = opts.legacy_repair;
     let mut config =
         StreamableHttpServerConfig::default().with_cancellation_token(ct.child_token());
     if opts.auth && (!opts.allowed_hosts.is_empty() || opts.oauth.is_some()) {
@@ -235,7 +272,12 @@ pub fn http_router(store: Store, ct: CancellationToken, opts: &HttpOptions) -> a
         config = config.with_allowed_hosts(hosts);
     }
     let mcp: StreamableHttpService<AnotherMcp, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(AnotherMcp::new(factory_store.clone())),
+        move || {
+            Ok(AnotherMcp::with_policy(
+                factory_store.clone(),
+                legacy_repair,
+            ))
+        },
         Default::default(),
         config,
     );
@@ -432,13 +474,16 @@ pub async fn serve_http(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
+    if addr.ip().is_loopback() && !opts.auth && !opts.federation {
+        eprintln!("{LOCAL_LISTENER_WARNING}");
+    }
     // Background work starts only once the port is ours, so a second daemon that fails to
     // bind never sweeps or wakes alongside the first.
     spawn_sweeper(store.clone(), sweep_every, ct.clone());
     if let Some(every) = opts.push_every {
         spawn_waker(store.clone(), every, ct.clone());
         eprintln!(
-            "another: push delivery on: idle Herdr agents with new mail are woken (every {}s)",
+            "another: push delivery on: idle Herdr agents with new messages are woken (every {}s)",
             every.as_secs().max(1)
         );
     }

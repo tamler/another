@@ -64,7 +64,7 @@ impl Node {
 
 pub fn node(name: &str) -> Node {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let store = Store::open(dir.path()).unwrap().unguarded_repair();
     store.set_node_name(name).unwrap();
     Node { store, dir }
 }
@@ -159,6 +159,7 @@ pub fn router_for(
     match mode {
         HubMode::HttpFederation => {
             let opts = HttpOptions {
+                legacy_repair: true,
                 federation: true,
                 bound_port,
                 ..Default::default()

@@ -1,50 +1,63 @@
 //! MCP tools exercised through real rmcp clients: in-process and over loopback HTTP.
 
-use another::mcp::AnotherMcp;
+#[path = "common/mcp_http.rs"]
+mod mcp_http;
+
 use another_core::{Clock, Store};
-use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
-use rmcp::service::RunningService;
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::{RoleClient, ServiceExt};
+use mcp_http::{call_err, call_error, call_ok, connect_unauth, in_process, start_http};
+use rmcp::model::CallToolRequestParams;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-type Client = RunningService<RoleClient, ClientConfig>;
+#[tokio::test]
+async fn heartbeat_rejects_start_and_end_without_releasing_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_path = dir.path().join("app");
+    let store = Store::open_in_memory(Clock::System).unwrap();
+    let client = in_process(store.clone()).await;
+    call_ok(&client, "ensure_project", json!({ "path": project_path })).await;
+    call_ok(
+        &client,
+        "register_agent",
+        json!({ "name": "codex-1", "program": "codex" }),
+    )
+    .await;
+    let started = call_ok(
+        &client,
+        "heartbeat",
+        json!({ "agent": "codex-1", "start": true }),
+    )
+    .await;
+    assert_eq!(started["status"], "active");
+    let held = call_ok(
+        &client,
+        "hold_paths",
+        json!({ "agent": "codex-1", "project": project_path, "paths": ["src/**"] }),
+    )
+    .await;
+    assert_eq!(held["granted"].as_array().unwrap().len(), 1);
 
-async fn call(client: &Client, tool: &str, args: Value) -> CallToolResult {
-    let args = args.as_object().cloned().expect("object args");
-    client
-        .call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(args))
-        .await
-        .expect("tool call")
-}
-
-async fn call_ok(client: &Client, tool: &str, args: Value) -> Value {
-    let res = call(client, tool, args).await;
-    assert_ne!(res.is_error, Some(true), "{tool} failed: {res:?}");
-    res.structured_content.expect("structured output")
-}
-
-/// Error results carry `{"error": {"code", "message"}}` as text.
-async fn call_err(client: &Client, tool: &str, args: Value) -> String {
-    let res = call(client, tool, args).await;
-    assert_eq!(res.is_error, Some(true), "{tool} should fail: {res:?}");
-    let text = serde_json::to_value(&res.content).unwrap()[0]["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let body: Value = serde_json::from_str(&text).unwrap();
-    body["error"]["code"].as_str().unwrap().to_string()
-}
-
-async fn in_process(store: Store) -> Client {
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
-        let server = AnotherMcp::new(store).serve(server_io).await.unwrap();
-        let _ = server.waiting().await;
-    });
-    ClientConfig::default().serve(client_io).await.unwrap()
+    let error = call_error(
+        &client,
+        "heartbeat",
+        json!({ "agent": "codex-1", "start": true, "end": true }),
+    )
+    .await;
+    assert_eq!(error["code"], "invalid");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("start") && message.contains("end"),
+        "{error}"
+    );
+    let holds = call_ok(
+        &client,
+        "hold_paths",
+        json!({ "agent": "codex-1", "action": "list" }),
+    )
+    .await;
+    assert_eq!(holds["holds"].as_array().unwrap().len(), 1);
+    assert_eq!(store.agent("codex-1").unwrap().status, "active");
+    client.cancel().await.unwrap();
 }
 
 #[tokio::test]
@@ -52,13 +65,24 @@ async fn exposes_the_tool_surface() {
     let client = in_process(Store::open_in_memory(Clock::System).unwrap()).await;
     let info = client.peer_info().expect("server info");
     assert_eq!(info.server_info.as_ref().unwrap().name, "another");
-    let mut names: Vec<String> = client
-        .list_all_tools()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|t| t.name.to_string())
-        .collect();
+    let tools = client.list_all_tools().await.unwrap();
+    for name in [
+        "whats_new",
+        "activity_feed",
+        "activity_summarize",
+        "work_board",
+    ] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        let schema = serde_json::to_value(&tool.input_schema).unwrap();
+        let description = schema["properties"]["since"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            description.contains("bare seconds"),
+            "{name}: {description}"
+        );
+    }
+    let mut names: Vec<String> = tools.into_iter().map(|t| t.name.to_string()).collect();
     names.sort();
     assert_eq!(
         names,
@@ -66,6 +90,8 @@ async fn exposes_the_tool_surface() {
             "acknowledge",
             "activity_feed",
             "activity_summarize",
+            "another_identity",
+            "another_lease",
             "claim_request",
             "ensure_project",
             "fetch_inbox",
@@ -229,7 +255,7 @@ async fn full_flow_over_mcp() {
     assert_eq!(listed["holds"].as_array().unwrap().len(), 1);
 
     let hb = call_ok(&client, "heartbeat", json!({ "agent": "claude-1" })).await;
-    assert_eq!(hb["renewed_holds"].as_array().unwrap().len(), 1);
+    assert!(hb["renewed_holds"].as_array().unwrap().is_empty());
     let end = call_ok(
         &client,
         "heartbeat",
@@ -462,31 +488,9 @@ async fn streamable_http_on_loopback() {
     let dir = tempfile::tempdir().unwrap();
     let project_path = dir.path().join("site");
     let store = Store::open(dir.path()).unwrap();
-    let ct = CancellationToken::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = another::serve::http_router(
-        store.clone(),
-        ct.clone(),
-        &another::serve::HttpOptions {
-            bound_port: addr.port(),
-            ..Default::default()
-        },
-    );
-    let server = tokio::spawn({
-        let ct = ct.clone();
-        async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
-                .await
-                .unwrap();
-        }
-    });
+    let srv = start_http(store.clone(), CancellationToken::new(), |_, _| {}).await;
 
-    let transport = StreamableHttpClientTransport::from_config(
-        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),
-    );
-    let client = ClientConfig::default().serve(transport).await.unwrap();
+    let client = connect_unauth(&srv.base).await;
     let agent = call_ok(
         &client,
         "register_agent",
@@ -497,20 +501,20 @@ async fn streamable_http_on_loopback() {
     // Written through HTTP, visible to any other connection on the same database.
     assert_eq!(store.agent("grok-bot").unwrap().program, "grok_bot");
 
-    client.cancel().await.unwrap();
-    ct.cancel();
-    server.await.unwrap();
-}
+    let before = store.agent("grok-bot").unwrap();
+    let error = call_error(
+        &client,
+        "heartbeat",
+        json!({ "agent": "grok-bot", "start": true, "end": true }),
+    )
+    .await;
+    assert_eq!(error["code"], "invalid");
+    let after = store.agent("grok-bot").unwrap();
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.last_seen_at, before.last_seen_at);
 
-/// The whole error body of a failed call: `{"code", "message", "hint"?}`.
-async fn call_error(client: &Client, tool: &str, args: Value) -> Value {
-    let res = call(client, tool, args).await;
-    assert_eq!(res.is_error, Some(true), "{tool} should fail: {res:?}");
-    let text = serde_json::to_value(&res.content).unwrap()[0]["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    serde_json::from_str::<Value>(&text).unwrap()["error"].clone()
+    client.cancel().await.unwrap();
+    srv.stop().await;
 }
 
 /// Q20: a resource's endpoint, purpose and metadata are size limited. Over MCP, in process
