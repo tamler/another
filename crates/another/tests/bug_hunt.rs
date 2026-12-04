@@ -503,10 +503,10 @@ async fn mcp_release_with_paths() {
     );
     assert!(live_holds(&srv.store).is_empty());
 
-    // Seed the hidden hold before making `private` a checkout the remote caller cannot see.
-    let hidden = hold(&outside, "local-work.rs");
+    // A remote caller. `private` is a git checkout it has no business learning about.
     std::fs::create_dir_all(srv._dir.path().join("private/.git")).unwrap();
     let client = connect(&srv.server.base, &srv.token().secret).await;
+    let hidden = hold(&outside, "local-work.rs");
     let visible = hold(&inside, "remote-work.rs");
     let release = |paths: Value| {
         call(
