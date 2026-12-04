@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use another_core::{
     display_line, fmt_ts, parse_ts, QueueClaimed, QueueItem, QueueKind, QuietClaim, Store,
-    WakeOutcome, DB_FILE, GONE_CONFIRM_AFTER_MS,
+    WakeOutcome, GONE_CONFIRM_AFTER_MS,
 };
 use serde::Serialize;
 
@@ -191,6 +191,8 @@ struct Closing {
     gone_idle: u32,
     failed_notices: Vec<FailedNotice>,
     self_admitted: SelfAdmitted,
+    /// Security and data-loss items a keyed delegate admitted, last seven days and total.
+    admitted_by_delegate: SelfAdmitted,
 }
 
 /// One thing that needs the owner. Every key is always present in the JSON.
@@ -832,6 +834,15 @@ pub fn report(store: &Store, limit: u32) -> anyhow::Result<Report> {
                 recent: queue.self_admitted.recent.iter().map(item_number).collect(),
                 total: queue.self_admitted.total,
             },
+            admitted_by_delegate: SelfAdmitted {
+                recent: queue
+                    .admitted_by_delegate
+                    .recent
+                    .iter()
+                    .map(item_number)
+                    .collect(),
+                total: queue.admitted_by_delegate.total,
+            },
         },
         rows,
     })
@@ -867,6 +878,14 @@ fn closing_lines(c: &Closing) -> Vec<String> {
             plural(c.failed_notices.len() as u32, "notice", "notices"),
             named(notices, 5),
             word(&first.item)
+        ));
+    }
+    if !c.admitted_by_delegate.recent.is_empty() {
+        lines.push(format!(
+            "{} admitted by delegate in the last 7 days ({}), {} in all: another queue list --needs-owner",
+            c.admitted_by_delegate.recent.len(),
+            named(c.admitted_by_delegate.recent.clone(), 10),
+            c.admitted_by_delegate.total
         ));
     }
     if !c.self_admitted.recent.is_empty() {
@@ -938,47 +957,33 @@ pub fn brief(r: &Report) -> String {
     format!("needs you: {} ({})", r.total, parts.join(", "))
 }
 
-fn read(home: &Path, limit: u32) -> anyhow::Result<Report> {
-    if !home.join(DB_FILE).exists() {
-        anyhow::bail!(
-            "no Another database in {}; run `another init` first",
-            home.display()
-        );
-    }
-    // Read only, as doctor opens it: nothing is created, migrated or swept.
-    let store = Store::open_read_only(home, BUSY)?;
-    report(&store, limit)
-}
-
 /// `another needs`. Rows never change the exit code: 0 when the list was read, 1 when it
-/// could not be. A list that cannot be read is never an empty output: the reason goes to
-/// standard error, and with `--brief` a fixed line goes to standard output.
-pub fn run(home: &Path, json: bool, brief_only: bool, limit: u32) -> ExitCode {
-    let mut report = match read(home, limit) {
+/// could not be. Text failures keep the doctor hint and the brief prompt line.
+/// JSON failures use the CLI error object.
+pub fn run(home: &Path, json: bool, brief_only: bool, limit: u32) -> anyhow::Result<ExitCode> {
+    let read = crate::cli::open_read_only(home, BUSY).and_then(|store| report(&store, limit));
+    let mut report = match read {
         Ok(report) => report,
+        Err(e) if json => return Err(e),
         Err(e) => {
             if brief_only {
                 println!("{BRIEF_CANNOT_READ}");
             }
             eprintln!("another: {}", display_line(&format!("{e:#}"), 500));
             eprintln!("hint: run another doctor");
-            return ExitCode::FAILURE;
+            return Ok(ExitCode::FAILURE);
         }
     };
     if brief_only {
         report.rows.clear();
     }
-    crate::cli::emit(
-        json,
-        &report,
-        |r| {
-            if brief_only {
-                brief(r)
-            } else {
-                render(r)
-            }
-        },
-    )
+    Ok(crate::cli::emit(json, &report, |r| {
+        if brief_only {
+            brief(r)
+        } else {
+            render(r)
+        }
+    }))
 }
 
 #[cfg(test)]

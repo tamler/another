@@ -24,7 +24,11 @@ const J2: &str = "signature does not match its contents";
 const U1_PUSH: &str = "answered the push without a signature";
 const U2_PUSH: &str = "answered the push with a signature that is not the hub's";
 const U2_PULL: &str = "answered the pull with a signature that is not the hub's";
-const U3: &str = "as carrying no nonce, but this node sent one";
+const U3: &str = "as carrying no nonce or no request signature for it, but this node sent both";
+/// The hub's own refusal of a request whose version 2 signature does not cover what it
+/// carries (P3-1): the request is refused before anything is served.
+const H1_PUSH: &str = "push failed (401 Unauthorized): request not signed by a paired node";
+const H1_PULL: &str = "pull failed (401 Unauthorized): request not signed by a paired node";
 
 /// The sync must fail, and say `fragment`.
 fn refused(spoke: &Node, fragment: &str) -> String {
@@ -39,7 +43,7 @@ fn refused(spoke: &Node, fragment: &str) -> String {
 /// A hub with two spokes paired at its real address: `vic`, whose traffic the relay will
 /// sit on, and `late`, another node whose events reach `vic` through the hub.
 fn hub_and_two() -> (Hub, Node, Node) {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let vic = node("vic");
     let late = node("late");
     join(&hub, &vic);
@@ -49,7 +53,7 @@ fn hub_and_two() -> (Hub, Node, Node) {
 
 #[test]
 fn an_invite_with_an_edited_address_is_refused_before_sending() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let vic = node("vic");
     let relay = Relay::start(hub.url());
     let code = hub
@@ -86,7 +90,7 @@ fn an_invite_with_an_edited_address_is_refused_before_sending() {
 
 #[test]
 fn a_relay_that_answers_a_push_itself_cannot_report_it_pushed() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let vic = node("vic");
     join(&hub, &vic);
     register(&vic.store, "v1");
@@ -191,7 +195,7 @@ fn a_relay_cannot_reorder_events_in_a_pull() {
 
 #[test]
 fn a_relay_cannot_add_a_node_with_its_own_key() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let vic = node("vic");
     let fourth = node("fourth");
     join(&hub, &vic);
@@ -335,8 +339,10 @@ fn an_earlier_request_sent_in_place_of_this_one_is_refused() {
             hub.send(&req)
         }
     });
+    // The nonce is in the request's version 2 signature, so the hub refuses the request
+    // itself before it serves anything (P3-1); before that, the spoke refused the answer.
     let before = sync_state(&vic, &hub.id());
-    refused(&vic, U2_PULL);
+    refused(&vic, H1_PULL);
     assert_eq!(sync_state(&vic, &hub.id()).pull_cursor, before.pull_cursor);
 
     register(&vic.store, "v2");
@@ -348,7 +354,7 @@ fn an_earlier_request_sent_in_place_of_this_one_is_refused() {
         }
     });
     let before = sync_state(&vic, &hub.id());
-    refused(&vic, U2_PUSH);
+    refused(&vic, H1_PUSH);
     let after = sync_state(&vic, &hub.id());
     assert_eq!(after.push_cursor, before.push_cursor);
     assert_eq!(after.pull_cursor, before.pull_cursor);
@@ -356,7 +362,7 @@ fn an_earlier_request_sent_in_place_of_this_one_is_refused() {
 
 #[test]
 fn answers_swapped_between_two_spokes_are_refused() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let alpha = node("alpha");
     let beta = node("beta");
     join(&hub, &alpha);
@@ -408,7 +414,7 @@ fn answers_swapped_between_two_spokes_are_refused() {
 
 #[test]
 fn a_relay_that_removes_the_nonce_fails_the_sync() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let vic = node("vic");
     join(&hub, &vic);
     register(&vic.store, "v1");
@@ -443,7 +449,7 @@ fn a_relay_that_removes_the_nonce_fails_the_sync() {
 
 #[test]
 fn a_relay_that_changes_the_nonce_fails_the_sync() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let vic = node("vic");
     join(&hub, &vic);
     register(&vic.store, "v1");
@@ -455,7 +461,8 @@ fn a_relay_that_changes_the_nonce_fails_the_sync() {
     });
     let before = sync_state(&vic, &hub.id());
 
-    refused(&vic, U2_PUSH);
+    // The changed nonce no longer matches the request's version 2 signature (P3-1).
+    refused(&vic, H1_PUSH);
     assert_eq!(sync_state(&vic, &hub.id()), before);
 }
 
@@ -478,7 +485,7 @@ fn a_relay_cannot_hide_a_reset() {
     // The hub restored from that copy, behind the relay.
     let restored = Store::open(restored_home.path()).unwrap();
     assert_eq!(restored.node_id(), hub.id());
-    let restored_hub = serve(fed::router(restored));
+    let restored_hub = serve_store(restored, HubMode::FedRoutes);
     let relay = Relay::start(&restored_hub.url);
     point_at(&vic, relay.url());
     let saw_reset = Arc::new(AtomicBool::new(false));

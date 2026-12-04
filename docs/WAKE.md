@@ -1,6 +1,42 @@
 # Waking agents through a transport
 
-A working agent learns about mail from its hooks: a notice after its next tool call or at its next prompt (see [HOOKS.md](HOOKS.md)). An agent sitting idle at its prompt runs no hook, so something has to type into its session. That is a wake, and it is a core part of Another (D84): the daemon wakes idle agents by itself, and `another wake` does it on demand. Hooks are the fallback everywhere: with no transport and no daemon, mail still arrives at the agent's next turn.
+Current participating policy: wake and delivery reservation routes are not converted to private actor carriage and refuse for participating actors. Name-based wake commands work only under explicit `--unguarded-repair`, for operator repair; never use repair mode alongside participating actors. Routine hooks do not announce messages or send wake digests. The operational examples below describe legacy compatibility only. See [AGENT-CONTRACT.md](AGENT-CONTRACT.md).
+
+The candidate supports authenticated mail through the private actor contract. Automatic mail notifications and transport wakes still require separate integration. See [supported hook events](HOOKS.md) and [the actor contract](AGENT-CONTRACT.md).
+
+## Installed-build field check
+
+On 30 November 2026, an untagged macOS build reporting `another 0.1.0` exercised the name-based wake command available on main. The installed binary had SHA-256 `97b4afd6752e2e8d0559f36114907942d8b2f2511892aa1c570a9a2410efd21a`. Its source commit was not recorded. The SPEC-B7 candidate's actor wake path remains unverified.
+
+With unread mail and the unique Herdr agent name as the wake target, Another woke a disposable Codex CLI 0.172.0 agent in Herdr 0.9.5. It reported `outcome: started`, `delivered: yes` and `started: yes`. Herdr later reported `done`. That session looked for the message in its global Another home. In a separate session that inherited the sender's test `ANOTHER_HOME`, Codex read and acknowledged the exact message. The inbox then showed zero unread messages and the event log recorded `delivery.acked`.
+
+Herdr reported a separate Claude Code session as `blocked` while it waited at its first-run workspace trust prompt. With one unread message for that agent, the installed build returned `refused_blocked`, `delivered: no` and `started: no`. The prompt remained open and the message stayed unread and unacknowledged. A conversational question that returned the agent to its prompt appeared as `done` in Herdr. A delivered wake that fails to start work remains unverified in a stock Herdr agent session.
+
+### tmux command transport field check
+
+On 1 December 2026, the installed name-based CLI ran the tmux commands from
+this guide against private sockets on macOS (tmux 3.7c) and Linux (tmux
+3.4). Each trial used a new Another home, one unread message, and a manual
+wake. Both binaries reported `another 0.1.0`. The macOS binary matched
+the digest above. The Linux binary's SHA-256 was
+`d1eb497cee226af8c2ff2e0ace933b9f9fd5e43fbb528c1fd387f046ea0996f4`.
+
+| Observation on both hosts | Wake outcome | Stuck sessions in `another needs` |
+|---|---|---|
+| The example's presence check saw a pane. The receiver recorded the submitted line once. | `unconfirmed` | 0 |
+| The receiver recorded the line once and remained idle through the two-second confirmation window. | `not_started` | 1 |
+| The receiver recorded the line once and began its test job. | `started` | 0 |
+| The target pane did not exist. The receiver recorded no line. | `undelivered` | 0 |
+
+For the two activity checks, the fixture's status command read the pane's
+foreground process. It could distinguish its own idle reader from the
+`sleep` job that the receiver started. An integration for an agent CLI
+needs a status signal that can distinguish that agent's idle and working
+states. In the idle case, `another transport status` recorded the session
+as `stuck`. All eight inboxes still held their original unread delivery.
+Guarded actor wakes on the SPEC-B7 candidate remain unverified.
+
+## Transport operations
 
 A **transport** is a tool that runs agent sessions. Another talks to every transport through one interface with three operations:
 

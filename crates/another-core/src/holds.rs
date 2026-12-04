@@ -2,12 +2,14 @@
 //!
 //! Holds signal intent; they do not lock files. An exclusive hold conflicts with any
 //! overlapping hold of another agent; shared holds only conflict with exclusive ones.
-//! Holds lapse when their TTL passes without a heartbeat and are then expired by the sweeper.
+//! Holds stop excluding at their deadline. A sweep later records that expiry.
 //!
 //! A hold belongs to a project and blocks only inside that project's checkout: the working
 //! directory it was taken in (see `repo.rs`, D92). Projects registered at different
 //! directories of one checkout share it, compared by paths from its top; worktrees, clones
 //! and nested checkouts of one repository are separate and never see each other's holds.
+//! Registered directories that are both outside git and nest on disk are compared as paths
+//! from the outer folder, and still never cross a Git checkout boundary.
 //! What follows from that for a pattern that points into another checkout, and release by
 //! path, is in `checkout.rs`.
 
@@ -19,7 +21,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
-use crate::identity::{address, find_project, resolve_agent, Project};
+use crate::identity::{address, find_project, Project};
 use crate::mail::{
     load_message, send_by_id_tx, send_notice_tx, touch, Message, NewRequest, SendMessage,
 };
@@ -28,9 +30,9 @@ use crate::store::{new_id, Store, Tx};
 use crate::time::fmt_ts;
 use crate::tokens::TokenScope;
 
-pub const DEFAULT_HOLD_TTL_SECONDS: i64 = 30 * 60;
-pub const MIN_HOLD_TTL_SECONDS: i64 = 60;
-pub const MAX_HOLD_TTL_SECONDS: i64 = 4 * 60 * 60;
+pub const DEFAULT_HOLD_TTL_SECONDS: i64 = crate::DEFAULT_TTL_SECONDS;
+pub const MIN_HOLD_TTL_SECONDS: i64 = crate::MIN_TTL_SECONDS;
+pub const MAX_HOLD_TTL_SECONDS: i64 = crate::MAX_TTL_SECONDS;
 /// Most hold ids one `hold.renewed` or `hold.released` event lists (about 310 KiB). A
 /// heartbeat or a session end over more holds writes several such events in its one
 /// transaction, so neither can meet the size limit for one event (D99). Every reader takes
@@ -72,6 +74,10 @@ pub struct HoldConflict {
     /// then a short prefix and a length, never the stored pattern.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<String>,
+    /// Set only for a remote caller, when the existing hold is outside what its token may
+    /// see: `held` then names nothing (empty strings) and this is the whole explanation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -154,7 +160,7 @@ pub struct SessionInfo {
     pub client: Option<String>,
     /// The client's own session identifier, if it has one.
     pub session_id: Option<String>,
-    /// At session end, keep resource leases (e.g. a server meant to outlive the session).
+    /// Accepted for source compatibility only. Session end always releases leases.
     pub keep_resources: bool,
 }
 
@@ -211,11 +217,12 @@ const HOLD_SELECT: &str =
      JOIN agents a ON a.agent_id = h.agent_id
      LEFT JOIN projects ap ON ap.project_id = a.project_id";
 
-/// [`HOLD_SELECT`] plus the hold's project id (column 10) and that project's position in its
-/// checkout (column 11).
+/// [`HOLD_SELECT`] plus the hold's project id (column 10), that project's position in its
+/// checkout (column 11), its directory (column 12) and its checkout id (column 13).
 const HOLD_SELECT_REPO: &str =
     "SELECT h.hold_id, p.slug, a.address, NULL, h.pattern, h.exclusive, h.reason,
-       h.ttl_seconds, h.created_at, h.expires_at, h.project_id, coalesce(pr.repo_prefix, '')
+       h.ttl_seconds, h.created_at, h.expires_at, h.project_id, coalesce(pr.repo_prefix, ''),
+       p.abs_path, coalesce(pr.checkout, '')
      FROM holds h
      JOIN projects p ON p.project_id = h.project_id
      JOIN agents a ON a.agent_id = h.agent_id
@@ -250,11 +257,7 @@ fn live_holds(
 }
 
 fn clamp_ttl(ttl: Option<i64>) -> Result<i64> {
-    let ttl = ttl.unwrap_or(DEFAULT_HOLD_TTL_SECONDS);
-    if ttl <= 0 {
-        return Err(Error::Invalid("ttl_seconds must be positive".into()));
-    }
-    Ok(ttl.clamp(MIN_HOLD_TTL_SECONDS, MAX_HOLD_TTL_SECONDS))
+    crate::checkout_ttl(ttl)
 }
 
 /// Normalize a requested path or glob to a project-relative pattern.
@@ -514,12 +517,80 @@ fn overlap_within(a: &str, b: &str, budget: &mut usize) -> Touch {
 /// on-disk case; this catches new ones. Folding only ever adds overlaps, and it is skipped
 /// when either pattern has a character class: lowercasing `[!a-z]` would change which
 /// names the class excludes.
-fn overlap_on_volume(a: &str, b: &str, fold: bool) -> bool {
+pub(crate) fn overlap_on_volume(a: &str, b: &str, fold: bool) -> bool {
     patterns_overlap(a, b)
         || (fold
             && (literal_pattern(a).is_some() || !a.contains('['))
             && (literal_pattern(b).is_some() || !b.contains('['))
             && patterns_overlap(&a.to_lowercase(), &b.to_lowercase()))
+}
+
+/// `inner` relative to `outer`, `/`-separated (empty when they are the same directory),
+/// when `outer` is `inner` or one of its ancestors. Compared component by component, so
+/// `/a/b` is not an ancestor of `/a/bc`; letter case is ignored on a case-folding volume.
+fn dir_below(outer: &str, inner: &str, fold: bool) -> Option<String> {
+    let name = |c: std::path::Component<'_>| c.as_os_str().to_string_lossy().into_owned();
+    let outer: Vec<String> = Path::new(outer).components().map(name).collect();
+    let inner: Vec<String> = Path::new(inner).components().map(name).collect();
+    if outer.is_empty() || outer.len() > inner.len() {
+        return None;
+    }
+    let same = |a: &String, b: &String| {
+        if fold {
+            a.to_lowercase() == b.to_lowercase()
+        } else {
+            a == b
+        }
+    };
+    if !outer.iter().zip(&inner).all(|(a, b)| same(a, b)) {
+        return None;
+    }
+    Some(inner[outer.len()..].join("/"))
+}
+
+/// A literal path as a hold pattern that matches only itself: each glob metacharacter is
+/// written as a one-character class (`[*]`, `[[]`), the form hold patterns already use for
+/// literal names. A directory such as `app/[id]` then stays a literal prefix.
+fn glob_literal(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}') {
+            out.push('[');
+            out.push(c);
+            out.push(']');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The project-relative pattern `pattern` is known to name `dir` or something below it,
+/// where `dir` is a literal directory path relative to the same project, read as it is
+/// spelled on disk: its `[`, `*` and the rest are plain characters. Unlike
+/// [`patterns_overlap`] this is for showing a hold, not for refusing an edit, so only a
+/// definite answer counts: a walk that runs out of budget, or a glob over the size limit,
+/// is not evidence. The readings are the ones a conflict uses against a literal path, so a
+/// hold shown here is one that would refuse some path in `dir`. An empty `dir` is the whole
+/// project. Letter case follows the volume (`fold`), as in [`overlap_on_volume`].
+pub(crate) fn known_to_reach(pattern: &str, dir: &str, fold: bool) -> bool {
+    let reach = |pattern: &str, dir: &str| {
+        if dir.is_empty() || pattern == "**" {
+            return true;
+        }
+        match literal_pattern(pattern) {
+            Some(lit) => covers(&lit, dir) || covers(dir, &lit),
+            None if pattern.len() > MAX_HOLD_PATTERN_BYTES => false,
+            None => {
+                let mut budget = WALK_BUDGET;
+                glob_walk(pattern, dir, true, &mut budget) == Touch::Yes
+            }
+        }
+    };
+    reach(pattern, dir)
+        || (fold
+            && (literal_pattern(pattern).is_some() || !pattern.contains('['))
+            && reach(&pattern.to_lowercase(), &dir.to_lowercase()))
 }
 
 /// Whether the volume holding the existing directory `dir` treats names that differ only
@@ -904,15 +975,10 @@ pub(crate) fn link_unlinked(tx: &Tx<'_>) -> Result<()> {
                                            OR pr.checkout = '')))",
     )?;
     let projects = stmt
-        .query_map(params![tx.now, tx.node_id, crate::repo::KEY_VERSION], |r| {
-            Ok(Project {
-                project_id: r.get(0)?,
-                node_id: r.get(1)?,
-                abs_path: r.get(2)?,
-                slug: r.get(3)?,
-                created_at: fmt_ts(r.get(4)?),
-            })
-        })?
+        .query_map(
+            params![tx.now, tx.node_id, crate::repo::KEY_VERSION],
+            crate::identity::project_from_row,
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for p in &projects {
         crate::repo::refresh_link(tx, p)?;
@@ -930,51 +996,123 @@ fn conflicts_for(
     link_unlinked(tx)?;
     let (checkout, my_prefix) = crate::repo::link_of(tx, project)?
         .map_or((String::new(), String::new()), |l| (l.checkout, l.prefix));
+    let fold = folds_case(Path::new(&project.abs_path));
     // This project's holds, plus holds in any local project of the same checkout: one
     // registered at another directory of it. Worktrees and clones of the repository are
-    // other checkouts and are never candidates (D92).
+    // other checkouts and are never candidates (D92). Also include a local project whose
+    // directory contains this one or lies inside it (a notes or lanes folder outside git
+    // and a subfolder registered as its own project).
+    let mut pstmt = tx.prepare(
+        "SELECT p.project_id, p.abs_path, coalesce(pr.checkout, '')
+         FROM projects p LEFT JOIN project_repos pr ON pr.project_id = p.project_id
+         WHERE p.node_id = ?1",
+    )?;
+    let mut nested: Vec<String> = Vec::new();
+    let rows = pstmt
+        .query_map(params![tx.node_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, dir, their_checkout) in rows {
+        if id == project.project_id {
+            continue;
+        }
+        let same_checkout = !checkout.is_empty() && their_checkout == checkout;
+        if same_checkout {
+            continue;
+        }
+        // Worktrees, clones, submodules and a git checkout inside a registered
+        // folder are other checkouts and are never nested candidates (D92), even
+        // when one directory lies inside the other. Nested comparison is only
+        // for registered directories that are both outside git.
+        if !checkout.is_empty() || !their_checkout.is_empty() {
+            continue;
+        }
+        if dir_below(&dir, &project.abs_path, fold).is_some()
+            || dir_below(&project.abs_path, &dir, fold).is_some()
+        {
+            nested.push(id);
+        }
+    }
+    let nested_sql = if nested.is_empty() {
+        "0".to_string()
+    } else {
+        vec!["?"; nested.len()].join(", ")
+    };
     let mut stmt = tx.prepare(&format!(
         "{HOLD_SELECT_REPO} WHERE h.released_at IS NULL AND h.expires_at > ?3
-           AND h.agent_id != ?2
-           AND (h.project_id = ?1 OR (?4 != '' AND h.project_id IN
-                (SELECT project_id FROM project_repos WHERE checkout = ?4)))
+           AND h.agent_id != ?2 AND h.node_id = ?5
+           AND (NOT EXISTS (SELECT 1 FROM contract_actors a WHERE a.actor_id = ?2)
+                OR EXISTS (SELECT 1 FROM contract_actors a WHERE a.actor_id = h.agent_id))
+           AND (h.project_id = ?1
+                OR (?4 != '' AND h.project_id IN
+                    (SELECT project_id FROM project_repos WHERE checkout = ?4))
+                OR h.project_id IN ({nested_sql}))
          ORDER BY h.created_at"
     ))?;
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![
+        &project.project_id,
+        &agent_id,
+        &tx.now,
+        &checkout,
+        &tx.node_id,
+    ];
+    args.extend(nested.iter().map(|id| id as &dyn rusqlite::ToSql));
     let others = stmt
-        .query_map(
-            params![project.project_id, agent_id, tx.now, checkout],
-            |r| {
-                Ok((
-                    hold_from_row(r)?,
-                    r.get::<_, String>(10)?,
-                    r.get::<_, String>(11)?,
-                ))
-            },
-        )?
+        .query_map(args.as_slice(), |r| {
+            Ok((
+                hold_from_row(r)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, String>(13)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let fold = folds_case(Path::new(&project.abs_path));
     let overlaps = |a: &str, b: &str| overlap_on_volume(a, b, fold);
     // A stored pattern that cannot be read (a row an older build wrote) fails closed: it
     // stands for every path of the project it is in, and for nothing outside that project.
     let unreadable: Vec<bool> = others
         .iter()
-        .map(|(held, _, _)| pattern_unreadable(&held.pattern))
+        .map(|(held, _, _, _, _)| pattern_unreadable(&held.pattern))
         .collect();
     let mut conflicts = Vec::new();
     for (requested, pattern) in patterns {
-        for ((held, held_project, held_prefix), unreadable) in others.iter().zip(&unreadable) {
+        for ((held, held_project, held_prefix, held_dir, held_checkout), unreadable) in
+            others.iter().zip(&unreadable)
+        {
             if !(exclusive || held.exclusive) {
                 continue;
             }
             let theirs = if *unreadable { "**" } else { &held.pattern };
             let overlap = if *held_project == project.project_id {
                 overlaps(pattern, theirs)
-            } else {
-                // Compare as paths from the top of the checkout.
+            } else if !checkout.is_empty() && *held_checkout == checkout {
+                // Compare as paths from the top of the checkout (D92).
                 overlaps(
                     &crate::repo::in_repo(&my_prefix, pattern),
                     &crate::repo::in_repo(held_prefix, theirs),
                 )
+            } else if checkout.is_empty() && held_checkout.is_empty() {
+                if let Some(below) = dir_below(held_dir, &project.abs_path, fold) {
+                    overlaps(
+                        &crate::repo::in_repo(&glob_literal(&below), pattern),
+                        theirs,
+                    )
+                } else if let Some(below) = dir_below(&project.abs_path, held_dir, fold) {
+                    overlaps(
+                        pattern,
+                        &crate::repo::in_repo(&glob_literal(&below), theirs),
+                    )
+                } else {
+                    false
+                }
+            } else {
+                false
             };
             if overlap && *unreadable {
                 conflicts.push(unreadable_conflict(tx, tx.node_id, requested, held)?);
@@ -983,11 +1121,32 @@ fn conflicts_for(
                     path: requested.clone(),
                     held: held.clone(),
                     unreadable: None,
+                    hidden: None,
                 });
             }
         }
     }
     Ok(conflicts)
+}
+
+/// `conflicts` as a remote caller (`scope`) may see them: a hold its token may not see is
+/// reported with no names (FLE-23 M-H). Unchanged for a local caller.
+fn remote_conflicts(
+    tx: &Tx<'_>,
+    scope: Option<&TokenScope>,
+    conflicts: Vec<HoldConflict>,
+) -> Result<Vec<HoldConflict>> {
+    let Some(scope) = scope else {
+        return Ok(conflicts);
+    };
+    if conflicts.is_empty() {
+        return Ok(conflicts);
+    }
+    let view = crate::visibility::HoldView::of(tx, tx.node_id, scope)?;
+    conflicts
+        .into_iter()
+        .map(|c| view.conflict(tx, c, crate::visibility::HIDDEN_HOLD))
+        .collect()
 }
 
 /// The conflict a hold makes when its stored pattern cannot be read. The note names the
@@ -1034,10 +1193,11 @@ fn unreadable_conflict(
             ..held.clone()
         },
         unreadable: Some(crate::mail::display_line(&note, 700)),
+        hidden: None,
     })
 }
 
-/// Create a hold, or update and renew the agent's existing hold on the same pattern.
+/// Create a hold, or return the actor's existing live checkout unchanged.
 /// Returns the hold id.
 #[allow(clippy::too_many_arguments)]
 fn upsert_hold_tx(
@@ -1054,8 +1214,8 @@ fn upsert_hold_tx(
     let existing: Option<String> = tx
         .query_row(
             "SELECT hold_id FROM holds WHERE agent_id = ?1 AND project_id = ?2
-               AND pattern = ?3 AND released_at IS NULL",
-            params![agent_id, project_id, pattern],
+               AND pattern = ?3 AND released_at IS NULL AND node_id = ?4 AND expires_at > ?5",
+            params![agent_id, project_id, pattern, tx.node_id, tx.now],
             |r| r.get(0),
         )
         .ok();
@@ -1074,19 +1234,40 @@ fn upsert_hold_tx(
         payload["auto"] = json!(true);
     }
     Ok(match existing {
-        Some(id) => {
-            let mut payload = payload;
-            payload["hold_id"] = json!(id);
-            tx.emit(actor, "hold.updated", payload)?;
-            tx.execute(
-                "UPDATE holds SET exclusive = ?2, reason = ?3, ttl_seconds = ?4,
-                   renewed_at = ?5, expires_at = ?6 WHERE hold_id = ?1",
-                params![id, exclusive, reason, ttl, tx.now, expires_at],
-            )?;
-            id
-        }
+        Some(id) => id,
         None => {
             let id = new_id();
+            let root: String = tx.query_row(
+                "SELECT abs_path FROM projects WHERE project_id = ?1",
+                [project_id],
+                |r| r.get(0),
+            )?;
+            let literal = literal_pattern(pattern);
+            if literal.is_none()
+                && tx
+                    .query_row(
+                        "SELECT 1 FROM contract_actors WHERE actor_id = ?1",
+                        [agent_id],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some()
+            {
+                return Err(Error::Invalid(
+                    "contract holds require exact file targets".into(),
+                ));
+            }
+            let target = crate::repo::resolve_existing(
+                &Path::new(&root).join(literal.as_deref().unwrap_or(pattern)),
+            );
+            crate::actor_leases::projection_checkout(
+                tx,
+                agent_id,
+                crate::SubjectKind::File,
+                &target.to_string_lossy(),
+                ttl,
+                &id,
+            )?;
             let mut payload = payload;
             payload["hold_id"] = json!(id);
             tx.emit(actor, "hold.acquired", payload)?;
@@ -1230,6 +1411,7 @@ pub(crate) fn foreign_clashes(
                     path: requested.clone(),
                     held,
                     unreadable: None,
+                    hidden: None,
                 }
             };
             found.listed.push((i, clash, node.to_string()));
@@ -1355,6 +1537,29 @@ pub(crate) fn refuse_foreign_pattern(
         },
     )?;
     Ok(Some(reason))
+}
+
+pub(crate) fn audit_foreign_ownership(
+    tx: &Tx<'_>,
+    origin: &str,
+    outcome: &str,
+    detail: &str,
+) -> Result<()> {
+    // Event rows name the signer. A summary covers a batch from the immediate peer,
+    // which can relay events signed by several other nodes.
+    let source = if outcome == "summary" { "peer" } else { "node" };
+    tx.execute(
+        "INSERT INTO audit_log (node_id, ts, token_id, agent, operation, outcome, detail, remote)
+         VALUES (?1, ?2, NULL, ?3, 'federation hold ownership', ?4, ?5, NULL)",
+        params![
+            tx.node_id,
+            tx.now,
+            format!("{source}:{origin}"),
+            outcome,
+            crate::mail::display_line(detail, 700)
+        ],
+    )?;
+    Ok(())
 }
 
 /// The blocked paths and, per path, the sorted ids of the holds blocking it. This is the
@@ -1624,9 +1829,37 @@ fn ping_free_waiters_tx(tx: &Tx<'_>) -> Result<()> {
         // Naming the ended holds makes every ping distinct, so the push dedupe never
         // swallows a second ping for the same file within its five-minute window.
         let ended: Vec<String> = serde_json::from_str(&blockers).unwrap_or_default();
+        // The notice can reach a remote reader (the waiter's token reads its inbox), so a
+        // blocker the waiter's project may not see is named nowhere in it: no hold ids, and
+        // the waiter itself as sender instead of the holder (there is no system mailbox).
+        // The sender is the owner of an ended hold whose visibility was just checked: the
+        // holder the wait first recorded when it owns one of them, since a recheck can have
+        // retired that holder's hold. With no such hold (an empty list) it is the waiter.
+        let view = crate::visibility::HoldView::of_project(tx, tx.node_id, &project_id)?;
+        let mut hidden = false;
+        let mut owners = Vec::new();
+        for id in &ended {
+            if view.shows_hold(tx, id)? {
+                let owner: Option<String> = tx
+                    .query_row("SELECT agent_id FROM holds WHERE hold_id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                owners.extend(owner);
+            } else {
+                hidden = true;
+            }
+        }
+        let sender = if hidden {
+            &agent_id
+        } else if owners.contains(&holder_id) {
+            &holder_id
+        } else {
+            owners.first().unwrap_or(&agent_id)
+        };
         // A wait with no blocker on record has no ended hold to name: one emptied by the
         // migration that scoped holds to a checkout, whose blocker was in another one.
-        let why = if ended.is_empty() {
+        let why = if ended.is_empty() || hidden {
             "no conflicting hold remains in this checkout".to_string()
         } else {
             format!(
@@ -1651,7 +1884,7 @@ fn ping_free_waiters_tx(tx: &Tx<'_>) -> Result<()> {
                     "blockers": ended,
                 }),
             )?;
-            send_notice_tx(tx, &holder_id, &agent_id, &notice)
+            send_notice_tx(tx, sender, &agent_id, &notice)
         });
         if let Err(e) = sent {
             tx.emit(
@@ -1785,9 +2018,10 @@ pub(crate) fn release_tx(
         )?;
     }
     for id in hold_ids {
+        crate::actor_leases::projection_release(tx, id, reason)?;
         tx.execute(
-            "UPDATE holds SET released_at = ?2, release_reason = ?3 WHERE hold_id = ?1",
-            params![id, tx.now, reason],
+            "UPDATE holds SET released_at = ?2, release_reason = ?3 WHERE hold_id = ?1 AND node_id = ?4",
+            params![id, tx.now, reason, tx.node_id],
         )?;
     }
     complete_hold_requests_tx(tx)?;
@@ -1804,9 +2038,10 @@ fn renew_tx(tx: &Tx<'_>, actor: &str, holds: &[(String, i64)]) -> Result<()> {
         tx.emit(actor, "hold.renewed", json!({ "hold_ids": ids }))?;
     }
     for (id, ttl) in holds {
+        crate::actor_leases::projection_renew(tx, id)?;
         tx.execute(
-            "UPDATE holds SET renewed_at = ?2, expires_at = ?2 + ?3 * 1000 WHERE hold_id = ?1",
-            params![id, tx.now, ttl],
+            "UPDATE holds SET renewed_at = ?2, expires_at = ?2 + ?3 * 1000 WHERE hold_id = ?1 AND node_id = ?4",
+            params![id, tx.now, ttl, tx.node_id],
         )?;
     }
     Ok(())
@@ -1822,10 +2057,10 @@ fn owned_holds(
 ) -> Result<Vec<(String, i64)>> {
     let mut stmt = tx.prepare(
         "SELECT hold_id, ttl_seconds, project_id FROM holds
-         WHERE agent_id = ?1 AND released_at IS NULL ORDER BY created_at",
+         WHERE agent_id = ?1 AND node_id = ?2 AND released_at IS NULL ORDER BY created_at",
     )?;
     let rows = stmt
-        .query_map([agent_id], |r| {
+        .query_map(params![agent_id, tx.node_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -1870,11 +2105,51 @@ fn holds_by_id(conn: &Connection, ids: &[String]) -> Result<Vec<Hold>> {
 }
 
 impl Store {
+    /// Unreleased holds with inconsistent ownership or missing agent/project/node rows.
+    /// Returns the total and at most `limit` diagnostic lines. Reads only; no repair.
+    pub fn inconsistent_holds(&self, limit: usize) -> Result<(usize, Vec<String>)> {
+        self.read(|conn| {
+            let from = "FROM holds h
+                LEFT JOIN agents a ON a.agent_id = h.agent_id
+                LEFT JOIN projects p ON p.project_id = h.project_id
+                LEFT JOIN nodes hn ON hn.node_id = h.node_id
+                LEFT JOIN nodes an ON an.node_id = a.node_id
+                LEFT JOIN nodes pn ON pn.node_id = p.node_id
+                WHERE h.released_at IS NULL AND (
+                    a.agent_id IS NULL OR p.project_id IS NULL OR hn.node_id IS NULL
+                    OR an.node_id IS NULL OR pn.node_id IS NULL
+                    OR h.node_id != a.node_id OR h.node_id != p.node_id)";
+            let count: i64 =
+                conn.query_row(&format!("SELECT count(*) {from}"), [], |r| r.get(0))?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT h.hold_id,
+                h.node_id || CASE WHEN hn.node_id IS NULL THEN ' (missing node)' ELSE '' END,
+                CASE WHEN a.agent_id IS NULL THEN 'missing agent'
+                     WHEN an.node_id IS NULL THEN a.node_id || ' (missing node)' ELSE a.node_id END,
+                CASE WHEN p.project_id IS NULL THEN 'missing project'
+                     WHEN pn.node_id IS NULL THEN p.node_id || ' (missing node)' ELSE p.node_id END
+                {from} ORDER BY h.hold_id LIMIT ?1"
+            ))?;
+            let lines = stmt
+                .query_map([limit.min(i64::MAX as usize) as i64], |r| {
+                    Ok(format!(
+                        "hold {} (node {}, agent node {}, project node {})",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((count as usize, lines))
+        })
+    }
+
     /// Ask a live local hold's owner to release it. Reuse an outstanding ask from this
     /// agent for this hold. The linked request closes automatically when the hold ends.
     pub fn request_hold_release(&self, agent: &str, hold_id: &str) -> Result<Message> {
         self.write(|tx| {
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, agent)?;
             let held = tx.query_row(&format!("{HOLD_SELECT} WHERE h.hold_id = ?1
                 AND h.node_id = ?2 AND h.released_at IS NULL AND h.expires_at > ?3"),
                 params![hold_id, tx.node_id, tx.now], hold_from_row).optional()?
@@ -1946,7 +2221,7 @@ impl Store {
         let ttl = clamp_ttl(input.ttl_seconds)?;
         let (mut report, slug, patterns) = self.write(|tx| {
             sweep_tx(tx)?;
-            let me = resolve_agent(tx, tx.node_id, &input.agent)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, &input.agent)?;
             let project = find_project(tx, tx.node_id, &input.project)?;
             let mut patterns: Vec<(String, String)> = Vec::new();
             for raw in &input.paths {
@@ -1971,6 +2246,9 @@ impl Store {
                 }
             }
             let conflicts = conflicts_for(tx, &project, &me.id, &patterns, input.exclusive)?;
+            // Still refused against every hold of the checkout; a remote caller is told
+            // only what its token may see.
+            let conflicts = remote_conflicts(tx, scope, conflicts)?;
             let report = |granted, conflicts| HoldReport {
                 granted,
                 conflicts,
@@ -1984,7 +2262,7 @@ impl Store {
             }
             let mut granted_ids = Vec::new();
             for (_, pattern) in &patterns {
-                // Re-acquiring a pattern you already hold updates and renews that hold.
+                // Reusing a live hold preserves its selected duration and deadline.
                 granted_ids.push(upsert_hold_tx(
                     tx,
                     &me.id,
@@ -2020,6 +2298,24 @@ impl Store {
         report.warnings = found.listed.into_iter().map(|(_, c, _)| c).collect();
         report.warnings_more = found.more;
         report.not_compared = found.not_compared;
+        if scope.is_some() {
+            // Another node's holds are never shown to a remote caller: the warning stays,
+            // its names go, and the nodes not compared are one anonymous count.
+            report.warnings = report
+                .warnings
+                .into_iter()
+                .map(|c| crate::visibility::redact(c, crate::visibility::HIDDEN_FOREIGN_HOLD))
+                .collect();
+            let skipped: u32 = report.not_compared.iter().map(|n| n.holds).sum();
+            report.not_compared = if report.not_compared.is_empty() {
+                Vec::new()
+            } else {
+                vec![NotCompared {
+                    node: String::new(),
+                    holds: skipped,
+                }]
+            };
+        }
         Ok(report)
     }
 
@@ -2047,7 +2343,7 @@ impl Store {
     ) -> Result<Vec<HoldConflict>> {
         self.write(|tx| {
             sweep_tx(tx)?;
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_delivery_agent(tx, tx.node_id, agent)?;
             let project = find_project(tx, tx.node_id, project)?;
             let patterns = paths
                 .iter()
@@ -2064,7 +2360,8 @@ impl Store {
                     Ok((raw.clone(), p))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            conflicts_for(tx, &project, &me.id, &patterns, exclusive)
+            let conflicts = conflicts_for(tx, &project, &me.id, &patterns, exclusive)?;
+            remote_conflicts(tx, scope, conflicts)
         })
     }
 
@@ -2072,8 +2369,8 @@ impl Store {
     ///
     /// If another agent holds an overlapping path (in this project or another project of
     /// the same checkout), nothing is taken and the conflicts are returned. Otherwise each
-    /// path already under a live exclusive hold of the agent's own is left alone (that hold
-    /// is renewed once it is past half its TTL), and every other path gets a narrow exclusive
+    /// path already under a live exclusive hold of the agent's own is left alone,
+    /// and every other path gets a narrow exclusive
     /// hold of the default TTL. Writes nothing when every path is already covered.
     pub fn guard_edit(
         &self,
@@ -2086,7 +2383,7 @@ impl Store {
             return Err(Error::Invalid("no paths given".into()));
         }
         self.write(|tx| {
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, agent)?;
             let project = find_project(tx, tx.node_id, project)?;
             let mut patterns: Vec<(String, String)> = Vec::new();
             for raw in paths {
@@ -2182,11 +2479,11 @@ impl Store {
             let mut stmt = tx.prepare(
                 "SELECT hold_id, pattern, ttl_seconds, expires_at FROM holds
                  WHERE agent_id = ?1 AND project_id = ?2 AND exclusive = 1
-                   AND released_at IS NULL AND expires_at > ?3
+                   AND released_at IS NULL AND expires_at > ?3 AND node_id = ?4
                  ORDER BY created_at",
             )?;
             let own = stmt
-                .query_map(params![me.id, project.project_id, tx.now], |r| {
+                .query_map(params![me.id, project.project_id, tx.now, tx.node_id], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -2195,7 +2492,6 @@ impl Store {
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut renew: Vec<(String, i64)> = Vec::new();
             let mut covered = Vec::new();
             let mut needed = Vec::new();
             for (raw, pattern) in &patterns {
@@ -2203,17 +2499,11 @@ impl Store {
                     .iter()
                     .find(|(_, held, _, _)| hold_covers(held, pattern))
                 {
-                    Some((id, _, ttl, expires_at)) if expires_at - tx.now < ttl * 500 => {
-                        if !renew.iter().any(|(r, _)| r == id) {
-                            renew.push((id.clone(), *ttl));
-                        }
-                    }
                     Some(_) => covered.push(raw.clone()),
                     None => needed.push(pattern.clone()),
                 }
             }
-            renew_tx(tx, &me.address, &renew)?;
-            let mut ids: Vec<String> = renew.into_iter().map(|(id, _)| id).collect();
+            let mut ids = Vec::new();
             for pattern in &needed {
                 ids.push(upsert_hold_tx(
                     tx,
@@ -2255,30 +2545,43 @@ impl Store {
         })
     }
 
-    /// A light heartbeat for hooks that run between tool calls: marks the agent active and
-    /// renews only its own live holds that are past half their TTL. No sweep and no session
-    /// event; a `hold.renewed` event is written only when something was renewed.
+    /// Preflight exact literals with the same target escaping as guard_edit.
+    /// Escaping a literal filename may exceed the operator glob cap.
+    pub fn check_edit_paths(
+        &self,
+        agent: &str,
+        project: &str,
+        paths: &[String],
+    ) -> Result<Vec<HoldConflict>> {
+        self.write(|tx| {
+            let me = crate::identity::resolve_delivery_agent(tx, tx.node_id, agent)?;
+            let project = find_project(tx, tx.node_id, project)?;
+            let patterns = paths
+                .iter()
+                .map(|raw| {
+                    Ok((
+                        raw.clone(),
+                        globset::escape(&normalize_path(&project, raw)?),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            conflicts_for(tx, &project, &me.id, &patterns, true)
+        })
+    }
+
+    /// A presence observation for hooks between tool calls. It never renews a file.
     /// `info` is the hook's client and session id: the beat is also a sign of that session
     /// for the queue's session binding. Returns how many holds were renewed.
     pub fn keepalive(&self, agent: &str, info: &SessionInfo) -> Result<usize> {
         self.write(|tx| {
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, agent)?;
             touch(tx, &me.id)?;
             crate::queue::session_seen_tx(tx, &me.id, info)?;
-            let mut stmt = tx.prepare(
-                "SELECT hold_id, ttl_seconds FROM holds
-                 WHERE agent_id = ?1 AND released_at IS NULL AND expires_at > ?2
-                   AND expires_at - ?2 < ttl_seconds * 500",
-            )?;
-            let due = stmt
-                .query_map(params![me.id, tx.now], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<(String, i64)>>>()?;
-            renew_tx(tx, &me.address, &due)?;
-            Ok(due.len())
+            Ok(0)
         })
     }
 
-    /// Extend the agent's live holds (all, or just `hold_ids`) by their TTL from now.
+    /// Renew exactly the named live holds by their stored checkout duration.
     pub fn renew_holds(&self, agent: &str, hold_ids: &[String]) -> Result<Vec<Hold>> {
         self.renew_holds_scoped(agent, hold_ids, None)
     }
@@ -2291,9 +2594,12 @@ impl Store {
         hold_ids: &[String],
         scope: Option<&TokenScope>,
     ) -> Result<Vec<Hold>> {
+        if hold_ids.is_empty() {
+            return Err(Error::Invalid("renew must name exact hold ids".into()));
+        }
         self.write(|tx| {
             sweep_tx(tx)?;
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, agent)?;
             let owned = owned_holds(tx, &me.id, hold_ids, scope)?;
             renew_tx(tx, &me.address, &owned)?;
             touch(tx, &me.id)?;
@@ -2317,7 +2623,7 @@ impl Store {
     ) -> Result<Vec<String>> {
         self.write(|tx| {
             sweep_tx(tx)?;
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, agent)?;
             let ids: Vec<String> = owned_holds(tx, &me.id, hold_ids, scope)?
                 .into_iter()
                 .map(|(id, _)| id)
@@ -2332,6 +2638,16 @@ impl Store {
     /// holds in sibling checkouts of the same repository, for anyone who looks: they are
     /// other work on the repository and block nothing in this checkout (D92).
     pub fn holds(&self, filter: HoldFilter) -> Result<Vec<Hold>> {
+        self.holds_scoped(filter, None)
+    }
+
+    /// [`Store::holds`] for a caller that may be remote (`scope`): only holds its token may
+    /// see (see `visibility`), so a sibling checkout outside its globs is left out.
+    pub fn holds_scoped(
+        &self,
+        filter: HoldFilter,
+        scope: Option<&TokenScope>,
+    ) -> Result<Vec<Hold>> {
         self.write(|tx| {
             sweep_tx(tx)?;
             let (project_id, repo_key) = match &filter.project {
@@ -2346,20 +2662,31 @@ impl Store {
                 None => (None, String::new()),
             };
             let agent_id = match &filter.agent {
-                Some(a) => Some(resolve_agent(tx, tx.node_id, a)?.id),
+                Some(a) => Some(crate::identity::resolve_delivery_agent(tx, tx.node_id, a)?.id),
                 None => None,
             };
-            live_holds(
+            let holds = live_holds(
                 tx,
                 "h.node_id = ?1 AND (?3 IS NULL OR h.agent_id = ?3)
                  AND (?2 IS NULL OR h.project_id = ?2 OR (?4 != '' AND h.project_id IN
                       (SELECT project_id FROM project_repos WHERE repo_key = ?4)))",
                 &[&tx.node_id, &project_id, &agent_id, &repo_key],
-            )
+            )?;
+            let Some(scope) = scope else {
+                return Ok(holds);
+            };
+            let view = crate::visibility::HoldView::of(tx, tx.node_id, scope)?;
+            let mut shown = Vec::with_capacity(holds.len());
+            for hold in holds {
+                if view.shows_hold(tx, &hold.hold_id)? {
+                    shown.push(hold);
+                }
+            }
+            Ok(shown)
         })
     }
 
-    /// Session heartbeat: touch `last_seen_at` and renew the agent's holds. With `end`,
+    /// Session heartbeat: touch `last_seen_at`. With `end`,
     /// release every hold instead and mark the agent offline.
     pub fn heartbeat(&self, agent: &str, end: bool) -> Result<HeartbeatReport> {
         let phase = if end {
@@ -2371,7 +2698,7 @@ impl Store {
     }
 
     /// Record a session lifecycle step. `Start` and `End` append `session.started` /
-    /// `session.ended` events; a plain `Beat` only updates presence and renews holds.
+    /// `session.ended` events; a plain `Beat` only updates presence.
     pub fn session(
         &self,
         agent: &str,
@@ -2390,9 +2717,54 @@ impl Store {
         info: SessionInfo,
         scope: Option<&TokenScope>,
     ) -> Result<HeartbeatReport> {
+        if let crate::store::Caller::Actor(proof) = self.caller() {
+            let proof: &crate::ActorProof = proof;
+            if agent != proof.actor_id {
+                return Err(Error::Forbidden(
+                    "NO_ACTOR: this call acts only as its authenticated actor".into(),
+                ));
+            }
+            if phase == SessionPhase::End {
+                let released = self.end_actor_session(
+                    proof,
+                    info.session_id.as_deref().unwrap_or("private-session-end"),
+                )?;
+                let leases = self.right_leases()?;
+                let actor = self
+                    .contract_actors()?
+                    .into_iter()
+                    .find(|a| a.actor_id == proof.actor_id)
+                    .ok_or_else(|| Error::Forbidden("NO_ACTOR".into()))?;
+                return Ok(HeartbeatReport {
+                    agent: actor.name,
+                    status: "offline".into(),
+                    last_seen_at: fmt_ts(self.now()),
+                    renewed_holds: vec![],
+                    released_holds: leases
+                        .iter()
+                        .filter(|l| {
+                            released.contains(&l.lease_id)
+                                && l.subject_kind == crate::SubjectKind::File
+                        })
+                        .map(|l| l.lease_id.clone())
+                        .collect(),
+                    resource_leases: leases
+                        .iter()
+                        .filter(|l| {
+                            released.contains(&l.lease_id)
+                                && l.subject_kind == crate::SubjectKind::Resource
+                        })
+                        .count() as u32,
+                    unread: 0,
+                    urgent_unread: 0,
+                    open_requests: 0,
+                });
+            }
+            self.actor_activity(proof)?;
+        }
         self.write(|tx| {
             sweep_tx(tx)?;
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_acting_agent(tx, tx.node_id, agent)?;
             let owned = owned_holds(tx, &me.id, &[], scope)?;
             let session_payload = || {
                 json!({
@@ -2401,9 +2773,12 @@ impl Store {
                     "session_id": info.session_id,
                 })
             };
-            let release_leases = phase == SessionPhase::End && !info.keep_resources;
-            let resource_leases =
-                crate::resources::session_leases_tx(tx, &me, release_leases, scope)?;
+            let release_leases = phase == SessionPhase::End;
+            let resource_leases = if release_leases {
+                crate::resources::session_leases_tx(tx, &me, true, scope)?
+            } else {
+                0
+            };
             let (renewed, released, status) = if phase == SessionPhase::End {
                 let ids: Vec<String> = owned.into_iter().map(|(id, _)| id).collect();
                 release_tx(tx, &me.address, &ids, "session_end")?;
@@ -2422,13 +2797,11 @@ impl Store {
                 if phase == SessionPhase::Start {
                     tx.emit(&me.address, "session.started", session_payload())?;
                 }
-                renew_tx(tx, &me.address, &owned)?;
                 touch(tx, &me.id)?;
                 if scope.is_none() {
                     crate::queue::session_seen_tx(tx, &me.id, &info)?;
                 }
-                let ids: Vec<String> = owned.into_iter().map(|(id, _)| id).collect();
-                (holds_by_id(tx, &ids)?, Vec::new(), "active")
+                (Vec::new(), Vec::new(), "active")
             };
             // After this agent's own sign of life, and never against its own claims.
             crate::queue::queue_sweep_tx(tx, Some(&me.id))?;
@@ -2486,7 +2859,7 @@ mod tests {
     fn only_waits_with_an_ended_blocker_are_rechecked() {
         let dir = tempfile::tempdir().unwrap();
         let (clock, now) = crate::store::Clock::manual(1_800_000_000_000);
-        let store = Store::open_in_memory(clock).unwrap();
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
         for (name, program) in [("alice", Program::Claude), ("bob", Program::Codex)] {
             store
                 .register_agent(crate::RegisterAgent {
