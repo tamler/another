@@ -1201,9 +1201,11 @@ fn abs(path: &Path) -> anyhow::Result<String> {
 /// (rows from before paths were resolved), keeps its row.
 pub(crate) fn project_dir(store: &Store, path: &Path) -> anyhow::Result<String> {
     let given = abs(path)?;
-    let real = hooks::resolve_existing(Path::new(&given))
-        .to_string_lossy()
-        .into_owned();
+    // Without Windows' `\\?\` verbatim prefix, which canonicalizing adds and no client
+    // sends: the store rewrites separators to `/`, and a verbatim path does not accept them.
+    let real = crate::bin_path::strip_win32_verbatim(
+        &hooks::resolve_existing(Path::new(&given)).to_string_lossy(),
+    );
     if real != given && store.project(&real).is_err() && store.project(&given).is_ok() {
         return Ok(given);
     }

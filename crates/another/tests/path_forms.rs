@@ -63,14 +63,22 @@ fn cli(home: &Path, cwd: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+/// The registered project paths. None may carry a Windows `\\?\` verbatim prefix: the store
+/// rewrites separators to `/`, which a verbatim path does not accept, so such a project's
+/// `.git` is never found and its sibling checkouts drop off the board.
 fn project_paths(home: &Path) -> Vec<String> {
-    Store::open(home)
+    let paths: Vec<String> = Store::open(home)
         .unwrap()
         .projects()
         .unwrap()
         .into_iter()
         .map(|p| p.abs_path)
-        .collect()
+        .collect();
+    assert!(
+        paths.iter().all(|p| !p.starts_with(r"\\?\")),
+        "verbatim project path: {paths:?}"
+    );
+    paths
 }
 
 /// A directory and a second spelling of the same directory.
