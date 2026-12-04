@@ -23,8 +23,7 @@ impl Hub {
     fn new(dir: &Path, name: &str) -> Hub {
         let home = dir.join(name);
         let (clock, handle) = Clock::manual(START);
-        let store = Store::open_with_clock(&home, clock).unwrap();
-        store.set_node_name(name).unwrap();
+        let store = test_support::Node::open(&home, name, clock).store;
         Hub {
             store,
             home,
@@ -59,19 +58,11 @@ impl Hub {
 /// own time.
 fn spoke(dir: &Path, name: &str) -> Store {
     let (clock, _) = Clock::manual(START);
-    let store = Store::open_with_clock(&dir.join(name), clock).unwrap();
-    store.set_node_name(name).unwrap();
-    store
+    test_support::Node::open(&dir.join(name), name, clock).store
 }
 
 fn pair(hub: &Hub, spoke: &Store) {
-    let code = hub
-        .store
-        .create_invite("https://hub.example", &Perm::ALL, 3600)
-        .unwrap();
-    let (invite, req) = spoke.prepare_join(&code).unwrap();
-    let resp = hub.store.accept_pairing(&req).unwrap();
-    spoke.complete_join(&invite, &resp).unwrap();
+    test_support::pair(&hub.store, spoke, &Perm::ALL);
 }
 
 /// One request as a spoke of this build signs it, for `hub_id`.

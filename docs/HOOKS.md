@@ -96,6 +96,28 @@ independent lifetime.
 | Session end | Close the authenticated epoch and release its complete dependent scope tree immediately |
 | Late Post/failure | Record old outcome history without restoring released or expired rights |
 
+## Check it live
+
+Run `another hook status` with the home you normally use for the install.
+Use its drift list to check the configuration. For Codex, review and trust
+the installed hooks in `/hooks`. To verify execution, start a fresh client
+process from a scratch Git project with its own Another home. The installed
+wrapper honors `ANOTHER_HOME` from the client environment.
+
+```sh
+trial=$(mktemp -d) && mkdir "$trial/project" &&
+  git init -q "$trial/project" && cd "$trial/project" &&
+  export ANOTHER_HOME="$trial/state" && another init
+```
+
+From that shell, launch the client whose current hook pack you want to check.
+Ask it to create `hello.txt` with a distinctive marker using its native
+structured edit tool. End the session normally and run
+`another --json activity --since 10m` from the same shell. Check the file
+contents and look for actor registration, checkout, edit completion, lease
+release and session close. A successful Post can also record a renewal.
+Remove the scratch directory after the check.
+
 ## Runtime evidence
 
 On 30 Nov 2026, a Claude Code 2.1.332 session completed a read/write smoke in a
@@ -114,6 +136,27 @@ Pre waits 300 ms and may use another 2700 ms when SQLite remains locked, within
 a 3-second total bound. Post uses a short 50 ms store budget and may leave an
 outcome unconfirmed; it cannot extend the prior lease because of a failure.
 These are IO budgets, not lease clocks.
+
+### Earlier name-based checks
+
+**Results on 16 Nov 2026,** with Another 0.1.0 on macOS, using the former name-based ping and hold check:
+
+| Client | Result |
+|---|---|
+| Claude Code 2.1.325 | all three checks pass |
+| Codex CLI 0.169.0 | hooks already trusted under `/hooks`. The model named the ping, and session start and end were recorded. The model took its hold itself, so the edit hook found that hold and took none of its own; `PreToolUse` ran for `apply_patch`. Automatic hold acquisition by the edit hook was not verified, so this does not count as all three checks passing. |
+| Grok CLI 1.0.77 | session start, digest announcement, edit guard hold and session end all ran. A headless `grok -p` did not approve the write (even with `--permission-mode acceptEdits`), and the model did not name the ping in two runs, so delivery of the digest to the model is not confirmed for headless Grok. Check it in an interactive session. |
+| Cursor | not checked (not installed on the test machine) |
+
+**Refresh attempted on 27 Nov 2026,** with the installed Another 0.1.0 on macOS, using separate temporary projects and `ANOTHER_HOME` directories, without Herdr. These attempts used the existing user hook configuration; no hooks were installed and no client configuration or hook trust was changed. The temporary directories were removed afterwards. These attempts used the former name-based check and provide no runtime evidence for the guarded hook path.
+
+| Client | Observed result |
+|---|---|
+| Claude Code 2.1.332 | `claude -p` with `--no-session-persistence --tools Write --permission-mode acceptEdits` exited 1: `Not logged in`. Activity recorded a prompt notice for the seeded message and session end. Session start, model receipt of `PING-1`, editing and edit-hook holds were not confirmed. |
+| Codex CLI 0.171.0 | `codex exec --ephemeral --sandbox workspace-write` exited 1: `failed to initialize in-process app-server client: Operation not permitted`. No lifecycle hook activity or file creation was observed. Digest delivery, session start/end and edit-hook holds remain unchecked. |
+| Grok CLI 1.0.92 (b06756fd6256) | `grok --no-memory --no-subagents --max-turns 2 -p` exited 1: `Couldn't create session: Permission denied` (`FS_PERMISSION_DENIED`). No lifecycle hook activity or file creation was observed. Digest delivery, session start/end and edit-hook holds remain unchecked. |
+| Cursor | not checked (absent from PATH) |
+| Gemini | not checked |
 
 ## Quiet output and idle reminder
 
@@ -177,3 +220,18 @@ the experimental legacy catalogue. Its requested views are not native hook
 injections, and its advisory records cannot mint or adopt contract rights.
 It cannot mutate a minted actor by selecting its name. No installed hook uses
 it; no internal error selects it automatically.
+
+### Waiting for a held file
+
+The legacy edit guard records a wait when a hold blocks an edit. Repeat attempts
+against the same blockers use a backoff from 30 to 300 seconds. Release of the
+blocking hold or an expiry sweep rechecks the checkout, including replacement
+holds. Once every blocker clears, the waiter receives one `Hold free` inbox
+message and the wait is cleared. The notice leaves the file free for another
+agent to claim. If Another cannot record the wait, the denial says that no ping
+will follow.
+
+A legacy session end cancels the waiter's waits before it sweeps expired holds
+or releases the waiter's own holds. A remote end cancels waits only within the
+token's projects. Each cancellation records `hold.wait.finished` with reason
+`session_end`, so the next conflict starts a fresh wait. See [Path holds](HOLDS.md).

@@ -235,6 +235,8 @@ The default MCP catalogue contains only `another_identity` and
 `another_lease`. An unbound connection reports/refuses `NO_ACTOR`; it cannot
 substitute its shared root or a model-selected id. The historical catalogue is
 available only when an operator explicitly starts a legacy repair service.
+In legacy repair, ending a waiter's session cancels its pending hold waits
+without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 
 ## Guides
 
