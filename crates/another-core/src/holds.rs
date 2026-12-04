@@ -1724,12 +1724,31 @@ fn ping_free_waiters_tx(tx: &Tx<'_>) -> Result<()> {
         // The notice can reach a remote reader (the waiter's token reads its inbox), so a
         // blocker the waiter's project may not see is named nowhere in it: no hold ids, and
         // the waiter itself as sender instead of the holder (there is no system mailbox).
+        // The sender is the owner of an ended hold whose visibility was just checked: the
+        // holder the wait first recorded when it owns one of them, since a recheck can have
+        // retired that holder's hold. With no such hold (an empty list) it is the waiter.
         let view = crate::visibility::HoldView::of_project(tx, tx.node_id, &project_id)?;
         let mut hidden = false;
+        let mut owners = Vec::new();
         for id in &ended {
-            hidden |= !view.shows_hold(tx, id)?;
+            if view.shows_hold(tx, id)? {
+                let owner: Option<String> = tx
+                    .query_row("SELECT agent_id FROM holds WHERE hold_id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                owners.extend(owner);
+            } else {
+                hidden = true;
+            }
         }
-        let sender = if hidden { &agent_id } else { &holder_id };
+        let sender = if hidden {
+            &agent_id
+        } else if owners.contains(&holder_id) {
+            &holder_id
+        } else {
+            owners.first().unwrap_or(&agent_id)
+        };
         // A wait with no blocker on record has no ended hold to name: one emptied by the
         // migration that scoped holds to a checkout, whose blocker was in another one.
         let why = if ended.is_empty() || hidden {

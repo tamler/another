@@ -954,6 +954,104 @@ fn a_hold_free_notice_names_no_hidden_holder() {
     );
 }
 
+fn hold_free(fx: &Fx) -> Vec<Message> {
+    let inbox = fx.store.inbox("bob@sub", InboxQuery::default()).unwrap();
+    inbox
+        .messages
+        .into_iter()
+        .map(|i| i.message)
+        .filter(|m| m.subject.starts_with("Hold free"))
+        .collect()
+}
+
+/// The wait remembers the holder of its first blocker as the notice's sender. Here that
+/// first blocker is alice's glob, which still blocks bob's edit but is hidden from `sub`
+/// (too costly to compare, so not known to reach it). When it ends while dave's visible
+/// hold still blocks, the recheck keeps only dave's hold. When dave's hold ends, the notice
+/// may name dave's hold, but must not come from alice, whose hold bob's project never saw.
+#[test]
+fn a_hold_free_notice_after_a_recheck_never_comes_from_a_hidden_first_holder() {
+    let fx = Fx::new();
+    let dave = fx
+        .store
+        .register_agent(RegisterAgent {
+            name: "dave".into(),
+            program: Program::Claude,
+            project: Some(path(&fx.shop)),
+            model: None,
+            description: None,
+        })
+        .unwrap()
+        .address;
+    let costly_pattern = format!("{}sub/a.rs", "{a,}".repeat(14));
+    let hidden = fx.hold("alice@shop", &fx.shop, &costly_pattern, false);
+    let visible = fx.hold(&dave, &fx.shop, "sub/**", false);
+    let blocked = fx
+        .store
+        .guard_edit("bob@sub", &path(&fx.sub), &["a.rs".into()], "auto")
+        .unwrap();
+    assert_eq!(blocked.conflicts.len(), 2, "{blocked:?}");
+
+    fx.store
+        .release_holds("alice@shop", std::slice::from_ref(&hidden))
+        .unwrap();
+    fx.store.sweep().unwrap();
+    assert!(hold_free(&fx).is_empty(), "dave's hold still blocks");
+
+    fx.store
+        .release_holds(&dave, std::slice::from_ref(&visible))
+        .unwrap();
+    fx.store.sweep().unwrap();
+    let free = hold_free(&fx);
+    assert_eq!(free.len(), 1, "{free:?}");
+    let notice = &free[0];
+    assert_ne!(
+        notice.from, "alice@shop",
+        "the hidden first holder is named"
+    );
+    assert_eq!(
+        notice.from, dave,
+        "from the holder of the hold that was checked"
+    );
+    assert!(notice.body.contains(&visible), "{}", notice.body);
+    assert!(!notice.body.contains(&hidden), "{}", notice.body);
+    assert!(!notice.body.contains("alice"), "{}", notice.body);
+}
+
+/// A wait whose blocker list is empty has no hold whose visibility can be checked, so its
+/// notice comes from the waiter, not from the holder the wait first recorded. (Such a list
+/// is what the migration that scoped holds to a checkout leaves. While a blocker is still
+/// live any write rechecks the wait and fills the list again, so the hold ends first here.)
+#[test]
+fn a_hold_free_notice_with_no_blocker_on_record_comes_from_the_waiter() {
+    let fx = Fx::new();
+    let star = fx.hold("alice@shop", &fx.shop, "**", true);
+    let blocked = fx
+        .store
+        .guard_edit("bob@sub", &path(&fx.sub), &["a.rs".into()], "auto")
+        .unwrap();
+    assert_eq!(blocked.conflicts.len(), 1, "{blocked:?}");
+    let db = fx.sql();
+    db.execute(
+        "UPDATE holds SET released_at = ?2, release_reason = 'test' WHERE hold_id = ?1",
+        rusqlite::params![star, T0],
+    )
+    .unwrap();
+    db.execute("UPDATE hold_waits SET blockers = '[]'", [])
+        .unwrap();
+    fx.store.sweep().unwrap();
+    let free = hold_free(&fx);
+    assert_eq!(free.len(), 1, "{free:?}");
+    assert_eq!(free[0].from, "bob@sub");
+    assert!(
+        free[0]
+            .body
+            .contains("no conflicting hold remains in this checkout"),
+        "{}",
+        free[0].body
+    );
+}
+
 /// A remote board's history scan is bounded in rows read, not only in rows kept: past the
 /// bound the board stops and says it is truncated, however few rows it kept.
 #[test]
