@@ -505,3 +505,34 @@ fn a_path_or_query_token_is_never_printed_even_with_http_tracing() {
         got.request_line
     );
 }
+
+/// Review rv3 P1-1: a directive for a module inside the HTTP client is more specific
+/// than a cap on the crate, so it must not be able to turn the client's URL logging on.
+#[test]
+fn no_log_filter_can_print_a_webhook_token() {
+    let fx = Fx::new();
+    let (url, received) = listener(204);
+    let url = format!("{url}/SYNTHETIC-PATH-63?token=SYNTHETIC-CRED-64");
+    fx.configure(&url, &["queue.done"]);
+    for filter in [
+        "ureq::run=trace,ureq::util=trace",
+        "trace,ureq::run=trace,ureq::unversioned=trace,ureq_proto::client=trace",
+        "ureq_proto::client::flow=trace,ureq::pool=debug",
+        "ureq[]=trace,ureq::run[]=trace",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_another"))
+            .args(["subscribe", "test", "fleshapron"])
+            .current_dir(&fx.shop)
+            .env("ANOTHER_HOME", &fx.home)
+            .env("ANOTHER_LOG", filter)
+            .env_remove("ANOTHER_AGENT")
+            .output()
+            .unwrap();
+        let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success(), "{filter}: {all}");
+        assert!(all.contains("delivered"), "{filter}: {all}");
+        assert!(!all.contains("SYNTHETIC-"), "{filter}: {all}");
+        let got = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(got.request_line.contains("SYNTHETIC-PATH-63"), "{filter}");
+    }
+}

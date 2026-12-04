@@ -1223,3 +1223,127 @@ fn a_manual_test_respects_the_global_cap() {
     assert!(matches!(got, Err(Error::Conflict(_))), "{got:?}");
     assert!(sender.sent.borrow().is_empty());
 }
+
+/// An endpoint that runs `during` while it answers its first request, as if the owner
+/// edited the subscriptions while a delivery was in flight.
+struct EditsWhileSending<'a> {
+    during: Box<dyn Fn() + 'a>,
+    first: std::cell::Cell<bool>,
+    inner: FakeSender,
+}
+
+impl<'a> EditsWhileSending<'a> {
+    fn new(during: impl Fn() + 'a) -> Self {
+        EditsWhileSending {
+            during: Box::new(during),
+            first: std::cell::Cell::new(true),
+            inner: FakeSender::default(),
+        }
+    }
+}
+
+impl WebhookSender for EditsWhileSending<'_> {
+    fn post(&self, url: &str, h: &[(&str, String)], b: &[u8], t: Duration) -> PostOutcome {
+        if self.first.replace(false) {
+            (self.during)();
+        }
+        self.inner.post(url, h, b, t)
+    }
+}
+
+/// Review rv3 P1-2: a subscription added, and its row queued, while a pass is sending is
+/// delivered, not failed as removed against the pass's old copy of the file.
+#[test]
+fn a_subscription_added_during_a_pass_is_delivered_not_failed() {
+    let fx = Fx::new();
+    let first = fx.owner_sub("first", &["queue.proposed"], &["all"]);
+    queue_row(&fx, &first.id, "ev_first", T0 - 1);
+    let sender = EditsWhileSending::new(|| {
+        let late = fx.owner_sub("late", &["queue.proposed"], &["all"]);
+        queue_row(&fx, &late.id, "ev_late", T0);
+    });
+    let report = fx.pass_with_sender(&sender);
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert_eq!(report.delivered, 2, "{report:?}");
+    let row = outbox_row(&fx, "ev_late");
+    assert_eq!(row.state, "delivered", "{row:?}");
+}
+
+/// Review rv3 P1-2: a subscription removed while a pass is sending gets nothing more from
+/// that pass; its queued row fails as removed without a request.
+#[test]
+fn a_subscription_removed_during_a_pass_gets_nothing_more() {
+    let fx = Fx::new();
+    let keep = fx.owner_sub("keep", &["queue.proposed"], &["all"]);
+    let gone = fx.owner_sub("gone", &["queue.proposed"], &["all"]);
+    queue_row(&fx, &keep.id, "ev_keep", T0 - 1);
+    queue_row(&fx, &gone.id, "ev_gone", T0);
+    let sender = EditsWhileSending::new(|| {
+        fx.store
+            .change_subscription(
+                &fx.home,
+                &SubscribeCaller::Owner,
+                "gone",
+                SubscriptionChange::Remove,
+            )
+            .unwrap();
+    });
+    let report = fx.pass_with_sender(&sender);
+    assert_eq!(sender.inner.sent.borrow().len(), 1, "sent after removal");
+    assert_eq!(report.failed, 1, "{report:?}");
+    let row = outbox_row(&fx, "ev_gone");
+    assert_eq!(
+        (row.state.as_str(), row.attempts, row.last_error.as_deref()),
+        ("failed", 0, Some("subscription removed")),
+        "{row:?}"
+    );
+}
+
+/// Review rv3 P1-2: a subscription paused while a pass is sending gets nothing more from
+/// that pass, and its row keeps waiting.
+#[test]
+fn a_subscription_paused_during_a_pass_gets_nothing_more() {
+    let fx = Fx::new();
+    let keep = fx.owner_sub("keep", &["queue.proposed"], &["all"]);
+    let hush = fx.owner_sub("hush", &["queue.proposed"], &["all"]);
+    queue_row(&fx, &keep.id, "ev_keep", T0 - 1);
+    queue_row(&fx, &hush.id, "ev_hush", T0);
+    let sender = EditsWhileSending::new(|| {
+        fx.store
+            .change_subscription(
+                &fx.home,
+                &SubscribeCaller::Owner,
+                "hush",
+                SubscriptionChange::Pause,
+            )
+            .unwrap();
+    });
+    let report = fx.pass_with_sender(&sender);
+    assert_eq!(sender.inner.sent.borrow().len(), 1, "sent after pause");
+    assert_eq!(report.failed, 0, "{report:?}");
+    let row = outbox_row(&fx, "ev_hush");
+    assert_eq!(
+        (row.state.as_str(), row.attempts),
+        ("pending", 0),
+        "{row:?}"
+    );
+}
+
+/// Review rv3 P2: doctor and needs see what the dispatcher sees. A missing subscriptions
+/// file while deliveries wait is a problem, not "0 subscriptions".
+#[test]
+fn inspect_reports_a_missing_file_while_deliveries_wait() {
+    let fx = Fx::new();
+    let sub = fx.owner_sub("keep", &["queue.proposed"], &["all"]);
+    queue_row(&fx, &sub.id, "ev_wait", T0);
+    let path = alerts::subscriptions_path(&fx.home);
+    std::fs::rename(&path, path.with_extension("aside")).unwrap();
+    let found = alerts::inspect(&fx.home, fx.store.now()).unwrap();
+    let problem = found.file_problem.expect("missing file not reported");
+    assert!(problem.contains("missing"), "{problem}");
+    std::fs::rename(path.with_extension("aside"), &path).unwrap();
+    assert!(alerts::inspect(&fx.home, fx.store.now())
+        .unwrap()
+        .file_problem
+        .is_none());
+}
