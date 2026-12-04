@@ -76,7 +76,7 @@ fn seed() -> Home {
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let home = root.join("home");
-    let store = Store::open(&home).unwrap();
+    let store = Store::open(&home).unwrap().unguarded_repair();
     let mut projects = Vec::new();
     for p in 0..PROJECTS {
         let dir = root.join(format!("proj{p}"));
@@ -341,10 +341,7 @@ fn hot_paths_stay_fast_at_ten_thousand_events() {
         ),
     ];
 
-    println!(
-        "seeded {events} events, {AGENTS} agents, {PROJECTS} projects in {:.1?}",
-        seeded
-    );
+    println!("seeded {events} events, {AGENTS} agents, {PROJECTS} projects in {seeded:.1?}");
     println!("{:<24} {:>12} {:>12}", "call", "median", "ceiling");
     for (name, took, ceiling) in &cases {
         println!("{name:<24} {took:>12.2?} {ceiling:>12.0?}");
