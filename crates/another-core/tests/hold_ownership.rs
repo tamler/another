@@ -15,14 +15,8 @@ impl Node {
         let home = root.join(name);
         let (clock, _) = Clock::manual(T0);
         // These legacy hold fixtures exercise node ownership through named operator records.
-        let store = Store::open_with_clock(&home, clock)
-            .unwrap()
-            .unguarded_repair();
-        store.set_node_name(name).unwrap();
-        Self {
-            store,
-            db: home.join(DB_FILE),
-        }
+        let test_support::Node { store, db } = test_support::Node::open_repair(&home, name, clock);
+        Self { store, db }
     }
 
     fn sql(&self) -> Connection {
@@ -90,13 +84,7 @@ impl Node {
 }
 
 fn pair(hub: &Node, peer: &Node) {
-    let code = hub
-        .store
-        .create_invite("https://hub.example", &Perm::ALL, 3600)
-        .unwrap();
-    let (invite, req) = peer.store.prepare_join(&code).unwrap();
-    let resp = hub.store.accept_pairing(&req).unwrap();
-    peer.store.complete_join(&invite, &resp).unwrap();
+    test_support::pair(&hub.store, &peer.store, &Perm::ALL);
 }
 
 #[test]

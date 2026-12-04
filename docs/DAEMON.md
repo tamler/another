@@ -4,7 +4,7 @@ Current participating policy: contract-minted actors authorize actions; names an
 
 `another serve` is the local daemon. The legacy repair service can serve MCP and the dashboard on loopback and run the operations below. Participating message/wake delivery reservations are not currently connected to private actor carriage, so these are not participating actor behaviors:
 
-- sweeps expired holds and overdue requests every 30 seconds, and releases queue claims with no sign of life for the grace period ([QUEUE.md](QUEUE.md#when-a-claim-is-released-automatically));
+- sweeps expired holds and overdue requests every 30 seconds, and releases legacy repair queue claims with no sign of life for the historical grace period (`another queue grace`). Participating queue claims need no sweep: they end at their lease deadline or at session end ([QUEUE.md](QUEUE.md#release-expiry-and-results));
 - asks each transport in use (Herdr) what it can see every 30 seconds, and records it per agent session ("The sweep", below);
 - wakes an idle agent session when a message is waiting and no hook has announced it ("Waking idle agents", below);
 - every 10 minutes, drops session rows and captured wake targets that have aged out.
@@ -12,6 +12,19 @@ Current participating policy: contract-minted actors authorize actions; names an
 Waking through a transport is a core part of Another, and hooks are the fallback everywhere (D84). Hooks work without the daemon: holds still expire when the next command looks at them, and a message still reaches a session at its next tool call or prompt. Without the daemon an idle agent is not woken, no session is checked, and `another transport status` says so.
 
 On every supported platform, `another daemon status` reports `healthy` only when a successful `/health` response names the same `node_id` as the current home's database, opened read-only. Another node, a missing node id, malformed JSON or an unreadable database reports `healthy no`, with a detail. A failed connection reports that `/health` could not be reached; a non-numeric or non-loopback bind reports that the address was not checked. The check contacts only a numeric loopback address, follows no redirects and reads at most 16 KiB. `another doctor` checks launchd on macOS and the systemd user unit on Linux, reading the installed definition's `ANOTHER_HOME` on both platforms to flag another home, and reusing its server check's result without another network call. Doctor warns when a response names a different node, but still accepts a successful response with no readable node id or no local database identity; its `healthy` row does not guarantee identity in those cases.
+
+## Separate test daemons
+
+`ANOTHER_HOME` selects the database, but does not change the default per-user daemon label (`one.toanother.another`) or bind (`127.0.0.1:7466`). Running `another daemon install` from a test home with those defaults can replace the daemon for your usual home and restart it against the test database.
+
+For a separate test daemon, set the test `ANOTHER_HOME`, choose a distinct label and an unused loopback port, and preview the install first:
+
+```bash
+another daemon install --label one.toanother.another-test --bind 127.0.0.1:47466 --dry-run
+another daemon install --label one.toanother.another-test --bind 127.0.0.1:47466
+```
+
+Use the same `ANOTHER_HOME` and `--label` for its status, restart and uninstall commands. Keep that label and bind when reinstalling it. To test only foreground serving, run `another serve --bind 127.0.0.1:47466` instead.
 
 ## Run it in the background (macOS)
 

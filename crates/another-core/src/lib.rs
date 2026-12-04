@@ -34,6 +34,7 @@ pub mod test_support;
 mod time;
 mod tokens;
 mod transport;
+mod visibility;
 mod wake;
 
 pub use activity::{
@@ -47,8 +48,8 @@ pub use actor_leases::{
 pub use agent_contract::{AgentEnvelope, AgentOperation, CompatibilityAction};
 pub use board::{
     Board, BoardAgent, BoardBlocked, BoardEdit, BoardHold, BoardProject, BoardQuery, BoardRequest,
-    BOARD_EVENT_SCAN_CAP, DEFAULT_BOARD_LIMIT, DEFAULT_BOARD_WINDOW_MS, EDIT_HOOK_HOLD_REASON,
-    MAX_BOARD_LIMIT,
+    BOARD_EVENT_SCAN_CAP, BOARD_VIEW_SCAN_CAP, DEFAULT_BOARD_LIMIT, DEFAULT_BOARD_WINDOW_MS,
+    EDIT_HOOK_HOLD_REASON, MAX_BOARD_LIMIT,
 };
 pub use checkout::{shell_word, ListedHold, PathRelease, ReleasePath};
 pub use dashboard::{
@@ -84,12 +85,13 @@ pub use native_actor::{
 };
 pub use native_ready::NativeReadyGrant;
 pub use oauth::{
-    canonical_resource, error_redirect, format_authority, not_plain_redirect, redirect_host,
-    redirect_is_loopback, redirect_matches, shown_redirect_host, split_host_port, validate_cimd,
-    validate_redirect_uri, Approval, AuthorizationStatus, AuthorizeInput, ClientProfile,
-    ClientRegistration, CodeExchange, IssuedTokens, NotPlainClient, OAuthAuthorityError, OAuthFail,
-    OauthGrant, PendingAuthorization, PendingView, RefreshExchange, RegisteredClient,
-    ACCESS_TTL_SECS, CLIENT_REDIRECT_NOT_PLAIN, NOT_A_PLAIN_HOST, REDIRECT_URI_NOT_PLAIN,
+    canonical_resource, error_redirect, format_authority, is_loopback_host, not_plain_redirect,
+    redirect_host, redirect_is_loopback, redirect_matches, shown_redirect_host, split_host_port,
+    validate_cimd, validate_redirect_uri, Approval, AuthorizationStatus, AuthorizeInput,
+    ClientProfile, ClientRegistration, CodeExchange, IssuedTokens, NotPlainClient,
+    OAuthAuthorityError, OAuthFail, OauthGrant, PendingAuthorization, PendingView, RefreshExchange,
+    RegisteredClient, ACCESS_TTL_SECS, CLIENT_REDIRECT_NOT_PLAIN, NOT_A_PLAIN_HOST,
+    REDIRECT_URI_NOT_PLAIN,
 };
 pub use queue::{
     check_scope as validate_queue_scope, queue_stamp, AdmitItem, AuditFinding, DoneItem, EditItem,

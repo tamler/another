@@ -81,6 +81,9 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/dash-ui" jsdom
           DASH_UI_NODE_MODULES="$RUNNER_TEMP/dash-ui/node_modules" node crates/another/src/dashboard/assets/render.test.mjs
 
+      - name: tester feedback script test
+        run: node --test scripts/tester-feedback.test.mjs
+
   msrv:
     name: msrv (Rust 1.88)
     runs-on: ubuntu-latest
