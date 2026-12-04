@@ -321,7 +321,9 @@ pub async fn activity(
     Query(params): Query<ActivityParams>,
 ) -> Response {
     let peer = peer.map(|p| p.0);
-    let remote = peer.is_some();
+    // A token holder is a remote reader: the node's actor contract records stay local, and
+    // it sees hold events only for holds its token may see.
+    let scope = peer.as_ref().map(|p| p.scope.clone());
     let query_store = store.clone();
     let detail = format!(
         "since={:?} limit={:?} kinds={:?}",
@@ -341,17 +343,14 @@ pub async fn activity(
             .filter(|k| !k.trim().is_empty())
             .map(|k| k.trim().parse::<ActivityKind>())
             .collect::<another_core::Result<Vec<_>>>()?;
-        let query = ActivityQuery {
-            since,
-            limit: params.limit.unwrap_or(50),
-            kinds,
-        };
-        // A token holder is a remote reader: the node's actor contract records stay local.
-        if remote {
-            query_store.shared_activity(query)
-        } else {
-            query_store.activity(query)
-        }
+        query_store.activity_scoped(
+            ActivityQuery {
+                since,
+                limit: params.limit.unwrap_or(50),
+                kinds,
+            },
+            scope.as_ref(),
+        )
     })
     .await;
     let (status, body, outcome) = match result {
