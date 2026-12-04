@@ -265,7 +265,7 @@ pub fn plan(store: &Store, target: &str, grace_seconds: i64) -> anyhow::Result<R
         if let Some(pid) = resource.pid {
             if store.resource_pid_unverified(&resource.resource_id)? {
                 plan.blockers.push(format!(
-                    "pid {pid} was recorded before the v20 upgrade and may now belong to another process; check it, stop it by hand, then `another release {} --stopped`",
+                    "pid {pid} was recorded before the v20 upgrade and may now belong to another process; check it, stop it by hand, then as the operator run `another --unguarded-repair release {} --stopped --agent <agent>` with any registered agent",
                     resource.resource_id
                 ));
             }

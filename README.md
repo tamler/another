@@ -158,9 +158,12 @@ home. Schema migration takes a verified backup, is transactional, and refuses
 unknown/newer schemas. Quiesce participating writers and upgrade the binaries,
 daemon and integrations together. Legacy claims are disposed at cutover, not
 adopted by name. The v20 upgrade gives a resource left lapsed with no lapse time
-the upgrade time as its lapse time, and `another reap` will not stop a pid
-recorded before that upgrade; stop it by hand, then
-`another release <id> --stopped`. [Upgrade safety](docs/DOCTOR.md).
+the upgrade time as its lapse time and marks that resource's recorded pid as
+unverified; `another reap` will not stop a marked pid. Only the resources this
+upgrade stamps are marked. Check a marked process and stop it by hand, then, as
+the operator, run
+`another --unguarded-repair release <id> --stopped --agent <agent>` with any
+registered agent. [Upgrade safety](docs/DOCTOR.md).
 
 In explicit operator repair mode, edit hooks match the physical checkout while
 keeping its registered path spelling. If both a symlink and its resolved path

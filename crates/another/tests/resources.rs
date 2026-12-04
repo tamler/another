@@ -261,6 +261,60 @@ fn reap_refuses_a_pid_recorded_before_the_v20_upgrade() {
     assert!(child.try_wait().unwrap().is_none(), "still running");
     drop(child.stdin.take());
     child.wait().unwrap();
+
+    // #336 rv3 P1-2: the recovery command the blocker prints runs as written, once a
+    // registered agent fills its placeholder, with no flag added by this test's helper.
+    let blocker = plan["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|b| b.contains("recorded before the v20 upgrade"))
+        .unwrap();
+    let command = blocker
+        .split('`')
+        .nth(1)
+        .unwrap_or_else(|| panic!("no command in {blocker:?}"));
+    let words: Vec<&str> = command.split_whitespace().collect();
+    assert_eq!(words[0], "another", "{command}");
+    assert!(words.contains(&"--unguarded-repair"), "{command}");
+    assert!(words.contains(&"<agent>"), "{command}");
+    let args: Vec<&str> = words[1..]
+        .iter()
+        .map(|w| if *w == "<agent>" { "bob" } else { *w })
+        .collect();
+    let without_repair: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|w| *w != "--unguarded-repair")
+        .collect();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_another"))
+            .args(args)
+            .env("ANOTHER_HOME", home)
+            .env_remove("ANOTHER_AGENT")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    assert!(
+        !run(&without_repair).status.success(),
+        "the repair flag is required"
+    );
+    let out = run(&args);
+    assert!(
+        out.status.success(),
+        "{command}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = json(home, &["reap", &id, "--grace", "0"]);
+    assert_eq!(after["eligible"], false, "{after}");
+    let orphans = json(home, &["orphans", "--no-scan"]);
+    assert!(
+        !orphans.to_string().contains(&id),
+        "a resource marked stopped is no longer an orphan: {orphans}"
+    );
 }
 
 #[tokio::test]

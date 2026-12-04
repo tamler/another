@@ -1466,7 +1466,8 @@ fn upgrade_drops_cross_checkout_blocks() {
 /// security item that the v18 CHECK would have refused.
 #[test]
 fn a_v18_home_upgrades_and_a_delegate_can_admit_a_security_item() {
-    // v20 only backfills data, so a v18 fixture built from a current home is still exact.
+    // v20 adds resources.pid_unverified and backfills data; the fixture below drops that
+    // column, so a v18 fixture built from a current home is still exact.
     assert_eq!(
         current(),
         20,
@@ -1871,24 +1872,32 @@ fn a_migrated_resource_without_a_pid_is_stamped_but_not_marked() {
 }
 
 /// The backfill touches only resources with no lease left: a live one, a released one and
-/// one already stamped keep what they had.
+/// one already stamped keep what they had. The pid mark is scoped to the rows this upgrade
+/// stamps: a resource already stamped before the upgrade keeps its pid unmarked even when
+/// that pid was recorded before the upgrade (#336 rv3 P1-1; the README says so).
 #[test]
 fn the_backfill_leaves_live_released_and_stamped_resources_alone() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     home_at(&home, 19);
     let db = home.join(DB_FILE);
-    let renewed = wall_ms() - 2 * 3_600_000;
-    seed_resource(&db, renewed, 600_000, None);
+    // A live lease: renewed a minute ago with a day left.
+    let renewed = wall_ms() - 60_000;
+    seed_resource(&db, renewed, 24 * 3_600_000, None);
     let c = Connection::open(&db).unwrap();
-    for (id, lapsed, released) in [
-        ("01RELEASEDRELEASEDRELEASED", None, Some(5_i64)),
-        ("01STAMPEDSTAMPEDSTAMPEDSTA", Some(7_i64), None),
+    for (id, lapsed, released, pid) in [
+        ("01RELEASEDRELEASEDRELEASED", None, Some(5_i64), None),
+        (
+            "01STAMPEDSTAMPEDSTAMPEDSTA",
+            Some(7_i64),
+            None,
+            Some(4_242_i64),
+        ),
     ] {
         c.execute(
-            "INSERT INTO resources (resource_id, node_id, kind, name, mode, created_at, event_id, lapsed_at, released_at)
-             SELECT ?1, node_id, 'long_job', ?1, 'shared', 1, 'e', ?2, ?3 FROM nodes WHERE is_local = 1",
-            rusqlite::params![id, lapsed, released],
+            "INSERT INTO resources (resource_id, node_id, kind, name, mode, created_at, event_id, lapsed_at, released_at, pid)
+             SELECT ?1, node_id, 'long_job', ?1, 'shared', 1, 'e', ?2, ?3, ?4 FROM nodes WHERE is_local = 1",
+            rusqlite::params![id, lapsed, released, pid],
         )
         .unwrap();
     }
