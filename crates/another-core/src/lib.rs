@@ -6,6 +6,8 @@
 //! breaking migration.
 
 mod activity;
+mod actor_leases;
+mod agent_contract;
 mod board;
 mod checkout;
 pub mod crypto;
@@ -14,7 +16,10 @@ mod error;
 mod federation;
 mod holds;
 mod identity;
+mod lease_policy;
 mod mail;
+mod native_actor;
+mod native_ready;
 mod oauth;
 mod queue;
 mod repo;
@@ -35,6 +40,11 @@ pub use activity::{
     ActivityFeed, ActivityItem, ActivityKind, ActivityQuery, ActivitySummary, AgentPresence,
     DigestMessage, DigestRequest, RequestCounts, Since, WhatsNew,
 };
+pub use actor_leases::{
+    ActorProof, ActorView, CheckoutRight, EditOutcome, EditReceipt, LeaseRef, OperationView,
+    OutboxSubmission, ParticipantProof, RegisteredActor, RightLease, SubjectKind, IDLE_REMINDER,
+};
+pub use agent_contract::{AgentEnvelope, AgentOperation, CompatibilityAction};
 pub use board::{
     Board, BoardAgent, BoardBlocked, BoardEdit, BoardHold, BoardProject, BoardQuery, BoardRequest,
     BOARD_EVENT_SCAN_CAP, DEFAULT_BOARD_LIMIT, DEFAULT_BOARD_WINDOW_MS, EDIT_HOOK_HOLD_REASON,
@@ -51,7 +61,8 @@ pub use federation::{
     hub_url_is_http, reachable, validate_node_id, IngestReport, Invite, KeyConflict, NodeEntry,
     PairRefusal, PairRequest, PairResponse, Peer, Perm, PullAnchors, PullResponse, PushRequest,
     Rejected, WireEvent, MAX_EVENT_WIRE_BYTES, PULL_BODY_LIMIT_BYTES, PULL_PAGE_BUDGET_BYTES,
-    PUSH_BATCH_BUDGET_BYTES, PUSH_BODY_LIMIT_BYTES, PUSH_ENVELOPE_BYTES,
+    PUSH_BATCH_BUDGET_BYTES, PUSH_BODY_LIMIT_BYTES, PUSH_ENVELOPE_BYTES, REPLAY_RETAIN_MS,
+    REPLAY_ROWS_PER_NODE,
 };
 pub use holds::{
     is_repo_wide, patterns_overlap, AcquireHolds, EditGuard, HeartbeatReport, Hold, HoldConflict,
@@ -62,26 +73,32 @@ pub use holds::{
 pub use identity::{
     Agent, Program, Project, RegisterAgent, MAX_AGENT_DESCRIPTION_BYTES, MAX_AGENT_MODEL_BYTES,
 };
+pub use lease_policy::{checkout_ttl, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS, MIN_TTL_SECONDS};
 pub use mail::{
-    display_line, is_unsafe_text_char, reply_subject, single_line, AckOutcome, Importance, Inbox,
-    InboxItem, InboxQuery, Message, NewRequest, Reply, SendMessage, Thread, ThreadSummary,
-    UnreadAfter, UnreadItem, MAX_SUBJECT_CHARS,
+    display_line, is_unsafe_text_char, reply_subject, single_line, AckOutcome, ActorInbox,
+    Importance, Inbox, InboxItem, InboxQuery, Message, NewRequest, Reply, SendMessage, Thread,
+    ThreadSummary, UnreadAfter, UnreadItem, MAX_SUBJECT_CHARS,
 };
+pub use native_actor::{
+    cursor_task_child, map_native_actor, NativeBinding, NativeProfile, CURSOR_COVERAGE,
+};
+pub use native_ready::NativeReadyGrant;
 pub use oauth::{
-    canonical_resource, error_redirect, not_plain_redirect, redirect_host, redirect_is_loopback,
-    redirect_matches, shown_redirect_host, validate_cimd, validate_redirect_uri, Approval,
-    AuthorizationStatus, AuthorizeInput, ClientProfile, ClientRegistration, CodeExchange,
-    IssuedTokens, NotPlainClient, OAuthFail, OauthGrant, PendingAuthorization, PendingView,
-    RefreshExchange, RegisteredClient, ACCESS_TTL_SECS, CLIENT_REDIRECT_NOT_PLAIN,
-    NOT_A_PLAIN_HOST, REDIRECT_URI_NOT_PLAIN,
+    canonical_resource, error_redirect, format_authority, is_loopback_host, not_plain_redirect,
+    redirect_host, redirect_is_loopback, redirect_matches, shown_redirect_host, split_host_port,
+    validate_cimd, validate_redirect_uri, Approval, AuthorizationStatus, AuthorizeInput,
+    ClientProfile, ClientRegistration, CodeExchange, IssuedTokens, NotPlainClient,
+    OAuthAuthorityError, OAuthFail, OauthGrant, PendingAuthorization, PendingView, RefreshExchange,
+    RegisteredClient, ACCESS_TTL_SECS, CLIENT_REDIRECT_NOT_PLAIN, NOT_A_PLAIN_HOST,
+    REDIRECT_URI_NOT_PLAIN,
 };
 pub use queue::{
-    queue_stamp, AdmitItem, AuditFinding, DoneItem, EditItem, FailedNotice, HeldClaim,
-    NewQueueDelegate, PointerKind, ProposeItem, QueueAdmitted, QueueAudit, QueueCaller, QueueClaim,
-    QueueClaimed, QueueDelegate, QueueEdited, QueueFilter, QueueGrace, QueueHistoryEntry,
-    QueueItem, QueueKind, QueueLimit, QueueLimits, QueueNeedsOwner, QueueNext, QueueOffer,
-    QueuePriority, QueueRefusal, QueueResult, QueueState, QueueSweepReport, QuietClaim,
-    ReleaseItem, SelfAdmitted, DEFAULT_QUEUE_GRACE_SECONDS, DEFAULT_QUEUE_LIMIT,
+    check_scope as validate_queue_scope, queue_stamp, AdmitItem, AuditFinding, DoneItem, EditItem,
+    FailedNotice, HeldClaim, NewQueueDelegate, PointerKind, ProposeItem, QueueAdmitted, QueueAudit,
+    QueueCaller, QueueClaim, QueueClaimed, QueueDelegate, QueueEdited, QueueFilter, QueueGrace,
+    QueueHistoryEntry, QueueItem, QueueKind, QueueLimit, QueueLimits, QueueNeedsOwner, QueueNext,
+    QueueOffer, QueuePriority, QueueRefusal, QueueResult, QueueState, QueueSweepReport, QuietClaim,
+    ReadyWorkSummary, ReleaseItem, SelfAdmitted, DEFAULT_QUEUE_GRACE_SECONDS, DEFAULT_QUEUE_LIMIT,
     MAX_QUEUE_GRACE_SECONDS, MAX_QUEUE_LIMIT, MIN_QUEUE_GRACE_SECONDS, QUEUE_SESSION_CLIENTS,
 };
 pub use repo::{git_root, link_for as repo_link_for, normalize_remote, resolve_existing, RepoLink};
@@ -101,7 +118,10 @@ pub use store::{
 };
 /// For the workspace's tests only: build a home at an older schema, and open as another build.
 #[cfg(feature = "test-support")]
-pub use store::{apply_schema, force_tighten_error, Build};
+pub use store::{
+    apply_schema, force_tighten_error, force_unauthenticated_audit_window_elapsed, Build,
+    UnauthenticatedAuditClock,
+};
 pub use sync_skip::{sync_skip_lines, Skip, SkipAck, SkippedEvent, SYNC_SKIPS_SHOWN};
 pub use time::{fmt_ts, now_ms, parse_duration, parse_ts};
 pub use tokens::{AuditEntry, AuditRecord, NewToken, Token, TokenScope};
