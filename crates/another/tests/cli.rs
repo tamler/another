@@ -12,6 +12,7 @@ use cli::another_cmd;
 
 fn another(home: &Path, args: &[&str]) -> Output {
     another_cmd(home)
+        .arg("--unguarded-repair")
         .args(args)
         .stdin(Stdio::null())
         .output()

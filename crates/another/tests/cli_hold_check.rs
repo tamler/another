@@ -45,6 +45,7 @@ impl Fx {
     /// Exit status and stdout.
     fn run(&self, args: &[&str]) -> (i32, String) {
         let out = another_cmd(&self.home)
+            .arg("--unguarded-repair")
             .args(args)
             .current_dir(&self.shop)
             .stdin(Stdio::null())

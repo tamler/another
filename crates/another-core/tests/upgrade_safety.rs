@@ -5,6 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
+use another_core::test_support::{
+    current_schema_version as current, fake_checkout, fake_worktree, schema_version as version,
+};
 use another_core::*;
 use rusqlite::Connection;
 
@@ -38,19 +41,6 @@ fn journal_mode(db: &Path) -> String {
         .unwrap()
 }
 
-fn current() -> i64 {
-    let dir = tempfile::tempdir().unwrap();
-    Store::open(dir.path()).unwrap();
-    version(&dir.path().join(DB_FILE))
-}
-
-fn version(db: &Path) -> i64 {
-    Connection::open(db)
-        .unwrap()
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .unwrap()
-}
-
 fn peers(db: &Path) -> i64 {
     Connection::open(db)
         .unwrap()
@@ -66,11 +56,8 @@ fn peers(db: &Path) -> i64 {
 /// of which build made it (homes from before the record existed have none).
 fn older_home(dir: &Path) -> PathBuf {
     let home = dir.join("home");
-    std::fs::create_dir_all(&home).unwrap();
+    test_support::older_home(&home, 1);
     let c = Connection::open(home.join(DB_FILE)).unwrap();
-    // Every home a build made is in WAL mode.
-    c.pragma_update(None, "journal_mode", "WAL").unwrap();
-    apply_schema(&c, current() - 1).unwrap();
     c.execute(
         "INSERT INTO nodes (node_id, display_name, role, is_local, created_at)
          VALUES (?1, 'other', 'peer', 0, 0)",
@@ -158,6 +145,34 @@ fn a_development_build_refuses_to_migrate_a_home_it_did_not_create() {
         assert!(backups(&home).is_empty());
         assert_eq!(version(&home.join(DB_FILE)), current() - 1);
         assert!(Store::open_as(&home, DEVELOPMENT).is_err());
+    }
+}
+
+#[test]
+fn the_lease_migration_keeps_the_v14_hubs_request_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("hub");
+    let previous = test_support::older_home(&home, current() - 14);
+    assert_eq!(previous, 14);
+    let path = home.join(DB_FILE);
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO fed_request_nonces(node_id, nonce, request_time, seen_at) VALUES (?1, 'already-seen', 7, 8)",
+        [PEER],
+    ).unwrap();
+    drop(db);
+
+    drop(Store::open_as(&home, RELEASE).unwrap());
+    let saved = backups(&home);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(version(&saved[0]), 14);
+    assert_eq!(version(&path), current());
+    for copy in [&path, &saved[0]] {
+        let times: (i64, i64) = Connection::open(copy).unwrap().query_row(
+            "SELECT request_time, seen_at FROM fed_request_nonces WHERE node_id = ?1 AND nonce = 'already-seen'",
+            [PEER], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(times, (7, 8));
     }
 }
 
@@ -627,6 +642,71 @@ fn a_home_with_no_record_is_adopted_not_refused() {
     assert!(origin(&home).adopted.is_none());
 }
 
+#[test]
+fn schema_v16_upgrade_preserves_data_and_leaves_codex_inbox_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let store = Store::open(&home).unwrap();
+    let participant = store.enroll_participant().unwrap();
+    let sender = store
+        .register_actor(&participant, "migration-sender", "sender", None)
+        .unwrap();
+    let recipient = store
+        .register_actor(&participant, "migration-recipient", "recipient", None)
+        .unwrap();
+    let grant = store
+        .allow_native_outbox(&sender.actor.name, &recipient.actor.name, |_| Ok(()))
+        .unwrap();
+    let node_id = store.node_id().to_owned();
+    drop(store);
+
+    let db_path = home.join(DB_FILE);
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
+         DROP TABLE native_codex_inbox_policy;
+         ALTER TABLE resources DROP COLUMN pid_unverified;",
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", 16).unwrap();
+    drop(db);
+
+    let store = Store::open(&home).unwrap();
+    assert_eq!(version(&db_path), current());
+    let db = Connection::open(&db_path).unwrap();
+    let node_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM nodes WHERE node_id = ?1",
+            [&node_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let grant_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM native_outbox_grants WHERE grant_id = ?1",
+            [&grant],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let policy_count: i64 = db
+        .query_row("SELECT count(*) FROM native_codex_inbox_policy", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let latest_count: i64 = db
+        .query_row("SELECT count(*) FROM native_codex_inbox_latest", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(node_count, 1, "existing node data survives the migration");
+    assert_eq!(grant_count, 1, "existing v16 grants survive the migration");
+    assert_eq!(policy_count, 0, "fresh Codex inbox policy remains disabled");
+    assert_eq!(latest_count, 0, "no native inbox receipt is seeded");
+    drop(db);
+    drop(store);
+}
+
 /// O2: a home made by a development build and later taken over by a release build.
 #[test]
 fn a_debug_build_does_not_migrate_a_home_a_release_build_has_touched() {
@@ -1079,11 +1159,6 @@ fn a_mismatch_names_the_tables_that_differ() {
     assert_eq!(seen.differs, ["agents", "extra"]);
 }
 
-fn write_file(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
-}
-
 fn row_counts(db: &Connection) -> Vec<(String, i64)> {
     let names: Vec<String> = db
         .prepare(
@@ -1116,15 +1191,10 @@ fn upgrade_drops_cross_checkout_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let main = root.join("shop");
-    write_file(
-        &main.join(".git/config"),
-        "[remote \"origin\"]\n\turl = git@example.com:me/shop.git\n",
-    );
+    fake_checkout(&main, Some("git@example.com:me/shop.git"));
     let worktree = |name: &str| -> PathBuf {
         let wt = root.join(name);
-        let wt_git = main.join(".git/worktrees").join(name);
-        write_file(&wt.join(".git"), &format!("gitdir: {}\n", wt_git.display()));
-        write_file(&wt_git.join("commondir"), "../..\n");
+        fake_worktree(&main, &wt);
         std::fs::create_dir_all(wt.join("src")).unwrap();
         wt
     };
@@ -1133,7 +1203,7 @@ fn upgrade_drops_cross_checkout_blocks() {
     let db_path = home.join(DB_FILE);
     let path = |p: &Path| p.to_string_lossy().into_owned();
 
-    let store = Store::open_as(&home, RELEASE).unwrap();
+    let store = Store::open_as(&home, RELEASE).unwrap().unguarded_repair();
     for (name, program) in [
         ("alice", Program::Claude),
         ("bob", Program::Codex),
@@ -1184,8 +1254,23 @@ fn upgrade_drops_cross_checkout_blocks() {
     // Take the home back one schema: no checkout column, the older key rules, and the wait
     // from worktree B that the build of that schema recorded against the hold in A.
     let db = Connection::open(&db_path).unwrap();
-    db.execute_batch("ALTER TABLE project_repos DROP COLUMN checkout")
-        .unwrap();
+    db.execute_batch(
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
+        DROP TABLE native_codex_inbox_policy;
+        DROP TABLE native_outbox_grants;
+        DROP TABLE lease_projections;
+        DROP TABLE actor_operations;
+        DROP TABLE contract_receipts;
+        DROP TABLE right_leases;
+        DROP TABLE contract_actors;
+        DROP TABLE session_scopes;
+        DROP TABLE contract_participants;
+        DROP TABLE fed_request_nonces;
+        ALTER TABLE resources DROP COLUMN pid_unverified;
+        ALTER TABLE project_repos DROP COLUMN checkout",
+    )
+    .unwrap();
     db.pragma_update(None, "user_version", SCOPED - 1).unwrap();
     let current_keys: i64 = db
         .query_row(
@@ -1238,25 +1323,49 @@ fn upgrade_drops_cross_checkout_blocks() {
     let (hold_before, rows_before) = (hold_row(&db), row_counts(&db));
     drop(db);
 
-    // The upgrade: a backup of the old schema first, then one additive step.
-    let store = Store::open_as(&home, RELEASE).unwrap();
+    // The upgrade: a backup of the old schema first, then one additive step. The legacy
+    // names below act through the explicit operator repair handle.
+    let store = Store::open_as(&home, RELEASE).unwrap().unguarded_repair();
     let db = Connection::open(&db_path).unwrap();
     assert_eq!(version(&db_path), current());
     let saved = backups(&home);
     assert_eq!(saved.len(), 1, "{saved:?}");
     assert_eq!(version(&saved[0]), SCOPED - 1);
+    for (name, count) in &rows_before {
+        let expected = if name == "hold_waits" { 0 } else { *count };
+        assert_eq!(
+            row_counts(&db).iter().find(|(n, _)| n == name).unwrap().1,
+            expected,
+            "durable rows survive; legacy waits are disposed at contract cutover"
+        );
+    }
     assert_eq!(
-        row_counts(&db),
-        rows_before,
-        "holds, mail, requests, queue items and waits: every row is still there"
+        db.query_row("SELECT count(*) FROM fed_request_nonces", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
     );
-    assert_eq!(hold_row(&db), hold_before, "the hold is live and unchanged");
     assert_eq!(hold_before.4, None);
-    // Every wait lost its blocker list, so the next sweep rechecks it under the new rule.
+    let migrated_hold = hold_row(&db);
     assert_eq!(
-        blockers(&db),
-        [("bob".into(), "[]".into()), ("carol".into(), "[]".into())]
+        (
+            migrated_hold.0.clone(),
+            migrated_hold.1.clone(),
+            migrated_hold.2,
+            migrated_hold.3
+        ),
+        (
+            hold_before.0.clone(),
+            hold_before.1.clone(),
+            hold_before.2,
+            hold_before.3
+        )
     );
+    assert!(
+        migrated_hold.4.is_some(),
+        "legacy ownership is never adopted by name"
+    );
+    assert!(blockers(&db).is_empty());
     let checkouts = |db: &Connection| -> Vec<(String, String)> {
         db.prepare(
             "SELECT p.slug, r.checkout FROM project_repos r JOIN projects p USING (project_id)
@@ -1273,9 +1382,11 @@ fn upgrade_drops_cross_checkout_blocks() {
         "nothing is computed by the migration itself"
     );
 
-    // The first sweep: bob, in worktree B, is told the file is free without retrying, and
-    // his wait is gone. Carol's blocker is in her own checkout: her wait stays, with its
-    // blocker written back.
+    // A fresh checkout follows the checkout rule immediately. Cutover does not
+    // send notices for disposed legacy waits.
+    let held = edit(&store, "alice", &pa, "src/a.rs").held.remove(0);
+    assert_eq!(edit(&store, "carol", &pa, "src/a.rs").conflicts.len(), 1);
+    let one = format!("[\"{}\"]", held.hold_id);
     let unread = |agent: &str| {
         store
             .inbox(
@@ -1299,20 +1410,14 @@ fn upgrade_drops_cross_checkout_blocks() {
     };
     assert_eq!(pings(&db), 0, "opening the home sends nothing");
     store.sweep().unwrap();
-    assert_eq!(pings(&db), 1);
+    assert_eq!(pings(&db), 0);
     let mail = unread("bob");
-    assert_eq!(mail.len(), 1, "{mail:?}");
-    assert_eq!(mail[0].message.subject, "Hold free: src/a.rs");
-    assert_eq!(
-        mail[0].message.body,
-        "Another automatically checked wt-b:src/a.rs: no conflicting hold remains in this \
-         checkout. The file is not reserved; check again before editing."
-    );
+    assert!(mail.is_empty(), "{mail:?}");
     assert!(unread("carol").is_empty());
     assert_eq!(blockers(&db), [("carol".into(), one)]);
     store.sweep().unwrap();
-    assert_eq!(unread("bob").len(), 1, "one message, not one per sweep");
-    assert_eq!(hold_row(&db), hold_before);
+    assert!(unread("bob").is_empty());
+    assert_eq!(hold_row(&db), migrated_hold);
     // The new rule from the first command: bob edits in B, carol is still stopped in A.
     assert!(edit(&store, "bob", &pb, "src/a.rs").conflicts.is_empty());
     assert_eq!(edit(&store, "carol", &pa, "src/a.rs").conflicts.len(), 1);
@@ -1354,4 +1459,473 @@ fn upgrade_drops_cross_checkout_blocks() {
     assert_eq!(stopped.conflicts.len(), 1);
     assert_eq!(stopped.conflicts[0].held.agent, "bob");
     assert_eq!(src_row(&db), (key, a_real));
+}
+
+/// D115 / schema v19: a v18 home keeps its queue rows, the pre-migration backup is a
+/// complete v18 database (the rollback copy), and a keyed delegate can then admit a
+/// security item that the v18 CHECK would have refused.
+#[test]
+fn a_v18_home_upgrades_and_a_delegate_can_admit_a_security_item() {
+    // v20 adds resources.pid_unverified and backfills data; the fixture below drops that
+    // column, so a v18 fixture built from a current home is still exact.
+    assert_eq!(
+        current(),
+        20,
+        "this test is the v18 upgrade through v19; recheck the schema number at merge"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    // The legacy names below act through the explicit repair handle (SPEC-B7).
+    let store = Store::open(&home).unwrap().unguarded_repair();
+    for name in ["ann", "arch"] {
+        store
+            .register_agent(RegisterAgent {
+                name: name.into(),
+                program: Program::Claude,
+                project: None,
+                model: None,
+                description: None,
+            })
+            .unwrap();
+    }
+    let made = store
+        .queue_delegate_add(&QueueCaller::Owner, "arch")
+        .unwrap();
+    let arch = QueueCaller::Agent {
+        agent: "arch".into(),
+        admit_key: Some(made.key),
+    };
+    let proposed = store
+        .queue_propose(
+            &QueueCaller::agent("ann"),
+            ProposeItem {
+                title: "a leak".into(),
+                kind: QueueKind::Security,
+                scope: Some("M1".into()),
+                done_when: Some("the leak is closed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let work = store
+        .queue_propose(
+            &QueueCaller::agent("ann"),
+            ProposeItem {
+                title: "ordinary work".into(),
+                scope: Some("M1".into()),
+                done_when: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .queue_admit(&arch, &work.label, AdmitItem::default())
+        .unwrap();
+    let by_owner = store
+        .queue_propose(
+            &QueueCaller::agent("ann"),
+            ProposeItem {
+                title: "owner-admitted leak".into(),
+                kind: QueueKind::Security,
+                scope: Some("M1".into()),
+                done_when: Some("closed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .queue_admit(&QueueCaller::Owner, &by_owner.label, AdmitItem::default())
+        .unwrap();
+    let work_seq = work.seq;
+    let proposed_label = proposed.label.clone();
+    let work_label = work.label.clone();
+    let by_owner_label = by_owner.label.clone();
+    drop(store);
+
+    let db_path = home.join(DB_FILE);
+    let db = Connection::open(&db_path).unwrap();
+    // SQLite ignores a foreign_keys change inside a transaction, and
+    // execute_batch is one transaction, so turn FKs off first. Otherwise
+    // DROP TABLE queue_items fails if another table references it.
+    db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    db.execute_batch(
+        r#"
+CREATE TABLE queue_items_v18 (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id         TEXT NOT NULL UNIQUE,
+    node_id         TEXT NOT NULL REFERENCES nodes(node_id),
+    state           TEXT NOT NULL CHECK (state IN ('proposed','ready','claimed','done')),
+    kind            TEXT NOT NULL CHECK (kind IN ('work','security','data_loss')),
+    title           TEXT NOT NULL,
+    body            TEXT NOT NULL DEFAULT '',
+    scope           TEXT,
+    done_condition  TEXT,
+    priority        INTEGER NOT NULL DEFAULT 2 CHECK (priority IN (1, 2)),
+    for_agent       TEXT REFERENCES agents(agent_id),
+    skip_agent      TEXT REFERENCES agents(agent_id),
+    proposed_by     TEXT REFERENCES agents(agent_id),
+    proposed_at     INTEGER NOT NULL,
+    admit_authority TEXT CHECK (admit_authority IN ('owner','delegate')),
+    admitted_by     TEXT REFERENCES agents(agent_id),
+    admitted_at     INTEGER,
+    claimer_id      TEXT REFERENCES agents(agent_id),
+    claimed_at      INTEGER,
+    claim_session   TEXT,
+    outcome         TEXT CHECK (outcome IN ('completed','rejected')),
+    result_summary  TEXT,
+    result_kind     TEXT CHECK (result_kind IN ('pr','commit','file')),
+    result_ref      TEXT,
+    closed_by       TEXT REFERENCES agents(agent_id),
+    closed_at       INTEGER,
+    updated_at      INTEGER NOT NULL,
+    CHECK (state NOT IN ('ready','claimed') OR (admit_authority IS NOT NULL
+           AND admitted_at IS NOT NULL AND scope IS NOT NULL AND done_condition IS NOT NULL)),
+    CHECK (admit_authority IS NULL OR (admit_authority = 'delegate') = (admitted_by IS NOT NULL)),
+    CHECK (kind = 'work' OR admit_authority IS NULL OR admit_authority = 'owner'),
+    CHECK ((state = 'claimed') = (claimer_id IS NOT NULL)),
+    CHECK ((state = 'done') = (outcome IS NOT NULL)),
+    CHECK (outcome IS NOT 'completed' OR (result_summary IS NOT NULL
+           AND result_kind IS NOT NULL AND result_ref IS NOT NULL AND admitted_at IS NOT NULL))
+);
+INSERT INTO queue_items_v18 SELECT * FROM queue_items;
+DROP TABLE queue_items;
+ALTER TABLE queue_items_v18 RENAME TO queue_items;
+CREATE INDEX queue_ready   ON queue_items(state, priority, admitted_at, seq);
+CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
+ALTER TABLE resources DROP COLUMN pid_unverified;
+"#,
+    )
+    .unwrap();
+    db.pragma_update(None, "foreign_keys", "ON").unwrap();
+    db.pragma_update(None, "user_version", 18).unwrap();
+    let sql: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'queue_items'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql.contains("kind = 'work' OR admit_authority IS NULL OR admit_authority = 'owner'"),
+        "the fixture is a true v18 table: {sql}"
+    );
+    let err = db
+        .execute(
+            "UPDATE queue_items SET kind = 'security' WHERE seq = ?1",
+            [work_seq],
+        )
+        .expect_err("v18 refuses a delegate-admitted security row");
+    assert!(err.to_string().contains("CHECK"), "{err}");
+    drop(db);
+    assert_eq!(version(&db_path), 18);
+
+    let store = Store::open(&home).unwrap().unguarded_repair();
+    assert_eq!(version(&db_path), current());
+    let kept = backups(&home);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(version(&kept[0]), 18, "the backup is the v18 home");
+    let backup_sql: String = Connection::open(&kept[0])
+        .unwrap()
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'queue_items'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        backup_sql
+            .contains("kind = 'work' OR admit_authority IS NULL OR admit_authority = 'owner'"),
+        "the rollback copy still has the v18 CHECK: {backup_sql}"
+    );
+    assert_eq!(
+        store.queue_item(&proposed_label).unwrap().state,
+        QueueState::Proposed
+    );
+    assert_eq!(store.queue_item(&work_label).unwrap().kind, QueueKind::Work);
+    assert_eq!(
+        store.queue_item(&by_owner_label).unwrap().kind,
+        QueueKind::Security
+    );
+    let after = Connection::open(&db_path).unwrap();
+    let after_sql: String = after
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'queue_items'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !after_sql
+            .contains("kind = 'work' OR admit_authority IS NULL OR admit_authority = 'owner'"),
+        "v19 drops the owner-only CHECK: {after_sql}"
+    );
+    after
+        .execute(
+            "UPDATE queue_items SET kind = 'security' WHERE seq = ?1",
+            [work_seq],
+        )
+        .unwrap();
+    // The probe only shows the v18 CHECK is gone. Put the work row back so
+    // admitted_by_delegate lists only the item the delegate actually admits.
+    after
+        .execute(
+            "UPDATE queue_items SET kind = 'work' WHERE seq = ?1",
+            [work_seq],
+        )
+        .unwrap();
+    drop(after);
+    let admitted = store
+        .queue_admit(
+            &arch,
+            &proposed_label,
+            AdmitItem {
+                reason: Some("the leak is real".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(admitted.state, QueueState::Ready);
+    assert_eq!(admitted.admitted.as_ref().unwrap().authority, "delegate");
+    let list = store.queue_needs_owner().unwrap();
+    assert_eq!(
+        list.admitted_by_delegate
+            .recent
+            .iter()
+            .map(|i| i.label.as_str())
+            .collect::<Vec<_>>(),
+        [proposed_label.as_str()]
+    );
+}
+
+/// Milliseconds since the Unix epoch, for fixture rows a real-clock store reads.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// An empty WAL home at exactly schema `version`, with no build record.
+fn home_at(home: &Path, version: i64) {
+    std::fs::create_dir_all(home).unwrap();
+    let conn = Connection::open(home.join(DB_FILE)).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    apply_schema(&conn, version).unwrap();
+}
+
+const RES: &str = "01RESOURCERESOURCERESOURC";
+const RES_PID: u32 = 4242;
+
+/// A local node, one agent and one registered resource (pid [`RES_PID`]) with one lease
+/// that expires `ttl_ms` after its last renewal. `released_at` None leaves the lease live,
+/// as a pre-cutover home has it.
+fn seed_resource(db: &Path, lease_renewed: i64, ttl_ms: i64, released_at: Option<i64>) {
+    let c = Connection::open(db).unwrap();
+    let node = "01LOCALLOCALLOCALLOCALLOCA";
+    c.execute(
+        "INSERT INTO nodes (node_id, display_name, role, is_local, created_at) VALUES (?1, 'here', 'home', 1, 1)",
+        [node],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO agents (agent_id, node_id, name, program, status, created_at, updated_at, event_id, address)
+         VALUES ('01AGENTAGENTAGENTAGENTAGEN', ?1, 'alice', 'claude', 'active', 1, 1, 'e-agent', 'alice')",
+        [node],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO resources (resource_id, node_id, kind, name, pid, mode, created_at, event_id)
+         VALUES (?1, ?2, 'long_job', 'dev server', ?3, 'exclusive', ?4, 'e-res')",
+        rusqlite::params![RES, node, RES_PID, lease_renewed - 1_000],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO resource_leases (lease_id, resource_id, node_id, agent_id, role, ttl_seconds,
+           created_at, renewed_at, expires_at, released_at, release_reason)
+         VALUES ('01LEASELEASELEASELEASELEAS', ?1, ?2, '01AGENTAGENTAGENTAGENTAGEN', 'owner', ?8,
+           ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            RES,
+            node,
+            lease_renewed - 1_000,
+            lease_renewed,
+            lease_renewed + ttl_ms,
+            released_at,
+            released_at.map(|_| "contract_cutover"),
+            ttl_ms / 1_000,
+        ],
+    )
+    .unwrap();
+}
+
+fn lapsed_at(db: &Path) -> Option<i64> {
+    Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT lapsed_at FROM resources WHERE resource_id = ?1",
+            [RES],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// After the upgrade the resource is listed as lapsed, with a lapse time no earlier than the
+/// upgrade itself: the old rows cannot say when the resource really lapsed, so the grace
+/// period starts at the upgrade. Its pid was recorded before the upgrade and nothing ties it
+/// to the process that holds that number now, so no confirmed reap stops it, even with no
+/// grace period at all.
+fn assert_lapsed_from_upgrade_and_not_stoppable(store: &Store, before_open: i64, what: &str) {
+    let db = store.db_path().unwrap();
+    let stamp = lapsed_at(db).expect("lapsed_at is stamped");
+    assert!(
+        stamp >= before_open,
+        "{what}: lapsed_at {stamp} is earlier than the upgrade at {before_open}"
+    );
+    let resource = store
+        .lapsed_resources()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.resource_id == RES)
+        .expect("the resource is listed as lapsed");
+    assert!(resource.lapsed_since.is_some(), "{what}: {resource:?}");
+    let lapsed_for = store.lapsed_for_ms(RES).unwrap().expect("lapsed_for_ms");
+    assert!(lapsed_for < 600_000, "{what}: lapsed for {lapsed_for} ms");
+    assert!(
+        store.resource_pid_unverified(RES).unwrap(),
+        "{what}: the migrated pid is marked unverified"
+    );
+    for grace in [600, 0] {
+        let mut stopped = false;
+        let result = store.guarded_reap(Some(RES), RES_PID, grace, "test", || {
+            stopped = true;
+            Ok(true)
+        });
+        assert!(result.is_err(), "{what}: grace {grace}s reap refused");
+        assert!(!stopped, "{what}: grace {grace}s never called stop");
+    }
+    assert!(
+        store.lapsed_for_ms(RES).unwrap().is_some(),
+        "{what}: the resource is still lapsed, not released"
+    );
+}
+
+/// Gemini P2-1 (#329 review): migration 15 ends every live resource lease at cutover and
+/// leaves `lapsed_at` NULL. Migration 20 stamps it. A lease renewed 20 minutes before the
+/// upgrade, with a day left, was live at cutover: the default 10-minute grace must not
+/// already have passed when the upgrade ends (#336 review P1-1).
+#[test]
+fn a_lease_live_at_cutover_starts_its_grace_at_the_upgrade() {
+    for from in [13, 14] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        home_at(&home, from);
+        let renewed = wall_ms() - 20 * 60_000;
+        seed_resource(&home.join(DB_FILE), renewed, 24 * 3_600_000, None);
+
+        let before_open = wall_ms();
+        let store = Store::open_as(&home, RELEASE).unwrap();
+        assert_eq!(version(&home.join(DB_FILE)), current(), "from v{from}");
+        assert_lapsed_from_upgrade_and_not_stoppable(&store, before_open, &format!("v{from}"));
+    }
+}
+
+/// Homes already upgraded past migration 15 by a build without the stamp (the v18 and v19
+/// tester builds) have such a resource with `lapsed_at` NULL. The cutover wrote the lease's
+/// last renewal as its release time, which says nothing about when the resource lapsed, so
+/// the stamp is the upgrade's time and not that release (#336 review P1-1).
+#[test]
+fn an_already_upgraded_home_gets_a_conservative_lapsed_at() {
+    for from in 15..current() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        home_at(&home, from);
+        let renewed = wall_ms() - 20 * 60_000;
+        seed_resource(&home.join(DB_FILE), renewed, 24 * 3_600_000, Some(renewed));
+        assert_eq!(lapsed_at(&home.join(DB_FILE)), None, "the v{from} fixture");
+
+        let before_open = wall_ms();
+        let store = Store::open_as(&home, RELEASE).unwrap();
+        assert_eq!(version(&home.join(DB_FILE)), current(), "from v{from}");
+        assert_lapsed_from_upgrade_and_not_stoppable(&store, before_open, &format!("v{from}"));
+    }
+}
+
+/// A resource registered with no pid also gets its stamp, and is not marked: there is no
+/// pid to verify, and reap already refuses it for having none.
+#[test]
+fn a_migrated_resource_without_a_pid_is_stamped_but_not_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    home_at(&home, 19);
+    let db = home.join(DB_FILE);
+    let renewed = wall_ms() - 20 * 60_000;
+    seed_resource(&db, renewed, 24 * 3_600_000, Some(renewed));
+    Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE resources SET pid = NULL", [])
+        .unwrap();
+
+    let before_open = wall_ms();
+    let store = Store::open_as(&home, RELEASE).unwrap();
+    assert!(lapsed_at(&db).expect("stamped") >= before_open);
+    assert!(!store.resource_pid_unverified(RES).unwrap());
+}
+
+/// The backfill touches only resources with no lease left: a live one, a released one and
+/// one already stamped keep what they had. The pid mark is scoped to the rows this upgrade
+/// stamps: a resource already stamped before the upgrade keeps its pid unmarked even when
+/// that pid was recorded before the upgrade (#336 rv3 P1-1; the README says so).
+#[test]
+fn the_backfill_leaves_live_released_and_stamped_resources_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    home_at(&home, 19);
+    let db = home.join(DB_FILE);
+    // A live lease: renewed a minute ago with a day left.
+    let renewed = wall_ms() - 60_000;
+    seed_resource(&db, renewed, 24 * 3_600_000, None);
+    let c = Connection::open(&db).unwrap();
+    for (id, lapsed, released, pid) in [
+        ("01RELEASEDRELEASEDRELEASED", None, Some(5_i64), None),
+        (
+            "01STAMPEDSTAMPEDSTAMPEDSTA",
+            Some(7_i64),
+            None,
+            Some(4_242_i64),
+        ),
+    ] {
+        c.execute(
+            "INSERT INTO resources (resource_id, node_id, kind, name, mode, created_at, event_id, lapsed_at, released_at, pid)
+             SELECT ?1, node_id, 'long_job', ?1, 'shared', 1, 'e', ?2, ?3, ?4 FROM nodes WHERE is_local = 1",
+            rusqlite::params![id, lapsed, released, pid],
+        )
+        .unwrap();
+    }
+    drop(c);
+
+    let store = Store::open_as(&home, RELEASE).unwrap();
+    for id in [
+        RES,
+        "01RELEASEDRELEASEDRELEASED",
+        "01STAMPEDSTAMPEDSTAMPEDSTA",
+    ] {
+        assert!(!store.resource_pid_unverified(id).unwrap(), "{id}");
+    }
+    drop(store);
+    let c = Connection::open(&db).unwrap();
+    let row = |id: &str| -> (Option<i64>, Option<i64>) {
+        c.query_row(
+            "SELECT lapsed_at, released_at FROM resources WHERE resource_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        row(RES),
+        (None, None),
+        "a resource with a live lease is not lapsed"
+    );
+    assert_eq!(row("01RELEASEDRELEASEDRELEASED"), (None, Some(5)));
+    assert_eq!(row("01STAMPEDSTAMPEDSTAMPEDSTA"), (Some(7), None));
 }

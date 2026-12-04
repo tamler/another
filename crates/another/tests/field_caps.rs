@@ -20,6 +20,7 @@ use cli::another_cmd;
 
 fn another(home: &Path, args: &[&str]) -> Output {
     another_cmd(home)
+        .arg("--unguarded-repair")
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -134,7 +135,10 @@ async fn the_mcp_tools_refuse_each_field_over_its_limit_as_invalid() {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let served = store.clone();
     tokio::spawn(async move {
-        let server = AnotherMcp::new(served).serve(server_io).await.unwrap();
+        let server = AnotherMcp::legacy_repair(served)
+            .serve(server_io)
+            .await
+            .unwrap();
         let _ = server.waiting().await;
     });
     let client = ClientConfig::default().serve(client_io).await.unwrap();

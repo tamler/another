@@ -49,6 +49,7 @@ impl Fx {
     /// Exit status and stderr.
     fn code(&self, args: &[&str]) -> (i32, String) {
         let out = another_cmd(&self.home)
+            .arg("--unguarded-repair")
             .args(args)
             .current_dir(&self.shop)
             .stdin(Stdio::null())
@@ -63,6 +64,7 @@ impl Fx {
 
     fn request(&self) -> String {
         let out = another_cmd(&self.home)
+            .arg("--unguarded-repair")
             .args([
                 "--json",
                 "send",

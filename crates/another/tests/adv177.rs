@@ -11,7 +11,7 @@ use cli::another_cmd;
 
 fn another(home: &Path, agent: Option<&str>, args: &[&str]) -> Output {
     let mut c = another_cmd(home);
-    c.args(args).stdin(Stdio::null());
+    c.arg("--unguarded-repair").args(args).stdin(Stdio::null());
     if let Some(a) = agent {
         c.env("ANOTHER_AGENT", a);
     }

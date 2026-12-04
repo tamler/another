@@ -13,6 +13,7 @@ use cli::another_cmd;
 
 fn another(home: &Path, args: &[&str]) -> Output {
     another_cmd(home)
+        .arg("--unguarded-repair")
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -100,13 +101,12 @@ fn hold_renew_renews_own_holds_and_refuses_anothers() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("no live hold"), "{err}");
 
-    // No ids: all of the agent's holds; bob has none, which is not an error.
-    let all = json(&home, &["hold", "renew", "--agent", "alice"]);
-    assert_eq!(all.as_array().unwrap().len(), 1);
-    assert!(json(&home, &["hold", "renew", "--agent", "bob"])
-        .as_array()
-        .unwrap()
-        .is_empty());
+    // Renewal always names exact subjects, including for an actor with no holds.
+    for agent in ["alice", "bob"] {
+        let (code, err) = fails(&home, &["hold", "renew", "--agent", agent]);
+        assert_eq!(code, 1);
+        assert!(err.contains("renew must name exact hold ids"), "{err}");
+    }
 }
 
 #[test]
