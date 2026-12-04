@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Install Another - Rust CLI and MCP server for coding agents</title>
-  <meta name="description" content="Install Another with Cargo or build the Rust CLI from source. Check PATH, handle macOS quarantine and binary replacement, and verify future release archives.">
+  <meta name="description" content="Install Another with Cargo or download a tester pre-release archive. Verify its SHA-256 checksum, set your PATH, and handle macOS quarantine.">
   <link rel="canonical" href="https://toanother.one/docs/install/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Another">
   <meta property="og:title" content="Install Another - Rust CLI and MCP server for coding agents">
-  <meta property="og:description" content="Install Another with Cargo or build the Rust CLI from source. Check PATH, handle macOS quarantine and binary replacement, and verify future release archives.">
+  <meta property="og:description" content="Install Another with Cargo or download a tester pre-release archive. Verify its SHA-256 checksum, set your PATH, and handle macOS quarantine.">
   <meta property="og:url" content="https://toanother.one/docs/install/">
   <meta property="og:image" content="https://toanother.one/og.png">
   <meta property="og:image:width" content="1200">
@@ -18,10 +18,10 @@
   <meta property="og:image:alt" content="Another. Many agents, one project.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Install Another - Rust CLI and MCP server for coding agents">
-  <meta name="twitter:description" content="Install Another with Cargo or build the Rust CLI from source. Check PATH, handle macOS quarantine and binary replacement, and verify future release archives.">
+  <meta name="twitter:description" content="Install Another with Cargo or download a tester pre-release archive. Verify its SHA-256 checksum, set your PATH, and handle macOS quarantine.">
   <meta name="twitter:image" content="https://toanother.one/twitter.png">
   <meta name="twitter:image:alt" content="Another. Many agents, one project.">
-  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Install Another","description":"Install Another with Cargo or build the Rust CLI from source. Check PATH, handle macOS quarantine and binary replacement, and verify future release archives.","url":"https://toanother.one/docs/install/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://toanother.one/docs/"},{"@type":"ListItem","position":3,"name":"Install","item":"https://toanother.one/docs/install/"}]}]}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Install Another","description":"Install Another with Cargo or download a tester pre-release archive. Verify its SHA-256 checksum, set your PATH, and handle macOS quarantine.","url":"https://toanother.one/docs/install/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://toanother.one/docs/"},{"@type":"ListItem","position":3,"name":"Install","item":"https://toanother.one/docs/install/"}]}]}</script>
   <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
@@ -55,18 +55,17 @@ another --version</code></pre>
     </section>
     <section class="guide-section" aria-labelledby="binaries-title">
       <h2 id="binaries-title">Release archives</h2>
-      <p>When v0.1.0 is published, <a href="https://github.com/tamler/another/releases">GitHub Releases</a> is the place to get prebuilt archives and SHA-256 checksums. Until the release is available, use Cargo or build from source.</p>
-      <p>After the first release, macOS and Linux users can download <code>install.sh</code> from the chosen GitHub Release and run <code>sh install.sh VERSION</code>, replacing <code>VERSION</code> with that release’s version. The installer selects the archive for arm64 or x86_64, verifies its SHA-256 checksum and installs <code>another</code> in <code>~/.local/bin</code>. To install manually, <a href="#verify">verify and unpack the Unix archive</a> and put the binary on your <code>PATH</code>. Windows x86_64 users can follow the <a href="/docs/install/windows/#archive-title">Windows ZIP instructions</a>.</p>
-      <p>The Linux archives contain static musl binaries. The planned binaries are unsigned. A checksum verifies the downloaded bytes against the checksum file. To check the publisher, obtain both files from the project’s own GitHub Release.</p>
+      <p><a href="https://github.com/tamler/another/releases">GitHub Releases</a> has tester pre-releases with unsigned archives and SHA-256 checksums. Linux archives contain static musl binaries. Cargo is also available. The tester releases have no install script.</p>
+      <p>Download the archive and checksum from the same release. <a href="#verify">Verify and unpack the Unix archive</a> and put the binary on your <code>PATH</code>, or follow the <a href="/docs/install/windows/#archive-title">Windows ZIP instructions</a>.</p>
       <p>On macOS, a downloaded binary you have verified may need its quarantine attribute removed:</p>
       <pre class="code-block shell" tabindex="0" aria-label="Remove quarantine on a verified binary"><code>xattr -d com.apple.quarantine ./another</code></pre>
       <p>If the attribute is absent, this command may report that there is no such attribute. Source builds through Cargo do not need this download step.</p>
     </section>
     <section class="guide-section" id="verify" aria-labelledby="verify-title">
       <h2 id="verify-title">Verify a release archive</h2>
-      <p>Archives are named <code>another-VERSION-TARGET.tar.gz</code>. The target is <code>aarch64-apple-darwin</code>, <code>x86_64-apple-darwin</code>, <code>x86_64-unknown-linux-musl</code> or <code>aarch64-unknown-linux-musl</code>. Each archive's checksum is in a file with the same name plus <code>.sha256</code>.</p>
+      <p>Tester archives are named <code>another-dev-TARGET.tar.gz</code>. The target is <code>aarch64-apple-darwin</code>, <code>x86_64-apple-darwin</code>, <code>x86_64-unknown-linux-musl</code> or <code>aarch64-unknown-linux-musl</code>. Each archive's checksum is in a file with the same name plus <code>.sha256</code>.</p>
       <p>Put the archive and its <code>.sha256</code> file in one folder and change to that folder. Set <code>archive</code> on the first line to your file's name, then paste:</p>
-      <pre class="code-block shell" tabindex="0" aria-label="Verify a release archive"><code>archive=another-0.1.0-aarch64-apple-darwin.tar.gz
+      <pre class="code-block shell" tabindex="0" aria-label="Verify a release archive"><code>archive=another-dev-aarch64-apple-darwin.tar.gz
 expected=$(awk -v file="$archive" '$2 == file { print $1 }' "$archive.sha256")
 actual=$(sha256sum "$archive" 2&gt;/dev/null || shasum -a 256 "$archive")
 if [ -n "$expected" ] &amp;&amp; [ "$expected" = "${actual%% *}" ]; then
@@ -76,7 +75,7 @@ else
 fi</code></pre>
       <p>It hashes the archive with <code>sha256sum</code> where that is installed, or <code>shasum -a 256</code> otherwise, and compares the result with your archive's line in its <code>.sha256</code> file. It compares the values itself because <code>sha256sum -c</code> on some macOS versions exits successfully when it finds no line it can read.</p>
       <p>A match prints <code>Verified and unpacked</code> and unpacks the archive into a folder of the same name. If you see <code>FAILED</code>, nothing is unpacked. Stop there and delete the download; do not install it.</p>
-      <p>No release exists yet, so this snippet has only run against local fixture archives built the way the release workflows build theirs. Every site build repeats that test. If you would rather run <code>shasum -a 256 -c</code> or <code>sha256sum -c</code> by hand, <a href="https://github.com/tamler/another/blob/main/docs/VERIFY.md">docs/VERIFY.md</a> shows both, with the exit status on a match and on a tampered archive, recorded against a fixture.</p>
+      <p>Tester pre-releases are available. This snippet has only run against local fixture archives built the same way as the archives produced by the release workflows. Every site build repeats that test. If you would rather run <code>shasum -a 256 -c</code> or <code>sha256sum -c</code> by hand, <a href="https://github.com/tamler/another/blob/main/docs/VERIFY.md">docs/VERIFY.md</a> shows both, with the exit status on a match and on a tampered archive, recorded against a fixture.</p>
     </section>
     <section class="guide-section" aria-labelledby="replace-title">
       <h2 id="replace-title">Replace a binary safely on macOS</h2>
