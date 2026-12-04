@@ -665,7 +665,8 @@ fn schema_v16_upgrade_preserves_data_and_leaves_codex_inbox_disabled() {
     db.execute_batch(
         "DROP TABLE native_ready_policy;
          DROP TABLE native_codex_inbox_latest;
-         DROP TABLE native_codex_inbox_policy;",
+         DROP TABLE native_codex_inbox_policy;
+         ALTER TABLE resources DROP COLUMN pid_unverified;",
     )
     .unwrap();
     db.pragma_update(None, "user_version", 16).unwrap();
@@ -1266,6 +1267,7 @@ fn upgrade_drops_cross_checkout_blocks() {
         DROP TABLE session_scopes;
         DROP TABLE contract_participants;
         DROP TABLE fed_request_nonces;
+        ALTER TABLE resources DROP COLUMN pid_unverified;
         ALTER TABLE project_repos DROP COLUMN checkout",
     )
     .unwrap();
@@ -1464,10 +1466,12 @@ fn upgrade_drops_cross_checkout_blocks() {
 /// security item that the v18 CHECK would have refused.
 #[test]
 fn a_v18_home_upgrades_and_a_delegate_can_admit_a_security_item() {
+    // v20 adds resources.pid_unverified and backfills data; the fixture below drops that
+    // column, so a v18 fixture built from a current home is still exact.
     assert_eq!(
         current(),
-        19,
-        "this test is the v18-to-v19 upgrade; recheck the schema number at merge"
+        20,
+        "this test is the v18 upgrade through v19; recheck the schema number at merge"
     );
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -1588,6 +1592,7 @@ DROP TABLE queue_items;
 ALTER TABLE queue_items_v18 RENAME TO queue_items;
 CREATE INDEX queue_ready   ON queue_items(state, priority, admitted_at, seq);
 CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
+ALTER TABLE resources DROP COLUMN pid_unverified;
 "#,
     )
     .unwrap();
@@ -1615,7 +1620,7 @@ CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
     assert_eq!(version(&db_path), 18);
 
     let store = Store::open(&home).unwrap().unguarded_repair();
-    assert_eq!(version(&db_path), 19);
+    assert_eq!(version(&db_path), current());
     let kept = backups(&home);
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(version(&kept[0]), 18, "the backup is the v18 home");
@@ -1690,4 +1695,237 @@ CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
             .collect::<Vec<_>>(),
         [proposed_label.as_str()]
     );
+}
+
+/// Milliseconds since the Unix epoch, for fixture rows a real-clock store reads.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// An empty WAL home at exactly schema `version`, with no build record.
+fn home_at(home: &Path, version: i64) {
+    std::fs::create_dir_all(home).unwrap();
+    let conn = Connection::open(home.join(DB_FILE)).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    apply_schema(&conn, version).unwrap();
+}
+
+const RES: &str = "01RESOURCERESOURCERESOURC";
+const RES_PID: u32 = 4242;
+
+/// A local node, one agent and one registered resource (pid [`RES_PID`]) with one lease
+/// that expires `ttl_ms` after its last renewal. `released_at` None leaves the lease live,
+/// as a pre-cutover home has it.
+fn seed_resource(db: &Path, lease_renewed: i64, ttl_ms: i64, released_at: Option<i64>) {
+    let c = Connection::open(db).unwrap();
+    let node = "01LOCALLOCALLOCALLOCALLOCA";
+    c.execute(
+        "INSERT INTO nodes (node_id, display_name, role, is_local, created_at) VALUES (?1, 'here', 'home', 1, 1)",
+        [node],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO agents (agent_id, node_id, name, program, status, created_at, updated_at, event_id, address)
+         VALUES ('01AGENTAGENTAGENTAGENTAGEN', ?1, 'alice', 'claude', 'active', 1, 1, 'e-agent', 'alice')",
+        [node],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO resources (resource_id, node_id, kind, name, pid, mode, created_at, event_id)
+         VALUES (?1, ?2, 'long_job', 'dev server', ?3, 'exclusive', ?4, 'e-res')",
+        rusqlite::params![RES, node, RES_PID, lease_renewed - 1_000],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO resource_leases (lease_id, resource_id, node_id, agent_id, role, ttl_seconds,
+           created_at, renewed_at, expires_at, released_at, release_reason)
+         VALUES ('01LEASELEASELEASELEASELEAS', ?1, ?2, '01AGENTAGENTAGENTAGENTAGEN', 'owner', ?8,
+           ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            RES,
+            node,
+            lease_renewed - 1_000,
+            lease_renewed,
+            lease_renewed + ttl_ms,
+            released_at,
+            released_at.map(|_| "contract_cutover"),
+            ttl_ms / 1_000,
+        ],
+    )
+    .unwrap();
+}
+
+fn lapsed_at(db: &Path) -> Option<i64> {
+    Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT lapsed_at FROM resources WHERE resource_id = ?1",
+            [RES],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// After the upgrade the resource is listed as lapsed, with a lapse time no earlier than the
+/// upgrade itself: the old rows cannot say when the resource really lapsed, so the grace
+/// period starts at the upgrade. Its pid was recorded before the upgrade and nothing ties it
+/// to the process that holds that number now, so no confirmed reap stops it, even with no
+/// grace period at all.
+fn assert_lapsed_from_upgrade_and_not_stoppable(store: &Store, before_open: i64, what: &str) {
+    let db = store.db_path().unwrap();
+    let stamp = lapsed_at(db).expect("lapsed_at is stamped");
+    assert!(
+        stamp >= before_open,
+        "{what}: lapsed_at {stamp} is earlier than the upgrade at {before_open}"
+    );
+    let resource = store
+        .lapsed_resources()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.resource_id == RES)
+        .expect("the resource is listed as lapsed");
+    assert!(resource.lapsed_since.is_some(), "{what}: {resource:?}");
+    let lapsed_for = store.lapsed_for_ms(RES).unwrap().expect("lapsed_for_ms");
+    assert!(lapsed_for < 600_000, "{what}: lapsed for {lapsed_for} ms");
+    assert!(
+        store.resource_pid_unverified(RES).unwrap(),
+        "{what}: the migrated pid is marked unverified"
+    );
+    for grace in [600, 0] {
+        let mut stopped = false;
+        let result = store.guarded_reap(Some(RES), RES_PID, grace, "test", || {
+            stopped = true;
+            Ok(true)
+        });
+        assert!(result.is_err(), "{what}: grace {grace}s reap refused");
+        assert!(!stopped, "{what}: grace {grace}s never called stop");
+    }
+    assert!(
+        store.lapsed_for_ms(RES).unwrap().is_some(),
+        "{what}: the resource is still lapsed, not released"
+    );
+}
+
+/// Gemini P2-1 (#329 review): migration 15 ends every live resource lease at cutover and
+/// leaves `lapsed_at` NULL. Migration 20 stamps it. A lease renewed 20 minutes before the
+/// upgrade, with a day left, was live at cutover: the default 10-minute grace must not
+/// already have passed when the upgrade ends (#336 review P1-1).
+#[test]
+fn a_lease_live_at_cutover_starts_its_grace_at_the_upgrade() {
+    for from in [13, 14] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        home_at(&home, from);
+        let renewed = wall_ms() - 20 * 60_000;
+        seed_resource(&home.join(DB_FILE), renewed, 24 * 3_600_000, None);
+
+        let before_open = wall_ms();
+        let store = Store::open_as(&home, RELEASE).unwrap();
+        assert_eq!(version(&home.join(DB_FILE)), current(), "from v{from}");
+        assert_lapsed_from_upgrade_and_not_stoppable(&store, before_open, &format!("v{from}"));
+    }
+}
+
+/// Homes already upgraded past migration 15 by a build without the stamp (the v18 and v19
+/// tester builds) have such a resource with `lapsed_at` NULL. The cutover wrote the lease's
+/// last renewal as its release time, which says nothing about when the resource lapsed, so
+/// the stamp is the upgrade's time and not that release (#336 review P1-1).
+#[test]
+fn an_already_upgraded_home_gets_a_conservative_lapsed_at() {
+    for from in 15..current() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        home_at(&home, from);
+        let renewed = wall_ms() - 20 * 60_000;
+        seed_resource(&home.join(DB_FILE), renewed, 24 * 3_600_000, Some(renewed));
+        assert_eq!(lapsed_at(&home.join(DB_FILE)), None, "the v{from} fixture");
+
+        let before_open = wall_ms();
+        let store = Store::open_as(&home, RELEASE).unwrap();
+        assert_eq!(version(&home.join(DB_FILE)), current(), "from v{from}");
+        assert_lapsed_from_upgrade_and_not_stoppable(&store, before_open, &format!("v{from}"));
+    }
+}
+
+/// A resource registered with no pid also gets its stamp, and is not marked: there is no
+/// pid to verify, and reap already refuses it for having none.
+#[test]
+fn a_migrated_resource_without_a_pid_is_stamped_but_not_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    home_at(&home, 19);
+    let db = home.join(DB_FILE);
+    let renewed = wall_ms() - 20 * 60_000;
+    seed_resource(&db, renewed, 24 * 3_600_000, Some(renewed));
+    Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE resources SET pid = NULL", [])
+        .unwrap();
+
+    let before_open = wall_ms();
+    let store = Store::open_as(&home, RELEASE).unwrap();
+    assert!(lapsed_at(&db).expect("stamped") >= before_open);
+    assert!(!store.resource_pid_unverified(RES).unwrap());
+}
+
+/// The backfill touches only resources with no lease left: a live one, a released one and
+/// one already stamped keep what they had. The pid mark is scoped to the rows this upgrade
+/// stamps: a resource already stamped before the upgrade keeps its pid unmarked even when
+/// that pid was recorded before the upgrade (#336 rv3 P1-1; the README says so).
+#[test]
+fn the_backfill_leaves_live_released_and_stamped_resources_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    home_at(&home, 19);
+    let db = home.join(DB_FILE);
+    // A live lease: renewed a minute ago with a day left.
+    let renewed = wall_ms() - 60_000;
+    seed_resource(&db, renewed, 24 * 3_600_000, None);
+    let c = Connection::open(&db).unwrap();
+    for (id, lapsed, released, pid) in [
+        ("01RELEASEDRELEASEDRELEASED", None, Some(5_i64), None),
+        (
+            "01STAMPEDSTAMPEDSTAMPEDSTA",
+            Some(7_i64),
+            None,
+            Some(4_242_i64),
+        ),
+    ] {
+        c.execute(
+            "INSERT INTO resources (resource_id, node_id, kind, name, mode, created_at, event_id, lapsed_at, released_at, pid)
+             SELECT ?1, node_id, 'long_job', ?1, 'shared', 1, 'e', ?2, ?3, ?4 FROM nodes WHERE is_local = 1",
+            rusqlite::params![id, lapsed, released, pid],
+        )
+        .unwrap();
+    }
+    drop(c);
+
+    let store = Store::open_as(&home, RELEASE).unwrap();
+    for id in [
+        RES,
+        "01RELEASEDRELEASEDRELEASED",
+        "01STAMPEDSTAMPEDSTAMPEDSTA",
+    ] {
+        assert!(!store.resource_pid_unverified(id).unwrap(), "{id}");
+    }
+    drop(store);
+    let c = Connection::open(&db).unwrap();
+    let row = |id: &str| -> (Option<i64>, Option<i64>) {
+        c.query_row(
+            "SELECT lapsed_at, released_at FROM resources WHERE resource_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        row(RES),
+        (None, None),
+        "a resource with a live lease is not lapsed"
+    );
+    assert_eq!(row("01RELEASEDRELEASEDRELEASED"), (None, Some(5)));
+    assert_eq!(row("01STAMPEDSTAMPEDSTAMPEDSTA"), (Some(7), None));
 }

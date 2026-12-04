@@ -108,7 +108,7 @@ On macOS and Linux, `another doctor` also reads `ANOTHER_HOME` from the installe
 
 Daemon status reports healthy only when `/health` identifies this home's node. `another doctor` checks the service manager on both macOS and Linux.
 
-For upgrades and local source installs, see the [install guide](https://toanother.one/docs/install/) and [upgrade checklist](docs/DAEMON.md#upgrading). For a second machine, see [self-hosted federation](docs/FEDERATION.md). A hub can read the messages it relays. [Authenticated remote peers](docs/REMOTE.md) and the [dashboard](docs/DASHBOARD.md) are experimental.
+For upgrades and local source installs, see the [install guide](https://toanother.one/docs/install/) and [upgrade checklist](docs/DAEMON.md#upgrading). For a second machine, see [self-hosted federation](docs/FEDERATION.md); use the final hub URL for pairing and sync, since federation refuses HTTP redirects. A hub can read the messages it relays. [Authenticated remote peers](docs/REMOTE.md) and the [dashboard](docs/DASHBOARD.md) are experimental.
 
 Normal builds expose only signed federation exchange. Library compatibility tests can enable the `another` crate's `test-support` feature to simulate an older unsigned node; workspace tests enable it automatically. Keep that feature off in shipped builds.
 
@@ -188,7 +188,13 @@ A development build must use its own throwaway `ANOTHER_HOME`, never the live
 home. Schema migration takes a verified backup, is transactional, and refuses
 unknown/newer schemas. Quiesce participating writers and upgrade the binaries,
 daemon and integrations together. Legacy claims are disposed at cutover, not
-adopted by name. [Upgrade safety](docs/DOCTOR.md).
+adopted by name. The v20 upgrade gives a resource left lapsed with no lapse time
+the upgrade time as its lapse time and marks that resource's recorded pid as
+unverified; `another reap` will not stop a marked pid. Only the resources this
+upgrade stamps are marked. Check a marked process and stop it by hand, then, as
+the operator, run
+`another --unguarded-repair release <id> --stopped --agent <agent>` with any
+registered agent. [Upgrade safety](docs/DOCTOR.md).
 
 In explicit operator repair mode, edit hooks match the physical checkout while
 keeping its registered path spelling. If both a symlink and its resolved path
