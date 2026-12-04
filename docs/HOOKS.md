@@ -19,6 +19,17 @@ changed files and uses a small POSIX wrapper. It edits no shell launcher.
 Claude uses `~/.claude/settings.json`, Codex `~/.codex/hooks.json`, Grok
 `~/.grok/hooks/another.json`, and Cursor `~/.cursor/hooks.json`.
 
+Uninstall writes the newest backup without Another entries back byte for byte
+when installing into that backup, with the current Another binary path,
+reproduces the current file exactly. Otherwise uninstall removes Another's
+entries, keeps every other hook and key, and rewrites the file as formatted
+JSON. The Codex `description` goes back to its pre-install value if install
+filled it. A Cursor `version: 1` that install added goes only when no hooks
+remain, since Cursor requires it while any do. A file that install created has
+no backup, so uninstall edits it in place. Grok's file is Another's own:
+uninstall deletes it when no hooks remain. Files that are not strict JSON are
+refused, as at install.
+
 Codex requires the user to review/trust new or changed hooks in `/hooks`.
 Configuration presence is not execution evidence. Another cannot grant trust,
 and does not recommend `--dangerously-bypass-hook-trust`.
