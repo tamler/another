@@ -1320,31 +1320,36 @@ fn runnable_wrapper(command: &str) -> bool {
 /// Grok also executes Claude/Cursor hook files. Keep their fallback for any event
 /// whose Grok configuration lacks a runnable wrapper.
 pub(crate) fn effective_client(client: Client, env: &HookEnv, event: HookEvent) -> Option<Client> {
-    if client == Client::Grok || std::env::var_os("GROK_HOOK_EVENT").is_none() {
+    let Some(grok_event) = std::env::var_os("GROK_HOOK_EVENT") else {
+        return Some(client);
+    };
+    if client == Client::Grok {
         return Some(client);
     }
-    let grok_runs_event = Client::Grok
-        .specs()
-        .into_iter()
-        .find(|spec| spec.event == event)
-        .is_some_and(|spec| {
-            Client::Grok
-                .installed_configs(&env.home)
-                .any(|(_, config)| {
-                    let Ok(config) = serde_json::from_str::<Value>(&config) else {
-                        return false;
-                    };
-                    config["hooks"][spec.key]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|group| group["hooks"].as_array())
-                        .flatten()
-                        .filter(|hook| hook["type"] == "command")
-                        .filter_map(|hook| hook["command"].as_str())
-                        .any(runnable_wrapper)
-                })
-        });
+    let specs = Client::Grok.specs();
+    // PostToolUse and PostToolUseFailure share a HookEvent but have separate configs.
+    let spec = specs
+        .iter()
+        .find(|spec| spec.event == event && grok_event == std::ffi::OsStr::new(spec.key))
+        .or_else(|| specs.iter().find(|spec| spec.event == event));
+    let grok_runs_event = spec.is_some_and(|spec| {
+        Client::Grok
+            .installed_configs(&env.home)
+            .any(|(_, config)| {
+                let Ok(config) = serde_json::from_str::<Value>(&config) else {
+                    return false;
+                };
+                config["hooks"][spec.key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|group| group["hooks"].as_array())
+                    .flatten()
+                    .filter(|hook| hook["type"] == "command")
+                    .filter_map(|hook| hook["command"].as_str())
+                    .any(runnable_wrapper)
+            })
+    });
     (!grok_runs_event).then_some(Client::Grok)
 }
 
