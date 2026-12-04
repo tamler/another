@@ -1331,11 +1331,86 @@ fn status_reports_a_wrapper_that_lost_its_execute_bit() {
     let env = Env::new();
     env.ok(&["hook", "install", "--client", "codex"]);
     let script = env.another_home.join("hooks/another-hook.sh");
-    set_mode(&script, 0o644);
-    let d = drift(&env, "codex");
-    assert!(d.iter().any(|l| l.contains("is not executable")), "{d:?}");
-    env.ok(&["hook", "install", "--client", "codex"]);
-    assert!(drift(&env, "codex").is_empty());
+    // 0645 and 0654 keep an execute bit for another class, but the owner (who runs the
+    // hooks) still gets EACCES, so neither may read as current (Codex review of 63836cec).
+    for mode in [0o644, 0o645, 0o654] {
+        set_mode(&script, mode);
+        let d = drift(&env, "codex");
+        let want = format!("has mode {mode:04o}");
+        assert!(d.iter().any(|l| l.contains(&want)), "{mode:o}: {d:?}");
+        env.ok(&["hook", "install", "--client", "codex"]);
+        assert!(drift(&env, "codex").is_empty(), "{mode:o}");
+    }
+}
+
+/// A FIFO where the configured wrapper should be must not block `hook status`, whether the
+/// pack belongs to the status home or to a foreign home named only by the config (Codex
+/// review of 63836cec).
+#[cfg(unix)]
+#[test]
+fn status_does_not_open_a_wrapper_that_is_not_a_regular_file() {
+    use std::os::unix::fs::OpenOptionsExt;
+    for foreign in [false, true] {
+        let env = Env::new();
+        let used_home = if foreign {
+            env.home.join("other home")
+        } else {
+            env.another_home.clone()
+        };
+        std::fs::create_dir_all(&used_home).unwrap();
+        let out = env
+            .cmd(&["hook", "install", "--client", "codex"])
+            .env("ANOTHER_HOME", &used_home)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{foreign}");
+        let script = used_home.join("hooks/another-hook.sh");
+        std::fs::remove_file(&script).unwrap();
+        let made = Command::new("mkfifo").arg(&script).status().unwrap();
+        assert!(made.success());
+        let mut child = env
+            .cmd(&["--json", "hook", "status"])
+            .env("ANOTHER_HOME", &env.another_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let mut blocked = false;
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(20) {
+                // Open the write end, repeatedly, so every blocked open returns and the
+                // child exits on its own.
+                blocked = true;
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&script);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            !blocked,
+            "{foreign}: hook status blocked on the FIFO wrapper"
+        );
+        assert!(
+            out.status.success(),
+            "{foreign}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let text = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["client"] == "codex")
+            .unwrap()["drift"]
+            .to_string();
+        assert!(text.contains("is not a regular file"), "{foreign}: {text}");
+    }
 }
 
 /// Adversarial F1 (#163): a pack installed under the pre-rename name (`wyres-hook.sh`) is
@@ -1498,7 +1573,7 @@ fn status_reports_foreign_home_event_and_mode_drift_and_quotes_the_home() {
         "drift does not say the hooks use {used}: {text}"
     );
     assert!(text.contains("no Another hook for PreToolUse"), "{text}");
-    assert!(text.contains("is not executable"), "{text}");
+    assert!(text.contains("has mode 0644"), "{text}");
     let quoted = format!("ANOTHER_HOME='{}'", used.replace('\'', r"'\''"));
     assert!(
         text.contains(&quoted),
@@ -1596,9 +1671,20 @@ fn status_reports_malformed_foreign_home_pack_without_a_reinstall_command() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("hooks.PreToolUse is not an array"), "{text}");
-    assert!(text.contains("fix the config"), "{text}");
+    // The follow-up after the hand fix names the home the hooks use: a bare install from
+    // the status home would move them there (Codex review of 63836cec).
+    let used = used_home.to_string_lossy().into_owned();
+    let deferred = format!(
+        "fix the config, then run `ANOTHER_HOME='{}' another hook install --client claude`",
+        used.replace('\'', r"'\''")
+    );
+    assert!(text.contains(&deferred), "{text}");
     assert!(
-        !text.contains("ANOTHER_HOME="),
+        !text.contains("then run `another hook install"),
+        "a bare follow-up install would move the hooks: {text}"
+    );
+    assert!(
+        !text.contains("to keep that home"),
         "must not recommend a reinstall that still refuses: {text}"
     );
     assert!(
@@ -1661,5 +1747,5 @@ fn status_reports_stale_foreign_wrapper_contents_and_a_lost_execute_bit() {
         .join("\n");
     assert!(text.contains("no Another hook for PreToolUse"), "{text}");
     assert!(text.contains("different another binary or home"), "{text}");
-    assert!(text.contains("is not executable"), "{text}");
+    assert!(text.contains("has mode 0644"), "{text}");
 }

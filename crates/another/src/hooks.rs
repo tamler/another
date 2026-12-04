@@ -236,11 +236,38 @@ impl HookEnv {
     }
 }
 
+/// The mode `hook install` gives the wrapper.
+#[cfg(unix)]
+const WRAPPER_MODE: u32 = 0o755;
+
+/// More than any wrapper `hook install` writes.
+const WRAPPER_READ_LIMIT: u64 = 64 * 1024;
+
+/// Reads at most [`WRAPPER_READ_LIMIT`] bytes of a wrapper. `Ok(None)` when the path is not
+/// a regular file. Opened non-blocking first, so a FIFO there cannot stall `hook status`
+/// waiting for a writer.
+fn read_regular(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(WRAPPER_READ_LIMIT).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
 /// When the wrapper exists but the recorded `another` path is gone, a short
 /// note for `hook status` (and the same condition doctor reports).
 pub fn missing_recorded_bin_note(env: &HookEnv) -> Option<String> {
     let path = env.script_path();
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = String::from_utf8(read_regular(&path).ok()??).ok()?;
     let bin = crate::bin_path::recorded_bin_from_wrapper(&text)?;
     if crate::bin_path::is_runnable_exe(&bin) {
         return None;
@@ -690,13 +717,21 @@ pub fn drift(env: &HookEnv, client: Client) -> Vec<String> {
         ));
     }
     let compare = foreign_env.as_ref().unwrap_or(env);
+    // The install to run once a hand-fixed config is valid again; it keeps a foreign home.
+    let after_fix = match foreign_env.as_ref() {
+        Some(f) => format!(
+            "ANOTHER_HOME={} {install}",
+            sh_quote(&f.another_home.display().to_string())
+        ),
+        None => install.clone(),
+    };
 
     let hooks = root.get("hooks");
     let mut shape_bad = false;
     if matches!(hooks, Some(value) if !value.is_object()) {
         shape_bad = true;
         out.push(format!(
-            "\"hooks\" is not an object; fix the config, then run `{install}`"
+            "\"hooks\" is not an object; fix the config, then run `{after_fix}`"
         ));
     }
     let hooks_obj = hooks.and_then(Value::as_object);
@@ -706,7 +741,7 @@ pub fn drift(env: &HookEnv, client: Client) -> Vec<String> {
             Some(v) if !v.is_array() => {
                 shape_bad = true;
                 out.push(format!(
-                    "hooks.{} is not an array; fix the config, then run `{install}`",
+                    "hooks.{} is not an array; fix the config, then run `{after_fix}`",
                     spec.key
                 ));
             }
@@ -721,7 +756,7 @@ pub fn drift(env: &HookEnv, client: Client) -> Vec<String> {
     match install_into(client, compare, &mut wanted) {
         Err(error) => {
             if !shape_bad {
-                out.push(format!("{error}; fix the config, then run `{install}`"));
+                out.push(format!("{error}; fix the config, then run `{after_fix}`"));
             }
         }
         Ok(()) if wanted != root => out.push(format!(
@@ -731,24 +766,40 @@ pub fn drift(env: &HookEnv, client: Client) -> Vec<String> {
     }
 
     let script = compare.script_path();
-    match std::fs::read_to_string(&script) {
-        Err(_) => out.push(format!("the wrapper {} is missing", script.display())),
-        Ok(t) if t != script_text(compare) => out.push(format!(
-            "the wrapper {} calls a different another binary or home than this one",
+    match read_regular(&script) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            out.push(format!("the wrapper {} is missing", script.display()))
+        }
+        Err(e) => out.push(format!(
+            "the wrapper {} cannot be read: {e}",
             script.display()
         )),
-        Ok(_) => {}
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if script.is_file()
-            && std::fs::metadata(&script).is_ok_and(|m| m.permissions().mode() & 0o111 == 0)
-        {
-            out.push(format!(
-                "the wrapper {} is not executable",
-                script.display()
-            ));
+        Ok(None) => out.push(format!(
+            "the wrapper {} is not a regular file",
+            script.display()
+        )),
+        Ok(Some(t)) => {
+            if t != script_text(compare).as_bytes() {
+                out.push(format!(
+                    "the wrapper {} calls a different another binary or home than this one",
+                    script.display()
+                ));
+            }
+            // Compare with the mode install sets: an execute bit for group or other does
+            // not let the owner, who runs the hooks, execute it.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&script) {
+                    let mode = meta.permissions().mode() & 0o7777;
+                    if mode != WRAPPER_MODE {
+                        out.push(format!(
+                            "the wrapper {} has mode {mode:04o}, not the {WRAPPER_MODE:04o} that install sets",
+                            script.display()
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -987,7 +1038,7 @@ pub fn install(
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(
                     env.script_path(),
-                    std::fs::Permissions::from_mode(0o755),
+                    std::fs::Permissions::from_mode(WRAPPER_MODE),
                 )?;
             }
         }
