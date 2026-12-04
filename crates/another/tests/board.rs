@@ -194,20 +194,19 @@ fn board_refuses_an_old_schema_without_migrating() {
 
 #[cfg(unix)]
 #[test]
-fn repair_edits_keep_the_registered_checkout_spelling() {
+fn repair_edits_through_an_alias_land_in_the_resolved_checkout() {
     let env = Env::new();
     let alias = env.main.with_file_name("linked-shop");
     std::os::unix::fs::symlink(&env.main, &alias).unwrap();
+    // The repair hook registers a new checkout like `project ensure` does (D60): under
+    // its resolved path, whichever spelling the session started from.
     env.start("claude", &alias);
     assert_eq!(env.edit("claude", &alias, "src/a.rs"), "");
 
-    let board = env.json(&["board", "--project", "linked-shop"]);
+    let board = env.json(&["board", "--project", &alias.to_string_lossy()]);
     let projects = board["projects"].as_array().unwrap();
-    let registered = projects
-        .iter()
-        .find(|p| p["project"] == "linked-shop")
-        .unwrap();
-    assert_eq!(registered["holds"][0]["agent"], "claude@linked-shop");
+    let registered = projects.iter().find(|p| p["project"] == "shop").unwrap();
+    assert_eq!(registered["holds"][0]["agent"], "claude@shop");
     assert_eq!(registered["holds"][0]["pattern"], "src/a.rs");
     assert_eq!(projects.len(), 1, "one checkout has one board section");
 }
@@ -227,7 +226,7 @@ fn repair_edit_through_a_second_spelling_respects_the_original_hold() {
         env.start("codex", &writer);
         let outcome = env.edit("codex", &writer, "src/a.rs");
         assert!(
-            outcome.contains(&format!("held by claude@{first}")),
+            outcome.contains("held by claude@shop"),
             "{first} -> {second}: {outcome}"
         );
     }

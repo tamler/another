@@ -16,12 +16,14 @@ pub(crate) fn event(
     event: HookEvent,
     input: &HookInput,
 ) -> Result<String> {
-    let Some(client) = hooks::effective_client(client, env) else {
+    let Some(client) = hooks::effective_client(client, env, event) else {
         return Ok(String::new());
     };
     let cwd = input.cwd.clone().unwrap_or(std::env::current_dir()?);
-    let root = hooks::project_root(&cwd);
-    let project = store.ensure_project("operator", &root.to_string_lossy())?;
+    // Resolved like `agent register --project`, so a symlink or Windows short-name
+    // spelling of the checkout names the project the CLI and MCP already registered.
+    let root = crate::cli::project_dir(store, &hooks::project_root(&cwd))?;
+    let project = store.ensure_project("operator", &root)?;
     let agent = std::env::var("ANOTHER_AGENT")
         .ok()
         .filter(|a| !a.trim().is_empty())

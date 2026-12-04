@@ -30,6 +30,21 @@ no backup, so uninstall edits it in place. Grok's file is Another's own:
 uninstall deletes it when no hooks remain. Files that are not strict JSON are
 refused, as at install.
 
+Uninstall deletes the current wrapper once no remaining client config
+references `another-hook.sh`. Install and uninstall also clean up entries left
+by development builds from before the project was renamed (they referenced
+`wyres-hook.sh`, and Grok's file was `~/.grok/hooks/wyres.json`): install
+replaces them with current entries, and uninstall removes them.
+`another hook status` counts legacy `wyres-hook.sh` configs as installed.
+`another doctor` warns about them, and rerunning
+`another hook install --client <client>` upgrades them.
+
+Grok also executes hooks from Claude Code and Cursor config files. To keep one
+Grok event from running Another twice, those entries stand down when
+`GROK_HOOK_EVENT` is set and the Grok pack has a runnable wrapper for that
+event. Otherwise the shared entries still handle the event as
+`grok@<project>`.
+
 Codex requires the user to review/trust new or changed hooks in `/hooks`.
 Configuration presence is not execution evidence. Another cannot grant trust,
 and does not recommend `--dangerously-bypass-hook-trust`.
