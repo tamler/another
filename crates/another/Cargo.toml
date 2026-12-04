@@ -7,6 +7,15 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ name }-{ version }-{ target }/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
 [[bin]]
 name = "another"
 path = "src/main.rs"
@@ -27,6 +36,7 @@ base64.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # One call, `geteuid`: the transports config is refused unless the user running Another owns it.
@@ -35,11 +45,15 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
+[features]
+# Older unsigned federation nodes for compatibility tests. Off in shipped builds.
+test-support = ["another-core/test-support"]
+
 [dev-dependencies]
+another = { path = ".", features = ["test-support"] }
 # Upgrade tests build a home as an earlier build left it.
 another-core = { workspace = true, features = ["test-support"] }
 reqwest = { version = "0.13", default-features = false }
-# Hook tests hold a SQLite write lock to prove the hooks fail open when the database is busy.
+# Hook tests hold a SQLite write lock to verify bounded admission refusal.
 rusqlite.workspace = true
-tempfile.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }

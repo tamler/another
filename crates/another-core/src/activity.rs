@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::identity::address;
 use crate::mail::{Importance, InboxQuery};
 use crate::requests::RequestStatus;
-use crate::store::Store;
+use crate::store::{require_event_seq, Store};
 use crate::time::fmt_ts;
 
 /// Coarse activity categories, derived from event kinds.
@@ -99,10 +99,10 @@ pub enum Since {
 }
 
 impl Since {
-    /// Parse `15m` / `2h` / `1d` / `90s` (relative to `now`), an RFC 3339 time, or an event id.
+    /// Parse bare seconds or `15m` / `2h` / `1d` / `90s` (relative to `now`), an RFC 3339 time, or an event id.
     pub fn parse(raw: &str, now: i64) -> Result<Since> {
         let raw = raw.trim();
-        if let Some(ms) = crate::time::parse_duration(raw, false)
+        if let Some(ms) = crate::time::parse_duration(raw, true)
             .ok()
             .and_then(|secs| secs.checked_mul(1000))
         {
@@ -115,7 +115,7 @@ impl Since {
             return Ok(Since::After(raw.to_ascii_uppercase()));
         }
         Err(Error::Invalid(format!(
-            "invalid since {raw:?}: use a duration like 30m or 2h, an RFC 3339 time, or an event id"
+            "invalid since {raw:?}: use a duration like 3600 (bare seconds), 90m or 2h, an RFC 3339 time, or an event id"
         )))
     }
 }
@@ -689,9 +689,62 @@ pub(crate) fn item(conn: &Connection, row: EventRow) -> Result<ActivityItem> {
                 json!({ "event_id": shown(128) }),
             )
         }
-        // A queue kind this build does not know must never fall through to the payload.
-        other if other.starts_with("queue.") => (format!("{actor}: {other}"), json!({})),
-        other => (format!("{actor}: {other}"), p.clone()),
+        // Local-only actor contract records. Their payloads name exact local paths,
+        // private outbox and inbox directories and participant ids: a line names the
+        // actor and the verb, and `refs` holds public ids only.
+        "contract.enrolled" => ("a participant enrolled".to_string(), json!({})),
+        "actor.registered" => (
+            format!("{actor} registered as a contract actor"),
+            json!({ "actor_id": s("actor_id") }),
+        ),
+        "lease.checked_out" => {
+            let kind = match s("subject_kind").as_str() {
+                "file" => "file",
+                "presence" => "presence",
+                "resource" => "resource",
+                "queue" => "queue",
+                "request" => "request",
+                "wake" => "wake",
+                "delivery" => "delivery",
+                _ => "other",
+            };
+            (
+                format!("{actor} checked out a {kind} lease"),
+                json!({ "lease_id": s("lease_id") }),
+            )
+        }
+        "lease.renewed" => (
+            format!("{actor} renewed a lease"),
+            json!({ "lease_id": s("lease_id") }),
+        ),
+        "lease.released" => {
+            let count = p
+                .get("lease_ids")
+                .and_then(Value::as_array)
+                .map_or(1, Vec::len);
+            let reason = match s("reason").as_str() {
+                "explicit" => "explicit",
+                "session_end" => "session_end",
+                _ => "other",
+            };
+            (
+                format!("{actor} released {count} lease(s): {reason}"),
+                json!({}),
+            )
+        }
+        "edit.completed" => {
+            let outcome = match s("outcome").as_str() {
+                "success" => "success",
+                "failed_execution" => "failed_execution",
+                "permission_denied" => "permission_denied",
+                _ => "unknown",
+            };
+            (format!("{actor} finished an edit: {outcome}"), json!({}))
+        }
+        "session.closed" => (format!("{actor} closed its session"), json!({})),
+        "session.resumed" => (format!("{actor} resumed its session"), json!({})),
+        // A kind this build does not know must never fall through to the payload.
+        other => (format!("{actor}: {other}"), json!({})),
     };
     // Merged feed: events from other nodes carry their node's name.
     let foreign: Option<String> = conn
@@ -828,21 +881,28 @@ fn kind_matches(kinds: &[ActivityKind], kind: &str) -> bool {
     kinds.is_empty() || kinds.contains(&ActivityKind::of_event(kind))
 }
 
+/// Records of this node's private actor contract (SPEC-B7): enrolment, actor
+/// registration, leases, edit outcomes and an actor session's close and resume. Their
+/// payloads name exact local paths, private outbox and inbox directories and
+/// participant ids, so they never federate and never reach a remote reader.
+pub(crate) fn is_local_only(kind: &str) -> bool {
+    matches!(
+        kind.split('.').next().unwrap_or_default(),
+        "contract" | "actor" | "lease" | "edit"
+    ) || matches!(kind, "session.closed" | "session.resumed")
+}
+
 /// Events after `since`, oldest first; without `since`, the newest `limit` events.
+/// `shared` leaves out the node's local-only records, for a remote reader.
 fn read_events(
     conn: &Connection,
     since: Option<&Since>,
     kinds: &[ActivityKind],
     limit: u32,
+    shared: bool,
 ) -> Result<Vec<EventRow>> {
     let after_seq: Option<i64> = match since {
-        Some(Since::After(id)) => Some(
-            conn.query_row("SELECT seq FROM events WHERE event_id = ?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?
-            .ok_or_else(|| Error::NotFound(format!("unknown event id {id:?}")))?,
-        ),
+        Some(Since::After(id)) => Some(require_event_seq(conn, id)?),
         _ => None,
     };
     let since_ts = match since {
@@ -861,7 +921,7 @@ fn read_events(
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         let kind: String = r.get(4)?;
-        if !kind_matches(kinds, &kind) {
+        if !kind_matches(kinds, &kind) || (shared && is_local_only(&kind)) {
             continue;
         }
         out.push(EventRow {
@@ -885,13 +945,23 @@ fn read_events(
 impl Store {
     /// Read the activity feed.
     pub fn activity(&self, query: ActivityQuery) -> Result<ActivityFeed> {
+        self.feed(query, false)
+    }
+
+    /// Read the activity feed as a remote reader sees it: the node's local-only actor
+    /// contract records are left out.
+    pub fn shared_activity(&self, query: ActivityQuery) -> Result<ActivityFeed> {
+        self.feed(query, true)
+    }
+
+    fn feed(&self, query: ActivityQuery, shared: bool) -> Result<ActivityFeed> {
         let limit = match query.limit {
             0 => 50,
             n => n.min(MAX_LIMIT),
         };
         self.sweep()?;
         self.read(|conn| {
-            let rows = read_events(conn, query.since.as_ref(), &query.kinds, limit)?;
+            let rows = read_events(conn, query.since.as_ref(), &query.kinds, limit, shared)?;
             let items = rows
                 .into_iter()
                 .map(|r| item(conn, r))
@@ -922,7 +992,7 @@ impl Store {
                     .optional()?
                     .ok_or_else(|| Error::NotFound(format!("unknown event id {id:?}")))?,
             };
-            let rows = read_events(conn, Some(&since), &[], u32::MAX)?;
+            let rows = read_events(conn, Some(&since), &[], u32::MAX, false)?;
             let mut counts: BTreeMap<String, u32> = BTreeMap::new();
             for r in &rows {
                 *counts

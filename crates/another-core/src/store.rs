@@ -24,6 +24,71 @@ pub const BACKUP_DIR: &str = "backups";
 
 static ALLOW_DEV_MIGRATE: AtomicBool = AtomicBool::new(false);
 
+/// Create with owner-only permissions before any secret bytes are written.
+fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static TIGHTEN_ERROR: std::cell::Cell<Option<std::io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Make later tighten attempts fail as this I/O error, so tests can cover a
+/// chmod the owner or the filesystem refuses. Call with `None` to restore
+/// normal tightening.
+#[cfg(feature = "test-support")]
+pub fn force_tighten_error(kind: Option<std::io::ErrorKind>) {
+    TIGHTEN_ERROR.with(|cell| cell.set(kind));
+}
+
+/// Make `path` owner-only (0600). If chmod is refused, continue with a warning
+/// unless the file is already world-readable, in which case opening must fail.
+#[cfg(unix)]
+fn tighten_owner_only(path: &Path) -> crate::error::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod = || {
+        #[cfg(feature = "test-support")]
+        if let Some(kind) = TIGHTEN_ERROR.with(|cell| cell.get()) {
+            return Err(std::io::Error::from(kind));
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    };
+    match chmod() {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            let meta = match std::fs::metadata(path) {
+                Ok(meta) => meta,
+                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e2) => return Err(e2.into()),
+            };
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o004 != 0 {
+                return Err(crate::error::Error::Invalid(format!(
+                    "{} is world-readable (mode {mode:04o}) and could not be tightened: {e}",
+                    path.display()
+                )));
+            }
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                mode = format!("{mode:04o}"),
+                "could not tighten file mode; continuing because it is not world-readable"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Let this process, when it is a development build, migrate a home that a development build
 /// did not create. The CLI calls this for `--dev-migrate`.
 pub fn allow_dev_migrate() {
@@ -176,9 +241,10 @@ impl HomeOrigin {
 
     fn write(&self, home: &Path) -> Result<()> {
         let path = home.join(ORIGIN_FILE);
-        let staged = home.join(format!("{ORIGIN_FILE}.{}.tmp", std::process::id()));
+        let staged = home.join(format!("{ORIGIN_FILE}.{}.tmp", ulid::Ulid::new()));
         let bytes = serde_json::to_vec_pretty(self)?;
-        std::fs::write(&staged, bytes)
+        private_file(&staged)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
             .and_then(|()| std::fs::rename(&staged, &path))
             .map_err(|e| {
                 let _ = std::fs::remove_file(&staged);
@@ -268,11 +334,139 @@ pub fn default_home() -> Result<PathBuf> {
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<Inner>,
+    io_deadline: Option<Instant>,
+    caller: Caller,
+}
+
+/// Who a mutation through this handle acts as. Plain names are selectors, never
+/// authority: they mutate only through an explicit [`Store::unguarded_repair`] handle.
+/// A minted actor's proof travels as this typed value, never inside a name field.
+#[derive(Clone, Default)]
+pub(crate) enum Caller {
+    #[default]
+    Guarded,
+    Repair,
+    Actor(Arc<crate::ActorProof>),
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static EXPIRE_AUDIT_BUDGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AUDIT_BUDGET_NOW: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// In tests, treat every stored refusal timestamp as outside the 60s window
+/// on the next flush or unauthenticated audit write, so the suppressed-count
+/// path can be exercised without waiting.
+#[cfg(feature = "test-support")]
+pub fn force_unauthenticated_audit_window_elapsed() {
+    EXPIRE_AUDIT_BUDGET.with(|cell| cell.set(true));
+}
+
+/// Pin the unauthenticated audit budget's clock in tests so a 60s window can
+/// close without waiting. Dropping the guard restores wall time.
+#[cfg(feature = "test-support")]
+pub struct UnauthenticatedAuditClock {
+    _private: (),
+}
+
+#[cfg(feature = "test-support")]
+impl UnauthenticatedAuditClock {
+    pub fn pin(now: Instant) -> Self {
+        AUDIT_BUDGET_NOW.with(|cell| cell.set(Some(now)));
+        Self { _private: () }
+    }
+
+    pub fn set(&self, now: Instant) {
+        AUDIT_BUDGET_NOW.with(|cell| cell.set(Some(now)));
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for UnauthenticatedAuditClock {
+    fn drop(&mut self) {
+        AUDIT_BUDGET_NOW.with(|cell| cell.set(None));
+    }
+}
+
+fn take_audit_window_elapsed() -> bool {
+    #[cfg(feature = "test-support")]
+    {
+        EXPIRE_AUDIT_BUDGET.with(|cell| cell.replace(false))
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        false
+    }
+}
+
+fn budget_now() -> Instant {
+    #[cfg(feature = "test-support")]
+    {
+        AUDIT_BUDGET_NOW.with(|cell| cell.get().unwrap_or_else(Instant::now))
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        Instant::now()
+    }
+}
+
+fn expire_unauthenticated_budget(
+    budget: &mut UnauthenticatedAuditBudget,
+    now: Instant,
+    force: bool,
+    window: Duration,
+) {
+    while budget
+        .recent
+        .front()
+        .is_some_and(|at| force || now.duration_since(*at) >= window)
+    {
+        budget.recent.pop_front();
+    }
+}
+
+fn summary_is_due(
+    budget: &UnauthenticatedAuditBudget,
+    now: Instant,
+    force: bool,
+    window: Duration,
+) -> bool {
+    if budget.suppressed == 0 {
+        return false;
+    }
+    if force {
+        return true;
+    }
+    match budget.last_summary {
+        Some(at) => now.duration_since(at) >= window,
+        None => budget
+            .first_suppressed_at
+            .is_some_and(|at| now.duration_since(at) >= window),
+    }
+}
+
+fn audit_budget_detail(omitted: u64) -> String {
+    if omitted == 1 {
+        "1 unauthenticated refusal was omitted in the last 60 seconds".into()
+    } else {
+        format!("{omitted} unauthenticated refusals were omitted in the last 60 seconds")
+    }
+}
+
+/// Shared 32-row / 60s budget for unauthenticated refusal audits, plus a
+/// count of refusals omitted since the last summary.
+struct UnauthenticatedAuditBudget {
+    recent: std::collections::VecDeque<Instant>,
+    suppressed: u64,
+    last_summary: Option<Instant>,
+    first_suppressed_at: Option<Instant>,
 }
 
 struct Inner {
     conn: Mutex<Connection>,
-    unauthenticated_audits: Mutex<std::collections::VecDeque<Instant>>,
+    unauthenticated_audits: Mutex<UnauthenticatedAuditBudget>,
     node_id: String,
     key: ed25519_dalek::SigningKey,
     clock: Clock,
@@ -356,6 +550,21 @@ impl Store {
             std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))?;
         }
         let path = home.join(DB_FILE);
+        // SQLite inherits the database's mode for new WAL and shared-memory files.
+        // Set it before opening SQLite, which can create those files immediately.
+        match private_file(&path) {
+            Ok(_) => (),
+            // Do not open and close an existing database file here: on Unix that
+            // would release this process's SQLite locks on its other connections.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+        #[cfg(unix)]
+        {
+            for name in [DB_FILE, "another.db-wal", "another.db-shm", ORIGIN_FILE] {
+                tighten_owner_only(&home.join(name))?;
+            }
+        }
         let conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
@@ -506,9 +715,16 @@ impl Store {
         let secret = secret
             .ok_or_else(|| Error::Invalid("node key missing; a normal open creates it".into()))?;
         Ok(Store {
+            io_deadline: None,
+            caller: Caller::Guarded,
             inner: Arc::new(Inner {
                 conn: Mutex::new(conn),
-                unauthenticated_audits: Mutex::new(std::collections::VecDeque::new()),
+                unauthenticated_audits: Mutex::new(UnauthenticatedAuditBudget {
+                    recent: std::collections::VecDeque::new(),
+                    suppressed: 0,
+                    last_summary: None,
+                    first_suppressed_at: None,
+                }),
                 node_id,
                 key: crate::crypto::decode_secret(&secret)?,
                 clock: Clock::System,
@@ -533,9 +749,16 @@ impl Store {
         migrate(&mut conn, path.as_deref(), &build, clock.now())?;
         let (node_id, key) = ensure_local_node(&mut conn, clock.now())?;
         Ok(Store {
+            io_deadline: None,
+            caller: Caller::Guarded,
             inner: Arc::new(Inner {
                 conn: Mutex::new(conn),
-                unauthenticated_audits: Mutex::new(std::collections::VecDeque::new()),
+                unauthenticated_audits: Mutex::new(UnauthenticatedAuditBudget {
+                    recent: std::collections::VecDeque::new(),
+                    suppressed: 0,
+                    last_summary: None,
+                    first_suppressed_at: None,
+                }),
                 node_id,
                 key,
                 clock,
@@ -608,49 +831,206 @@ impl Store {
 
     /// Record a bounded sample of unauthenticated failures. The budget is shared by Store
     /// clones and uses monotonic time, so callers cannot multiply it with arbitrary sources.
+    /// When 60s have passed since the first omitted refusal (or since the last
+    /// summary), the next audit write flushes one summary of omitted refusals
+    /// (at most one summary per 60s), even if refusals are still arriving. A
+    /// summary write failure restores the omitted count and does not skip a
+    /// refusal that still has a budget slot.
     pub fn record_unauthenticated_audit(&self, entry: crate::tokens::AuditRecord) -> Result<()> {
+        let force = take_audit_window_elapsed();
+        let flush_err = self.flush_unauthenticated_audit_summary(force).err();
+        if self.try_reserve_unauthenticated_audit_slot() {
+            self.write_audit_row(entry)?;
+        }
+        if let Some(err) = flush_err {
+            tracing::warn!(
+                error = %err,
+                "could not write the unauthenticated audit budget summary; omitted count was kept"
+            );
+        }
+        Ok(())
+    }
+
+    /// Flush a due omitted-refusal summary, if any. Called from unauthenticated
+    /// refusals, any other audit write, and tests. Isolated `ANOTHER_HOME` only.
+    pub fn flush_unauthenticated_audit_budget(&self) -> Result<()> {
+        self.flush_unauthenticated_audit_summary(take_audit_window_elapsed())
+    }
+
+    fn flush_unauthenticated_audit_summary(&self, force_elapsed: bool) -> Result<()> {
         const WINDOW: Duration = Duration::from_secs(60);
         const MAX_ROWS: usize = 32;
-        let now = Instant::now();
-        {
-            let mut recent = self
+        let now = budget_now();
+        let reserved = {
+            let mut budget = self
                 .inner
                 .unauthenticated_audits
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while recent
-                .front()
-                .is_some_and(|at| now.duration_since(*at) >= WINDOW)
-            {
-                recent.pop_front();
-            }
-            if recent.len() >= MAX_ROWS {
+            expire_unauthenticated_budget(&mut budget, now, force_elapsed, WINDOW);
+            if !summary_is_due(&budget, now, force_elapsed, WINDOW) {
                 return Ok(());
             }
-            recent.push_back(now);
+            if budget.recent.len() >= MAX_ROWS {
+                return Ok(());
+            }
+            let omitted = budget.suppressed;
+            let previous_last = budget.last_summary;
+            let previous_first = budget.first_suppressed_at;
+            budget.recent.push_back(now);
+            budget.suppressed = 0;
+            budget.last_summary = Some(now);
+            budget.first_suppressed_at = None;
+            Some((omitted, previous_last, previous_first))
+        };
+        let Some((omitted, previous_last, previous_first)) = reserved else {
+            return Ok(());
+        };
+        tracing::warn!(
+            omitted,
+            max_rows = MAX_ROWS,
+            window_secs = WINDOW.as_secs(),
+            "unauthenticated refusal audit window closed; omitted refusals are summarized"
+        );
+        let row = crate::tokens::AuditRecord {
+            operation: "audit.budget".into(),
+            outcome: "omitted".into(),
+            detail: Some(audit_budget_detail(omitted)),
+            ..Default::default()
+        };
+        match self.write_audit_row(row) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let mut budget = self
+                    .inner
+                    .unauthenticated_audits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(at) = budget.recent.back() {
+                    if *at == now {
+                        budget.recent.pop_back();
+                    }
+                }
+                budget.suppressed = budget.suppressed.saturating_add(omitted);
+                budget.last_summary = previous_last;
+                if budget.first_suppressed_at.is_none() {
+                    budget.first_suppressed_at = previous_first;
+                }
+                Err(err)
+            }
         }
-        self.record_audit(entry)
+    }
+
+    fn try_reserve_unauthenticated_audit_slot(&self) -> bool {
+        const WINDOW: Duration = Duration::from_secs(60);
+        const MAX_ROWS: usize = 32;
+        let now = budget_now();
+        let mut budget = self
+            .inner
+            .unauthenticated_audits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        expire_unauthenticated_budget(&mut budget, now, false, WINDOW);
+        if budget.recent.len() >= MAX_ROWS {
+            budget.suppressed = budget.suppressed.saturating_add(1);
+            if budget.first_suppressed_at.is_none() {
+                budget.first_suppressed_at = Some(now);
+            }
+            if budget.suppressed == 1 {
+                tracing::warn!(
+                    max_rows = MAX_ROWS,
+                    window_secs = WINDOW.as_secs(),
+                    "unauthenticated refusal audit budget exhausted; further refusals in this window are omitted"
+                );
+            }
+            return false;
+        }
+        budget.recent.push_back(now);
+        true
+    }
+
+    /// Insert one audit_log row. Does not touch the unauthenticated budget.
+    pub(crate) fn write_audit_row(&self, entry: crate::tokens::AuditRecord) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO audit_log (node_id, ts, token_id, agent, operation, outcome, detail, remote)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    tx.node_id,
+                    tx.now,
+                    entry.token_id,
+                    entry.agent,
+                    entry.operation,
+                    entry.outcome,
+                    entry.detail,
+                    entry.remote
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// Run a read-only closure against the connection.
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = self.lock();
+        self.limit_io_wait(&conn)?;
         f(&conn)
     }
 
     /// Run `f` inside an immediate write transaction; commits on `Ok`.
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
         let mut conn = self.lock();
+        self.limit_io_wait(&conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ctx = Tx {
             tx,
             node_id: &self.inner.node_id,
             now: self.inner.clock.now(),
             key: &self.inner.key,
+            caller: &self.caller,
         };
+        crate::actor_leases::sync_projections(&ctx)?;
         let out = f(&ctx)?;
+        crate::actor_leases::sync_projections(&ctx)?;
         ctx.tx.commit()?;
         Ok(out)
+    }
+
+    /// A handle on which plain agent names may mutate pre-contract records. Only an
+    /// explicit operator `--unguarded-repair` path takes it; a minted actor's name or
+    /// id still refuses `NO_ACTOR` on it.
+    pub fn unguarded_repair(&self) -> Store {
+        Store {
+            caller: Caller::Repair,
+            ..self.clone()
+        }
+    }
+
+    /// A handle whose mutations act as the actor that `proof` authenticates. Each
+    /// mutation revalidates the proof inside its own transaction.
+    pub(crate) fn with_actor(&self, proof: &crate::ActorProof) -> Store {
+        Store {
+            caller: Caller::Actor(Arc::new(proof.clone())),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn caller(&self) -> &Caller {
+        &self.caller
+    }
+
+    /// Bound subsequent connection waits to the remainder of one hook action.
+    /// This is an IO budget, never an ownership duration.
+    pub fn with_io_deadline(mut self, deadline: Instant) -> Self {
+        self.io_deadline = Some(deadline);
+        self
+    }
+
+    fn limit_io_wait(&self, conn: &Connection) -> Result<()> {
+        if let Some(deadline) = self.io_deadline {
+            conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -669,6 +1049,7 @@ pub(crate) struct Tx<'a> {
     pub node_id: &'a str,
     pub now: i64,
     pub key: &'a ed25519_dalek::SigningKey,
+    pub caller: &'a Caller,
 }
 
 impl std::ops::Deref for Tx<'_> {
@@ -726,6 +1107,23 @@ impl Tx<'_> {
 /// A fresh ULID string.
 pub fn new_id() -> String {
     ulid::Ulid::new().to_string()
+}
+
+/// Sequence number of the event with `event_id`, or `None` when no such event exists.
+pub(crate) fn event_seq(conn: &Connection, event_id: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT seq FROM events WHERE event_id = ?1",
+            [event_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Sequence number of the event with `event_id`, or [`Error::NotFound`] when missing.
+pub(crate) fn require_event_seq(conn: &Connection, event_id: &str) -> Result<i64> {
+    event_seq(conn, event_id)?
+        .ok_or_else(|| Error::NotFound(format!("unknown event id {event_id:?}")))
 }
 
 const MIGRATIONS: &[&str] = &[
@@ -1055,7 +1453,8 @@ CREATE INDEX announcements_by_fingerprint ON announcements(agent_id, fingerprint
     // The work queue (queue.rs, docs/QUEUE.md). Node-local in v0.1.0: `node_id` is the home
     // node of an item and `seq` its display number (`Q12`). The CHECK constraints keep the
     // approval rules below the code: a ready or claimed row always carries who admitted it
-    // and when, and a security or data-loss row is never admitted by a delegate.
+    // and when. Through v18 a security or data-loss row could not be admitted by a
+    // delegate; v19 drops that CHECK (D115).
     // `queue_sessions` is created here and first written by session binding.
     r#"
 CREATE TABLE queue_items (
@@ -1180,6 +1579,179 @@ CREATE TABLE transport_sessions (
 ALTER TABLE project_repos ADD COLUMN checkout TEXT NOT NULL DEFAULT '';
 UPDATE hold_waits SET blockers = '[]';
 "#,
+    // The nonces of version 2 signed requests a hub accepted, so each is served once
+    // (federation.rs, `verify_and_consume_peer_request`). Hub-local, never built from
+    // events, and kept through a revoke and a re-pair of the node.
+    r#"
+CREATE TABLE fed_request_nonces (
+    node_id      TEXT    NOT NULL,
+    nonce        TEXT    NOT NULL,
+    request_time INTEGER NOT NULL,
+    seen_at      INTEGER NOT NULL,
+    PRIMARY KEY (node_id, nonce)
+);
+CREATE INDEX fed_request_nonces_time ON fed_request_nonces (node_id, request_time);
+"#,
+    // B7 cutover: legacy names do not adopt minted actors or carry claims across it.
+    // The existing migration runner backs up on disk and commits this as one step.
+    r#"
+CREATE TABLE contract_participants (
+    participant_id TEXT PRIMARY KEY,
+    proof_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE session_scopes (
+    scope_id TEXT PRIMARY KEY,
+    parent_scope_id TEXT REFERENCES session_scopes(scope_id),
+    parent_epoch INTEGER,
+    epoch INTEGER NOT NULL CHECK (epoch > 0),
+    opened_at INTEGER NOT NULL,
+    closed_at INTEGER
+);
+CREATE TABLE contract_actors (
+    actor_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    participant_id TEXT NOT NULL REFERENCES contract_participants(participant_id),
+    native_key TEXT NOT NULL,
+    parent_actor_id TEXT REFERENCES contract_actors(actor_id),
+    session_scope_id TEXT NOT NULL REFERENCES session_scopes(scope_id),
+    proof_hash TEXT NOT NULL,
+    last_actor_activity_at INTEGER NOT NULL,
+    reminded_activity_at INTEGER,
+    retired_at INTEGER,
+    UNIQUE (participant_id, native_key)
+);
+CREATE TABLE right_leases (
+    lease_id TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    owner_actor_id TEXT NOT NULL REFERENCES contract_actors(actor_id),
+    subject_kind TEXT NOT NULL CHECK (subject_kind IN ('file', 'presence', 'resource', 'queue', 'request', 'wake', 'delivery')),
+    subject_key TEXT NOT NULL,
+    session_scope_id TEXT NOT NULL REFERENCES session_scopes(scope_id),
+    session_epoch INTEGER NOT NULL,
+    last_update_at INTEGER NOT NULL,
+    ttl_seconds INTEGER NOT NULL CHECK (ttl_seconds BETWEEN 30 AND 86400),
+    expires_at INTEGER NOT NULL,
+    released_at INTEGER,
+    evidence_source TEXT NOT NULL,
+    release_reason TEXT,
+    UNIQUE (subject_kind, subject_key, generation)
+);
+CREATE INDEX right_leases_subject ON right_leases(subject_kind, subject_key, expires_at);
+CREATE INDEX right_leases_scope ON right_leases(session_scope_id, session_epoch);
+CREATE TABLE lease_projections (
+    projection_id TEXT PRIMARY KEY,
+    lease_id TEXT NOT NULL REFERENCES right_leases(lease_id)
+);
+CREATE TABLE contract_receipts (
+    actor_id TEXT NOT NULL REFERENCES contract_actors(actor_id),
+    session_epoch INTEGER NOT NULL,
+    request_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    result TEXT NOT NULL,
+    PRIMARY KEY (actor_id, session_epoch, request_id)
+);
+CREATE TABLE actor_operations (
+    actor_id TEXT NOT NULL REFERENCES contract_actors(actor_id),
+    session_epoch INTEGER NOT NULL,
+    call_id TEXT NOT NULL,
+    targets TEXT NOT NULL,
+    admitted_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    result TEXT,
+    PRIMARY KEY (actor_id, session_epoch, call_id)
+);
+UPDATE holds SET released_at = renewed_at, release_reason = 'contract_cutover' WHERE released_at IS NULL;
+UPDATE resource_leases SET released_at = renewed_at, release_reason = 'contract_cutover' WHERE released_at IS NULL;
+UPDATE queue_items SET state = 'ready', claimer_id = NULL, claimed_at = NULL, claim_session = NULL WHERE state = 'claimed';
+DELETE FROM queue_sessions;
+DELETE FROM hold_waits;
+DELETE FROM queue_settings WHERE key = 'grace_seconds';
+"#,
+    // Native outbox grants bind one sender and recipient to the actor epochs
+    // authorized for the delivery. These grants stay local, never event-built.
+    r#"
+CREATE TABLE native_outbox_grants (
+    grant_id        TEXT PRIMARY KEY,
+    sender_id       TEXT NOT NULL REFERENCES contract_actors(actor_id),
+    sender_epoch    INTEGER NOT NULL CHECK (sender_epoch > 0),
+    recipient_id    TEXT NOT NULL REFERENCES contract_actors(actor_id),
+    recipient_epoch INTEGER NOT NULL CHECK (recipient_epoch > 0),
+    UNIQUE (sender_id, sender_epoch, recipient_id, recipient_epoch)
+);
+"#,
+    // Local Codex inbox-hook policy and one pending native call per live actor epoch.
+    // These records are private delivery coordination state and never federate.
+    r#"
+CREATE TABLE native_codex_inbox_policy (
+    slot       INTEGER PRIMARY KEY CHECK (slot = 1),
+    generation TEXT NOT NULL
+);
+CREATE TABLE native_codex_inbox_latest (
+    actor_id     TEXT NOT NULL REFERENCES contract_actors(actor_id),
+    session_epoch INTEGER NOT NULL CHECK (session_epoch > 0),
+    generation   TEXT NOT NULL,
+    native_call  TEXT NOT NULL,
+    admission_id TEXT NOT NULL,
+    consumed     INTEGER NOT NULL CHECK (consumed IN (0, 1)),
+    PRIMARY KEY (actor_id, session_epoch)
+);
+"#,
+    // Home-local native ready-work access policy. It is deliberately absent from event
+    // projections and federation; enabling it grants one fixed queue scope per home.
+    r#"
+CREATE TABLE native_ready_policy (
+    slot       INTEGER PRIMARY KEY,
+    scope      TEXT NOT NULL,
+    generation TEXT NOT NULL
+);
+"#,
+    // v19 (D115): a keyed delegate may admit a security or data-loss item. The table is
+    // rebuilt without the CHECK that limited those rows to the owner; the other approval
+    // CHECKs stay. Rows are copied with their seq values; AUTOINCREMENT follows the rename.
+    r#"
+CREATE TABLE queue_items_new (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id         TEXT NOT NULL UNIQUE,
+    node_id         TEXT NOT NULL REFERENCES nodes(node_id),
+    state           TEXT NOT NULL CHECK (state IN ('proposed','ready','claimed','done')),
+    kind            TEXT NOT NULL CHECK (kind IN ('work','security','data_loss')),
+    title           TEXT NOT NULL,
+    body            TEXT NOT NULL DEFAULT '',
+    scope           TEXT,
+    done_condition  TEXT,
+    priority        INTEGER NOT NULL DEFAULT 2 CHECK (priority IN (1, 2)),
+    for_agent       TEXT REFERENCES agents(agent_id),
+    skip_agent      TEXT REFERENCES agents(agent_id),
+    proposed_by     TEXT REFERENCES agents(agent_id),
+    proposed_at     INTEGER NOT NULL,
+    admit_authority TEXT CHECK (admit_authority IN ('owner','delegate')),
+    admitted_by     TEXT REFERENCES agents(agent_id),
+    admitted_at     INTEGER,
+    claimer_id      TEXT REFERENCES agents(agent_id),
+    claimed_at      INTEGER,
+    claim_session   TEXT,
+    outcome         TEXT CHECK (outcome IN ('completed','rejected')),
+    result_summary  TEXT,
+    result_kind     TEXT CHECK (result_kind IN ('pr','commit','file')),
+    result_ref      TEXT,
+    closed_by       TEXT REFERENCES agents(agent_id),
+    closed_at       INTEGER,
+    updated_at      INTEGER NOT NULL,
+    CHECK (state NOT IN ('ready','claimed') OR (admit_authority IS NOT NULL
+           AND admitted_at IS NOT NULL AND scope IS NOT NULL AND done_condition IS NOT NULL)),
+    CHECK (admit_authority IS NULL OR (admit_authority = 'delegate') = (admitted_by IS NOT NULL)),
+    CHECK ((state = 'claimed') = (claimer_id IS NOT NULL)),
+    CHECK ((state = 'done') = (outcome IS NOT NULL)),
+    CHECK (outcome IS NOT 'completed' OR (result_summary IS NOT NULL
+           AND result_kind IS NOT NULL AND result_ref IS NOT NULL AND admitted_at IS NOT NULL))
+);
+INSERT INTO queue_items_new SELECT * FROM queue_items;
+DROP TABLE queue_items;
+ALTER TABLE queue_items_new RENAME TO queue_items;
+CREATE INDEX queue_ready   ON queue_items(state, priority, admitted_at, seq);
+CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
+"#,
 ];
 
 /// Switch to WAL. While several connections convert a new database at once, SQLite answers
@@ -1215,12 +1787,27 @@ fn migrate(conn: &mut Connection, db: Option<&Path>, build: &Build, now: i64) ->
     let latest = MIGRATIONS.len() as i64;
     // An in-memory database has no home: nothing to protect and nowhere to record it.
     let home = db.and_then(Path::parent);
+    // v19 rebuilds queue_items. SQLite ignores a change to the foreign_keys pragma
+    // inside a transaction, so it is turned off before the lock when a migration may
+    // run, and back on after the transaction has closed.
+    let hinted: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let rebuild = hinted < latest;
+    if rebuild {
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
+    }
+    let restore_fk = |conn: &Connection| -> Result<()> {
+        if rebuild {
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+        }
+        Ok(())
+    };
     // Read the version inside the write transaction: another process may have migrated
     // while this one waited for the lock (several sessions opening a new home at once).
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (current, origin) = refuse(&tx, home, build, Mark::Forget)?;
     if current == latest {
         drop(tx);
+        restore_fk(conn)?;
         if let Some(home) = home {
             remember(conn, home, build, now);
         }
@@ -1236,8 +1823,14 @@ fn migrate(conn: &mut Connection, db: Option<&Path>, build: &Build, now: i64) ->
         })?;
         taken = Some((home, path));
     }
-    let migrated =
-        apply_pending(&tx, home, build, origin, current, now).and_then(|()| Ok(tx.commit()?));
+    let migrated = match apply_pending(&tx, home, build, origin, current, now) {
+        Ok(()) => tx.commit().map_err(Into::into),
+        Err(e) => {
+            drop(tx);
+            Err(e)
+        }
+    };
+    restore_fk(conn)?;
     let Some((home, path)) = taken else {
         return migrated;
     };
@@ -1552,6 +2145,14 @@ const CATALOGS: &[&str] = &[
     "b07ccde4e870699aff968c4508b5944ac3cc5ae157acfb336bfdc3a16e5f6325",
     "fce5179014aaff7d53c71882bfe3870e21d1ff697464193ebeb2c1512327a89a",
     "64dbec6f2d3fd1bbe217ca67bfa028fd5d918904278683eefa7032ed96e89c9e",
+    "f65ca9ad576af350c6cfe28f6dd3a1d9a30b1cc10c6f55fb23ae753defd486d0",
+    "ebf54c188d1644e018652cf19bbb1e741b035374d713e2f1580e9b386491fc7f",
+    "9addd023fb91e528e8a9bb2fd0acebf19919fa0cdc92f8b8efd95c1c3affbfac",
+    "88ce6c494f0771177aa46de9bd83b48f231bab76cec60249a65e0288cab4c722",
+    "9f839203f0aabbb8ee9623ebfe95624d0de61efc587fc0cd51ad171548e82292",
+    // v19 drops a CHECK on queue_items; CHECKs are not in the catalog shape, so the digest
+    // is v18's.
+    "9f839203f0aabbb8ee9623ebfe95624d0de61efc587fc0cd51ad171548e82292",
 ];
 
 /// The digest this build holds for schema `version`.
@@ -1745,6 +2346,7 @@ fn ensure_local_node(
             node_id: &node_id,
             now,
             key: &key,
+            caller: &Caller::Guarded,
         };
         ctx.emit(
             "system",
@@ -1935,8 +2537,9 @@ mod upgrade_tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
 
-        // Populate a home through the API, using only what v8 already had.
-        let store = Store::open(&home).unwrap();
+        // Populate a home through the API, using only what v8 already had. Plain names
+        // mutate only on the operator repair handle.
+        let store = Store::open(&home).unwrap().unguarded_repair();
         for (name, program) in [("alice", Program::Claude), ("bob", Program::Codex)] {
             store
                 .register_agent(RegisterAgent {
@@ -1993,7 +2596,19 @@ mod upgrade_tests {
         // Take the home back to exactly main's v8 schema, keeping every v8 row.
         let db = Connection::open(home.join(DB_FILE)).unwrap();
         db.execute_batch(
-            "ALTER TABLE project_repos DROP COLUMN checkout;
+            "DROP TABLE native_ready_policy;
+             DROP TABLE native_codex_inbox_latest;
+             DROP TABLE native_codex_inbox_policy;
+             DROP TABLE lease_projections;
+             DROP TABLE actor_operations;
+             DROP TABLE contract_receipts;
+             DROP TABLE right_leases;
+             DROP TABLE native_outbox_grants;
+             DROP TABLE contract_actors;
+             DROP TABLE session_scopes;
+             DROP TABLE contract_participants;
+             DROP TABLE fed_request_nonces;
+             ALTER TABLE project_repos DROP COLUMN checkout;
              DROP TABLE transport_sessions;
              DROP TABLE queue_history;
              DROP TABLE queue_items;
@@ -2054,7 +2669,45 @@ mod upgrade_tests {
             "old claims gain empty columns"
         );
 
-        // The hold survived, and the v9/v10 behaviour works on the upgraded home.
+        // B7 preserves history but never adopts a legacy current claim by name.
+        let reason: String = db
+            .query_row(
+                "SELECT release_reason FROM holds WHERE hold_id = ?1",
+                [&hold.hold_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "contract_cutover");
+        // After cutover a never-minted name is not authority on a normal handle.
+        let checkout = || AcquireHolds {
+            agent: "alice".into(),
+            project: project.clone(),
+            paths: vec!["src/a.rs".into()],
+            ttl_seconds: Some(600),
+            exclusive: true,
+            reason: Some("new checkout".into()),
+            repo_wide: false,
+        };
+        match store.acquire_holds(checkout()) {
+            Err(Error::Forbidden(m)) => assert!(m.starts_with("NO_ACTOR"), "{m}"),
+            other => panic!("a plain name took a hold after cutover: {:?}", other.ok()),
+        }
+        // The rest is explicit operator repair of pre-contract records.
+        let store = store.unguarded_repair();
+        let hold = store
+            .acquire_holds(AcquireHolds {
+                agent: "alice".into(),
+                project: project.clone(),
+                paths: vec!["src/a.rs".into()],
+                ttl_seconds: Some(600),
+                exclusive: true,
+                reason: Some("new checkout".into()),
+                repo_wide: false,
+            })
+            .unwrap()
+            .granted
+            .remove(0);
+        // The prior linked-release behaviour still works on a fresh checkout.
         let blocked = store
             .guard_edit("bob", &project, &["src/a.rs".into()], "editing (auto)")
             .unwrap();

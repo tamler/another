@@ -18,6 +18,13 @@ const START_MS: i64 = 1_800_000_000_000;
 const GRACE_MS: i64 = 86_400_000;
 const WAIT_LIMIT: Duration = Duration::from_secs(12);
 
+// These fixtures exercise the queue and hold invariants for legacy records.
+fn open_fixture(home: &Path) -> Store {
+    Store::open(home)
+        .expect("open shared evaluation home")
+        .unguarded_repair()
+}
+
 fn tempdir() -> tempfile::TempDir {
     if let Some(root) = std::env::var_os("ANOTHER_EVAL_ROOT") {
         tempfile::Builder::new()
@@ -129,8 +136,7 @@ fn queue_next_race_child() {
         wait_file(&rendezvous.join("go"), Instant::now() + WAIT_LIMIT),
         "timed out waiting for race gate"
     );
-    let result = Store::open(&home)
-        .expect("open shared evaluation home")
+    let result = open_fixture(&home)
         .queue_next(&actor)
         .expect("scripted queue_next");
     fs::write(
@@ -148,7 +154,7 @@ fn queue_next_race_child() {
 fn two_agents_racing_next_get_exactly_one_claim() {
     let dir = tempdir();
     let home = dir.path().join("home");
-    let setup = Store::open(&home).unwrap();
+    let setup = open_fixture(&home);
     register(&setup, "racer-a", None);
     register(&setup, "racer-b", None);
     let item = propose(&setup, "racer-a", "one contested item");
@@ -200,7 +206,7 @@ fn overlapping_exclusive_holds_have_exactly_one_winner() {
     let project_path = dir.path().join("checkout");
     fs::create_dir(&project_path).unwrap();
     let project_path = project_path.to_string_lossy().into_owned();
-    let store = Store::open(&home).unwrap();
+    let store = open_fixture(&home);
     register(&store, "holder-a", Some(&project_path));
     register(&store, "holder-b", Some(&project_path));
     let project = store.ensure_project("holder-a", &project_path).unwrap();
@@ -215,7 +221,7 @@ fn overlapping_exclusive_holds_have_exactly_one_winner() {
         let (go_tx, go_rx) = mpsc::channel::<()>();
         gates.push(go_tx);
         joins.push(thread::spawn(move || {
-            let store = Store::open(&home).unwrap();
+            let store = open_fixture(&home);
             ready_tx.send(()).unwrap();
             go_rx
                 .recv_timeout(WAIT_LIMIT)
@@ -265,7 +271,9 @@ fn claim_release_requires_owning_session_end_or_silent_grace() {
     let dir = tempdir();
     let home = dir.path().join("home");
     let (clock, clock_handle) = Clock::manual(START_MS);
-    let store = Store::open_with_clock(&home, clock).unwrap();
+    let store = Store::open_with_clock(&home, clock)
+        .unwrap()
+        .unguarded_repair();
     register(&store, "claimant", None);
     register(&store, "observer", None);
     let session_item = propose(&store, "claimant", "session-bound claim");
@@ -348,15 +356,15 @@ fn admission_racing_next_never_claims_before_admission() {
     for attempt in 0..32 {
         let dir = tempdir();
         let home = dir.path().join("home");
-        let setup = Store::open(&home).unwrap();
+        let setup = open_fixture(&home);
         register(&setup, "admitter", None);
         register(&setup, "worker", None);
         let item = propose(&setup, "admitter", "admission race");
-        let store = Store::open(&home).unwrap();
+        let store = open_fixture(&home);
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
         let (admission_go_tx, admission_go_rx) = mpsc::channel::<()>();
         let admission_item = item.clone();
-        let admission_store = Store::open(&home).unwrap();
+        let admission_store = open_fixture(&home);
         let admission_ready = ready_tx.clone();
         let admission = thread::spawn(move || {
             admission_ready.send(()).unwrap();
@@ -371,7 +379,7 @@ fn admission_racing_next_never_claims_before_admission() {
                 )
                 .unwrap();
         });
-        let next_store = Store::open(&home).unwrap();
+        let next_store = open_fixture(&home);
         let next_ready = ready_tx.clone();
         let (next_go_tx, next_go_rx) = mpsc::channel::<()>();
         let next = thread::spawn(move || {

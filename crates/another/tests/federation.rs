@@ -15,7 +15,7 @@ struct Node {
 
 fn node(name: &str) -> Node {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let store = Store::open(dir.path()).unwrap().unguarded_repair();
     store.set_node_name(name).unwrap();
     Node { _dir: dir, store }
 }
@@ -57,6 +57,7 @@ fn start_served(name: &str) -> Hub {
         .unwrap();
     let addr = listener.local_addr().unwrap();
     let opts = HttpOptions {
+        legacy_repair: true,
         federation: true,
         bound_port: addr.port(),
         ..Default::default()
@@ -540,6 +541,51 @@ fn audit_rows(hub: &Hub, operation: &str) -> Vec<AuditEntry> {
     rows
 }
 
+#[test]
+fn pairing_and_sync_report_hub_redirect_without_following_it() {
+    let hub = node("hub");
+    let spoke = node("spoke");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let destination = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    destination.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let location = format!("http://{}/fed/pair", destination.local_addr().unwrap());
+    let redirect = (
+        [
+            (axum::http::header::CONNECTION, "close"),
+            (axum::http::header::CONTENT_LENGTH, "0"),
+        ],
+        axum::response::Redirect::temporary(&location),
+    );
+    // Drain the request body before Hyper flushes the response and closes the write side.
+    // Closing a socket with unread request data can abort the connection on Windows.
+    let app = axum::Router::new().fallback(move |_: axum::body::Bytes| async move { redirect });
+    rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let code = hub
+        .store
+        .create_invite(&url, &[Perm::ReadFeed], 3600)
+        .unwrap();
+
+    let pair_error = fed::join(&spoke.store, &code).unwrap_err();
+    let (invite, request) = spoke.store.prepare_join(&code).unwrap();
+    let response = hub.store.accept_pairing(&request).unwrap();
+    spoke.store.complete_join(&invite, &response).unwrap();
+    let sync_error = fed::sync(&spoke.store).unwrap_err();
+    assert!(
+        matches!(destination.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "redirect destination received a connection"
+    );
+    for error in [pair_error, sync_error] {
+        assert_eq!(
+            error.to_string(),
+            format!("hub answered 307 redirect to {location}; use the final hub URL in the invite")
+        );
+    }
+}
+
 /// A joiner and a hub of this build pair over HTTP and sync. A request in the shape an
 /// older joiner sends is answered 403 with the upgrade message, and does not use the invite.
 #[test]
@@ -929,12 +975,17 @@ fn a_planted_pairing_row_for_this_node_itself_is_inert_cli() {
     let trap = start_served("trap");
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_another"))
-            .args(args)
-            .env("ANOTHER_HOME", dir.path())
-            .env_remove("ANOTHER_NODE_NAME")
-            .output()
-            .unwrap();
+        let out = {
+            let mut legacy_fixture_command =
+                std::process::Command::new(env!("CARGO_BIN_EXE_another"));
+            legacy_fixture_command.arg("--unguarded-repair");
+            legacy_fixture_command
+        }
+        .args(args)
+        .env("ANOTHER_HOME", dir.path())
+        .env_remove("ANOTHER_NODE_NAME")
+        .output()
+        .unwrap();
         (
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).to_string(),
@@ -1054,12 +1105,17 @@ fn a_join_that_lifts_a_revoke_says_so_and_pair_commands_refuse_this_node_cli() {
     let hub = start_hub();
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_another"))
-            .args(args)
-            .env("ANOTHER_HOME", dir.path())
-            .env_remove("ANOTHER_NODE_NAME")
-            .output()
-            .unwrap();
+        let out = {
+            let mut legacy_fixture_command =
+                std::process::Command::new(env!("CARGO_BIN_EXE_another"));
+            legacy_fixture_command.arg("--unguarded-repair");
+            legacy_fixture_command
+        }
+        .args(args)
+        .env("ANOTHER_HOME", dir.path())
+        .env_remove("ANOTHER_NODE_NAME")
+        .output()
+        .unwrap();
         (
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).to_string(),
@@ -1138,12 +1194,17 @@ fn a_join_that_lifts_a_revoke_says_so_and_pair_commands_refuse_this_node_cli() {
 fn pair_readmit_and_release_name_cli() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_another"))
-            .args(args)
-            .env("ANOTHER_HOME", dir.path())
-            .env_remove("ANOTHER_NODE_NAME")
-            .output()
-            .unwrap();
+        let out = {
+            let mut legacy_fixture_command =
+                std::process::Command::new(env!("CARGO_BIN_EXE_another"));
+            legacy_fixture_command.arg("--unguarded-repair");
+            legacy_fixture_command
+        }
+        .args(args)
+        .env("ANOTHER_HOME", dir.path())
+        .env_remove("ANOTHER_NODE_NAME")
+        .output()
+        .unwrap();
         (
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).to_string(),
@@ -1298,11 +1359,16 @@ fn signatures_authority_and_revocation() {
 fn federation_cli() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_another"))
-            .args(args)
-            .env("ANOTHER_HOME", dir.path())
-            .output()
-            .unwrap();
+        let out = {
+            let mut legacy_fixture_command =
+                std::process::Command::new(env!("CARGO_BIN_EXE_another"));
+            legacy_fixture_command.arg("--unguarded-repair");
+            legacy_fixture_command
+        }
+        .args(args)
+        .env("ANOTHER_HOME", dir.path())
+        .output()
+        .unwrap();
         (
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).to_string(),

@@ -25,7 +25,8 @@ Rust scenarios without judging:
 cargo test -p another-core --test coordination_scenarios -- --ignored
 ```
 
-Actors within a scenario share one temporary home. The `next` race includes
+Actors within a scenario share one temporary home. The Rust fixtures use the
+explicit repair handle for legacy queue and hold records. The `next` race includes
 separate processes; other races use independent SQLite connections. Scripted
 assertions provide the score. The JSON judge responses are synthetic fixtures,
 not recorded provider calls or evidence of model quality. The default judge
