@@ -456,7 +456,7 @@ fn a_url_credential_is_never_printed() {
         let out = fx.ok(args);
         assert!(!out.contains("SYNTHETIC-CRED"), "{args:?}: {out}");
         assert!(
-            out.contains("hooks.example.test:8443/in"),
+            out.contains("hooks.example.test:8443/..."),
             "{args:?}: {out}"
         );
     }
@@ -465,4 +465,43 @@ fn a_url_credential_is_never_printed() {
     assert!(!all.contains("SYNTHETIC-CRED"), "{all}");
     let log = fx.ok(&["subscribe", "log", "--json"]);
     assert!(!log.contains("SYNTHETIC-CRED"), "{log}");
+}
+
+/// Review rv2 P1-1: a token in a valid URL's path or query is never printed, not by
+/// `list` or `show`, and not by the HTTP client's own trace logging during a real send.
+#[test]
+fn a_path_or_query_token_is_never_printed_even_with_http_tracing() {
+    let fx = Fx::new();
+    let (url, received) = listener(204);
+    let url = format!("{url}/SYNTHETIC-PATH-61?token=SYNTHETIC-CRED-62");
+    fx.configure(&url, &["queue.done"]);
+    for args in [
+        &["subscribe", "list"][..],
+        &["subscribe", "list", "--json"],
+        &["subscribe", "show", "fleshapron"],
+        &["subscribe", "show", "fleshapron", "--json"],
+    ] {
+        let out = fx.ok(args);
+        assert!(!out.contains("SYNTHETIC-"), "{args:?}: {out}");
+        assert!(out.contains("127.0.0.1:"), "{args:?}: {out}");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_another"))
+        .args(["subscribe", "test", "fleshapron"])
+        .current_dir(&fx.shop)
+        .env("ANOTHER_HOME", &fx.home)
+        .env("ANOTHER_LOG", "trace,ureq=trace,ureq_proto=trace")
+        .env_remove("ANOTHER_AGENT")
+        .output()
+        .unwrap();
+    let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{all}");
+    assert!(all.contains("delivered"), "{all}");
+    assert!(!all.contains("SYNTHETIC-"), "{all}");
+    // The request did go to the full URL.
+    let got = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        got.request_line.contains("SYNTHETIC-PATH-61"),
+        "{}",
+        got.request_line
+    );
 }

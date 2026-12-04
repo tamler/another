@@ -1084,10 +1084,22 @@ fn a_url_credential_is_never_stored_or_reported() {
         assert!(!shown.contains("SYNTHETIC-CRED"), "{shown}");
         assert!(!shown.contains("token"), "{shown}");
     }
-    assert_eq!(
-        alerts::display_url("https://user:pw@hooks.example.test:8443/a/b?token=x"),
-        "https://hooks.example.test:8443/a/b?..."
-    );
+    // Only scheme, host and port: a path can carry a token as well as a query.
+    for (url, shown) in [
+        (
+            "https://user:pw@hooks.example.test:8443/a/b?token=x",
+            "https://hooks.example.test:8443/...",
+        ),
+        (
+            "https://hooks.example.test/t/SYNTHETIC-CRED-45",
+            "https://hooks.example.test/...",
+        ),
+        ("https://hooks.example.test/", "https://hooks.example.test/"),
+        ("http://127.0.0.1:8787", "http://127.0.0.1:8787/"),
+        ("http://[::1]:9/x", "http://[::1]:9/..."),
+    ] {
+        assert_eq!(alerts::display_url(url), shown, "{url}");
+    }
 }
 
 /// An alerts database from the first beta build (schema v1, no claim columns) is upgraded
@@ -1112,4 +1124,102 @@ fn a_v1_alerts_database_is_upgraded() {
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
     assert_eq!(v, 2);
+}
+
+/// Review rv2 P1-2: a subscription file that is missing for a moment, while deliveries
+/// wait, settles nothing. A subscription removed from a file that is there still fails
+/// its waiting rows as removed.
+#[test]
+fn a_missing_subscription_file_with_waiting_rows_settles_nothing() {
+    let fx = Fx::new();
+    let keep = fx.owner_sub("keep", &["queue.proposed"], &["all"]);
+    let gone = fx.owner_sub("gone", &["queue.proposed"], &["all"]);
+    queue_row(&fx, &keep.id, "ev_wait", T0);
+    let path = alerts::subscriptions_path(&fx.home);
+    let aside = path.with_extension("aside");
+    std::fs::rename(&path, &aside).unwrap();
+    let sender = FakeSender::default();
+    let report = fx.pass(&sender);
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert_eq!(report.problems.len(), 1, "{report:?}");
+    let row = outbox_row(&fx, "ev_wait");
+    assert_eq!(
+        (row.state.as_str(), row.attempts),
+        ("pending", 0),
+        "{row:?}"
+    );
+    std::fs::rename(&aside, &path).unwrap();
+    assert_eq!(fx.pass(&sender).delivered, 1);
+    assert_eq!(outbox_row(&fx, "ev_wait").state, "delivered");
+
+    queue_row(&fx, &gone.id, "ev_gone", T0);
+    fx.store
+        .change_subscription(
+            &fx.home,
+            &SubscribeCaller::Owner,
+            "gone",
+            SubscriptionChange::Remove,
+        )
+        .unwrap();
+    let report = fx.pass(&sender);
+    assert_eq!(report.failed, 1, "{report:?}");
+    let row = outbox_row(&fx, "ev_gone");
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("subscription removed"),
+        "{row:?}"
+    );
+}
+
+/// Review rv2 P1-3: a v1 to v2 upgrade that stopped after its first column is finished
+/// on the next open instead of failing on a duplicate column.
+#[test]
+fn a_half_done_v2_upgrade_is_finished() {
+    let fx = Fx::new();
+    let sub = fx.owner_sub("half", &["queue.proposed"], &["all"]);
+    queue_row(&fx, &sub.id, "ev_half", T0);
+    let db = rusqlite::Connection::open(fx.home.join(ALERTS_DIR).join(ALERTS_DB)).unwrap();
+    db.execute_batch(
+        "ALTER TABLE outbox DROP COLUMN claimed_until;
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    drop(db);
+    let report = fx.pass(&FakeSender::default());
+    assert_eq!(report.delivered, 1, "{report:?}");
+    let db = rusqlite::Connection::open(fx.home.join(ALERTS_DIR).join(ALERTS_DB)).unwrap();
+    let v: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2);
+}
+
+/// Review rv2 P2: `subscribe test` takes a slot under the same caps as delivery, global
+/// cap included, and sends nothing over it.
+#[test]
+fn a_manual_test_respects_the_global_cap() {
+    let fx = Fx::new();
+    fx.owner_sub("probe", &["queue.proposed"], &["all"]);
+    fx.alerts();
+    let db = rusqlite::Connection::open(fx.home.join(ALERTS_DIR).join(ALERTS_DB)).unwrap();
+    for i in 0..RATE_GLOBAL {
+        db.execute(
+            "INSERT INTO delivery_log (at, sub_id, event_id, event, channel, attempt, outcome, http_status)
+             VALUES (?1, 'sub_other', ?2, 'queue.done', 'webhook', 1, 'delivered', 204)",
+            rusqlite::params![T0 - 1_000, format!("ev_{i}")],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let sender = FakeSender::default();
+    let jitter = || 0.0;
+    let got = Dispatcher {
+        home: &fx.home,
+        sender: &sender,
+        policy: RetryPolicy::default(),
+        jitter: &jitter,
+    }
+    .test(&fx.store, "probe");
+    assert!(matches!(got, Err(Error::Conflict(_))), "{got:?}");
+    assert!(sender.sent.borrow().is_empty());
 }
