@@ -40,6 +40,7 @@ enum Kind {
     ChecksStopped,
     TransportConfig,
     SkippedEvent,
+    AlertFailing,
     DecideNow,
     Blocked,
     Stuck,
@@ -58,6 +59,7 @@ const SECTIONS: [(&str, &[Kind]); 5] = [
             Kind::ChecksStopped,
             Kind::TransportConfig,
             Kind::SkippedEvent,
+            Kind::AlertFailing,
         ],
     ),
     ("Decide now", &[Kind::DecideNow]),
@@ -80,6 +82,7 @@ impl Kind {
             Kind::ChecksStopped => "checks_stopped",
             Kind::TransportConfig => "transport_config",
             Kind::SkippedEvent => "skipped_event",
+            Kind::AlertFailing => "alert_failing",
             Kind::DecideNow => "decide_now",
             Kind::Blocked => "blocked",
             Kind::Stuck => "stuck",
@@ -97,6 +100,7 @@ impl Kind {
             Kind::DecideNow | Kind::Proposal => "another queue list --state proposed",
             Kind::QuietClaim | Kind::NoTaker => "another queue list --needs-owner",
             Kind::SkippedEvent => "another activity --kinds sync",
+            Kind::AlertFailing => "another subscribe log",
             _ => "another transport status --attention",
         }
     }
@@ -108,6 +112,7 @@ impl Kind {
             Kind::ChecksStopped => "checks stopped".to_string(),
             Kind::TransportConfig => "transports.json refused".to_string(),
             Kind::SkippedEvent => format!("{n} skipped event{plural}"),
+            Kind::AlertFailing => format!("{n} alert subscription{plural} failing"),
             Kind::DecideNow => format!("{n} decide now"),
             Kind::Blocked => format!("{n} blocked"),
             Kind::Stuck => format!("{n} stuck"),
@@ -125,6 +130,7 @@ struct Counts {
     checks_stopped: u32,
     transport_config: u32,
     skipped_event: u32,
+    alert_failing: u32,
     decide_now: u32,
     blocked: u32,
     stuck: u32,
@@ -141,6 +147,7 @@ impl Counts {
             Kind::ChecksStopped => self.checks_stopped,
             Kind::TransportConfig => self.transport_config,
             Kind::SkippedEvent => self.skipped_event,
+            Kind::AlertFailing => self.alert_failing,
             Kind::DecideNow => self.decide_now,
             Kind::Blocked => self.blocked,
             Kind::Stuck => self.stuck,
@@ -157,6 +164,7 @@ impl Counts {
             Kind::ChecksStopped => &mut self.checks_stopped,
             Kind::TransportConfig => &mut self.transport_config,
             Kind::SkippedEvent => &mut self.skipped_event,
+            Kind::AlertFailing => &mut self.alert_failing,
             Kind::DecideNow => &mut self.decide_now,
             Kind::Blocked => &mut self.blocked,
             Kind::Stuck => &mut self.stuck,
@@ -617,6 +625,31 @@ pub fn report(store: &Store, limit: u32) -> anyhow::Result<Report> {
         row.agent = Some(skip.actor.clone());
         row.reason = Some(skip.direction.clone());
         rows.push(row);
+    }
+
+    // Alert subscriptions that have failed for an hour or more (docs/ALERTS.md). Read from
+    // the alerts database without writing; a home without one has none.
+    if let Some(home) = store.db_path().and_then(Path::parent) {
+        if let Ok(found) = another_core::alerts::inspect(home, now) {
+            for (label, since) in &found.failing_long {
+                let label = display_line(label, VALUE_CHARS);
+                let mut row = Row::new(
+                    Kind::AlertFailing,
+                    format!("{}:{label}", Kind::AlertFailing.as_str()),
+                    format!("alert failing  {label}, no delivery since {since}"),
+                )
+                .since(parse_ts(since), now)
+                .steps(
+                    vec![
+                        format!("another subscribe log --subscription {label}"),
+                        format!("another subscribe test {label}"),
+                    ],
+                    false,
+                );
+                row.reason = Some("failing".to_string());
+                rows.push(row);
+            }
+        }
     }
 
     // Agents: one row per session, by the stored reason. Nothing here acts on a name.

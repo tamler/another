@@ -3,10 +3,20 @@ use std::time::Duration;
 use ureq::config::{AutoHeaderValue, Config};
 
 pub(crate) enum HttpClient {
-    Federation { direct: bool },
+    Federation {
+        direct: bool,
+    },
     Doctor,
     Daemon,
-    Cimd { https_only: bool, direct: bool },
+    Cimd {
+        https_only: bool,
+        direct: bool,
+    },
+    /// An outbound alert webhook: no redirects, a ten-second deadline, and no proxy for a
+    /// loopback subscriber.
+    Webhook {
+        direct: bool,
+    },
 }
 
 impl HttpClient {
@@ -15,6 +25,7 @@ impl HttpClient {
             Self::Federation { direct } => (30, direct, false),
             Self::Doctor | Self::Daemon => (2, true, false),
             Self::Cimd { https_only, direct } => (5, direct, https_only),
+            Self::Webhook { direct } => (10, direct, false),
         };
         let user_agent = match self {
             Self::Cimd { .. } => AutoHeaderValue::from("another-oauth"),

@@ -8,6 +8,8 @@
 mod activity;
 mod actor_leases;
 mod agent_contract;
+/// External subagent alerting (public beta): subscriptions and signed webhooks.
+pub mod alerts;
 mod board;
 mod checkout;
 pub mod crypto;

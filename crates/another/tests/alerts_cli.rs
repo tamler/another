@@ -1,0 +1,429 @@
+//! `another subscribe` and `another event` end to end: a loopback listener receives a
+//! signed webhook and checks the signature; redirects are refused; owner-only commands
+//! need a terminal; doctor and needs show alerting's health. Secrets are throwaways.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use another_core::alerts::{AlertStore, ALERTS_DB, ALERTS_DIR};
+use another_core::crypto::hmac_sha256_hex;
+use serde_json::{json, Value};
+
+const SECRET: &str = "cli-test-secret-0123456789abcdef";
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// One request a listener received.
+struct Received {
+    request_line: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Received {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// A loopback HTTP listener that answers each request with `status` (and a Location
+/// header for a 3xx) and hands what it received to the test.
+fn listener(status: u16) -> (String, mpsc::Receiver<Received>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let Ok(mut stream) = stream else { return };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut headers = Vec::new();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    headers.push((k.trim().to_string(), v.trim().to_string()));
+                }
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
+            let location = if (300..400).contains(&status) {
+                format!("Location: http://{addr}/elsewhere\r\n")
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\n{location}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = tx.send(Received {
+                request_line: request_line.trim_end().to_string(),
+                headers,
+                body,
+            });
+        }
+    });
+    (format!("http://{addr}/hook"), rx)
+}
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    shop: PathBuf,
+    secret: PathBuf,
+}
+
+impl Fx {
+    fn new() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let shop = dir.path().join("shop");
+        std::fs::create_dir_all(&shop).unwrap();
+        let secret = dir.path().join("hook.secret");
+        write_secret(&secret, 0o600);
+        let fx = Fx {
+            _dir: dir,
+            home,
+            shop,
+            secret,
+        };
+        fx.ok(&["init"]);
+        for name in ["lead", "worker"] {
+            fx.repair(&[
+                "agent",
+                "register",
+                name,
+                "--program",
+                "claude",
+                "--project",
+                ".",
+            ]);
+        }
+        fx
+    }
+
+    fn cmd(&self, repair: bool, args: &[&str]) -> Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_another"));
+        if repair {
+            c.arg("--unguarded-repair");
+        }
+        c.args(args)
+            .current_dir(&self.shop)
+            .env("ANOTHER_HOME", &self.home)
+            .env_remove("ANOTHER_AGENT")
+            .env_remove("ANOTHER_EMIT_KEY")
+            .env_remove("ANOTHER_LOG")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run another")
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.cmd(false, args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    }
+
+    fn repair(&self, args: &[&str]) -> String {
+        let out = self.cmd(true, args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    }
+
+    fn fail(&self, repair: bool, args: &[&str]) -> String {
+        let out = self.cmd(repair, args);
+        assert!(
+            !out.status.success(),
+            "{args:?} succeeded: {}",
+            text(&out.stdout)
+        );
+        text(&out.stderr)
+    }
+
+    /// A subscription the owner wrote into the config file by hand.
+    fn configure(&self, url: &str, events: &[&str]) {
+        let dir = self.home.join(ALERTS_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = json!({"subscriptions": [{
+            "id": "sub_cfg1",
+            "label": "fleshapron",
+            "subscriber": "fleshapron",
+            "events": events,
+            "scopes": ["all"],
+            "channels": [{"kind": "webhook", "url": url, "secret_file": self.secret}],
+        }]});
+        std::fs::write(
+            dir.join("subscriptions.json"),
+            serde_json::to_string_pretty(&file).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn propose(&self) {
+        self.repair(&[
+            "queue",
+            "propose",
+            "--agent",
+            "lead",
+            "--title",
+            "Fix it",
+            "--scope",
+            "M7",
+            "--done-when",
+            "tests pass",
+        ]);
+    }
+}
+
+fn write_secret(path: &Path, mode: u32) {
+    std::fs::write(path, format!("{SECRET}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+}
+
+#[test]
+fn a_loopback_subscriber_receives_a_signed_alert_it_can_verify() {
+    let fx = Fx::new();
+    let (url, received) = listener(200);
+    fx.configure(&url, &["queue.proposed"]);
+    fx.ok(&["subscribe", "flush"]); // the cursor starts at the end of the log
+    fx.propose();
+    let out = fx.ok(&["--json", "subscribe", "flush"]);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["delivered"], 1, "{report}");
+    let got = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(got.request_line, "POST /hook HTTP/1.1");
+    assert_eq!(got.header("content-type"), Some("application/json"));
+    // The subscriber's own check: HMAC-SHA256 of the exact body bytes under the secret.
+    let expected = format!("sha256={}", hmac_sha256_hex(SECRET.as_bytes(), &got.body));
+    assert_eq!(got.header("x-hub-signature-256"), Some(expected.as_str()));
+    let body: Value = serde_json::from_slice(&got.body).unwrap();
+    assert_eq!(body["event"], "queue.proposed");
+    assert_eq!(body["subscription"], "sub_cfg1");
+    assert_eq!(body["scope"], "M7");
+    assert_eq!(got.header("x-another-event"), Some("queue.proposed"));
+
+    // The log shows the outcome and status, never the URL, body or secret.
+    let log = fx.ok(&["subscribe", "log"]);
+    assert!(
+        log.contains("delivered") && log.contains("HTTP 200"),
+        "{log}"
+    );
+    assert!(!log.contains("127.0.0.1") && !log.contains(SECRET) && !log.contains("Fix it"));
+
+    // A second flush delivers nothing again.
+    let out = fx.ok(&["--json", "subscribe", "flush"]);
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["delivered"], 0);
+    assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+#[test]
+fn subscribe_test_sends_one_signed_test_alert() {
+    let fx = Fx::new();
+    let (url, received) = listener(204);
+    fx.configure(&url, &["queue.done"]);
+    let out = fx.ok(&["subscribe", "test", "fleshapron"]);
+    assert!(
+        out.contains("delivered") && out.contains("HTTP 204"),
+        "{out}"
+    );
+    let got = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body: Value = serde_json::from_slice(&got.body).unwrap();
+    assert_eq!(body["event"], "alert.test");
+    assert_eq!(
+        got.header("x-hub-signature-256").unwrap(),
+        format!("sha256={}", hmac_sha256_hex(SECRET.as_bytes(), &got.body))
+    );
+}
+
+#[test]
+fn a_redirect_is_not_followed() {
+    let fx = Fx::new();
+    let (url, received) = listener(302);
+    fx.configure(&url, &["queue.done"]);
+    let out = fx.cmd(false, &["subscribe", "test", "fleshapron"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stdout).contains("redirect"),
+        "{}",
+        text(&out.stdout)
+    );
+    // Exactly one request: the Location was not visited.
+    let got = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(got.request_line, "POST /hook HTTP/1.1");
+    assert!(received.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+#[test]
+fn changing_subscriptions_needs_the_owner_at_a_terminal_or_an_agent_in_repair() {
+    let fx = Fx::new();
+    let secret = fx.secret.to_string_lossy().into_owned();
+    let add = |extra: &[&str]| {
+        let mut args = vec![
+            "subscribe",
+            "add",
+            "--label",
+            "mine",
+            "--event",
+            "agent.done",
+            "--webhook",
+            "https://hooks.example.test/x",
+            "--secret-file",
+            &secret,
+        ];
+        args.extend_from_slice(extra);
+        args.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    };
+    // No terminal: the owner flag is refused.
+    let err = fx.fail(false, &refs(&add(&["--owner", "--scope", "all"])));
+    assert!(err.contains("terminal"), "{err}");
+    // A name is not authority outside repair.
+    let err = fx.fail(false, &refs(&add(&["--agent", "lead"])));
+    assert!(err.contains("NO_ACTOR") && err.contains("--owner"), "{err}");
+    // In repair, an agent may subscribe only to what it may read.
+    let err = fx.fail(
+        true,
+        &refs(&add(&["--agent", "lead", "--scope", "agent:worker"])),
+    );
+    assert!(err.contains("may not subscribe"), "{err}");
+    let out = fx.repair(&refs(&add(&["--agent", "lead"])));
+    assert!(out.contains("subscribed mine"), "{out}");
+    let list = fx.ok(&["--json", "subscribe", "list"]);
+    let list: Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(list[0]["subscription"]["scopes"][0], "agent:lead@shop");
+    // The secret path is listed, never the secret.
+    assert!(!list.to_string().contains(SECRET));
+    let err = fx.fail(false, &["subscribe", "remove", "mine", "--owner"]);
+    assert!(err.contains("terminal"), "{err}");
+    fx.repair(&["subscribe", "remove", "mine", "--agent", "lead"]);
+}
+
+#[test]
+fn emitting_needs_a_key_and_cannot_write_internal_types() {
+    let fx = Fx::new();
+    let err = fx.fail(false, &["event", "emit", "lane.done", "--lane", "lane-a"]);
+    assert!(err.contains("ANOTHER_EMIT_KEY"), "{err}");
+    let err = fx.fail(false, &["event", "emitter", "add", "ci"]);
+    assert!(err.contains("--owner"), "{err}");
+    let key = AlertStore::open(&fx.home)
+        .unwrap()
+        .add_emitter("ci", 0)
+        .unwrap()
+        .key;
+    let emit = |ty: &str| {
+        Command::new(env!("CARGO_BIN_EXE_another"))
+            .args([
+                "--json", "event", "emit", ty, "--lane", "lane-a", "--pr", "#5",
+            ])
+            .env("ANOTHER_HOME", &fx.home)
+            .env("ANOTHER_EMIT_KEY", &key)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let refused = emit("queue.done");
+    assert!(!refused.status.success());
+    let ok = emit("lane.done");
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    let events = fx.ok(&["--json", "events", "--limit", "5"]);
+    assert!(
+        events.contains("external.lane.done") && events.contains("emitter:ci"),
+        "{events}"
+    );
+    assert!(!events.contains(&key));
+    let list = fx.ok(&["event", "emitter", "list"]);
+    assert!(list.contains("ci") && !list.contains(&key), "{list}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_names_a_loose_secret_and_a_failing_subscription_and_needs_shows_it() {
+    let fx = Fx::new();
+    // A closed port: deliveries fail and are retried.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    fx.configure(
+        &format!("http://127.0.0.1:{port}/hook"),
+        &["queue.proposed"],
+    );
+    fx.ok(&["subscribe", "flush"]);
+    fx.propose();
+    fx.ok(&["subscribe", "flush"]);
+    write_secret(&fx.secret, 0o644);
+    let doctor = fx.cmd(false, &["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let row = |name: &str| {
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} row in {report}"))
+            .clone()
+    };
+    assert_eq!(row("alert secrets")["status"], "fail");
+    assert!(row("alert secrets")["detail"]
+        .as_str()
+        .unwrap()
+        .contains("644"));
+    assert_eq!(row("alerts")["status"], "warn");
+    assert!(row("alerts")["detail"]
+        .as_str()
+        .unwrap()
+        .contains("fleshapron"));
+    assert!(!report.to_string().contains(SECRET));
+
+    // Failing for over an hour: `another needs` lists it. The log is aged by hand.
+    let db = rusqlite::Connection::open(fx.home.join(ALERTS_DIR).join(ALERTS_DB)).unwrap();
+    db.execute("UPDATE delivery_log SET at = at - 7200000", [])
+        .unwrap();
+    let needs = fx.ok(&["--json", "needs"]);
+    let needs: Value = serde_json::from_str(&needs).unwrap();
+    let rows = needs["rows"].as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r["kind"] == "alert_failing")
+        .unwrap_or_else(|| panic!("no alert row in {needs}"));
+    assert!(row["next"][0].as_str().unwrap().contains("subscribe log"));
+}
+
+#[test]
+fn a_home_without_alerting_has_no_doctor_rows() {
+    let fx = Fx::new();
+    let doctor = fx.cmd(false, &["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert!(!report.to_string().contains("alert"), "{report}");
+}
+
+fn refs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
+}

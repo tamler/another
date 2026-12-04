@@ -117,6 +117,7 @@ pub fn run(inputs: &Inputs) -> Report {
         ),
     });
     checks.push(transports(&inputs.another_home, store.as_ref()));
+    checks.extend(alerts(&inputs.another_home, another_core::now_ms()));
     checks.extend(orphan_scan(store.as_ref()));
 
     Report {
@@ -900,6 +901,97 @@ fn transports(home: &Path, store: Option<&Store>) -> Check {
         Level::Ok,
         format!("herdr and {} from transports.json", names.join(", ")),
     )
+}
+
+/// External subagent alerting (docs/ALERTS.md), read only: the subscription file and
+/// failing subscriptions, secret files and URLs, and the outbox. No row when the home has
+/// no subscriptions and no alerts database.
+pub(crate) fn alerts(home: &Path, now: i64) -> Vec<Check> {
+    let found = match another_core::alerts::inspect(home, now) {
+        Ok(found) => found,
+        Err(e) => {
+            return vec![check(
+                "alerts",
+                Level::Warn,
+                format!("cannot read alerting state: {e}"),
+            )
+            .fix("run another doctor again; see docs/ALERTS.md")]
+        }
+    };
+    let has_db = home
+        .join(another_core::alerts::ALERTS_DIR)
+        .join(another_core::alerts::ALERTS_DB)
+        .is_file();
+    if found.subscriptions == 0 && found.file_problem.is_none() && !has_db {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    rows.push(if let Some(problem) = &found.file_problem {
+        check("alerts", Level::Fail, problem.clone()).fix(format!(
+            "fix or remove {}; nothing is delivered until it loads (docs/ALERTS.md)",
+            another_core::alerts::subscriptions_path(home).display()
+        ))
+    } else if !found.failing.is_empty() {
+        let named: Vec<String> = found
+            .failing
+            .iter()
+            .map(|(label, since, last)| format!("{label} (since {since}, last {last})"))
+            .collect();
+        check(
+            "alerts",
+            Level::Warn,
+            format!("failing: {}", named.join(", ")),
+        )
+        .fix("another subscribe log; another subscribe test <label>")
+    } else {
+        check(
+            "alerts",
+            Level::Ok,
+            format!("{} subscription(s), none failing", found.subscriptions),
+        )
+    });
+    rows.push(if found.secret_problems.is_empty() {
+        check(
+            "alert secrets",
+            Level::Ok,
+            "every webhook URL and secret file is usable",
+        )
+    } else {
+        let named: Vec<String> = found
+            .secret_problems
+            .iter()
+            .map(|(label, problem)| format!("{label}: {problem}"))
+            .collect();
+        check("alert secrets", Level::Fail, named.join("; "))
+            .fix("chmod 600 the secret file, or point the subscription at a readable one")
+    });
+    rows.push(if !found.stalled.is_empty() {
+        let named: Vec<String> = found
+            .stalled
+            .iter()
+            .map(|(label, oldest, n)| format!("{label} ({n} waiting since {oldest})"))
+            .collect();
+        check(
+            "alert outbox",
+            Level::Warn,
+            format!("stalled: {}", named.join(", ")),
+        )
+        .fix("is the daemon running? another daemon status; or deliver once with another subscribe flush")
+    } else if found.backlog >= another_core::alerts::BACKLOG_ROWS {
+        check(
+            "alert outbox",
+            Level::Warn,
+            format!("{} deliveries waiting", found.backlog),
+        )
+        .fix("another subscribe log")
+    } else {
+        check(
+            "alert outbox",
+            Level::Ok,
+            format!("{} deliveries waiting", found.backlog),
+        )
+    });
+    rows
 }
 
 /// How many lapsed resources or listeners a row names. The count is of all of them.

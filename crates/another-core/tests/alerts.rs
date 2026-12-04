@@ -1,0 +1,869 @@
+//! External subagent alerting (public beta): subscriptions, emitted facts, the outbox and
+//! signed webhook delivery. Every secret here is a throwaway written by the test.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use another_core::alerts::*;
+use another_core::*;
+use serde_json::Value;
+
+const T0: i64 = 1_800_000_000_000;
+const SECRET: &str = "test-secret-0123456789abcdef";
+
+/// One POST as the fake endpoint saw it: URL, headers and body.
+type Sent = (String, Vec<(String, String)>, Vec<u8>);
+
+/// A webhook endpoint that answers from a script and records what it was sent.
+#[derive(Default)]
+struct FakeSender {
+    answers: RefCell<VecDeque<PostOutcome>>,
+    sent: RefCell<Vec<Sent>>,
+}
+
+impl FakeSender {
+    fn answering(answers: &[PostOutcome]) -> FakeSender {
+        FakeSender {
+            answers: RefCell::new(answers.iter().cloned().collect()),
+            ..Default::default()
+        }
+    }
+
+    fn bodies(&self) -> Vec<Value> {
+        self.sent
+            .borrow()
+            .iter()
+            .map(|(_, _, b)| serde_json::from_slice(b).unwrap())
+            .collect()
+    }
+}
+
+impl WebhookSender for FakeSender {
+    fn post(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        _timeout: Duration,
+    ) -> PostOutcome {
+        self.sent.borrow_mut().push((
+            url.to_string(),
+            headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            body.to_vec(),
+        ));
+        self.answers
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(PostOutcome::Status(200))
+    }
+}
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    store: Store,
+    clock: Arc<AtomicI64>,
+    secret: PathBuf,
+}
+
+impl Fx {
+    fn new() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let (clock, handle) = Clock::manual(T0);
+        let store = Store::open_with_clock(&home, clock)
+            .unwrap()
+            .unguarded_repair();
+        let project = dir.path().join("shop");
+        std::fs::create_dir_all(&project).unwrap();
+        for name in ["ann", "bob"] {
+            store
+                .register_agent(RegisterAgent {
+                    name: name.into(),
+                    program: Program::Claude,
+                    project: Some(project.to_string_lossy().into_owned()),
+                    model: None,
+                    description: None,
+                })
+                .unwrap();
+        }
+        let secret = dir.path().join("hook.secret");
+        write_secret(&secret, SECRET, 0o600);
+        Fx {
+            _dir: dir,
+            home,
+            store,
+            clock: handle,
+            secret,
+        }
+    }
+
+    fn advance(&self, ms: i64) {
+        self.clock.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    fn webhook(&self) -> AlertChannel {
+        AlertChannel::Webhook {
+            url: "https://hooks.example.test/another".into(),
+            secret_file: self.secret.clone(),
+        }
+    }
+
+    fn owner_sub(&self, label: &str, events: &[&str], scopes: &[&str]) -> Subscription {
+        self.store
+            .subscribe(
+                &self.home,
+                &SubscribeCaller::Owner,
+                NewSubscription {
+                    label: label.into(),
+                    subscriber: Some("fleshapron".into()),
+                    events: events.iter().map(|s| s.to_string()).collect(),
+                    scopes: scopes.iter().map(|s| s.to_string()).collect(),
+                    channels: vec![self.webhook()],
+                },
+            )
+            .unwrap()
+    }
+
+    fn pass(&self, sender: &FakeSender) -> PassReport {
+        self.pass_with(sender, 0.0)
+    }
+
+    fn pass_with(&self, sender: &FakeSender, jitter: f64) -> PassReport {
+        let jitter = move || jitter;
+        Dispatcher {
+            home: &self.home,
+            sender,
+            policy: RetryPolicy::default(),
+            jitter: &jitter,
+        }
+        .pass(&self.store)
+        .unwrap()
+    }
+
+    fn propose(&self, who: &str, scope: &str) -> QueueItem {
+        self.store
+            .queue_propose(
+                &QueueCaller::Agent {
+                    agent: who.into(),
+                    admit_key: None,
+                },
+                ProposeItem {
+                    title: "Fix it".into(),
+                    scope: Some(scope.into()),
+                    done_when: Some("tests pass".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    }
+
+    fn events(&self, kind: &str) -> Vec<Event> {
+        self.store
+            .events(10_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .collect()
+    }
+
+    fn alerts(&self) -> AlertStore {
+        AlertStore::open(&self.home).unwrap()
+    }
+}
+
+fn write_secret(path: &Path, text: &str, mode: u32) {
+    std::fs::write(path, format!("{text}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_default()
+}
+
+#[test]
+fn signature_matches_a_known_vector() {
+    // printf '%s' '{"event":"lane.done","lane":"lane-a"}' | openssl dgst -sha256 -hmac 'test-secret-0123456789abcdef'
+    assert_eq!(
+        signature_header(
+            SECRET.as_bytes(),
+            br#"{"event":"lane.done","lane":"lane-a"}"#
+        ),
+        "sha256=f01b8dd1171f3c3c20b03788e12ae101864c7e35520b92729d22a65a5d8a5ba3"
+    );
+}
+
+#[test]
+fn a_delivery_is_signed_over_the_exact_body_with_every_field() {
+    let fx = Fx::new();
+    let sub = fx.owner_sub("ci", &["queue.proposed"], &["queue:M7"]);
+    fx.pass(&FakeSender::default()); // starts the cursor at the end of the log
+    let item = fx.propose("ann", "M7");
+    let sender = FakeSender::default();
+    let report = fx.pass(&sender);
+    assert_eq!((report.queued, report.delivered), (1, 1), "{report:?}");
+    let sent = sender.sent.borrow();
+    let (url, headers, body) = &sent[0];
+    assert_eq!(url, "https://hooks.example.test/another");
+    assert_eq!(header(headers, "content-type"), "application/json");
+    assert_eq!(
+        header(headers, "x-hub-signature-256"),
+        signature_header(SECRET.as_bytes(), body)
+    );
+    let v: Value = serde_json::from_slice(body).unwrap();
+    for key in [
+        "event",
+        "lane",
+        "pane",
+        "pr",
+        "head_sha",
+        "status",
+        "receipt_path",
+        "ts",
+        "subscription",
+        "event_id",
+    ] {
+        assert!(v.get(key).is_some(), "missing {key} in {v}");
+    }
+    assert_eq!(v["event"], "queue.proposed");
+    assert_eq!(v["subscription"], sub.id.as_str());
+    assert_eq!(v["item"], item.label.as_str());
+    assert_eq!(v["scope"], "M7");
+    assert_eq!(v["pr"], Value::Null);
+    assert!(v["agent"].as_str().unwrap().starts_with("ann"));
+    // No body, title or secret of the item travels.
+    let text = String::from_utf8_lossy(body);
+    assert!(!text.contains("Fix it") && !text.contains(SECRET), "{text}");
+}
+
+#[test]
+fn only_the_subscribed_types_and_scopes_are_delivered() {
+    let fx = Fx::new();
+    fx.owner_sub("proposals", &["queue.proposed"], &["queue:M7"]);
+    fx.pass(&FakeSender::default());
+    let item = fx.propose("ann", "M7");
+    fx.propose("ann", "M9"); // another scope
+    fx.store
+        .queue_admit(&QueueCaller::Owner, &item.label, AdmitItem::default())
+        .unwrap(); // another type
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+    let bodies = sender.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert_eq!(bodies[0]["event"], "queue.proposed");
+    assert_eq!(bodies[0]["scope"], "M7");
+}
+
+#[test]
+fn turning_alerting_on_does_not_replay_history_and_new_subscriptions_start_now() {
+    let fx = Fx::new();
+    fx.propose("ann", "M7");
+    fx.owner_sub("late", &["queue.proposed"], &["all"]);
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+    assert!(sender.sent.borrow().is_empty());
+}
+
+#[test]
+fn an_event_is_delivered_once_per_subscription() {
+    let fx = Fx::new();
+    // Two scopes that both match the same event.
+    fx.owner_sub("twice", &["queue.proposed"], &["queue:M7", "agent:ann"]);
+    fx.pass(&FakeSender::default());
+    fx.propose("ann", "M7");
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+    fx.pass(&sender);
+    assert_eq!(sender.sent.borrow().len(), 1);
+    // Re-reading the log from the start queues nothing new: (subscription, event) is unique.
+    let alerts = fx.alerts();
+    let row = &alerts.outbox(10).unwrap()[0];
+    let ev = AlertEvent {
+        event: row.event.clone(),
+        event_id: row.event_id.clone(),
+        ..Default::default()
+    };
+    assert!(!alerts
+        .enqueue(&row.sub_id, &ev, "webhook", b"{}", T0)
+        .unwrap());
+}
+
+#[test]
+fn an_agent_may_subscribe_only_to_what_it_may_read() {
+    let fx = Fx::new();
+    let ann = fx.store.agent("ann").unwrap();
+    let project = ann.project.clone().unwrap();
+    let try_sub = |scopes: &[&str]| {
+        fx.store.subscribe(
+            &fx.home,
+            &SubscribeCaller::Agent("ann".into()),
+            NewSubscription {
+                label: format!("s{}", scopes.join("").len()),
+                subscriber: None,
+                events: vec!["agent.done".into()],
+                scopes: scopes.iter().map(|s| s.to_string()).collect(),
+                channels: vec![fx.webhook()],
+            },
+        )
+    };
+    for refused in [
+        vec!["all"],
+        vec!["agent:bob"],
+        vec!["project:elsewhere"],
+        vec![&*format!("agent:{}", ann.address), "agent:bob"],
+    ] {
+        let err = try_sub(&refused).unwrap_err();
+        assert!(matches!(err, Error::Forbidden(_)), "{refused:?}: {err}");
+    }
+    assert!(alerts::load_subscriptions(&fx.home).unwrap().is_empty());
+    let own = try_sub(&[]).unwrap();
+    assert_eq!(own.scopes, vec![format!("agent:{}", ann.address)]);
+    assert_eq!(own.created_by, ann.address);
+    assert_eq!(own.subscriber, ann.address);
+    fx.store
+        .subscribe(
+            &fx.home,
+            &SubscribeCaller::Agent("ann".into()),
+            NewSubscription {
+                label: "mine".into(),
+                subscriber: None,
+                events: vec!["queue.done".into()],
+                scopes: vec![
+                    format!("project:{project}"),
+                    "queue:M7".into(),
+                    "pr:tamler/another#1".into(),
+                ],
+                channels: vec![fx.webhook()],
+            },
+        )
+        .unwrap();
+    // Another agent cannot remove or pause ann's subscription; the owner can.
+    let err = fx
+        .store
+        .change_subscription(
+            &fx.home,
+            &SubscribeCaller::Agent("bob".into()),
+            "mine",
+            SubscriptionChange::Remove,
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Forbidden(_)), "{err}");
+    fx.store
+        .change_subscription(
+            &fx.home,
+            &SubscribeCaller::Owner,
+            "mine",
+            SubscriptionChange::Remove,
+        )
+        .unwrap();
+}
+
+#[test]
+fn bad_subscriptions_are_refused_before_anything_is_saved() {
+    let fx = Fx::new();
+    let base = NewSubscription {
+        label: "x".into(),
+        subscriber: None,
+        events: vec!["queue.done".into()],
+        scopes: vec!["all".into()],
+        channels: vec![fx.webhook()],
+    };
+    let sub = |f: &dyn Fn(&mut NewSubscription)| {
+        let mut input = base.clone();
+        f(&mut input);
+        fx.store.subscribe(&fx.home, &SubscribeCaller::Owner, input)
+    };
+    let webhook = |url: &str| AlertChannel::Webhook {
+        url: url.into(),
+        secret_file: fx.secret.clone(),
+    };
+    for (what, result) in [
+        (
+            "unknown type",
+            sub(&|i| i.events = vec!["queue.exploded".into()]),
+        ),
+        ("test type", sub(&|i| i.events = vec!["alert.test".into()])),
+        ("bad scope", sub(&|i| i.scopes = vec!["galaxy:7".into()])),
+        ("no scope", sub(&|i| i.scopes = vec![])),
+        (
+            "http",
+            sub(&|i| i.channels = vec![webhook("http://example.test/h")]),
+        ),
+        (
+            "userinfo",
+            sub(&|i| i.channels = vec![webhook("https://u:p@example.test/h")]),
+        ),
+        (
+            "ftp",
+            sub(&|i| i.channels = vec![webhook("ftp://example.test/h")]),
+        ),
+        ("bad label", sub(&|i| i.label = "has space".into())),
+        (
+            "relative secret",
+            sub(&|i| {
+                i.channels = vec![AlertChannel::Webhook {
+                    url: "https://example.test/h".into(),
+                    secret_file: "hook.secret".into(),
+                }]
+            }),
+        ),
+    ] {
+        assert!(result.is_err(), "{what} was accepted");
+    }
+    assert!(alerts::load_subscriptions(&fx.home).unwrap().is_empty());
+    // Plain http to loopback is allowed, for a local subscriber.
+    sub(&|i| i.channels = vec![webhook("http://127.0.0.1:9/h")]).unwrap();
+    let dup = sub(&|i| i.channels = vec![webhook("http://[::1]:9/h")]).unwrap_err();
+    assert!(matches!(dup, Error::Conflict(_)), "{dup}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_secret_file_others_can_read_is_refused_and_never_quoted() {
+    let fx = Fx::new();
+    write_secret(&fx.secret, SECRET, 0o644);
+    let err = fx
+        .store
+        .subscribe(
+            &fx.home,
+            &SubscribeCaller::Owner,
+            NewSubscription {
+                label: "loose".into(),
+                subscriber: None,
+                events: vec!["queue.done".into()],
+                scopes: vec!["all".into()],
+                channels: vec![fx.webhook()],
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Forbidden(_)), "{err}");
+    assert!(err.to_string().contains("644") && !err.to_string().contains(SECRET));
+
+    // Loosened after subscribing: the delivery fails and is retried, the secret unread,
+    // and doctor's inspection names the file.
+    write_secret(&fx.secret, SECRET, 0o600);
+    fx.owner_sub("later", &["queue.proposed"], &["all"]);
+    fx.pass(&FakeSender::default());
+    write_secret(&fx.secret, SECRET, 0o640);
+    fx.propose("ann", "M7");
+    let sender = FakeSender::default();
+    let report = fx.pass(&sender);
+    assert_eq!((report.retried, report.delivered), (1, 0), "{report:?}");
+    assert!(sender.sent.borrow().is_empty());
+    let found = alerts::inspect(&fx.home, T0).unwrap();
+    assert_eq!(found.secret_problems.len(), 1, "{found:?}");
+    assert_eq!(found.secret_problems[0].0, "later");
+    let out = format!("{found:?}");
+    assert!(!out.contains(SECRET));
+}
+
+#[test]
+fn failures_back_off_exponentially_with_a_cap_then_fail_once_as_an_event() {
+    let policy = RetryPolicy::default();
+    assert_eq!(policy.backoff(1, 1.0), 5_000);
+    assert_eq!(policy.backoff(1, 0.0), 2_500);
+    assert_eq!(policy.backoff(2, 1.0), 10_000);
+    assert_eq!(policy.backoff(7, 1.0), 300_000);
+    assert_eq!(policy.backoff(30, 1.0), 300_000, "capped at five minutes");
+    let jittered = policy.backoff(3, 0.5);
+    assert!((10_000..=20_000).contains(&jittered), "{jittered}");
+
+    let fx = Fx::new();
+    fx.owner_sub("down", &["queue.proposed"], &["all"]);
+    fx.pass(&FakeSender::default());
+    fx.propose("ann", "M7");
+    let sender = FakeSender::answering(&vec![PostOutcome::Status(503); 20]);
+    let mut waits = Vec::new();
+    for _ in 0..policy.max_attempts {
+        let report = fx.pass_with(&sender, 1.0);
+        let pending = fx.alerts().outbox(1).unwrap().remove(0);
+        if report.failed == 1 {
+            assert_eq!(pending.state, "failed");
+            break;
+        }
+        assert_eq!(report.retried, 1, "{report:?}");
+        let next = another_core::parse_ts(&pending.next_at).unwrap();
+        let now = fx.store.now();
+        waits.push(next - now);
+        // Not due yet: a pass now sends nothing.
+        let before = sender.sent.borrow().len();
+        fx.pass(&sender);
+        assert_eq!(sender.sent.borrow().len(), before);
+        fx.advance(next - now);
+    }
+    assert_eq!(
+        waits,
+        vec![5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000]
+    );
+    assert_eq!(sender.sent.borrow().len() as i64, policy.max_attempts);
+    let failed = fx.events(DELIVERY_FAILED_KIND);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].payload["http_status"], 503);
+    assert_eq!(failed[0].payload["label"], "down");
+    // Nothing more is tried.
+    fx.advance(3_600_000);
+    fx.pass(&sender);
+    assert_eq!(sender.sent.borrow().len() as i64, policy.max_attempts);
+    let log = fx.alerts().log(None, 100).unwrap();
+    assert_eq!(log.len() as i64, policy.max_attempts);
+    assert_eq!(log[0].outcome, "failed");
+    assert_eq!(log[0].http_status, Some(503));
+}
+
+#[test]
+fn a_redirect_is_refused_and_not_retried() {
+    let fx = Fx::new();
+    fx.owner_sub("moved", &["queue.proposed"], &["all"]);
+    fx.pass(&FakeSender::default());
+    fx.propose("ann", "M7");
+    let sender = FakeSender::answering(&[PostOutcome::Status(302)]);
+    let report = fx.pass(&sender);
+    assert_eq!(report.failed, 1, "{report:?}");
+    let row = fx.alerts().outbox(1).unwrap().remove(0);
+    assert_eq!(row.state, "failed");
+    assert!(row.last_error.unwrap().contains("redirect"));
+    assert_eq!(fx.events(DELIVERY_FAILED_KIND).len(), 1);
+}
+
+#[test]
+fn a_client_error_is_not_retried_but_a_timeout_is() {
+    let fx = Fx::new();
+    fx.owner_sub("c", &["queue.proposed"], &["all"]);
+    fx.pass(&FakeSender::default());
+    fx.propose("ann", "M7");
+    fx.propose("ann", "M8");
+    let sender = FakeSender::answering(&[
+        PostOutcome::Status(401),
+        PostOutcome::Error("timed out".into()),
+    ]);
+    let report = fx.pass(&sender);
+    assert_eq!((report.failed, report.retried), (1, 1), "{report:?}");
+}
+
+#[test]
+fn the_outbox_survives_a_restart() {
+    let fx = Fx::new();
+    fx.owner_sub("durable", &["queue.proposed"], &["all"]);
+    fx.pass(&FakeSender::default());
+    fx.propose("ann", "M7");
+    let down = FakeSender::answering(&[PostOutcome::Error("connection refused".into())]);
+    assert_eq!(fx.pass(&down).retried, 1);
+    // A new process: a fresh store and dispatcher over the same home.
+    let home = fx.home.clone();
+    let (clock, _handle) = Clock::manual(T0 + 3_600_000);
+    let reopened = Store::open_with_clock(&home, clock).unwrap();
+    let up = FakeSender::default();
+    let jitter = || 0.0;
+    let report = Dispatcher {
+        home: &home,
+        sender: &up,
+        policy: RetryPolicy::default(),
+        jitter: &jitter,
+    }
+    .pass(&reopened)
+    .unwrap();
+    assert_eq!(report.delivered, 1, "{report:?}");
+    assert_eq!(up.bodies()[0]["event"], "queue.proposed");
+}
+
+#[test]
+fn rate_caps_defer_and_do_not_drop() {
+    let fx = Fx::new();
+    fx.owner_sub("busy", &["queue.proposed"], &["all"]);
+    fx.pass(&FakeSender::default());
+    for i in 0..(RATE_PER_SUBSCRIPTION + 5) {
+        fx.propose("ann", &format!("M{i}"));
+    }
+    let sender = FakeSender::default();
+    // One pass delivers at most DELIVERIES_PER_PASS (50); the cap is 30 a minute.
+    let report = fx.pass(&sender);
+    assert_eq!(report.delivered as u32, RATE_PER_SUBSCRIPTION, "{report:?}");
+    assert_eq!(report.deferred, 5);
+    fx.advance(61_000);
+    let report = fx.pass(&sender);
+    assert_eq!(report.delivered, 5, "{report:?}");
+    assert_eq!(sender.sent.borrow().len() as u32, RATE_PER_SUBSCRIPTION + 5);
+}
+
+#[test]
+fn a_paused_subscription_queues_nothing_until_resumed() {
+    let fx = Fx::new();
+    fx.owner_sub("p", &["queue.proposed"], &["all"]);
+    fx.pass(&FakeSender::default());
+    fx.store
+        .change_subscription(
+            &fx.home,
+            &SubscribeCaller::Owner,
+            "p",
+            SubscriptionChange::Pause,
+        )
+        .unwrap();
+    fx.propose("ann", "M7");
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+    fx.store
+        .change_subscription(
+            &fx.home,
+            &SubscribeCaller::Owner,
+            "p",
+            SubscriptionChange::Resume,
+        )
+        .unwrap();
+    fx.propose("ann", "M8");
+    fx.pass(&sender);
+    let bodies = sender.bodies();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["scope"], "M8");
+}
+
+#[test]
+fn delivery_never_blocks_the_command_that_caused_the_event() {
+    let fx = Fx::new();
+    fx.owner_sub("broken", &["queue.proposed"], &["all"]);
+    // The subscription file is broken by hand and the secret is gone.
+    std::fs::remove_file(&fx.secret).unwrap();
+    std::fs::write(alerts::subscriptions_path(&fx.home), "{ not json").unwrap();
+    // The originating command does not read alerting state at all.
+    fx.propose("ann", "M7");
+    let report = fx.pass(&FakeSender::default());
+    assert_eq!(report.problems.len(), 1, "{report:?}");
+    let found = alerts::inspect(&fx.home, T0).unwrap();
+    assert!(found.file_problem.is_some());
+}
+
+#[test]
+fn emitted_facts_are_attributed_validated_and_cannot_forge_internal_events() {
+    let fx = Fx::new();
+    let fact = || ExternalFact {
+        lane: Some("lane-a".into()),
+        pr: Some("tamler/another#336".into()),
+        head_sha: Some("5B04C2E0".into()),
+        status: Some("success".into()),
+        receipt_path: Some("/tmp/lane-a/DONE.md".into()),
+        ..Default::default()
+    };
+    // Another's own types cannot be emitted.
+    for ty in [
+        "queue.done",
+        "agent.done",
+        "agent.blocked",
+        "alert.test",
+        "message.sent",
+    ] {
+        let err = fx
+            .store
+            .emit_external(&fx.home, &EmitCaller::Owner, ty, fact())
+            .unwrap_err();
+        assert!(matches!(err, Error::Forbidden(_)), "{ty}: {err}");
+    }
+    // A key that was never minted is refused.
+    let err = fx
+        .store
+        .emit_external(
+            &fx.home,
+            &EmitCaller::Key("aek_nope".into()),
+            "pr.ci_changed",
+            fact(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Forbidden(_)), "{err}");
+    // Bad values are refused.
+    let mut long = fact();
+    long.receipt_path = Some("x".repeat(5000));
+    assert!(fx
+        .store
+        .emit_external(&fx.home, &EmitCaller::Owner, "lane.done", long)
+        .is_err());
+    let mut ctl = fact();
+    ctl.lane = Some("lane\u{1b}[2J".into());
+    assert!(fx
+        .store
+        .emit_external(&fx.home, &EmitCaller::Owner, "lane.done", ctl)
+        .is_err());
+    let mut no_pr = fact();
+    no_pr.pr = None;
+    assert!(fx
+        .store
+        .emit_external(&fx.home, &EmitCaller::Owner, "pr.mergeable", no_pr)
+        .is_err());
+
+    let key = fx.alerts().add_emitter("ci-watch", T0).unwrap();
+    fx.owner_sub("prs", &["pr.ci_changed"], &["pr:#336"]);
+    fx.pass(&FakeSender::default());
+    fx.store
+        .emit_external(
+            &fx.home,
+            &EmitCaller::Key(key.key.clone()),
+            "pr.ci_changed",
+            fact(),
+        )
+        .unwrap();
+    let emitted = fx.events("external.pr.ci_changed");
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].actor, "emitter:ci-watch");
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+    let bodies = sender.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    let b = &bodies[0];
+    assert_eq!(b["event"], "pr.ci_changed");
+    assert_eq!(b["pr"], "tamler/another#336");
+    assert_eq!(b["head_sha"], "5b04c2e0");
+    assert_eq!(b["status"], "success");
+    assert_eq!(b["lane"], "lane-a");
+    assert_eq!(b["receipt_path"], "/tmp/lane-a/DONE.md");
+    assert_eq!(b["source"], "external");
+    assert_eq!(b["emitted_by"], "emitter:ci-watch");
+
+    // The key stops working once removed.
+    fx.alerts().remove_emitter("ci-watch").unwrap();
+    assert!(fx
+        .store
+        .emit_external(&fx.home, &EmitCaller::Key(key.key), "pr.ci_changed", fact())
+        .is_err());
+}
+
+#[test]
+fn a_forged_external_row_of_an_internal_type_is_ignored() {
+    let fx = Fx::new();
+    fx.owner_sub("all", &["queue.done", "agent.done", "lane.done"], &["all"]);
+    fx.pass(&FakeSender::default());
+    // A row written straight into the log, as a changed build or a hand edit could.
+    let db = rusqlite::Connection::open(fx.home.join(DB_FILE)).unwrap();
+    let node: String = db
+        .query_row("SELECT node_id FROM nodes WHERE is_local = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    for (id, kind) in [
+        ("01ARZ3NDEKTSV4RRFFQ69G5FAV", "external.queue.done"),
+        ("01ARZ3NDEKTSV4RRFFQ69G5FAW", "external.agent.done"),
+    ] {
+        db.execute(
+            "INSERT INTO events (event_id, node_id, ts, actor, kind, payload, prev_id, sig)
+             VALUES (?1, ?2, ?3, 'emitter:x', ?4, '{}', NULL, 'x')",
+            rusqlite::params![id, node, T0, kind],
+        )
+        .unwrap();
+    }
+    // An emittable type, but written by a peer node: emitted facts are local-only.
+    db.execute(
+        "INSERT INTO nodes (node_id, display_name, created_at) VALUES ('peer1', 'peer', 0)",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO events (event_id, node_id, ts, actor, kind, payload, prev_id, sig)
+         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAX', 'peer1', ?1, 'emitter:x', 'external.lane.done', '{\"lane\":\"l\"}', NULL, 'x')",
+        [T0],
+    )
+    .unwrap();
+    let sender = FakeSender::default();
+    let report = fx.pass(&sender);
+    assert_eq!(report.events_read, 3);
+    assert!(sender.sent.borrow().is_empty());
+}
+
+#[test]
+fn a_session_needing_someone_alerts_once_per_episode() {
+    let fx = Fx::new();
+    fx.owner_sub(
+        "stuck",
+        &["agent.blocked", "agent.needs_owner"],
+        &["agent:ann"],
+    );
+    fx.store
+        .stamp_transport_session("ann", "s1", "herdr", "w1:p2", "claude", "/tmp")
+        .unwrap();
+    fx.pass(&FakeSender::default());
+    let db = rusqlite::Connection::open(fx.home.join(DB_FILE)).unwrap();
+    let set_state = |state: Option<&str>| {
+        db.execute(
+            "UPDATE transport_sessions SET state = ?1, state_since = ?2, matched = 1",
+            rusqlite::params![state, T0],
+        )
+        .unwrap();
+    };
+    set_state(Some("blocked"));
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+    fx.pass(&sender);
+    let bodies = sender.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert_eq!(bodies[0]["event"], "agent.blocked");
+    assert_eq!(bodies[0]["status"], "blocked");
+    assert_eq!(bodies[0]["pane"], "herdr w1:p2");
+    // Answered, then blocked again: a new episode, a new alert.
+    set_state(Some("working"));
+    fx.pass(&sender);
+    fx.advance(1_000);
+    db.execute(
+        "UPDATE transport_sessions SET state = 'blocked', state_since = ?1, attention_since = ?1",
+        [T0 + 1_000],
+    )
+    .unwrap();
+    fx.pass(&sender);
+    assert_eq!(sender.sent.borrow().len(), 2);
+}
+
+#[test]
+fn a_session_end_is_agent_done() {
+    let fx = Fx::new();
+    fx.owner_sub("done", &["agent.done"], &["agent:bob"]);
+    fx.pass(&FakeSender::default());
+    fx.store.heartbeat("bob", true).unwrap();
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+    let bodies = sender.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert_eq!(bodies[0]["event"], "agent.done");
+}
+
+#[test]
+fn inspect_reports_failing_stalled_and_backlog() {
+    let fx = Fx::new();
+    fx.owner_sub("flaky", &["queue.proposed"], &["all"]);
+    fx.pass(&FakeSender::default());
+    fx.propose("ann", "M7");
+    fx.pass(&FakeSender::answering(&[PostOutcome::Status(500)]));
+    let found = alerts::inspect(&fx.home, fx.store.now()).unwrap();
+    assert_eq!(found.subscriptions, 1);
+    assert_eq!(found.backlog, 1);
+    assert_eq!(found.failing.len(), 1);
+    assert!(found.failing_long.is_empty() && found.stalled.is_empty());
+    let later = fx.store.now() + NEEDS_FAILING_MS;
+    let found = alerts::inspect(&fx.home, later).unwrap();
+    assert_eq!(found.failing_long.len(), 1);
+    assert_eq!(found.stalled.len(), 1);
+    assert_eq!(found.failing_long[0].0, "flaky");
+}
+
+#[cfg(unix)]
+#[test]
+fn alerting_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    fx.owner_sub("x", &["queue.done"], &["all"]);
+    fx.pass(&FakeSender::default());
+    let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(fx.home.join(ALERTS_DIR)), 0o700);
+    assert_eq!(mode(alerts::subscriptions_path(&fx.home)), 0o600);
+    assert_eq!(mode(fx.home.join(ALERTS_DIR).join(ALERTS_DB)), 0o600);
+}

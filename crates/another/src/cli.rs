@@ -107,6 +107,10 @@ pub enum Command {
         /// (Both run only on a loopback server without --auth.)
         #[arg(long)]
         no_wake: bool,
+        /// Deliver no alerts to subscriptions (docs/ALERTS.md). Alerts run only on a loopback
+        /// server without --auth.
+        #[arg(long)]
+        no_alerts: bool,
         /// Seconds between checks for messages that can wake idle Herdr agents.
         #[arg(long, default_value_t = 2)]
         wake_secs: u64,
@@ -457,6 +461,13 @@ pub enum Command {
     /// The work queue: propose items, admit them, take the next one, record its result.
     #[command(subcommand)]
     Queue(crate::queue_cli::QueueCmd),
+    /// Subscribe to events, delivered to a signed webhook (public beta; docs/ALERTS.md).
+    #[command(subcommand)]
+    Subscribe(crate::alerts_cli::SubscribeCmd),
+    /// Emit facts from outside Another (lane receipts, review verdicts, pull request CI)
+    /// for subscriptions, and manage emitter keys (docs/ALERTS.md).
+    #[command(subcommand)]
+    Event(crate::alerts_cli::EventCmd),
     /// Install, remove or run client hook packs.
     #[command(subcommand)]
     Hook(HookCmd),
@@ -1546,6 +1557,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         no_dashboard,
         sweep_secs,
         no_wake,
+        no_alerts,
         wake_secs,
         log_file: _,
     } = &cli.command
@@ -1576,6 +1588,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         let oauth = match public_url {
             Some(url) => Some(crate::oauth_http::parse_public_url(url)?),
             None => None,
+        };
+        let alerts_home = if *auth || *no_alerts || *federation {
+            None
+        } else {
+            Some(match home {
+                Some(h) => h.to_path_buf(),
+                None => another_core::default_home()?,
+            })
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1608,6 +1628,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     // remote peers (`--auth`), so two servers never wake the same agent.
                     push_every: (!*auth && !*no_wake)
                         .then(|| Duration::from_secs((*wake_secs).max(1))),
+                    // Alerts too: one dispatcher, on the local daemon.
+                    alerts_home: alerts_home.clone(),
                 };
                 crate::serve::serve_http(store, bind, opts, every).await
             }
@@ -1890,6 +1912,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             | HoldCmd::RequestRelease { .. },
         ) => true,
         Command::Queue(cmd) => crate::queue_cli::requires_actor(cmd),
+        Command::Subscribe(cmd) => crate::alerts_cli::requires_actor(cmd),
         _ => false,
     };
     if requires_actor && !cli.unguarded_repair {
@@ -1904,7 +1927,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     | crate::queue_cli::QueueCmd::Edit { .. }
                     | crate::queue_cli::QueueCmd::Release { .. }
             )
-        ) {
+        ) || matches!(cli.command, Command::Subscribe(_))
+        {
             message.push_str(
                 ". To act as the owner at a terminal, add --owner (it asks you to type yes)",
             );
@@ -2716,6 +2740,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
         Command::Queue(cmd) => crate::queue_cli::run(&store, cmd, json)?,
+        Command::Subscribe(cmd) => {
+            crate::alerts_cli::run_subscribe(&store, &another_home()?, cmd, json)?
+        }
+        Command::Event(cmd) => crate::alerts_cli::run_event(&store, &another_home()?, cmd, json)?,
         Command::Audit { limit } => {
             let entries = store.audit_log(limit)?;
             emit(json, &entries, |e| output::audit(e))

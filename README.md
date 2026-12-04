@@ -125,6 +125,8 @@ Normal builds expose only signed federation exchange. Library compatibility test
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. The stable release is pending.
+External subagent alerting (subscriptions and signed webhooks) is in as a public
+beta; native channels and MCP tools for it are next ([docs/ALERTS.md](docs/ALERTS.md)).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 ## Install and inspect
@@ -230,6 +232,7 @@ available only when an operator explicitly starts a legacy repair service.
 - [Work queue](docs/QUEUE.md), [requests and mail](docs/REQUESTS.md)
 - [Resource registry and physical cleanup](docs/RESOURCES.md)
 - [Wake transports](docs/WAKE.md), [owner needs](docs/NEEDS.md)
+- [Alerts for subscribers (public beta)](docs/ALERTS.md)
 - [Glossary](docs/GLOSSARY.md), [decisions](docs/DECISIONS.md)
 - [Daemon](docs/DAEMON.md), [doctor and backups](docs/DOCTOR.md)
 - [Federation](docs/FEDERATION.md), [experimental remote peers](docs/REMOTE.md)
@@ -333,6 +336,7 @@ Logs go to stderr: `info` and above for `another serve`, `warn` and above for ev
 | Remote peers | `another serve --auth`, `another remote up`, `another token create\|list\|revoke`, `another oauth approve\|deny\|list\|revoke`, `another audit` |
 | Federation | `another pair invite\|join\|revoke\|readmit\|release-name`, `another peers`, `another sync [--watch]`, `another sync ack <event-id> --owner` (acknowledge an event that was skipped as too large to send; [docs/FEDERATION.md](docs/FEDERATION.md#an-event-that-is-too-large-to-send)), `another serve --federation` |
 | Wake and transports | `another wake [--agent X\|--all] [--dry-run]`, `another wake set\|clear\|list\|prune`, `another transport status [--attention]` ([docs/WAKE.md](docs/WAKE.md)) |
+| Alerts (public beta) | `another subscribe add --owner --label L --event T --scope S --webhook URL --secret-file PATH`, `another subscribe list\|show\|pause\|resume\|remove\|test\|log\|flush\|types`, `another event emit TYPE` (key in `$ANOTHER_EMIT_KEY`), `another event emitter add\|list\|remove`, `another serve --no-alerts` ([docs/ALERTS.md](docs/ALERTS.md)) |
 | Dashboard | `another dashboard` (loopback UI), or `GET /ui` on a loopback `another serve` |
 | External commands | `another <name> [args]` runs `another-<name>` from `PATH` when `<name>` is not built in, like git ([docs/PLUGINS.md](docs/PLUGINS.md)) |
 
