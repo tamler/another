@@ -151,6 +151,14 @@ The wake line carries subjects and counts, never bodies. Herdr stays headless: A
 
 The sweep and the wake pass run only on a loopback server without `--auth`, so a second server published for remote peers never wakes the same agent twice. `another serve --no-wake` turns off every transport call the daemon makes. The daemon wakes only sessions it can identify: a target set by hand, a bare Herdr agent name, and a session in a command transport such as tmux or cmux are never woken automatically; `another wake --agent` still reaches them on demand ([WAKE.md](WAKE.md)). For a command transport that has a `list` command the sweep runs it too, so a vanished tmux pane is noticed. The daemon reads `transports.json` once per sweep and logs a refused file once each time the reason changes.
 
+## Delivering alerts (public beta)
+
+When the home has alert subscriptions ([ALERTS.md](ALERTS.md)), the daemon delivers them. Every 2 seconds it reads the event log after the point it last reached, matches new events and session attention changes against `alerts/subscriptions.json`, writes matches to the outbox in `alerts/alerts.db`, and sends what is due as signed webhooks. A home with no subscriptions costs one read of the log per pass and sends nothing.
+
+Delivery runs on the blocking pool beside the sweep and the wake pass and never inside a command, so a slow or failing subscriber cannot hold up a command, the sweep or a wake. Each POST has a 10-second deadline and redirects are refused. Retries back off from 5 seconds to at most 5 minutes; after 8 attempts the delivery is recorded as `alert.delivery_failed`. At most 30 deliveries per subscription and 120 in all go out per minute; the rest wait. The outbox survives a restart, and the daemon picks up where it stopped.
+
+Like the sweep and the wake, alerts run only on a loopback server without `--auth`, and not on a `--federation` server, so only the local daemon delivers. `another serve --no-alerts` turns delivery off; `another subscribe flush` runs one pass by hand. `another doctor` reports failing subscriptions, unusable secret files and a stalled outbox; `another needs` lists a subscription that has been failing for an hour.
+
 ## Session rows and wake targets
 
 A hook that runs inside Herdr (`$HERDR_PANE_ID`), or inside a command transport (the variable its `capture_env` names, such as `$TMUX_PANE`), gives its session a row; the session-end hook deletes it. When multiplexers are nested, the transport whose name is `$TERM_PROGRAM` wins, else Herdr, else the first in the order `transports.json` lists them. A hook no longer stores a pane as the agent's wake target. To drop what sessions that never ended cleanly left behind:

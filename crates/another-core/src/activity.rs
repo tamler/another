@@ -917,7 +917,9 @@ fn kind_matches(kinds: &[ActivityKind], kind: &str) -> bool {
 pub(crate) fn is_local_only(kind: &str) -> bool {
     matches!(
         kind.split('.').next().unwrap_or_default(),
-        "contract" | "actor" | "lease" | "edit"
+        // Alerting's records and emitted external facts name local subscriptions, lanes
+        // and files: they stay on the node that has the subscriptions.
+        "contract" | "actor" | "lease" | "edit" | "alert" | "external"
     ) || matches!(kind, "session.closed" | "session.resumed")
 }
 

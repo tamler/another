@@ -666,6 +666,127 @@ SHA-256 `19fcfcd659d95f545a5002c02441eeafff7e62ae2f208a5bef153ad9f5810d07`.
 The trial depended on test glue, used single-agent sessions, and did not
 exercise discovery of a nonempty ready queue in either client.
 
+## Subscribing to alerts
+
+Public beta. An agent or bot that waits on other agents can subscribe to Another's events instead of polling `another needs`, the queue or lane folders. Alerts arrive as signed HTTP webhooks. The concepts, event types, scopes, retry policy and limits are in [ALERTS.md](ALERTS.md); this section is how each kind of harness uses them.
+
+### Which harness subscribes how
+
+| Harness | How it gets alerts |
+| --- | --- |
+| A coordinator bot or outside service (for example a chat bot that runs routines) | Runs an HTTPS endpoint, or a loopback one on the same machine. The owner adds a subscription for it once with `another subscribe add --owner`, or writes it into `alerts/subscriptions.json`. The bot verifies each signature. |
+| Claude Code, Codex and Grok sessions | A session cannot receive an HTTP request. The coordinator that started the session subscribes (for example to `agent:NAME` and `agent.done`, `agent.blocked`) and reacts; the session keeps using its hook pack and inbox. Native channels that reach a session directly (an inbox message, a hook line, a wake) are the next step and not in this build. |
+| Herdr panes | The same: subscribe the process that manages the panes. `agent.blocked` and `agent.needs_owner` carry the pane in `pane` (for example `herdr w1:p2`), from the same session rows as `another needs`. |
+| A custom host with a private integration | Its backend subscribes for the agents it runs. Under `--unguarded-repair` an agent name may subscribe itself to what it may read; otherwise the owner subscribes for it. |
+| Scripts and CI watchers | Report facts with `another event emit` (`lane.done`, `pr.ci_changed`, `review.verdict`, ...) using an emitter key the owner minted, so subscribers hear about them the same way. |
+
+The owner's coordinator bot is the first subscriber in practice; nothing in the feature is specific to it.
+
+### Set one up
+
+```bash
+# A secret only you can read. 32 random bytes as hex.
+umask 077
+openssl rand -hex 32 > ~/.config/another/coordinator-webhook.secret
+
+another subscribe add --owner --label coordinator --subscriber coordinator \
+  --event agent.done,agent.blocked,agent.needs_owner,queue.done,lane.done,pr.ci_changed \
+  --scope all \
+  --webhook https://coordinator.example.net/hooks/another \
+  --secret-file ~/.config/another/coordinator-webhook.secret
+another subscribe test coordinator
+```
+
+The endpoint gets the same secret by its own means (a secret store, a file copied over ssh). Never paste it into a chat, a flag or a log.
+
+For an outside script that reports facts:
+
+```bash
+another event emitter add ci-watch --owner     # prints the key once
+# In the script's environment only:
+ANOTHER_EMIT_KEY=... another event emit pr.ci_changed --pr OWNER/REPO#336 --head-sha "$SHA" --status failure
+```
+
+### Verify the signature
+
+`X-Hub-Signature-256` is `sha256=` and the hex HMAC-SHA256 of the raw request body, keyed with the secret file's contents (one trailing line break is not part of the secret). Check it over the exact bytes received, before parsing, with a constant-time compare. Then deduplicate on `event_id` and `subscription`: delivery is at least once.
+
+The secret is read from its file and never passed on a command line, where other users of the machine can see it in the process list. Strip exactly what Another strips: one trailing `\n`, and a `\r` just before it.
+
+```python
+import hashlib, hmac, pathlib
+
+def read_secret(path: str) -> bytes:
+    secret = pathlib.Path(path).read_bytes()
+    if secret.endswith(b"\n"):
+        secret = secret[:-1]
+        if secret.endswith(b"\r"):
+            secret = secret[:-1]
+    return secret
+
+def verify(secret: bytes, body: bytes, header: str) -> bool:
+    want = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, header or "")
+```
+
+From a shell script, with the body saved to `body.json` and the header value in `$SIG` (the secret file path is an argument; the secret itself is not):
+
+```bash
+python3 - ~/.config/another/coordinator-webhook.secret body.json "$SIG" <<'PY' && echo verified || echo REJECT
+import hashlib, hmac, pathlib, sys
+s = pathlib.Path(sys.argv[1]).read_bytes()
+if s.endswith(b"\n"):
+    s = s[:-1]
+    if s.endswith(b"\r"):
+        s = s[:-1]
+want = "sha256=" + hmac.new(s, pathlib.Path(sys.argv[2]).read_bytes(), hashlib.sha256).hexdigest()
+sys.exit(0 if hmac.compare_digest(want, sys.argv[3]) else 1)
+PY
+```
+
+### An example subscriber
+
+A loopback listener that verifies each alert and prints it. Plain `http` is accepted only to a loopback host; anything else must be `https`.
+
+```python
+#!/usr/bin/env python3
+"""Receive Another alerts on 127.0.0.1:8787 and print the verified ones."""
+import hashlib, hmac, json, pathlib, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+SECRET = pathlib.Path(sys.argv[1]).read_bytes()
+if SECRET.endswith(b"\n"):  # one line break, as Another strips it
+    SECRET = SECRET[:-1].removesuffix(b"\r")
+seen = set()
+
+class Hook(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        want = "sha256=" + hmac.new(SECRET, body, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(want, self.headers.get("X-Hub-Signature-256", "")):
+            self.send_response(401); self.end_headers(); return
+        alert = json.loads(body)
+        key = (alert["subscription"], alert["event_id"])
+        if key not in seen:
+            seen.add(key)
+            print(alert["event"], alert.get("agent") or alert.get("lane"), alert.get("status"), flush=True)
+        self.send_response(204); self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+HTTPServer(("127.0.0.1", 8787), Hook).serve_forever()
+```
+
+```bash
+python3 subscriber.py ~/.config/another/local-webhook.secret &
+another subscribe add --owner --label local --event agent.blocked,agent.needs_owner --scope all \
+  --webhook http://127.0.0.1:8787/ --secret-file ~/.config/another/local-webhook.secret
+another subscribe test local
+```
+
+Answer 2xx quickly and do slow work afterwards: a delivery has a 10-second deadline, and a 3xx or most 4xx answers are not retried.
+
 ## Candidate field trials
 
 On 2 December, fresh Codex CLI and Claude Code sessions on macOS used the
