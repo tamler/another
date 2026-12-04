@@ -2,6 +2,7 @@
 //! runs the sweeper that expires lapsed holds and marks overdue requests stale.
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
 use another_core::Store;
@@ -215,6 +216,29 @@ async fn shutdown_signal() {
 
 pub async fn serve_stdio(store: Store, sweep_every: Duration) -> Result<()> {
     serve_stdio_with_policy(store, sweep_every, false).await
+}
+
+/// Run an explicit single-actor MCP connection and close its actor when stdio ends.
+pub(crate) async fn serve_joined_stdio(
+    store: Store,
+    sweep_every: Duration,
+    label: &str,
+) -> Result<()> {
+    let session = Arc::new(crate::adapter_stdio::Session::open(store.clone(), label)?);
+    let ct = CancellationToken::new();
+    spawn_sweeper(store.clone(), sweep_every, ct.clone());
+    let result = async {
+        let service = AnotherMcp::joined_stdio(store, session.clone())
+            .serve(rmcp::transport::stdio())
+            .await
+            .context("starting joined stdio MCP server")?;
+        service.waiting().await?;
+        Ok(())
+    }
+    .await;
+    ct.cancel();
+    let closed = session.close().context("closing joined stdio MCP actor");
+    result.and(closed)
 }
 
 /// Serve the isolated ready-work catalog without sweeper or wake background tasks.

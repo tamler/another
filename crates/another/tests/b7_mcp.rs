@@ -128,7 +128,13 @@ async fn default_mcp_has_two_tools_and_no_name_only_mutation() {
     let mut names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
     assert_eq!(names, vec!["another_identity", "another_lease"]);
-    for name in ["hold_paths", "send_message", "queue_next", "another_lease"] {
+    for name in [
+        "hold_paths",
+        "send_message",
+        "queue_next",
+        "another_lease",
+        "another_actor_event",
+    ] {
         let result = client
             .call_tool(CallToolRequestParams::new(name))
             .await
@@ -139,6 +145,99 @@ async fn default_mcp_has_two_tools_and_no_name_only_mutation() {
     assert_eq!(store.events(500).unwrap().len(), before);
     client.cancel().await.unwrap();
     server.cancel().await.unwrap();
+}
+
+#[test]
+fn joined_mcp_uses_the_connection_actor_for_heartbeat_and_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sender = McpProcess::start(dir.path(), &["--join", "sender"]);
+    initialize(&mut sender);
+    let mut receiver = McpProcess::start(dir.path(), &["--join", "receiver"]);
+    initialize(&mut receiver);
+
+    let tools = sender.request(2, "tools/list", json!({}));
+    let mut names: Vec<_> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["another_actor_event", "another_identity"]);
+
+    let identity = |process: &mut McpProcess| {
+        let response = process.request(3, "tools/call", json!({"name":"another_identity"}));
+        let actor = &response["result"]["structuredContent"]["actor"];
+        assert_eq!(actor.as_object().unwrap().len(), 2, "{response}");
+        (
+            actor["id"].as_str().unwrap().to_owned(),
+            actor["name"].as_str().unwrap().to_owned(),
+        )
+    };
+    let (sender_id, sender_name) = identity(&mut sender);
+    let (_, receiver_name) = identity(&mut receiver);
+    assert_ne!(sender_name, receiver_name);
+
+    let call = |process: &mut McpProcess, id, event| {
+        process.request(
+            id,
+            "tools/call",
+            json!({"name":"another_actor_event","arguments":{"event":event}}),
+        )
+    };
+    for (id, event) in [
+        (4, json!({"op":"heartbeat"})),
+        (5, json!({"op":"status","status":"ready"})),
+        (6, json!({"op":"work","work":"joined test"})),
+        (7, json!({"op":"progress"})),
+    ] {
+        let response = call(&mut sender, id, event);
+        assert!(response.get("error").is_none(), "{response}");
+        assert_ne!(response["result"]["isError"], true, "{response}");
+    }
+    let send_arguments = json!({
+        "request_id":"mail:1",
+        "event":{"op":"send","to":receiver_name,"subject":"joined test mail","body":"actor-bound"}
+    });
+    for id in [8, 10] {
+        let response = sender.request(
+            id,
+            "tools/call",
+            json!({"name":"another_actor_event","arguments":send_arguments}),
+        );
+        assert!(response.get("error").is_none(), "{response}");
+        assert_ne!(response["result"]["isError"], true, "{response}");
+    }
+    let invalid_id = sender.request(
+        11,
+        "tools/call",
+        json!({"name":"another_actor_event","arguments":{"event":{"op":"heartbeat"},"request_id":"contains a space"}}),
+    );
+    assert_eq!(invalid_id["result"]["isError"], true, "{invalid_id}");
+    let spoof = call(
+        &mut sender,
+        9,
+        json!({"op":"heartbeat","actor":receiver_name}),
+    );
+    assert!(
+        spoof.get("error").is_some() || spoof["result"]["isError"] == true,
+        "{spoof}"
+    );
+    let inbox = call(&mut receiver, 4, json!({"op":"inbox"}));
+    let structured = &inbox["result"]["structuredContent"];
+    assert_eq!(
+        structured["messages"].as_array().unwrap().len(),
+        1,
+        "{inbox}"
+    );
+    let serialized = structured.to_string();
+    assert!(serialized.contains("joined test mail"), "{inbox}");
+    assert!(serialized.contains(&sender_name), "{inbox}");
+
+    sender.close();
+    receiver.close();
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.contract_actor_closed(&sender_id).unwrap(), Some(true));
 }
 
 #[test]
