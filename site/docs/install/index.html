@@ -55,18 +55,17 @@ another --version</code></pre>
     </section>
     <section class="guide-section" aria-labelledby="binaries-title">
       <h2 id="binaries-title">Release archives</h2>
-      <p>When v0.1.0 is published, <a href="https://github.com/tamler/another/releases">GitHub Releases</a> is the place to get prebuilt archives and SHA-256 checksums. Until the release is available, use Cargo or build from source.</p>
-      <p>After the first release, macOS and Linux users can download <code>install.sh</code> from the chosen GitHub Release and run <code>sh install.sh VERSION</code>, replacing <code>VERSION</code> with that release’s version. The installer selects the archive for arm64 or x86_64, verifies its SHA-256 checksum and installs <code>another</code> in <code>~/.local/bin</code>. To install manually, <a href="#verify">verify and unpack the Unix archive</a> and put the binary on your <code>PATH</code>. Windows x86_64 users can follow the <a href="/docs/install/windows/#archive-title">Windows ZIP instructions</a>.</p>
-      <p>The Linux archives contain static musl binaries. The planned binaries are unsigned. A checksum verifies the downloaded bytes against the checksum file. To check the publisher, obtain both files from the project’s own GitHub Release.</p>
+      <p><a href="https://github.com/tamler/another/releases">GitHub Releases</a> has tester pre-releases with unsigned archives and SHA-256 checksums. Linux archives contain static musl binaries. Cargo is also available. The tester releases have no install script.</p>
+      <p>Download the archive and checksum from the same release. <a href="#verify">Verify and unpack the Unix archive</a> and put the binary on your <code>PATH</code>, or follow the <a href="/docs/install/windows/#archive-title">Windows ZIP instructions</a>.</p>
       <p>On macOS, a downloaded binary you have verified may need its quarantine attribute removed:</p>
       <pre class="code-block shell" tabindex="0" aria-label="Remove quarantine on a verified binary"><code>xattr -d com.apple.quarantine ./another</code></pre>
       <p>If the attribute is absent, this command may report that there is no such attribute. Source builds through Cargo do not need this download step.</p>
     </section>
     <section class="guide-section" id="verify" aria-labelledby="verify-title">
       <h2 id="verify-title">Verify a release archive</h2>
-      <p>Archives are named <code>another-VERSION-TARGET.tar.gz</code>. The target is <code>aarch64-apple-darwin</code>, <code>x86_64-apple-darwin</code>, <code>x86_64-unknown-linux-musl</code> or <code>aarch64-unknown-linux-musl</code>. Each archive's checksum is in a file with the same name plus <code>.sha256</code>.</p>
+      <p>Tester archives are named <code>another-dev-TARGET.tar.gz</code>. The target is <code>aarch64-apple-darwin</code>, <code>x86_64-apple-darwin</code>, <code>x86_64-unknown-linux-musl</code> or <code>aarch64-unknown-linux-musl</code>. Each archive's checksum is in a file with the same name plus <code>.sha256</code>.</p>
       <p>Put the archive and its <code>.sha256</code> file in one folder and change to that folder. Set <code>archive</code> on the first line to your file's name, then paste:</p>
-      <pre class="code-block shell" tabindex="0" aria-label="Verify a release archive"><code>archive=another-0.1.0-aarch64-apple-darwin.tar.gz
+      <pre class="code-block shell" tabindex="0" aria-label="Verify a release archive"><code>archive=another-dev-aarch64-apple-darwin.tar.gz
 expected=$(awk -v file="$archive" '$2 == file { print $1 }' "$archive.sha256")
 actual=$(sha256sum "$archive" 2&gt;/dev/null || shasum -a 256 "$archive")
 if [ -n "$expected" ] &amp;&amp; [ "$expected" = "${actual%% *}" ]; then
