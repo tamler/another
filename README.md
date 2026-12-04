@@ -128,6 +128,10 @@ Normal builds expose only signed federation exchange. Library compatibility test
 
 ## Status
 
+For an agent without hooks, `another adapter stdio --label NAME` opens a
+dedicated local actor pipe from any terminal. The pipe supports proof-bound
+mail, heartbeat, status and progress. See [the harness guide](docs/HARNESS-INTEGRATION.md#try-the-dedicated-process-interface).
+
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. The stable release is pending.

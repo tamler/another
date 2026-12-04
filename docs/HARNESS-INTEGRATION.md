@@ -107,6 +107,31 @@ rights can persist until their deadlines. A multiplexer must allocate separate
 pipes to its agents. Giving multiple agents one pipe gives them the same
 authority. The stdio adapter has no visibility into edits performed elsewhere.
 
+### Report liveness, status and progress
+
+The same process works from a plain terminal or a terminal multiplexer.
+Keep one pipe per agent and use fresh request IDs for fresh operations:
+
+```jsonl
+{"major":1,"minor":0,"request_id":"live-1","operation":{"op":"heartbeat"}}
+{"major":1,"minor":0,"request_id":"status-1","operation":{"op":"status","status":"Reviewing the checkout"}}
+{"major":1,"minor":0,"request_id":"work-1","operation":{"op":"work","work":"Review Q54"}}
+{"major":1,"minor":0,"request_id":"step-1","operation":{"op":"progress"}}
+{"major":1,"minor":0,"request_id":"work-2","operation":{"op":"work","work":null}}
+```
+
+Heartbeat renews presence using the actor's in-process proof. It does not
+renew file, resource or queue leases, and it does not record progress.
+Status is a short public line describing what the agent is doing.
+Declare work to start watching for stopped progress. Send a progress
+operation when that work advances and clear the work when it ends.
+
+`another adapter status` reports joined actors and their latest authenticated
+activity. It defaults to stale after 120 seconds without authenticated
+activity and hung after 900 seconds without progress on declared work. Set
+`ANOTHER_JOIN_STALE_SECONDS` or `ANOTHER_JOIN_HUNG_SECONDS` to positive whole
+seconds to use different thresholds.
+
 ## Sizing a worker pool
 
 Each live stdio adapter holds a process, a private pipe pair and a SQLite
