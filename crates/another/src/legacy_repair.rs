@@ -16,7 +16,7 @@ pub(crate) fn event(
     event: HookEvent,
     input: &HookInput,
 ) -> Result<String> {
-    let Some(client) = hooks::effective_client(client, env) else {
+    let Some(client) = hooks::effective_client(client, env, event) else {
         return Ok(String::new());
     };
     let cwd = input.cwd.clone().unwrap_or(std::env::current_dir()?);
