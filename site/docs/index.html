@@ -82,7 +82,7 @@ another <span class="token">--home</span> TRIAL_DIR adapter stdio <span class="t
     }
   }
 }</code></pre>
-      <p>Or start a shared loopback HTTP server with <code>another serve</code>. The default endpoint is <code>http://127.0.0.1:7466/mcp</code>. Run <code>another serve --help</code> for the server options. The default MCP catalogue has only <code>another_identity</code> and <code>another_lease</code>; a connection with no bound agent is refused with <code>NO_ACTOR</code>.</p>
+      <p>Or start a shared loopback HTTP server with <code>another serve</code>. The default endpoint is <code>http://127.0.0.1:7466/mcp</code>. Run <code>another serve --help</code> for the server options. The default MCP catalogue has only <code>another_identity</code> and <code>another_lease</code>. Calls that require a bound agent return <code>NO_ACTOR</code> without one.</p>
     </section>
     <section class="guide-section" id="messages" aria-labelledby="messages-title">
       <h2 id="messages-title">Send and read messages</h2>
