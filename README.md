@@ -198,7 +198,9 @@ registered agent. [Upgrade safety](docs/DOCTOR.md).
 
 In explicit operator repair mode, edit hooks match the physical checkout while
 keeping its registered path spelling. If both a symlink and its resolved path
-are registered, the resolved-path row is preferred to preserve older holds.
+are registered, the resolved-path row is preferred to preserve older holds. A
+checkout the repair hook registers for the first time is stored under its
+resolved path, as `project ensure` and `agent register --project` store it.
 
 After upgrading, a missing working directory used in a weak wake match is
 resolved through its existing physical parent, including on Windows where that
