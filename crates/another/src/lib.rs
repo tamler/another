@@ -1,6 +1,7 @@
 //! Another daemon and CLI: MCP tools over the core store, served on stdio or loopback HTTP.
 
 mod adapter_stdio;
+mod atomic_write;
 mod bin_path;
 pub mod cli;
 mod codex_inbox;
