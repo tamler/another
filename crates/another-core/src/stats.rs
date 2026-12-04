@@ -14,9 +14,8 @@ use sha2::{Digest, Sha256};
 
 use crate::activity::Since;
 use crate::error::Result;
-use crate::identity::resolve_agent;
 use crate::mail::{load_message, Message};
-use crate::store::Store;
+use crate::store::{require_event_seq, Store};
 use crate::time::fmt_ts;
 
 /// Kinds this module writes.
@@ -140,7 +139,7 @@ impl Store {
             return Ok(Vec::new());
         }
         self.write(|tx| {
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_delivery_agent(tx, tx.node_id, agent)?;
             claim_announcement_tx(tx, &me, message_ids, channel, client)
         })
     }
@@ -149,7 +148,7 @@ impl Store {
     /// announce those messages.
     pub fn release_announcement(&self, agent: &str, message_ids: &[String]) -> Result<()> {
         self.write(|tx| {
-            let me = resolve_agent(tx, tx.node_id, agent)?;
+            let me = crate::identity::resolve_delivery_agent(tx, tx.node_id, agent)?;
             release_announcement_tx(tx, &me.id, message_ids)
         })
     }
@@ -238,12 +237,7 @@ impl Store {
             let (after_seq, after_ts): (i64, i64) = match &since {
                 None => (0, i64::MIN),
                 Some(Since::Time(t)) => (0, *t),
-                Some(Since::After(id)) => (
-                    conn.query_row("SELECT seq FROM events WHERE event_id = ?1", [id], |r| {
-                        r.get(0)
-                    })?,
-                    i64::MIN,
-                ),
+                Some(Since::After(id)) => (require_event_seq(conn, id)?, i64::MIN),
             };
             let mut stmt = conn.prepare(
                 "SELECT ts, actor, kind, payload FROM events

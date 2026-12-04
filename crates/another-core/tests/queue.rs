@@ -49,7 +49,9 @@ impl Fx {
     fn new() -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let (clock, handle) = Clock::manual(T0);
-        let store = Store::open_with_clock(&dir.path().join("home"), clock).unwrap();
+        let store = Store::open_with_clock(&dir.path().join("home"), clock)
+            .unwrap()
+            .unguarded_repair();
         for name in ["ann", "bob", "cy", "arch"] {
             register(&store, name);
         }
@@ -198,7 +200,7 @@ fn retry<T>(mut f: impl FnMut() -> Result<T>) -> T {
 fn racing_home(items: usize) -> (tempfile::TempDir, Store, Vec<(String, Store)>) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let store = Store::open(&home).unwrap();
+    let store = Store::open(&home).unwrap().unguarded_repair();
     let names: Vec<String> = (0..50).map(|i| format!("w{i:02}")).collect();
     for name in &names {
         register(&store, name);
@@ -221,7 +223,7 @@ fn racing_home(items: usize) -> (tempfile::TempDir, Store, Vec<(String, Store)>)
     }
     let handles = names
         .into_iter()
-        .map(|n| (n, Store::open(&home).unwrap()))
+        .map(|n| (n, Store::open(&home).unwrap().unguarded_repair()))
         .collect();
     (dir, store, handles)
 }
@@ -341,7 +343,7 @@ fn a_proposed_item_is_never_handed_out() {
     let agents = ["ann", "bob", "cy"];
     for seed in 1..=500u64 {
         let (clock, _) = Clock::manual(T0);
-        let store = Store::open_in_memory(clock).unwrap();
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
         for name in agents {
             register(&store, name);
         }
@@ -502,19 +504,19 @@ fn the_table_refuses_a_ready_or_claimed_row_without_approval() {
            scope = NULL WHERE seq = ?1 AND ?2 = ?2",
         "a ready row with no scope",
     );
-    // A fast-lane kind on a row a delegate admitted.
+    // A delegate-admitted row may be security or data-loss (D115). The other
+    // approval CHECKs still hold, including delegate authority with no admitted_by.
     let by_delegate = fx.propose("ann", "admitted by the delegate");
     let arch = fx.delegate();
     fx.store
         .queue_admit(&arch, &by_delegate.label, AdmitItem::default())
         .unwrap();
-    let err = db
-        .execute(
-            "UPDATE queue_items SET kind = 'security' WHERE seq = ?1",
-            [by_delegate.seq],
-        )
-        .expect_err("a fast-lane kind on a delegate-admitted row");
-    assert!(err.to_string().contains("CHECK"), "{err}");
+    db.execute(
+        "UPDATE queue_items SET kind = 'security' WHERE seq = ?1",
+        [by_delegate.seq],
+    )
+    .unwrap();
+    assert_eq!(fx.item(&by_delegate.label).kind, QueueKind::Security);
     // The rows the code writes pass: the whole approval at once.
     db.execute(
         "UPDATE queue_items SET state = 'ready', admit_authority = 'owner', admitted_at = 1
@@ -982,6 +984,13 @@ fn labels(items: &[QueueItem]) -> Vec<&str> {
     items.iter().map(|i| i.label.as_str()).collect()
 }
 
+fn admit_with_reason(reason: &str) -> AdmitItem {
+    AdmitItem {
+        reason: Some(reason.into()),
+        ..Default::default()
+    }
+}
+
 // T10
 #[test]
 fn the_owner_list_shows_each_section() {
@@ -1106,6 +1115,8 @@ fn the_owner_list_shows_each_section() {
         (admitted.by.as_str(), admitted.self_admitted),
         ("arch", true)
     );
+    assert!(list.admitted_by_delegate.recent.is_empty());
+    assert_eq!(list.admitted_by_delegate.total, 0);
 
     // The JSON is one object with a list per section, in this order.
     let v = serde_json::to_value(&list).unwrap();
@@ -1117,7 +1128,8 @@ fn the_owner_list_shows_each_section() {
             "quiet_claims",
             "nobody_can_take",
             "failed_notices",
-            "self_admitted"
+            "self_admitted",
+            "admitted_by_delegate"
         ]
     );
     assert_eq!(
@@ -1677,20 +1689,16 @@ fn transitions_follow_the_table() {
         .queue_edit(&arch, &p.label, raise(QueueKind::Security))
         .unwrap();
     assert_eq!(raised.kind, QueueKind::Security);
-    // Only the owner lowers a kind, or does anything else to a fast-lane item.
+    // Only the owner lowers a kind, or rejects a fast-lane item. A keyed delegate
+    // may admit it (covered in a_delegate_may_admit_a_security_item_and_the_owner_sees_it).
     let err = fx
         .store
         .queue_edit(&arch, &p.label, raise(QueueKind::Work))
         .unwrap_err();
     assert_eq!(err.code(), "forbidden");
-    let err = fx
-        .store
-        .queue_admit(&arch, &p.label, AdmitItem::default())
-        .unwrap_err();
-    assert_eq!(err.code(), "forbidden");
     assert_eq!(
         err.to_string(),
-        "security and data-loss items are decided by the owner personally"
+        "only the owner may reject, edit, or release a claim on a security or data-loss item"
     );
     assert_eq!(
         code(fx.store.queue_reject(&arch, &p.label, "no")),
@@ -1762,7 +1770,9 @@ fn queue_events_never_leave_the_node() {
     let dir = tempfile::tempdir().unwrap();
     let node = |name: &str| {
         let (clock, _) = Clock::manual(T0);
-        let store = Store::open_with_clock(&dir.path().join(name), clock).unwrap();
+        let store = Store::open_with_clock(&dir.path().join(name), clock)
+            .unwrap()
+            .unguarded_repair();
         store.set_node_name(name).unwrap();
         store
     };
@@ -1941,7 +1951,7 @@ fn table_counts(db: &Connection) -> Vec<(String, i64)> {
 fn migration_adds_only_queue_tables() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let store = Store::open(&home).unwrap();
+    let store = Store::open(&home).unwrap().unguarded_repair();
     for name in ["ann", "bob"] {
         register(&store, name);
     }
@@ -1969,7 +1979,19 @@ fn migration_adds_only_queue_tables() {
     }
     // The queue is schema v11. What later schemas added goes too, and comes back with them.
     db.execute_batch(
-        "DROP TABLE transport_sessions;
+        "DROP TABLE native_ready_policy;
+         DROP TABLE native_codex_inbox_latest;
+         DROP TABLE native_codex_inbox_policy;
+         DROP TABLE native_outbox_grants;
+         DROP TABLE lease_projections;
+         DROP TABLE actor_operations;
+         DROP TABLE contract_receipts;
+         DROP TABLE right_leases;
+         DROP TABLE contract_actors;
+         DROP TABLE session_scopes;
+         DROP TABLE contract_participants;
+         DROP TABLE fed_request_nonces;
+         DROP TABLE transport_sessions;
          ALTER TABLE project_repos DROP COLUMN checkout;",
     )
     .unwrap();
@@ -1978,7 +2000,8 @@ fn migration_adds_only_queue_tables() {
     assert!(before.iter().all(|(n, _)| !n.starts_with("queue_")));
     drop(db);
 
-    let store = Store::open(&home).unwrap();
+    // The legacy name `ann` below proposes through the explicit repair handle.
+    let store = Store::open(&home).unwrap().unguarded_repair();
     let db = Connection::open(home.join(DB_FILE)).unwrap();
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -1987,10 +2010,25 @@ fn migration_adds_only_queue_tables() {
     let after = table_counts(&db);
     let kept: Vec<_> = after
         .iter()
-        .filter(|(n, _)| !n.starts_with("queue_") && n != "transport_sessions")
+        .filter(|(n, _)| before.iter().any(|(old, _)| old == n))
         .cloned()
         .collect();
     assert_eq!(kept, before, "every existing table keeps every row");
+    for name in [
+        "lease_projections",
+        "actor_operations",
+        "contract_receipts",
+        "right_leases",
+        "contract_actors",
+        "session_scopes",
+        "contract_participants",
+    ] {
+        assert_eq!(
+            after.iter().find(|(n, _)| n == name).unwrap().1,
+            0,
+            "no legacy actors or rights adopted"
+        );
+    }
     let added: Vec<(&str, i64)> = after
         .iter()
         .filter(|(n, _)| n.starts_with("queue_"))
@@ -2559,6 +2597,286 @@ fn proposing_a_fast_lane_item_sends_no_mail() {
     assert_eq!(fx.claim("cy").label, "Q2");
 }
 
+#[test]
+fn a_delegate_may_admit_a_security_item_and_the_owner_sees_it() {
+    let fx = Fx::new();
+    let arch = fx.delegate();
+    let security = fx
+        .store
+        .queue_propose(
+            &agent("ann"),
+            ProposeItem {
+                title: "a leak".into(),
+                kind: QueueKind::Security,
+                scope: Some("M1".into()),
+                done_when: Some("the leak is closed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // A delegate without its key is still refused.
+    assert_eq!(
+        code(
+            fx.store
+                .queue_admit(&agent("arch"), &security.label, AdmitItem::default())
+        ),
+        "forbidden"
+    );
+    let err = fx
+        .store
+        .queue_admit(&arch, &security.label, AdmitItem::default())
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid");
+    assert_eq!(
+        err.to_string(),
+        "a delegate must give a reason when admitting a security item. Pass --reason."
+    );
+    fx.advance(1000);
+    let admitted = fx
+        .store
+        .queue_admit(
+            &arch,
+            &security.label,
+            admit_with_reason("the leak is real"),
+        )
+        .unwrap();
+    assert_eq!(admitted.state, QueueState::Ready);
+    assert_eq!(admitted.kind, QueueKind::Security);
+    assert_eq!(admitted.priority, QueuePriority::High);
+    let approval = admitted.admitted.as_ref().unwrap();
+    assert_eq!(approval.authority, "delegate");
+    assert_eq!(approval.by, "arch");
+    assert_eq!(
+        admitted.approval_line().as_deref(),
+        Some(format!("admitted by arch (delegate) at {}", approval.at).as_str())
+    );
+    let event = fx.events("queue.admitted").pop().unwrap();
+    assert_eq!(event.actor, "arch");
+    assert_eq!(event.payload["authority"], "delegate");
+    assert_eq!(event.payload["via"], "key");
+    assert_eq!(event.payload["kind"], "security");
+    assert_eq!(event.payload["owner_notice"], "admitted by delegate");
+    assert_eq!(event.payload["reason"], "the leak is real");
+    let history = admitted.history.clone().expect("history");
+    let row = history.last().unwrap();
+    assert_eq!(row.kind, "queue.admitted");
+    assert_eq!(
+        row.detail.as_ref().unwrap()["owner_notice"],
+        "admitted by delegate"
+    );
+
+    let list = fx.store.queue_needs_owner().unwrap();
+    assert!(
+        list.decide_now.is_empty(),
+        "an admitted item leaves decide now"
+    );
+    assert_eq!(
+        labels(&list.admitted_by_delegate.recent),
+        [security.label.as_str()]
+    );
+    assert_eq!(list.admitted_by_delegate.total, 1);
+
+    // A work item a delegate admits is not in that list.
+    let work = fx.propose("ann", "ordinary work");
+    fx.store
+        .queue_admit(&arch, &work.label, AdmitItem::default())
+        .unwrap();
+    let list = fx.store.queue_needs_owner().unwrap();
+    assert_eq!(
+        labels(&list.admitted_by_delegate.recent),
+        [security.label.as_str()]
+    );
+    assert_eq!(list.admitted_by_delegate.total, 1);
+
+    // A data-loss item is listed the same way, newest first.
+    let loss = fx
+        .store
+        .queue_propose(
+            &agent("ann"),
+            ProposeItem {
+                title: "rows vanish".into(),
+                kind: QueueKind::DataLoss,
+                scope: Some("M1".into()),
+                done_when: Some("no rows vanish".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    fx.advance(1000);
+    fx.store
+        .queue_admit(&arch, &loss.label, admit_with_reason("the rows are gone"))
+        .unwrap();
+    let event = fx.events("queue.admitted").pop().unwrap();
+    assert_eq!(event.payload["kind"], "data_loss");
+    assert_eq!(event.payload["owner_notice"], "admitted by delegate");
+    assert_eq!(event.payload["reason"], "the rows are gone");
+    let list = fx.store.queue_needs_owner().unwrap();
+    assert_eq!(
+        labels(&list.admitted_by_delegate.recent),
+        [loss.label.as_str(), security.label.as_str()]
+    );
+    assert_eq!(list.admitted_by_delegate.total, 2);
+
+    // An owner-admitted security item is not listed as admitted by delegate.
+    let by_owner = fx
+        .store
+        .queue_propose(
+            &agent("ann"),
+            ProposeItem {
+                title: "owner admits this".into(),
+                kind: QueueKind::Security,
+                scope: Some("M1".into()),
+                done_when: Some("closed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    fx.store
+        .queue_admit(&owner(), &by_owner.label, AdmitItem::default())
+        .unwrap();
+    let list = fx.store.queue_needs_owner().unwrap();
+    assert_eq!(list.admitted_by_delegate.total, 2);
+    assert!(!labels(&list.admitted_by_delegate.recent).contains(&by_owner.label.as_str()));
+}
+
+#[test]
+fn a_delegate_cannot_override_scope_done_when_or_priority_when_admitting_a_fast_lane_item() {
+    let fx = Fx::new();
+    let arch = fx.delegate();
+    let item = fx
+        .store
+        .queue_propose(
+            &agent("ann"),
+            ProposeItem {
+                title: "a leak".into(),
+                kind: QueueKind::Security,
+                scope: Some("M1".into()),
+                done_when: Some("the leak is closed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let err = fx
+        .store
+        .queue_admit(
+            &arch,
+            &item.label,
+            AdmitItem {
+                reason: Some("ok".into()),
+                scope: Some("M2".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "forbidden");
+    assert_eq!(
+        err.to_string(),
+        "a delegate cannot change the scope of a security item when admitting it; admit it as proposed, or ask the owner"
+    );
+    let err = fx
+        .store
+        .queue_admit(
+            &arch,
+            &item.label,
+            AdmitItem {
+                reason: Some("ok".into()),
+                done_when: Some("later".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "forbidden");
+    assert_eq!(
+        err.to_string(),
+        "a delegate cannot change the done condition of a security item when admitting it; admit it as proposed, or ask the owner"
+    );
+    let err = fx
+        .store
+        .queue_admit(
+            &arch,
+            &item.label,
+            AdmitItem {
+                reason: Some("ok".into()),
+                priority: Some(QueuePriority::Normal),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "forbidden");
+    assert_eq!(
+        err.to_string(),
+        "a delegate cannot lower the priority of a security item when admitting it"
+    );
+    assert_eq!(fx.item(&item.label).state, QueueState::Proposed);
+    // --for is allowed: assigning work is not the risk.
+    let admitted = fx
+        .store
+        .queue_admit(
+            &arch,
+            &item.label,
+            AdmitItem {
+                reason: Some("the leak is real".into()),
+                for_agent: Some("cy".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(admitted.state, QueueState::Ready);
+    assert_eq!(admitted.for_agent.as_deref(), Some("cy"));
+    assert_eq!(admitted.scope.as_deref(), Some("M1"));
+    assert_eq!(
+        admitted.done_condition.as_deref(),
+        Some("the leak is closed")
+    );
+    assert_eq!(admitted.priority, QueuePriority::High);
+}
+
+#[test]
+fn a_delegate_may_admit_its_own_security_finding_with_a_reason() {
+    let fx = Fx::new();
+    let arch = fx.delegate();
+    let item = fx
+        .store
+        .queue_propose(
+            &arch,
+            ProposeItem {
+                title: "a leak I found".into(),
+                kind: QueueKind::Security,
+                scope: Some("M1".into()),
+                done_when: Some("the leak is closed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let err = fx
+        .store
+        .queue_admit(&arch, &item.label, AdmitItem::default())
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid");
+    assert!(err.to_string().contains("Pass --reason"), "{err}");
+    let admitted = fx
+        .store
+        .queue_admit(
+            &arch,
+            &item.label,
+            admit_with_reason("I found it and it is real"),
+        )
+        .unwrap();
+    assert_eq!(admitted.state, QueueState::Ready);
+    assert!(admitted.admitted.as_ref().unwrap().self_admitted);
+    assert_eq!(
+        fx.events("queue.admitted").pop().unwrap().payload["reason"],
+        "I found it and it is real"
+    );
+    let list = fx.store.queue_needs_owner().unwrap();
+    assert_eq!(labels(&list.self_admitted.recent), [item.label.as_str()]);
+    assert_eq!(list.self_admitted.total, 1);
+    assert_eq!(
+        labels(&list.admitted_by_delegate.recent),
+        [item.label.as_str()]
+    );
+}
+
 /// Every `queue.*` activity line, with a marker in every free-text field: no marker and no
 /// payload reaches the feed, and `refs` is the item's id and number or nothing.
 #[test]
@@ -2572,17 +2890,17 @@ fn no_item_text_reaches_the_activity_feed() {
         .queue_propose(
             &agent("ann"),
             ProposeItem {
-                title: "MARK-title".into(),
-                body: "MARK-body".into(),
+                title: "MARK_title".into(),
+                body: "MARK_body".into(),
                 scope: Some("M1".into()),
-                done_when: Some("MARK-done".into()),
+                done_when: Some("MARK_done".into()),
                 ..Default::default()
             },
         )
         .unwrap();
-    let rejected = fx.propose("ann", "MARK-title two");
+    let rejected = fx.propose("ann", "MARK_title two");
     fx.store
-        .queue_reject(&arch, &rejected.label, "MARK-reason")
+        .queue_reject(&arch, &rejected.label, "MARK_reason")
         .unwrap();
     fx.store
         .queue_admit(&arch, &item.label, AdmitItem::default())
@@ -2592,14 +2910,14 @@ fn no_item_text_reaches_the_activity_feed() {
             &arch,
             &item.label,
             EditItem {
-                done_when: Some("MARK-done again".into()),
+                done_when: Some("MARK_done again".into()),
                 ..Default::default()
             },
         )
         .unwrap();
     fx.claim("ann");
     fx.store
-        .queue_note("bob", &item.label, "MARK-note")
+        .queue_note("bob", &item.label, "MARK_note")
         .unwrap();
     fx.store
         .queue_release(
@@ -2607,19 +2925,19 @@ fn no_item_text_reaches_the_activity_feed() {
             &item.label,
             ReleaseItem {
                 to: Some("bob".into()),
-                note: Some("MARK-handoff".into()),
+                note: Some("MARK_handoff".into()),
                 ..Default::default()
             },
         )
         .unwrap();
     fx.claim("bob");
-    break_mail(&fx.db(), "MARK-error");
+    break_mail(&fx.db(), "MARK_error");
     fx.store
         .queue_release(
             &arch,
             &item.label,
             ReleaseItem {
-                reason: Some("MARK-reason".into()),
+                reason: Some("MARK_reason".into()),
                 ..Default::default()
             },
         )
@@ -2631,21 +2949,28 @@ fn no_item_text_reaches_the_activity_feed() {
             "cy",
             &item.label,
             DoneItem {
-                summary: "MARK-summary".into(),
+                summary: "MARK_summary".into(),
                 pointer_kind: PointerKind::File,
-                pointer: "MARK-pointer".into(),
+                pointer: "MARK_pointer".into(),
             },
         )
         .unwrap();
     fx.store.queue_delegate_remove(&owner(), "arch").unwrap();
     // A kind a later build adds must not fall through to the payload.
-    seed_event(
+    let future_id = seed_event(
         &fx.db(),
         &node_of(&fx),
         T0,
         "queue.future",
-        json!({ "item_id": item.item_id, "seq": item.seq, "title": "MARK-future" }),
+        json!({ "item_id": item.item_id, "seq": item.seq, "title": "MARK_future" }),
     );
+    // A valid event ID can contain the original privacy marker.
+    fx.db()
+        .execute(
+            "UPDATE events SET event_id = '01M8EKQ3GTMARK20CW00000000' WHERE event_id = ?1",
+            [&future_id],
+        )
+        .unwrap();
 
     let feed = fx
         .store
@@ -2664,7 +2989,7 @@ fn no_item_text_reaches_the_activity_feed() {
     for i in &feed.items {
         assert_eq!(i.category, ActivityKind::Queue);
         let text = serde_json::to_string(i).unwrap();
-        assert!(!text.contains("MARK"), "{text}");
+        assert!(!text.contains("MARK_"), "{text}");
         let refs = i.refs.as_object().expect("refs is an object");
         let no_item = [
             "queue.limit_set",
@@ -2704,7 +3029,7 @@ fn no_item_text_reaches_the_activity_feed() {
     assert_eq!(line("queue.future"), "seed: queue.future");
     // The summary of a window and the catch-up digest carry no marker either.
     let summary = fx.store.activity_summary(Some(Since::Time(0))).unwrap();
-    assert!(!serde_json::to_string(&summary).unwrap().contains("MARK"));
+    assert!(!serde_json::to_string(&summary).unwrap().contains("MARK_"));
     assert_eq!(
         summary.counts.get("queue"),
         Some(&(feed.items.len() as u32))
