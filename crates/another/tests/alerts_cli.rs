@@ -421,7 +421,17 @@ fn a_home_without_alerting_has_no_doctor_rows() {
     let fx = Fx::new();
     let doctor = fx.cmd(false, &["--json", "doctor"]);
     let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
-    assert!(!report.to_string().contains("alert"), "{report}");
+    let names: Vec<&str> = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    for row in ["alerts", "alert secrets", "alert outbox"] {
+        assert!(!names.contains(&row), "{row} in {names:?}");
+    }
+    // Nothing was created in the home either.
+    assert!(!fx.home.join(ALERTS_DIR).exists());
 }
 
 fn refs(v: &[String]) -> Vec<&str> {
