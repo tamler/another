@@ -331,7 +331,7 @@ Tool errors are `{"error": {"code", "message", "hint?"}}` with codes `not_found`
 
 Every command takes `--json`. `--agent` and `--from` default to `$ANOTHER_AGENT`, and `--project` defaults to the current directory.
 
-Logs go to stderr: `info` and above for `another serve`, `warn` and above for every other command. Set `$ANOTHER_LOG` to a [tracing filter](https://docs.rs/tracing-subscriber/0.3/tracing_subscriber/filter/struct.EnvFilter.html#directives) such as `debug` or `another::serve=warn` to change this; a value that does not parse is ignored. The HTTP client (`ureq`) always logs at `warn` or above, because its debug lines name full request URLs, which can carry tokens.
+Logs go to stderr: `info` and above for `another serve`, `warn` and above for every other command. Set `$ANOTHER_LOG` to a [tracing filter](https://docs.rs/tracing-subscriber/0.3/tracing_subscriber/filter/struct.EnvFilter.html#directives) such as `debug` or `another::serve=warn` to change this; a value that does not parse is ignored. The HTTP client (`ureq` and `ureq_proto`, every module of them) always logs at `warn` or above, whatever directive asks for more, because its debug lines name full request URLs, which can carry tokens.
 
 | Task | Commands |
 |---|---|

@@ -1138,16 +1138,26 @@ fn cli_hint(code: &str, message: &str) -> Option<&'static str> {
 
 fn init_tracing(serving: bool, log_file: Option<&Path>) {
     let default = if serving { "info" } else { "warn" };
-    let mut filter = tracing_subscriber::EnvFilter::try_from_env("ANOTHER_LOG")
+    use tracing_subscriber::filter::FilterExt;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
+    let user = tracing_subscriber::EnvFilter::try_from_env("ANOTHER_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
     // The HTTP client logs each request's full URL at debug and trace, and a webhook or
     // peer URL can carry a token in its path or query. Its log stops at warn whatever
-    // ANOTHER_LOG asks for; these directives replace any for the same targets.
-    for quiet in ["ureq=warn", "ureq_proto=warn"] {
-        if let Ok(directive) = quiet.parse() {
-            filter = filter.add_directive(directive);
-        }
-    }
+    // ANOTHER_LOG asks for: this filter is applied after the user's, so no directive,
+    // however specific its module, can let those events through.
+    let http_capped = tracing_subscriber::filter::filter_fn(|meta| {
+        let target = meta.target();
+        let http = ["ureq", "ureq_proto"].iter().any(|krate| {
+            target
+                .strip_prefix(krate)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        });
+        !http || *meta.level() <= tracing::Level::WARN
+    });
+    let filter = user.and(http_capped);
     if let Some(path) = log_file {
         let opened = path
             .parent()
@@ -1160,10 +1170,13 @@ fn init_tracing(serving: bool, log_file: Option<&Path>) {
             });
         match opened {
             Ok(file) => {
-                let _ = tracing_subscriber::fmt()
-                    .with_env_filter(filter)
-                    .with_writer(std::sync::Mutex::new(file))
-                    .with_ansi(false)
+                let _ = tracing_subscriber::registry()
+                    .with(
+                        tracing_subscriber::fmt::layer()
+                            .with_writer(std::sync::Mutex::new(file))
+                            .with_ansi(false)
+                            .with_filter(filter),
+                    )
                     .try_init();
                 return;
             }
@@ -1175,10 +1188,13 @@ fn init_tracing(serving: bool, log_file: Option<&Path>) {
     }
     // Colour only on a terminal: the daemon's log is a file under launchd and systemd.
     use std::io::IsTerminal;
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::stderr().is_terminal())
+                .with_filter(filter),
+        )
         .try_init();
 }
 

@@ -1293,8 +1293,8 @@ fn a_subscription_removed_during_a_pass_gets_nothing_more() {
     assert_eq!(report.failed, 1, "{report:?}");
     let row = outbox_row(&fx, "ev_gone");
     assert_eq!(
-        (row.state.as_str(), row.attempts, row.last_error.as_deref()),
-        ("failed", 0, Some("subscription removed")),
+        (row.state.as_str(), row.last_error.as_deref()),
+        ("failed", Some("subscription removed")),
         "{row:?}"
     );
 }

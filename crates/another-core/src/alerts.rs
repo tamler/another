@@ -554,10 +554,24 @@ struct SubscriptionsFile {
 /// parse, or holds an invalid entry, is an error naming the entry; nothing is delivered
 /// from it until it is fixed (doctor shows it).
 pub fn load_subscriptions(home: &Path) -> Result<Vec<Subscription>> {
+    Ok(read_subscriptions(home)?.unwrap_or_default())
+}
+
+/// The problem of a subscription file that is missing while deliveries wait. Removing a
+/// subscription rewrites the file, so a missing one was moved or is being replaced.
+fn missing_file_problem(home: &Path) -> String {
+    format!(
+        "{} is missing while deliveries wait; restore it, or remove the subscriptions with `another subscribe remove`",
+        subscriptions_path(home).display()
+    )
+}
+
+/// [`load_subscriptions`], with `None` for a missing file, from the same read.
+fn read_subscriptions(home: &Path) -> Result<Option<Vec<Subscription>>> {
     let path = subscriptions_path(home);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(invalid(format!(
                 "cannot read {}: {}",
@@ -601,7 +615,7 @@ pub fn load_subscriptions(home: &Path) -> Result<Vec<Subscription>> {
             path.display()
         )));
     }
-    Ok(file.subscriptions)
+    Ok(Some(file.subscriptions))
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1517,6 +1531,16 @@ impl AlertStore {
         Ok(true)
     }
 
+    /// Give a claimed row back unsent, as it was: no attempt is counted or logged.
+    fn release(&self, row: &OutboxRow, token: &str) -> Result<()> {
+        self.lock().execute(
+            "UPDATE outbox SET claim_token = NULL, claimed_until = NULL
+             WHERE id = ?1 AND claim_token = ?2",
+            params![row.id, token],
+        )?;
+        Ok(())
+    }
+
     /// The delivery log, newest first.
     pub fn log(&self, sub_id: Option<&str>, limit: u32) -> Result<Vec<LogLine>> {
         let conn = self.lock();
@@ -1785,30 +1809,34 @@ impl Dispatcher<'_> {
         let alerts = AlertStore::open(self.home)?;
         let mut report = PassReport::default();
         let now = store.now();
-        // No subscription file while deliveries wait is not "every subscription was
-        // removed" (removing one rewrites the file): the file was moved or is being
-        // replaced. Nothing is settled until it is back.
-        if !subscriptions_path(self.home).exists() && alerts.waiting()? > 0 {
-            report.problems.push(format!(
-                "{} is missing while deliveries wait; restore it, or remove the subscriptions with `another subscribe remove`",
-                subscriptions_path(self.home).display()
-            ));
-            return Ok(report);
-        }
-        let subs = match load_subscriptions(self.home) {
+        let subs = match self.subscriptions_now(&alerts)? {
             Ok(subs) => subs,
-            Err(e) => {
-                // Without the subscriptions nothing can be matched or delivered, and a
-                // missing subscription must not be read as a removed one: the file may be
-                // mid-edit. Everything waits for the next pass.
-                report.problems.push(e.to_string());
+            Err(problem) => {
+                report.problems.push(problem);
                 return Ok(report);
             }
         };
         self.fan_out(store, &alerts, &subs, now, &mut report)?;
-        self.deliver(store, &alerts, &subs, &mut report)?;
+        self.deliver(store, &alerts, &mut report)?;
         alerts.prune(now)?;
         Ok(report)
+    }
+
+    /// The subscriptions as the file says now, or the problem that stops delivery.
+    /// Without the subscriptions nothing can be matched or delivered, and a missing
+    /// subscription must not be read as a removed one: the file may be mid-edit. A missing
+    /// file while deliveries wait is the same (removing a subscription rewrites the file),
+    /// so nothing is settled until it is back. The read itself tells a missing file apart.
+    fn subscriptions_now(
+        &self,
+        alerts: &AlertStore,
+    ) -> Result<std::result::Result<Vec<Subscription>, String>> {
+        Ok(match read_subscriptions(self.home) {
+            Ok(Some(subs)) => Ok(subs),
+            Ok(None) if alerts.waiting()? > 0 => Err(missing_file_problem(self.home)),
+            Ok(None) => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        })
     }
 
     fn fan_out(
@@ -1948,24 +1976,27 @@ impl Dispatcher<'_> {
         i64::try_from(self.policy.timeout.as_millis()).unwrap_or(i64::MAX / 2) + 60_000
     }
 
-    fn deliver(
-        &self,
-        store: &Store,
-        alerts: &AlertStore,
-        subs: &[Subscription],
-        report: &mut PassReport,
-    ) -> Result<()> {
-        let active: Vec<String> = subs
-            .iter()
-            .filter(|s| !s.paused)
-            .map(|s| s.id.clone())
-            .collect();
-        let paused: Vec<String> = subs
-            .iter()
-            .filter(|s| s.paused)
-            .map(|s| s.id.clone())
-            .collect();
+    fn deliver(&self, store: &Store, alerts: &AlertStore, report: &mut PassReport) -> Result<()> {
         for _ in 0..DELIVERIES_PER_PASS {
+            // The file is read for every delivery: the owner may add, pause or remove a
+            // subscription while an earlier request of this pass is in flight.
+            let subs = match self.subscriptions_now(alerts)? {
+                Ok(subs) => subs,
+                Err(problem) => {
+                    report.problems.push(problem);
+                    break;
+                }
+            };
+            let active: Vec<String> = subs
+                .iter()
+                .filter(|s| !s.paused)
+                .map(|s| s.id.clone())
+                .collect();
+            let paused: Vec<String> = subs
+                .iter()
+                .filter(|s| s.paused)
+                .map(|s| s.id.clone())
+                .collect();
             let (row, token) = match alerts.claim(store.now(), self.lease_ms(), &active, &paused)? {
                 Claim::Row(row, token) => (*row, token),
                 Claim::Deferred => {
@@ -1974,7 +2005,22 @@ impl Dispatcher<'_> {
                 }
                 Claim::Nothing => break,
             };
-            let Some(sub) = subs.iter().find(|s| s.id == row.sub_id) else {
+            // Decided against the file as it is after the claim, so a subscription added
+            // (and its row queued) since the read above is not taken for a removed one.
+            let subs = match self.subscriptions_now(alerts)? {
+                Ok(subs) => subs,
+                Err(problem) => {
+                    alerts.release(&row, &token)?;
+                    report.problems.push(problem);
+                    break;
+                }
+            };
+            let sub = subs.iter().find(|s| s.id == row.sub_id);
+            if sub.is_some_and(|s| s.paused) {
+                alerts.release(&row, &token)?;
+                continue;
+            }
+            let Some(sub) = sub else {
                 // The subscription was removed: nothing to deliver to.
                 let now = store.now();
                 if alerts.settle(
@@ -2178,8 +2224,13 @@ pub struct AlertsReport {
 /// Read alerting's health for doctor and needs. Opens nothing for writing.
 pub fn inspect(home: &Path, now: i64) -> Result<AlertsReport> {
     let mut report = AlertsReport::default();
-    let subs = match load_subscriptions(home) {
-        Ok(subs) => subs,
+    let mut missing = false;
+    let subs = match read_subscriptions(home) {
+        Ok(Some(subs)) => subs,
+        Ok(None) => {
+            missing = true;
+            Vec::new()
+        }
         Err(e) => {
             report.file_problem = Some(e.to_string());
             Vec::new()
@@ -2225,6 +2276,10 @@ pub fn inspect(home: &Path, now: i64) -> Result<AlertsReport> {
                 report.stalled.push((label(id), fmt_ts(oldest), h.pending));
             }
         }
+    }
+    // The dispatcher stops on a missing file while deliveries wait; say so here too.
+    if missing && report.backlog > 0 {
+        report.file_problem = Some(missing_file_problem(home));
     }
     Ok(report)
 }
