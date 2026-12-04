@@ -2,6 +2,7 @@
 
 mod adapter_stdio;
 pub mod alerts_cli;
+mod atomic_write;
 mod bin_path;
 pub mod cli;
 mod codex_inbox;
