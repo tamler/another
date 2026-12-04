@@ -121,7 +121,7 @@ fn captured(hub: &Hub) -> (Node, Seen, Seen) {
 
 #[test]
 fn a_captured_push_or_pull_sent_again_is_refused_and_serves_nothing() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let (vic, push, pull) = captured(&hub);
     let pushes = served(&hub, "POST /fed/push");
     let pulls = served(&hub, "GET /fed/pull");
@@ -207,7 +207,7 @@ fn a_hub_of_the_build_before_serves_a_captured_request_again() {
 
 #[test]
 fn a_captured_request_with_a_new_nonce_or_without_its_v2_signature_is_refused() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let (_vic, push, pull) = captured(&hub);
     for req in [&push, &pull] {
         let mut renonced = req.clone();
@@ -234,9 +234,9 @@ fn a_captured_request_with_a_new_nonce_or_without_its_v2_signature_is_refused() 
 
 #[test]
 fn a_captured_request_is_refused_by_another_hub_the_spoke_moves_to() {
-    let first = start_hub_named("first");
+    let first = start_fed_hub_named("first");
     let (vic, push, _pull) = captured(&first);
-    let second = start_hub_named("second");
+    let second = start_fed_hub_named("second");
     vic.store.revoke_peer(&first.id()).unwrap();
     join(&second, &vic);
     let answer = send(second.url(), &push);
@@ -249,7 +249,7 @@ fn a_captured_request_is_refused_by_another_hub_the_spoke_moves_to() {
 
 #[test]
 fn a_captured_request_is_refused_after_the_hub_restarts() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let (_vic, push, pull) = captured(&hub);
     let Hub { node, served } = hub;
     drop(served);
@@ -264,7 +264,7 @@ fn a_captured_request_is_refused_after_the_hub_restarts() {
 
 #[test]
 fn concurrent_copies_of_one_signed_request_are_served_once() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let (vic, _push, pull) = captured(&hub);
     // A request the hub has not seen yet, signed as the spoke signs.
     let time = std::time::SystemTime::now()
@@ -307,7 +307,7 @@ fn concurrent_copies_of_one_signed_request_are_served_once() {
 
 #[test]
 fn honest_syncs_and_a_retry_after_a_lost_answer_each_use_a_new_nonce() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let vic = node("vic");
     join(&hub, &vic);
     let relay = Relay::start(hub.url());
@@ -372,7 +372,7 @@ fn a_new_spoke_pairs_and_syncs_both_ways_with_a_hub_of_the_build_before() {
 
 #[test]
 fn a_spoke_of_the_build_before_is_refused_by_a_new_hub_then_syncs_once_updated() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let vic = node("vic");
     join(&hub, &vic);
     register(&vic.store, "v1");
@@ -399,7 +399,7 @@ fn a_spoke_of_the_build_before_is_refused_by_a_new_hub_then_syncs_once_updated()
 /// was removed on the way, and says so instead of telling its owner to update.
 #[test]
 fn a_relay_that_removes_the_v2_signature_fails_the_sync_and_says_why() {
-    let hub = start_hub();
+    let hub = start_fed_hub();
     let vic = node("vic");
     join(&hub, &vic);
     register(&vic.store, "v1");
