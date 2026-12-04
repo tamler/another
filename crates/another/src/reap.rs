@@ -249,6 +249,10 @@ pub fn plan(store: &Store, target: &str, grace_seconds: i64) -> anyhow::Result<R
         plan.age_seconds = store
             .lapsed_for_ms(&resource.resource_id)?
             .map(|ms| ms / 1000);
+        let release_stopped = format!(
+            "another --unguarded-repair release {} --stopped --agent <agent>",
+            resource.resource_id
+        );
         match resource.pid {
             None => plan.blockers.push(
                 "no pid is registered for this resource; stop it by hand, then `another release --stopped`"
@@ -257,16 +261,14 @@ pub fn plan(store: &Store, target: &str, grace_seconds: i64) -> anyhow::Result<R
             Some(pid) => match observe_for_plan(&mut plan, pid) {
                 Some(info) => plan.command = Some(info.command),
                 None => plan.blockers.push(format!(
-                    "pid {pid} is not running; mark it gone with `another release {} --stopped`",
-                    resource.resource_id
+                    "pid {pid} is not running; mark it gone with `{release_stopped}` using any registered agent"
                 )),
             },
         }
         if let Some(pid) = resource.pid {
             if store.resource_pid_unverified(&resource.resource_id)? {
                 plan.blockers.push(format!(
-                    "pid {pid} was recorded before the v20 upgrade and may now belong to another process; check it, stop it by hand, then as the operator run `another --unguarded-repair release {} --stopped --agent <agent>` with any registered agent",
-                    resource.resource_id
+                    "pid {pid} was recorded before the v20 upgrade and may now belong to another process; check it, stop it by hand, then as the operator run `{release_stopped}` with any registered agent"
                 ));
             }
         }

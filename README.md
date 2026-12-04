@@ -198,7 +198,8 @@ unverified; `another reap` will not stop a marked pid. Only the resources this
 upgrade stamps are marked. Check a marked process and stop it by hand, then, as
 the operator, run
 `another --unguarded-repair release <id> --stopped --agent <agent>` with any
-registered agent. [Upgrade safety](docs/DOCTOR.md).
+registered agent. The reap plan gives the same command when a registered PID
+is no longer running. [Upgrade safety](docs/DOCTOR.md).
 
 In explicit operator repair mode, edit hooks match the physical checkout while
 keeping its registered path spelling. If both a symlink and its resolved path
