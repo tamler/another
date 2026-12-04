@@ -1138,8 +1138,16 @@ fn cli_hint(code: &str, message: &str) -> Option<&'static str> {
 
 fn init_tracing(serving: bool, log_file: Option<&Path>) {
     let default = if serving { "info" } else { "warn" };
-    let filter = tracing_subscriber::EnvFilter::try_from_env("ANOTHER_LOG")
+    let mut filter = tracing_subscriber::EnvFilter::try_from_env("ANOTHER_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
+    // The HTTP client logs each request's full URL at debug and trace, and a webhook or
+    // peer URL can carry a token in its path or query. Its log stops at warn whatever
+    // ANOTHER_LOG asks for; these directives replace any for the same targets.
+    for quiet in ["ureq=warn", "ureq_proto=warn"] {
+        if let Ok(directive) = quiet.parse() {
+            filter = filter.add_directive(directive);
+        }
+    }
     if let Some(path) = log_file {
         let opened = path
             .parent()

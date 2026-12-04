@@ -92,12 +92,12 @@ A subscription has an id, a label, a subscriber (who the alerts are for), event 
 }
 ```
 
-A hand-written entry needs `id`, `label`, `subscriber`, `events`, `scopes` and `channels`. An entry without `created_by` is shown as `config`. A file that does not parse stops all queueing and delivery until it is fixed (waiting deliveries stay queued and are not failed); `another doctor` fails its `alerts` row and says which file.
+A hand-written entry needs `id`, `label`, `subscriber`, `events`, `scopes` and `channels`. An entry without `created_by` is shown as `config`. A file that does not parse, or a file that is missing while deliveries wait, stops all queueing and delivery until it is fixed or put back (waiting deliveries stay queued and are not failed; removing a subscription with `another subscribe remove` rewrites the file, and only then are its waiting deliveries failed as removed); `another doctor` fails its `alerts` row and says which file.
 
 | Command | What it does |
 |---|---|
 | `another subscribe add --owner --label L --event T[,T] --scope S[,S] --webhook URL --secret-file PATH` | Add a subscription. Checks the types, scopes, URL and secret file first |
-| `another subscribe list` / `show L` | Subscriptions, with delivered, waiting and failed counts. A URL's query is hidden |
+| `another subscribe list` / `show L` | Subscriptions, with delivered, waiting and failed counts. A URL is shown as scheme, host and port only |
 | `another subscribe pause L --owner` / `resume L --owner` | Stop and restart queueing alerts for it |
 | `another subscribe remove L --owner` | Remove it; its waiting deliveries are dropped |
 | `another subscribe test L` | Send one signed `alert.test` now; exits 1 if it was not delivered |
@@ -172,7 +172,7 @@ At most 30 deliveries per subscription and 120 in all go out in any minute. More
 ## Security notes
 
 - **Secrets stay in files.** A subscription names a secret file, never the secret. The file must be an absolute path to a regular file of 16 bytes to 4 KiB; one trailing line break is not part of the secret. On Unix a file that group or others can read is refused when subscribing, and a delivery that finds it loosened is not sent. Errors and the doctor row give the mode, never the contents. Another never prints or logs a secret.
-- **HTTPS only**, except to a loopback host (`127.0.0.1`, `::1`, `localhost`). A URL with a user name or password is refused; put credentials in the secret file. Everything that shows a URL (`list`, `show`, the owner confirmation) shows only its scheme, host, port and path; a user name, password or query is never shown, and errors about a URL never quote it. Any HTTPS host is accepted, including private addresses the machine can reach: subscribing is for the owner and for agents on this machine, and there is no destination allowlist in the beta.
+- **HTTPS only**, except to a loopback host (`127.0.0.1`, `::1`, `localhost`). A URL with a user name or password is refused; put credentials in the secret file. Everything that shows a URL (`list`, `show`, the owner confirmation) shows only its scheme, host and port, then `/...` if it has a path or query; a user name, password, path or query is never shown (any of them can carry a token), and errors about a URL never quote it. The HTTP client's own debug and trace logging, which names each request's full URL, is held at `warn` whatever `$ANOTHER_LOG` says. Any HTTPS host is accepted, including private addresses the machine can reach: subscribing is for the owner and for agents on this machine, and there is no destination allowlist in the beta.
 - **No redirects.** Webhooks use the shared HTTP client policy that refuses redirects (the same as federation since #318).
 - **Private files.** `alerts/` is `0700`; `subscriptions.json` and `alerts.db` are `0600`.
 - **Local only.** Subscriptions, the outbox, `alert.*` records and emitted `external.*` facts stay on the node that has them; none of them federate.

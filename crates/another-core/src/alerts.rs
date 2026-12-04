@@ -413,8 +413,9 @@ pub fn check_webhook_url(url: &str) -> Result<()> {
     }
 }
 
-/// A webhook URL as printed: scheme, host, port and path only. A user name or password
-/// and the query (which may carry a token) are never shown.
+/// A webhook URL as printed: scheme, host and port only, then `/...` when there is a
+/// path or query. A user name, password, path or query can each carry a token, so none
+/// of them is shown.
 pub fn display_url(url: &str) -> String {
     let Ok(u) = url.parse::<http::Uri>() else {
         return "(invalid URL)".into();
@@ -423,8 +424,12 @@ pub fn display_url(url: &str) -> String {
         return "(invalid URL)".into();
     };
     let port = u.port_u16().map(|p| format!(":{p}")).unwrap_or_default();
-    let query = if u.query().is_some() { "?..." } else { "" };
-    format!("{scheme}://{host}{port}{}{query}", u.path())
+    let rest = if u.path() == "/" && u.query().is_none() {
+        "/"
+    } else {
+        "/..."
+    };
+    format!("{scheme}://{host}{port}{rest}")
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -1231,25 +1236,37 @@ impl AlertStore {
             }
             options.open(&path)?;
         }
-        let conn = Connection::open(&path)?;
+        let mut conn = Connection::open(&path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        // The version is read, the schema brought up to date and the version advanced in
+        // one write transaction: two processes opening at once take turns, and a stop part
+        // way leaves the old schema whole.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > ALERTS_SCHEMA {
             return Err(invalid(format!(
                 "{} is from a newer another build (alerts schema v{version}); upgrade another",
                 path.display()
             )));
         }
-        conn.execute_batch(ALERTS_SQL)?;
-        if version == 1 {
-            // v2: a delivery being sent is claimed until a deadline.
-            conn.execute_batch(
-                "ALTER TABLE outbox ADD COLUMN claim_token TEXT;
-                 ALTER TABLE outbox ADD COLUMN claimed_until INTEGER;",
-            )?;
+        if version < ALERTS_SCHEMA {
+            tx.execute_batch(ALERTS_SQL)?;
+            // v2: a delivery being sent is claimed until a deadline. Each column is added
+            // only if missing, so a database left half way by an older build still opens.
+            for (column, ty) in [("claim_token", "TEXT"), ("claimed_until", "INTEGER")] {
+                let present: bool = tx.query_row(
+                    "SELECT COUNT(*) > 0 FROM pragma_table_info('outbox') WHERE name = ?1",
+                    [column],
+                    |r| r.get(0),
+                )?;
+                if !present {
+                    tx.execute_batch(&format!("ALTER TABLE outbox ADD COLUMN {column} {ty}"))?;
+                }
+            }
+            tx.pragma_update(None, "user_version", ALERTS_SCHEMA)?;
         }
-        conn.pragma_update(None, "user_version", ALERTS_SCHEMA)?;
+        tx.commit()?;
         Ok(AlertStore {
             conn: std::sync::Mutex::new(conn),
         })
@@ -1321,6 +1338,8 @@ impl AlertStore {
         Ok(n == 1)
     }
 
+    /// Queue a manual test delivery already claimed by the caller, if the minute caps
+    /// have room, in one write transaction with the cap check. Returns false over a cap.
     #[allow(clippy::too_many_arguments)]
     fn enqueue_claimed(
         &self,
@@ -1331,15 +1350,23 @@ impl AlertStore {
         now: i64,
         token: &str,
         until: i64,
-    ) -> Result<()> {
-        self.lock().execute(
+    ) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if in_use(&tx, now, Some(sub_id))? >= RATE_PER_SUBSCRIPTION
+            || in_use(&tx, now, None)? >= RATE_GLOBAL
+        {
+            return Ok(false);
+        }
+        tx.execute(
             "INSERT INTO outbox
                (sub_id, event_id, event, channel, body, state, attempts, next_at, created_at, updated_at,
                 claim_token, claimed_until)
              VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6, ?6, ?7, ?8)",
             params![sub_id, ev.event_id, ev.event, channel, body, now, token, until],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(true)
     }
 
     fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
@@ -1422,27 +1449,16 @@ impl AlertStore {
         let Some(row) = row else {
             return Ok(Claim::Nothing);
         };
-        if active.contains(&row.sub_id) {
-            let window = now - 60_000;
-            let in_use = |sub: Option<&str>| -> Result<u32> {
-                let n: i64 = tx.query_row(
-                    "SELECT (SELECT COUNT(*) FROM delivery_log
-                              WHERE at >= ?1 AND (?3 IS NULL OR sub_id = ?3))
-                          + (SELECT COUNT(*) FROM outbox
-                              WHERE claimed_until > ?2 AND (?3 IS NULL OR sub_id = ?3))",
-                    params![window, now, sub],
-                    |r| r.get(0),
-                )?;
-                Ok(u32::try_from(n).unwrap_or(u32::MAX))
-            };
-            if in_use(Some(&row.sub_id))? >= RATE_PER_SUBSCRIPTION || in_use(None)? >= RATE_GLOBAL {
-                tx.execute(
-                    "UPDATE outbox SET next_at = ?2 WHERE id = ?1",
-                    params![row.id, now + 60_000],
-                )?;
-                tx.commit()?;
-                return Ok(Claim::Deferred);
-            }
+        if active.contains(&row.sub_id)
+            && (in_use(&tx, now, Some(&row.sub_id))? >= RATE_PER_SUBSCRIPTION
+                || in_use(&tx, now, None)? >= RATE_GLOBAL)
+        {
+            tx.execute(
+                "UPDATE outbox SET next_at = ?2 WHERE id = ?1",
+                params![row.id, now + 60_000],
+            )?;
+            tx.commit()?;
+            return Ok(Claim::Deferred);
         }
         let token = random_hex(16)?;
         tx.execute(
@@ -1453,21 +1469,13 @@ impl AlertStore {
         Ok(Claim::Row(Box::new(row), token))
     }
 
-    fn attempts_since(&self, sub_id: Option<&str>, since: i64) -> Result<u32> {
-        let conn = self.lock();
-        let n: i64 = match sub_id {
-            Some(id) => conn.query_row(
-                "SELECT COUNT(*) FROM delivery_log WHERE at >= ?1 AND sub_id = ?2",
-                params![since, id],
-                |r| r.get(0),
-            )?,
-            None => conn.query_row(
-                "SELECT COUNT(*) FROM delivery_log WHERE at >= ?1",
-                [since],
-                |r| r.get(0),
-            )?,
-        };
-        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    /// Deliveries still waiting to be sent.
+    fn waiting(&self) -> Result<i64> {
+        Ok(self.lock().query_row(
+            "SELECT COUNT(*) FROM outbox WHERE state = 'pending'",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// Record one attempt under the claim `token`: `delivered`, `retry` (pending again at
@@ -1724,6 +1732,20 @@ pub fn system_jitter() -> f64 {
     f64::from(u16::from_le_bytes([bytes[0], bytes[1]])) / f64::from(u16::MAX)
 }
 
+/// Deliveries of one subscription (or of all, for `None`) that count against the minute
+/// caps at `now`: attempts logged in the last minute plus claims still live.
+fn in_use(conn: &Connection, now: i64, sub: Option<&str>) -> Result<u32> {
+    let n: i64 = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM delivery_log
+                  WHERE at >= ?1 AND (?3 IS NULL OR sub_id = ?3))
+              + (SELECT COUNT(*) FROM outbox
+                  WHERE claimed_until > ?2 AND (?3 IS NULL OR sub_id = ?3))",
+        params![now - 60_000, now, sub],
+        |r| r.get(0),
+    )?;
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 /// What [`AlertStore::claim`] found.
 enum Claim {
     /// This row is the caller's to send until the claim deadline, under this token.
@@ -1763,6 +1785,16 @@ impl Dispatcher<'_> {
         let alerts = AlertStore::open(self.home)?;
         let mut report = PassReport::default();
         let now = store.now();
+        // No subscription file while deliveries wait is not "every subscription was
+        // removed" (removing one rewrites the file): the file was moved or is being
+        // replaced. Nothing is settled until it is back.
+        if !subscriptions_path(self.home).exists() && alerts.waiting()? > 0 {
+            report.problems.push(format!(
+                "{} is missing while deliveries wait; restore it, or remove the subscriptions with `another subscribe remove`",
+                subscriptions_path(self.home).display()
+            ));
+            return Ok(report);
+        }
         let subs = match load_subscriptions(self.home) {
             Ok(subs) => subs,
             Err(e) => {
@@ -1826,9 +1858,11 @@ impl Dispatcher<'_> {
         })?;
         report.events_read = rows.len();
         let mut events: Vec<AlertEvent> = alerts_of.into_iter().flatten().collect();
-        events.extend(self.attention_changes(store, alerts, now)?);
+        // Attention episodes are marked seen in the same transaction that queues their
+        // alerts, so a stop between the two cannot lose one.
         let conn = alerts.lock();
         let tx = conn.unchecked_transaction()?;
+        events.extend(self.attention_changes(store, &tx, now)?);
         for ev in &events {
             for sub in subs.iter().filter(|s| s.wants(ev)) {
                 let body = webhook_body(&sub.id, ev);
@@ -1856,12 +1890,10 @@ impl Dispatcher<'_> {
     fn attention_changes(
         &self,
         store: &Store,
-        alerts: &AlertStore,
+        tx: &Connection,
         now: i64,
     ) -> Result<Vec<AlertEvent>> {
         let sessions = store.transport_sessions()?;
-        let conn = alerts.lock();
-        let tx = conn.unchecked_transaction()?;
         let mut out = Vec::new();
         for row in &sessions {
             let reason = crate::transport::attention_reason(row, now);
@@ -1907,7 +1939,6 @@ impl Dispatcher<'_> {
                 ..Default::default()
             });
         }
-        tx.commit()?;
         Ok(out)
     }
 
@@ -2077,20 +2108,15 @@ impl Dispatcher<'_> {
             source: "another".into(),
             ..Default::default()
         };
-        if alerts.attempts_since(Some(&sub.id), now - 60_000)? >= RATE_PER_SUBSCRIPTION {
-            return Err(Error::Conflict(format!(
-                "subscription {} reached {RATE_PER_SUBSCRIPTION} deliveries this minute; try again in a minute",
-                sub.label
-            )));
-        }
         let channel = sub
             .channels
             .first()
             .ok_or_else(|| invalid("the subscription has no channel"))?;
         let body = webhook_body(&sub.id, &ev);
-        // Queued already claimed, so no dispatcher sends it too.
+        // Queued already claimed, so no dispatcher sends it too, and under the same minute
+        // caps as every other delivery.
         let token = random_hex(16)?;
-        alerts.enqueue_claimed(
+        if !alerts.enqueue_claimed(
             &sub.id,
             &ev,
             channel.name(),
@@ -2098,7 +2124,12 @@ impl Dispatcher<'_> {
             now,
             &token,
             now + self.lease_ms(),
-        )?;
+        )? {
+            return Err(Error::Conflict(format!(
+                "subscription {} or alerting as a whole reached its deliveries for this minute ({RATE_PER_SUBSCRIPTION} per subscription, {RATE_GLOBAL} in all); try again in a minute",
+                sub.label
+            )));
+        }
         let row = alerts
             .queued(&sub.id, &ev.event_id)?
             .ok_or_else(|| invalid("the test delivery was not queued"))?;
