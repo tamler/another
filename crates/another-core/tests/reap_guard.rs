@@ -231,3 +231,71 @@ fn guarded_reap_serializes_new_pid_alias_registration() {
     assert_eq!(later.resource.status, "live");
     register.join().unwrap();
 }
+
+/// A resource whose pid predates the v20 upgrade carries `pid_unverified` (#336 review
+/// P1-2): no confirmed reap stops it. Adopting it again without a pid keeps the mark; an
+/// adoption that supplies a pid states the process afresh and clears it.
+#[test]
+fn guarded_reap_refuses_an_unverified_pid_until_an_adoption_supplies_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap().unguarded_repair();
+    store
+        .register_agent(RegisterAgent {
+            name: "alice".into(),
+            program: Program::Claude,
+            project: None,
+            model: None,
+            description: None,
+        })
+        .unwrap();
+    let register = |pid: Option<u32>| {
+        store
+            .register_resource(RegisterResource {
+                agent: "alice".into(),
+                kind: ResourceKind::DevServer,
+                name: "migrated".into(),
+                endpoint: None,
+                port: None,
+                pid,
+                project: None,
+                purpose: None,
+                mode: LeaseMode::Shared,
+                ttl_seconds: None,
+                metadata: None,
+            })
+            .unwrap()
+            .resource
+    };
+    let id = register(Some(4242)).resource_id;
+    let target = ResourceRef::Id(id.clone());
+    store.release_resource("alice", &target, false).unwrap();
+    rusqlite::Connection::open(store.db_path().unwrap())
+        .unwrap()
+        .execute(
+            "UPDATE resources SET pid_unverified = 1 WHERE resource_id = ?1",
+            [&id],
+        )
+        .unwrap();
+    let try_reap = |pid: u32| {
+        let mut called = false;
+        let result = store.guarded_reap(Some(&id), pid, 0, "test", || {
+            called = true;
+            Ok(true)
+        });
+        (result.is_ok(), called)
+    };
+
+    assert!(store.resource_pid_unverified(&id).unwrap());
+    assert_eq!(try_reap(4242), (false, false));
+
+    register(None);
+    store.release_resource("alice", &target, false).unwrap();
+    assert!(store.resource_pid_unverified(&id).unwrap());
+    assert_eq!(try_reap(4242), (false, false));
+
+    register(Some(4343));
+    store.release_resource("alice", &target, false).unwrap();
+    assert!(!store.resource_pid_unverified(&id).unwrap());
+    assert_eq!(try_reap(4343), (true, true));
+    assert_eq!(store.resource(&target).unwrap().status, "released");
+}

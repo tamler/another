@@ -6,19 +6,17 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use another::mcp::AnotherMcp;
+#[path = "common/mcp_http.rs"]
+mod mcp_http;
+
 #[cfg(unix)]
 use another_core::QueuePriority;
 use another_core::{
     AdmitItem, DoneItem, EditItem, PointerKind, Program, ProposeItem, QueueCaller, QueueFilter,
     QueueItem, QueueKind, QueueState, RegisterAgent, ReleaseItem, Store,
 };
-use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
-use rmcp::service::RunningService;
-use rmcp::{RoleClient, ServiceExt};
+use mcp_http::{call_err, call_ok, in_process};
 use serde_json::{json, Value};
-
-type Client = RunningService<RoleClient, ClientConfig>;
 
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -187,45 +185,6 @@ impl Fx {
         })
         .to_string()
     }
-}
-
-async fn in_process(store: Store) -> Client {
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
-        let server = AnotherMcp::legacy_repair(store)
-            .serve(server_io)
-            .await
-            .unwrap();
-        let _ = server.waiting().await;
-    });
-    ClientConfig::default().serve(client_io).await.unwrap()
-}
-
-async fn call(client: &Client, tool: &str, args: Value) -> CallToolResult {
-    client
-        .call_tool(
-            CallToolRequestParams::new(tool.to_string())
-                .with_arguments(args.as_object().cloned().expect("object args")),
-        )
-        .await
-        .expect("tool call")
-}
-
-async fn call_ok(client: &Client, tool: &str, args: Value) -> Value {
-    let res = call(client, tool, args).await;
-    assert_ne!(res.is_error, Some(true), "{tool} failed: {res:?}");
-    res.structured_content.expect("structured output")
-}
-
-async fn call_err(client: &Client, tool: &str, args: Value) -> String {
-    let res = call(client, tool, args).await;
-    assert_eq!(res.is_error, Some(true), "{tool} should fail: {res:?}");
-    let text = serde_json::to_value(&res.content).unwrap()[0]["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let body: Value = serde_json::from_str(&text).unwrap();
-    body["error"]["code"].as_str().unwrap().to_string()
 }
 
 /// Run the binary on a pseudo-terminal with `typed` as the keys pressed. Returns what the
@@ -1245,14 +1204,18 @@ async fn cli_and_mcp_shapes() {
             "quiet_claims",
             "nobody_can_take",
             "failed_notices",
-            "self_admitted"
+            "self_admitted",
+            "admitted_by_delegate"
         ]
     );
     assert_eq!(keys(&v["self_admitted"]), ["recent", "total"]);
+    assert_eq!(keys(&v["admitted_by_delegate"]), ["recent", "total"]);
     assert_eq!(v["awaiting"][0]["label"], "Q2");
     let human = text(&fx.run(&["queue", "list", "--needs-owner"], &[]).stdout);
     assert!(
-        human.contains("Awaiting a decision") && human.contains("Q2"),
+        human.contains("Awaiting a decision")
+            && human.contains("Q2")
+            && human.contains("Admitted by delegate"),
         "{human}"
     );
     let (code, v) = fx.json(&["queue", "audit"], &[]);
@@ -1272,6 +1235,16 @@ async fn cli_and_mcp_shapes() {
     );
     let (code, _) = fx.json(&["queue", "audit", "--since", "1h"], &[]);
     assert_eq!(code, 0);
+    let (code, _) = fx.json(&["queue", "audit", "--since", "3600"], &[]);
+    assert_eq!(code, 0);
+    for bad in ["01ARZ3NDEKTSV4RRFFQ69G5FAV", "nonsense"] {
+        let (code, err) = fx.json(&["queue", "audit", "--since", bad], &[]);
+        assert_eq!(code, 1, "{bad}: {err}");
+        assert_eq!(err["error"]["code"], "invalid", "{bad}: {err}");
+        let msg = err["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("bare seconds"), "{bad}: {err}");
+        assert!(msg.contains("not an event id"), "{bad}: {err}");
+    }
     // `queue audit` exits 1 on any finding.
     let db = rusqlite::Connection::open(fx.home.join(another_core::DB_FILE)).unwrap();
     db.execute(
@@ -1488,8 +1461,6 @@ fn a_delegate_key_is_refused_for_every_owner_only_action() {
     refused.push(s(&["queue", "delegate", "remove", "arch"]));
     refused.push(s(&["queue", "grace", "3h"]));
     for (proposed, ready, claimed) in &fast {
-        refused.push(s(&["queue", "admit", proposed]));
-        refused.push(s(&["queue", "admit", proposed, "--priority", "normal"]));
         refused.push(s(&["queue", "reject", proposed, "--reason", "no"]));
         refused.push(s(&["queue", "reject", ready, "--reason", "no"]));
         for target in [proposed, ready] {
@@ -1508,10 +1479,10 @@ fn a_delegate_key_is_refused_for_every_owner_only_action() {
         assert_eq!(fx.fails(&args, &keyed), (1, "forbidden".into()), "{args:?}");
     }
     assert_eq!(fx.snapshot(), before, "a refused action changes nothing");
-    let said = fx.message(&["queue", "admit", &fast[0].0], &keyed);
+    let said = fx.message(&["queue", "reject", &fast[0].0, "--reason", "no"], &keyed);
     assert_eq!(
         said,
-        "security and data-loss items are decided by the owner personally"
+        "only the owner may reject, edit, or release a claim on a security or data-loss item"
     );
     // The same through the library, where no command line stands between.
     let arch = QueueCaller::Agent {
@@ -1524,12 +1495,7 @@ fn a_delegate_key_is_refused_for_every_owner_only_action() {
     forbidden(fx.store.queue_delegate_add(&arch, "bob").map(|_| ()));
     forbidden(fx.store.queue_delegate_remove(&arch, "arch").map(|_| ()));
     forbidden(fx.store.queue_set_grace(&arch, 7200).map(|_| ()));
-    for (proposed, ready, claimed) in &fast {
-        forbidden(
-            fx.store
-                .queue_admit(&arch, proposed, AdmitItem::default())
-                .map(|_| ()),
-        );
+    for (_, ready, claimed) in &fast {
         forbidden(fx.store.queue_reject(&arch, ready, "no").map(|_| ()));
         let lower = EditItem {
             kind: Some(QueueKind::Work),
@@ -1543,6 +1509,32 @@ fn a_delegate_key_is_refused_for_every_owner_only_action() {
         forbidden(fx.store.queue_release(&arch, claimed, back).map(|_| ()));
     }
     assert_eq!(fx.snapshot(), before);
+    // A keyed delegate may admit a security or data-loss item, with a reason.
+    let (code, v) = fx.json(&["queue", "admit", &fast[0].0], &keyed);
+    assert_eq!(code, 1, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Pass --reason"),
+        "{v}"
+    );
+    for (proposed, _, _) in &fast {
+        let (code, v) = fx.json(
+            &["queue", "admit", proposed, "--reason", "cleared to start"],
+            &keyed,
+        );
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["admitted"]["authority"], "delegate");
+    }
+    let (code, list) = fx.json(&["queue", "list", "--needs-owner"], &keyed);
+    assert_eq!(code, 0, "{list}");
+    assert_eq!(list["admitted_by_delegate"]["total"], 2);
+    let human = text(&fx.run(&["queue", "list", "--needs-owner"], &keyed).stdout);
+    assert!(
+        human.contains("Admitted by delegate") && human.contains(&fast[0].0),
+        "{human}"
+    );
     // The claimer still finishes its own fast-lane item.
     fx.store
         .queue_done(

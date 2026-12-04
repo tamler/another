@@ -442,28 +442,27 @@ pub struct HookStatus {
     /// Set when the wrapper is installed but the recorded `another` binary is missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// How the installed pack differs from what `hook install` writes now (empty: current).
+    pub drift: Vec<String>,
 }
 
 pub fn hook_status(rows: &[HookStatus]) -> String {
     rows.iter()
         .map(|r| {
-            format!(
-                "{:<7} {:<13} {}\n{}{}",
-                r.client,
-                if r.installed {
-                    "installed"
-                } else {
-                    "not installed"
-                },
-                r.config,
-                r.trust_note
-                    .map(|note| format!("  {note}\n"))
-                    .unwrap_or_default(),
-                r.note
-                    .as_deref()
-                    .map(|note| format!("  {note}\n"))
-                    .unwrap_or_default()
-            )
+            // Drift means Another hooks are there: never "not installed" next to a repair.
+            let state = match (r.installed, r.drift.is_empty()) {
+                (_, false) => "out of date",
+                (true, true) => "installed",
+                (false, true) => "not installed",
+            };
+            let mut out = format!("{:<7} {:<13} {}\n", r.client, state, r.config);
+            for d in &r.drift {
+                out.push_str(&format!("  {d}\n"));
+            }
+            for note in r.trust_note.into_iter().chain(r.note.as_deref()) {
+                out.push_str(&format!("  {note}\n"));
+            }
+            out
         })
         .collect()
 }
@@ -1241,19 +1240,24 @@ pub fn quiet_claim_words(q: &QuietClaim) -> String {
 
 pub fn queue_needs_owner(n: &QueueNeedsOwner) -> String {
     let mut out = String::new();
-    let mut section = |title: &str, lines: Vec<String>| {
+    let mut section = |title: &str, lines: Vec<String>, footer: Option<String>| {
         let _ = writeln!(out, "{title} ({})", lines.len());
         for line in lines {
             let _ = writeln!(out, "  {}", line.trim_end());
+        }
+        if let Some(footer) = footer {
+            let _ = writeln!(out, "{footer}");
         }
     };
     section(
         "Decide now: security and data-loss proposals",
         n.decide_now.iter().map(queue_line).collect(),
+        None,
     );
     section(
         "Awaiting a decision",
         n.awaiting.iter().map(queue_line).collect(),
+        None,
     );
     section(
         "Quiet claims",
@@ -1267,10 +1271,12 @@ pub fn queue_needs_owner(n: &QueueNeedsOwner) -> String {
                 )
             })
             .collect(),
+        None,
     );
     section(
         "Ready with nobody to take them",
         n.nobody_can_take.iter().map(queue_line).collect(),
+        None,
     );
     section(
         "Failed notices, last 24 hours",
@@ -1278,15 +1284,27 @@ pub fn queue_needs_owner(n: &QueueNeedsOwner) -> String {
             .iter()
             .map(|f| format!("{}  to {} at {}", f.item, f.to, f.at))
             .collect(),
+        None,
+    );
+    section(
+        "Admitted by delegate",
+        n.admitted_by_delegate
+            .recent
+            .iter()
+            .map(queue_line)
+            .collect(),
+        Some(format!(
+            "{} security or data-loss item(s) admitted by a delegate in all",
+            n.admitted_by_delegate.total
+        )),
     );
     section(
         "Self-admitted, last 7 days",
         n.self_admitted.recent.iter().map(queue_line).collect(),
-    );
-    let _ = writeln!(
-        out,
-        "{} self-admitted item(s) in all: another queue list --self-admitted",
-        n.self_admitted.total
+        Some(format!(
+            "{} self-admitted item(s) in all: another queue list --self-admitted",
+            n.self_admitted.total
+        )),
     );
     out
 }

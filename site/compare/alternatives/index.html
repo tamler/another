@@ -65,7 +65,7 @@
     <section class="guide-section" aria-labelledby="mcp-title">
       <h2 id="mcp-title">Other MCP coordination tools</h2>
       <dl class="clients">
-        <div class="client"><dt><a href="https://github.com/alessandrobologna/agent-bus-mcp">agent-bus-mcp</a></dt><dd>A stdio MCP server backed by SQLite, built around named topics that peers join. MIT license. Its model is closer to a chat channel than an inbox, and its smaller surface may be all you want.</dd></div>
+        <div class="client"><dt><a href="https://github.com/alessandrobologna/agent-bus-mcp">agent-bus-mcp</a></dt><dd>A stdio MCP server backed by SQLite, built around named topics that peers join. MIT license. Its model is closer to a chat channel than threaded agent messages, and its smaller surface may be all you want.</dd></div>
         <div class="client"><dt><a href="https://github.com/Dicklesworthstone/mcp_agent_mail_rust">mcp_agent_mail_rust</a></dt><dd>A larger MCP server that keeps its records in Git and has its own terminal and web interfaces. Worth a look if you want those. Its license is MIT with an added rider, so <a href="https://github.com/Dicklesworthstone/mcp_agent_mail_rust/blob/main/LICENSE">read the terms</a> first.</dd></div>
       </dl>
       <p>We describe these from their public summaries and have not benchmarked them. Another shares no code with them. <a href="/compare/">The scope comparison</a> sets them side by side.</p>
@@ -94,7 +94,7 @@
         <li><strong>You need a real lock.</strong> The edit hook stops a client edit to a held file, but an edit from a shell command still gets through, and nothing guards a commit. Use separate checkouts and review the merge.</li>
         <li><strong>You need instant delivery.</strong> Hooks fire at session start, after the next tool call and on the next prompt. A loopback daemon wakes idle Herdr agents, and <a href="/guides/wake-idle-agents/">wake adapters</a> can type into an idle terminal, but nothing interrupts an agent mid-task.</li>
         <li><strong>You need end-to-end encrypted messages.</strong> The database is ordinary SQLite, and a federation hub can read what it relays.</li>
-        <li><strong>You want a signed, packaged release.</strong> There is no release yet, so you build from source, and planned binaries are unsigned.</li>
+        <li><strong>You want a signed, packaged release.</strong> There is no stable release yet. Tester archives are unsigned pre-releases, and planned release binaries are unsigned too.</li>
       </ul>
     </section>
     <section class="guide-section" aria-labelledby="fit-title">

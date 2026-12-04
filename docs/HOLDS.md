@@ -74,7 +74,7 @@ A hold blocks only inside the checkout it was taken in. A checkout is one workin
 
 A hold applies to a file exactly when the file's checkout is the hold's checkout and the hold's pattern, read from the top of that checkout, matches the file's path from there. Other checkouts are told nothing: the edit guard, `hold acquire` and `hold check` say nothing about holds elsewhere. `another holds` still lists every hold with its project, for anyone who looks, and marks the ones that were taken in another checkout than the one the command is run in:
 
-The explicit operator repair hook compares resolved paths to recognize a checkout, then keeps its registered project spelling as the hold key. If both a symlink spelling and its resolved path are registered, it prefers the resolved-path row used by earlier repair versions. This avoids creating another project just because the filesystem reports a different spelling.
+The explicit operator repair hook compares resolved paths to recognize a checkout, then keeps its registered project spelling as the hold key. If both a symlink spelling and its resolved path are registered, it prefers the resolved-path row used by earlier repair versions. This avoids creating another project just because the filesystem reports a different spelling. A checkout it registers for the first time is stored under its resolved path, the way `project ensure` and `agent register --project` store it, so a session started through a symlink and an agent registered through it name one project.
 
 ```text
 exclusive codex@w1         w1:src/a.rs  until 2026-11-17T13:00:30.288Z  (editing (taken by the edit hook))  [01M7MQSGWGDZMF8TB8BGYKW8QZ]
@@ -98,7 +98,9 @@ A marked hold is not a reason to leave a file alone in your own checkout. With `
 
 The checkout is found from files, without running git, and kept in a node-local cache that is filled the first time a project is used. Holds on other machines are still matched by project name and reported as warnings, never conflicts (D26).
 
-`another holds --project X` and the board also list holds in other checkouts of the same repository. They are other work on that repository and will not block you. Another tells one repository from another by its `origin` remote with the scheme, user name, password or token, port and `.git` suffix removed and the host lowercased, or, with no `origin`, by the shared git directory every worktree points at. Credentials are never stored.
+Nested registered directories outside git are related even when they are not the same checkout. If a shared notes folder is one project and a subfolder of it is registered as another, which happens when sessions start in both, holds in the two projects are compared as paths from the outer folder, so `sub/notes.md` held in the outer project stops an edit of `notes.md` in the inner one, and the other way round. Folders that only share a name prefix (`work/a` and `work/ab`) are not nested. A subfolder name with glob characters (`app/[id]`) is taken literally.
+
+`another holds --project X` and the board also list holds in other checkouts of the same repository. They are other work on that repository and will not block you. A remote token's `hold_paths` `list` and board show only holds that reach into its projects ([REMOTE.md](REMOTE.md#what-a-connection-sees-of-holds)). Another tells one repository from another by its `origin` remote with the scheme, user name, password or token, port and `.git` suffix removed and the host lowercased, or, with no `origin`, by the shared git directory every worktree points at. Credentials are never stored.
 
 ### A hold that points into another checkout
 

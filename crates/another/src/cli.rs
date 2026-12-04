@@ -1047,6 +1047,8 @@ pub fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => code,
         Err(err) => {
+            let open_error = err.downcast_ref::<ReadOnlyOpenError>();
+            let err = open_error.map_or(&err, |error| &error.0);
             let usage = err.is::<crate::templates::UsageError>();
             let body = match err.downcast_ref::<another_core::Error>() {
                 Some(e) => e.body(),
@@ -1055,7 +1057,11 @@ pub fn main() -> ExitCode {
                     message: format!("{err:#}"),
                 },
             };
-            let hint = cli_hint(body.code, &body.message);
+            let hint = if json && open_error.is_some() {
+                Some("run another doctor")
+            } else {
+                cli_hint(body.code, &body.message)
+            };
             if json {
                 let mut out = serde_json::json!({ "error": body });
                 if let Some(hint) = hint {
@@ -1193,19 +1199,47 @@ fn abs(path: &Path) -> anyhow::Result<String> {
 /// so a symlinked spelling names the same project instead of registering a second one. A
 /// project already registered under the spelling as given, and not under the resolved one
 /// (rows from before paths were resolved), keeps its row.
-fn project_dir(store: &Store, path: &Path) -> anyhow::Result<String> {
+pub(crate) fn project_dir(store: &Store, path: &Path) -> anyhow::Result<String> {
     let given = abs(path)?;
-    let real = hooks::resolve_existing(Path::new(&given))
-        .to_string_lossy()
-        .into_owned();
+    // Without Windows' `\\?\` verbatim prefix, which canonicalizing adds and no client
+    // sends: the store rewrites separators to `/`, and a verbatim path does not accept them.
+    let real = crate::bin_path::strip_win32_verbatim(
+        &hooks::resolve_existing(Path::new(&given)).to_string_lossy(),
+    );
     if real != given && store.project(&real).is_err() && store.project(&given).is_ok() {
         return Ok(given);
     }
     Ok(real)
 }
 
-/// `another board`. Opens the database the way hooks do: nothing is created, migrated or
-/// swept, so reading the board leaves the database as it was.
+/// Marks database open failures so the JSON error can add a doctor hint.
+#[derive(Debug)]
+struct ReadOnlyOpenError(anyhow::Error);
+
+impl std::fmt::Display for ReadOnlyOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for ReadOnlyOpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// Open an initialized database for a read-only CLI report without migrating or sweeping.
+pub(crate) fn open_read_only(home: &Path, busy: Duration) -> anyhow::Result<Store> {
+    if !home.join(another_core::DB_FILE).exists() {
+        let error = anyhow::anyhow!(
+            "no Another database in {}; run `another init` first",
+            home.display()
+        );
+        return Err(ReadOnlyOpenError(error).into());
+    }
+    Ok(Store::open_read_only(home, busy).map_err(|error| ReadOnlyOpenError(error.into()))?)
+}
+
 fn board_command(
     home: &Path,
     json: bool,
@@ -1213,21 +1247,10 @@ fn board_command(
     since: &str,
     limit: u32,
 ) -> anyhow::Result<ExitCode> {
-    if !home.join(another_core::DB_FILE).exists() {
-        anyhow::bail!(
-            "no Another database in {}; run `another init` first",
-            home.display()
-        );
-    }
-    let store = Store::open_quick(home, Duration::from_secs(5))?;
-    let since_ms = match Since::parse(since, store.now())? {
-        Since::Time(t) => t,
-        Since::After(_) => anyhow::bail!(
-            "board --since takes bare seconds like 3600, a duration like 24h or an RFC 3339 time, not an event id"
-        ),
-    };
+    let store = open_read_only(home, Duration::from_secs(5))?;
+    let since_ms = Since::parse_time(since, store.now())?;
     let project = match project {
-        Some(p) if looks_like_path(p) => Some(abs(Path::new(p))?),
+        Some(p) if looks_like_path(p) => Some(project_dir(&store, Path::new(p))?),
         Some(p) => Some(p.to_string()),
         None => None,
     };
@@ -1236,6 +1259,7 @@ fn board_command(
         since_ms: Some(since_ms),
         limit,
         confined: false,
+        scope: None,
     })?;
     Ok(emit(json, &board, output::board))
 }
@@ -1258,7 +1282,7 @@ fn project_key(store: &Store, actor: &str, project: Option<String>) -> anyhow::R
 /// its literal directory part is resolved and the pattern kept (`alias/**` with
 /// `alias -> src` becomes `src/**`). Paths that resolve outside the project are passed on
 /// as given.
-fn resolve_hold_paths(store: &Store, project: &str, paths: Vec<String>) -> Vec<String> {
+pub(crate) fn resolve_hold_paths(store: &Store, project: &str, paths: Vec<String>) -> Vec<String> {
     let Ok(p) = store.project(project) else {
         return paths;
     };
@@ -1648,7 +1672,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     if let Command::Needs { brief, limit } = &cli.command {
         // Before any Store::open, which would create the home and migrate the database.
-        return Ok(crate::needs::run(&another_home()?, json, *brief, *limit));
+        return crate::needs::run(&another_home()?, json, *brief, *limit);
     }
     if let Command::Doctor { bind } = &cli.command {
         // Before any Store::open, which would create the home and migrate the database.
@@ -1939,7 +1963,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             model,
             description,
         }) => {
-            let project = project.as_deref().map(abs).transpose()?;
+            // Resolved like every other project path, so the spelling used here (a
+            // symlink, a Windows short name) names the project MCP and hooks name.
+            let project = project
+                .as_deref()
+                .map(|p| project_dir(&store, Path::new(p)))
+                .transpose()?;
             let a = store.register_agent(RegisterAgent {
                 name,
                 program: program.parse::<Program>()?,
@@ -2929,15 +2958,16 @@ fn hook_command(
             let rows: Vec<output::HookStatus> = Client::ALL
                 .iter()
                 .map(|c| {
-                    let path = c.config_path(&env.home);
-                    let installed =
-                        std::fs::read_to_string(&path).is_ok_and(|t| t.contains(hooks::MARKER));
+                    let config = c.installed_configs(&env.home).next();
+                    let installed = config.is_some();
+                    let path = config.map_or_else(|| c.config_path(&env.home), |(path, _)| path);
                     output::HookStatus {
                         client: c.as_str().to_string(),
                         installed,
                         config: path.display().to_string(),
                         trust_note: (*c == Client::Codex).then_some(hooks::CODEX_TRUST_NOTE),
                         note: installed.then(|| missing_bin.clone()).flatten(),
+                        drift: hooks::drift(&env, *c),
                     }
                 })
                 .collect();
