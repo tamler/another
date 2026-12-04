@@ -79,6 +79,8 @@ another hook install --client claude,codex
 another hook status
 ```
 
+`another hook status` reads each client as installed, not installed or out of date. Out of date means the pack differs from what `hook install` would write now: a missing event, a changed entry, a wrapper problem, an invalid config shape, a leftover pre-rename Grok file, or a missing install-managed default such as Cursor `version` or a blank Codex `description`. Each difference gets its own line, followed by the `hook install` command that repairs it; an invalid config shape must be fixed by hand first. For a pack that belongs to another Another home, the repair command, including the one to run after a hand fix, shell-quotes that `ANOTHER_HOME`. A wrapper whose mode is not the 0755 that install sets is out of date. Status does not check Codex trust or whether hooks ran.
+
 `another hook uninstall --client claude,codex` removes them. A file you have not changed since install gets its backup back byte for byte. A file you have changed keeps your hooks and keys, and only Another's entries come out. See [client setup](docs/HOOKS.md) for the details.
 
 In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Hooks register client-based identities and show messages at session start, at prompts, and after a tool call. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
@@ -335,7 +337,7 @@ Logs go to stderr: `info` and above for `another serve`, `warn` and above for ev
 | What needs the owner | `another needs [--brief] [--limit N] [--json]` (read-only, exits 1 when the list cannot be read and prints a CLI error object with `--json`. Database open failures include the hint `run another doctor`. [docs/NEEDS.md](docs/NEEDS.md)) |
 | Holds | `another hold acquire\|check\|renew\|release\|request-release`, `another holds` (conflicts exit with status 3; `--repo-wide` for a whole-project hold) |
 | Sessions and feed | `another heartbeat [--start\|--end [--keep]]`, `another activity [--since 3600] [--kinds mail,request] [--summary]`, `another stats [--since 48h]` (an unknown `--since` event id is a `not_found` error), `another board [--project P] [--since 24h]` (`--since` accepts bare seconds. The board requires an existing database and opens it read-only. [docs/ACTIVITY.md](docs/ACTIVITY.md), [docs/BOARD.md](docs/BOARD.md)) |
-| Hooks | `another hook install\|uninstall --client <c>\|all [--dry-run]`, `another hook status` |
+| Hooks | `another hook install\|uninstall --client <c>\|all [--dry-run]`, `another hook status` (installed vs out of date, including drift) |
 | Daemon | `another daemon install\|uninstall\|status\|restart` (launchd, systemd user unit, Task Scheduler), `another serve [--no-wake]`, and `another doctor` to check the whole installation without changing it ([docs/DOCTOR.md](docs/DOCTOR.md)) |
 | Resources | `another resources`, `another resource register`, `another borrow`, `another release`, `another orphans`, `another reap <target> [--confirm]` |
 | Remote peers | `another serve --auth`, `another remote up`, `another token create\|list\|revoke`, `another oauth approve\|deny\|list\|revoke`, `another audit` |

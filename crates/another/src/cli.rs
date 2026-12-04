@@ -2972,6 +2972,7 @@ fn hook_command(
                         config: path.display().to_string(),
                         trust_note: (*c == Client::Codex).then_some(hooks::CODEX_TRUST_NOTE),
                         note: installed.then(|| missing_bin.clone()).flatten(),
+                        drift: hooks::drift(&env, *c),
                     }
                 })
                 .collect();
