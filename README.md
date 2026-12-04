@@ -387,12 +387,15 @@ refusals, never another failure. CI also checks MSRV 1.88 and copy lint.
 Automated, native runtime/device, independent review and human acceptance are
 separate evidence.
 
-For Rust callers, `another_core` exports `now_ms`, `fmt_ts`, `parse_ts` and
-`parse_duration`. The duration helper returns seconds and lets the caller choose
-whether to accept bare numbers. CLI durations, including `--since`, accept bare
-seconds or a suffix (`s`, `m`, `h`, `d` or `w`). Federation
+For Rust callers, `another_core` exports `now_ms`, `fmt_ts`, `parse_ts`,
+`parse_duration`, and `Since::parse` / `Since::parse_time`. The duration helper
+returns seconds and lets the caller choose whether to accept bare numbers.
+`Since::parse_time` accepts bare seconds, a duration with a suffix, or an
+RFC 3339 time, and rejects event IDs. CLI durations, including `--since`, accept
+bare seconds or a suffix (`s`, `m`, `h`, `d` or `w`). Federation
 requests use the store's clock, including a manual clock supplied by a caller.
-MCP `since` inputs also accept bare seconds. An unknown `--since` event id for
+MCP `since` inputs and dashboard timeline `since` / `until` filters also accept
+bare seconds, durations, or RFC 3339 times. An unknown `--since` event id for
 `another stats` is a `not_found` error, as for `activity`.
 
 Bearer-token creation and OAuth approval reject project globs that cannot compile
