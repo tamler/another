@@ -523,6 +523,42 @@ fn grok_uses_shared_hook_when_its_wrapper_cannot_run() {
 }
 
 #[test]
+fn grok_checks_the_exact_post_tool_event_before_skipping_the_shared_hook() {
+    for (client, configured, fired, fallback) in [
+        ("claude", "PostToolUse", "PostToolUseFailure", true),
+        ("claude", "PostToolUseFailure", "PostToolUseFailure", false),
+        ("claude", "PostToolUseFailure", "PostToolUse", true),
+        ("claude", "PostToolUse", "PostToolUse", false),
+        ("cursor", "PostToolUse", "PostToolUseFailure", true),
+        ("cursor", "PostToolUseFailure", "PostToolUseFailure", false),
+        ("claude", "PostToolUse", "UnexpectedEvent", false),
+    ] {
+        let env = Env::new();
+        env.ok(&["hook", "install", "--client", "grok"]);
+        let rel = ".grok/hooks/another.json";
+        let mut config = env.read(rel);
+        config["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| key == configured);
+        env.write(rel, &config);
+
+        env.hook(
+            "post-tool",
+            client,
+            &json!({ "sessionId": "g1", "workspaceRoot": env.repo }),
+            &[("GROK_HOOK_EVENT", fired)],
+        );
+        let agents = env.ok(&["agent", "list"]);
+        assert_eq!(
+            agents.contains("grok@shop"),
+            fallback,
+            "{client}, configured {configured}, fired {fired}: {agents}"
+        );
+    }
+}
+
+#[test]
 fn uninstall_removes_wrapper_when_other_configs_do_not_name_it() {
     let env = Env::new();
     env.ok(&["hook", "install", "--client", "claude,codex"]);

@@ -85,6 +85,8 @@ another hook status
 
 In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Hooks register client-based identities and show messages at session start, at prompts, and after a tool call. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
 
+When Grok runs a shared Claude Code or Cursor hook, Another uses the native Grok adapter unless the Grok pack already covers that event. Successful and failed tool calls are checked separately.
+
 For a client that accepts JSON MCP settings, add this server entry:
 
 ```json

@@ -54,8 +54,12 @@ replaces them with current entries, and uninstall removes them.
 Grok also executes hooks from Claude Code and Cursor config files. To keep one
 Grok event from running Another twice, those entries stand down when
 `GROK_HOOK_EVENT` is set and the Grok pack has a runnable wrapper for that
-event. Otherwise the shared entries still handle the event as
-`grok@<project>`.
+event. A runnable `PostToolUse` wrapper only covers successful tool calls.
+Failed tool calls use the separate `PostToolUseFailure` entry. When the Grok
+pack lacks a runnable wrapper for the event, the shared entry uses the native
+Grok adapter and its canonical `agent@session` or `child.agent@session` actor.
+The default `grok@<project>` address applies only in explicit
+`--unguarded-repair` mode.
 
 Codex requires the user to review/trust new or changed hooks in `/hooks`.
 Configuration presence is not execution evidence. Another cannot grant trust,
