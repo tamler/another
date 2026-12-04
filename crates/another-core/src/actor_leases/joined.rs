@@ -208,7 +208,9 @@ impl Store {
         hung_seconds: i64,
     ) -> Result<Vec<JoinedActorView>> {
         let now = self.now();
-        self.read(|conn| joined_actors_in(conn, self.node_id(), now, stale_seconds, hung_seconds))
+        self.read(|conn| {
+            super::joined_actors_in(conn, self.node_id(), now, stale_seconds, hung_seconds)
+        })
     }
 }
 
