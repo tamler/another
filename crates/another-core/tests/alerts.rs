@@ -148,6 +148,18 @@ impl Fx {
         .unwrap()
     }
 
+    fn pass_with_sender(&self, sender: &dyn WebhookSender) -> PassReport {
+        let jitter = || 0.0;
+        Dispatcher {
+            home: &self.home,
+            sender,
+            policy: RetryPolicy::default(),
+            jitter: &jitter,
+        }
+        .pass(&self.store)
+        .unwrap()
+    }
+
     fn propose(&self, who: &str, scope: &str) -> QueueItem {
         self.store
             .queue_propose(
@@ -866,4 +878,214 @@ fn alerting_files_are_private() {
     assert_eq!(mode(fx.home.join(ALERTS_DIR)), 0o700);
     assert_eq!(mode(alerts::subscriptions_path(&fx.home)), 0o600);
     assert_eq!(mode(fx.home.join(ALERTS_DIR).join(ALERTS_DB)), 0o600);
+}
+
+/// A queued delivery, written straight into the outbox.
+fn queue_row(fx: &Fx, sub_id: &str, event_id: &str, at: i64) {
+    let ev = AlertEvent {
+        event: "queue.proposed".into(),
+        event_id: event_id.into(),
+        ts_ms: at,
+        source: "another".into(),
+        ..Default::default()
+    };
+    let body = webhook_body(sub_id, &ev);
+    assert!(fx
+        .alerts()
+        .enqueue(sub_id, &ev, "webhook", &body, at)
+        .unwrap());
+}
+
+fn outbox_row(fx: &Fx, event_id: &str) -> OutboxRow {
+    fx.alerts()
+        .outbox(1_000)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.event_id == event_id)
+        .unwrap()
+}
+
+/// Review P1-1: a subscription file that does not load for a moment must not turn pending
+/// deliveries into "subscription removed" failures.
+#[test]
+fn a_subscription_file_that_does_not_load_settles_nothing() {
+    let fx = Fx::new();
+    let sub = fx.owner_sub("keep", &["queue.proposed"], &["all"]);
+    queue_row(&fx, &sub.id, "ev_keep_1", T0);
+    let path = alerts::subscriptions_path(&fx.home);
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "{ half written").unwrap();
+    let sender = FakeSender::default();
+    let report = fx.pass(&sender);
+    assert_eq!(report.problems.len(), 1, "{report:?}");
+    assert_eq!(report.failed, 0, "{report:?}");
+    let row = outbox_row(&fx, "ev_keep_1");
+    assert_eq!(row.state, "pending", "{row:?}");
+    assert_eq!(row.attempts, 0, "{row:?}");
+    std::fs::write(&path, good).unwrap();
+    let report = fx.pass(&sender);
+    assert_eq!(report.delivered, 1, "{report:?}");
+    assert_eq!(outbox_row(&fx, "ev_keep_1").state, "delivered");
+}
+
+/// Review P1-2: older rows of a paused subscription must not fill every batch and starve
+/// the due rows of an active one.
+#[test]
+fn paused_rows_do_not_starve_active_deliveries() {
+    let fx = Fx::new();
+    let quiet = fx.owner_sub("quiet", &["queue.proposed"], &["all"]);
+    let live = fx.owner_sub("live", &["queue.proposed"], &["all"]);
+    for i in 0..60 {
+        queue_row(&fx, &quiet.id, &format!("ev_quiet_{i:02}"), T0 - 10_000 + i);
+    }
+    queue_row(&fx, &live.id, "ev_live", T0);
+    fx.store
+        .change_subscription(
+            &fx.home,
+            &SubscribeCaller::Owner,
+            "quiet",
+            SubscriptionChange::Pause,
+        )
+        .unwrap();
+    let sender = FakeSender::default();
+    let report = fx.pass(&sender);
+    assert_eq!(report.delivered, 1, "{report:?}");
+    assert_eq!(sender.bodies()[0]["subscription"], live.id.as_str());
+    assert_eq!(outbox_row(&fx, "ev_quiet_00").state, "pending");
+}
+
+/// An endpoint that, while answering its first request, lets a second dispatcher run a
+/// whole pass over the same home: two dispatchers at once.
+struct Overlapping<'a> {
+    fx: &'a Fx,
+    outer: FakeSender,
+    inner: FakeSender,
+    nested: std::cell::Cell<bool>,
+}
+
+impl WebhookSender for Overlapping<'_> {
+    fn post(&self, url: &str, headers: &[(&str, String)], body: &[u8], t: Duration) -> PostOutcome {
+        if !self.nested.replace(true) {
+            let inner = self.fx.pass(&self.inner);
+            assert_eq!(
+                inner.delivered + inner.retried + inner.failed,
+                0,
+                "{inner:?}"
+            );
+        }
+        self.outer.post(url, headers, body, t)
+    }
+}
+
+/// Review P1-3: a row one dispatcher is sending is claimed; a second dispatcher neither
+/// sends it again nor reopens it.
+#[test]
+fn two_dispatchers_never_send_the_same_row() {
+    let fx = Fx::new();
+    let sub = fx.owner_sub("once", &["queue.proposed"], &["all"]);
+    queue_row(&fx, &sub.id, "ev_once", T0);
+    let sender = Overlapping {
+        fx: &fx,
+        outer: FakeSender::answering(&[PostOutcome::Status(204)]),
+        inner: FakeSender::answering(&[PostOutcome::Status(503)]),
+        nested: std::cell::Cell::new(false),
+    };
+    let jitter = || 0.0;
+    let report = Dispatcher {
+        home: &fx.home,
+        sender: &sender,
+        policy: RetryPolicy::default(),
+        jitter: &jitter,
+    }
+    .pass(&fx.store)
+    .unwrap();
+    assert_eq!(report.delivered, 1, "{report:?}");
+    assert!(sender.inner.sent.borrow().is_empty(), "sent twice");
+    let row = outbox_row(&fx, "ev_once");
+    assert_eq!(
+        (row.state.as_str(), row.attempts),
+        ("delivered", 1),
+        "{row:?}"
+    );
+    assert_eq!(fx.alerts().log(None, 10).unwrap().len(), 1);
+}
+
+/// Review P1-3: settlement belongs to the claim. A claim that ran past its deadline was
+/// taken over; the late answer of the first sender changes nothing.
+#[test]
+fn a_late_answer_after_the_claim_lapsed_changes_nothing() {
+    let fx = Fx::new();
+    let sub = fx.owner_sub("slow", &["queue.proposed"], &["all"]);
+    queue_row(&fx, &sub.id, "ev_slow", T0);
+    struct Slow<'a> {
+        fx: &'a Fx,
+        nested: std::cell::Cell<bool>,
+        inner: FakeSender,
+    }
+    impl WebhookSender for Slow<'_> {
+        fn post(&self, url: &str, h: &[(&str, String)], b: &[u8], t: Duration) -> PostOutcome {
+            if !self.nested.replace(true) {
+                // The first request hangs past the claim deadline; another pass takes over.
+                self.fx.advance(10 * 60_000);
+                assert_eq!(self.fx.pass(&self.inner).delivered, 1);
+                return PostOutcome::Status(503);
+            }
+            self.inner.post(url, h, b, t)
+        }
+    }
+    let sender = Slow {
+        fx: &fx,
+        nested: std::cell::Cell::new(false),
+        inner: FakeSender::default(),
+    };
+    fx.pass_with_sender(&sender);
+    let row = outbox_row(&fx, "ev_slow");
+    assert_eq!(
+        (row.state.as_str(), row.attempts),
+        ("delivered", 1),
+        "{row:?}"
+    );
+    let log = fx.alerts().log(None, 10).unwrap();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0].outcome, "delivered");
+}
+
+/// Review P1-4: a credential in a webhook URL never reaches the outbox, the pass report or
+/// doctor, even when the URL does not parse.
+#[test]
+fn a_url_credential_is_never_stored_or_reported() {
+    let fx = Fx::new();
+    let sub = fx.owner_sub("leaky", &["queue.proposed"], &["all"]);
+    let path = alerts::subscriptions_path(&fx.home);
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "https://hooks.example.test/another",
+        "https://hooks example.test/a?token=SYNTHETIC-CRED-41",
+    );
+    std::fs::write(&path, text).unwrap();
+    queue_row(&fx, &sub.id, "ev_leak", T0);
+    let report = fx.pass(&FakeSender::default());
+    let row = outbox_row(&fx, "ev_leak");
+    let found = alerts::inspect(&fx.home, T0).unwrap();
+    for shown in [
+        format!("{report:?}"),
+        format!("{row:?}"),
+        format!("{found:?}"),
+    ] {
+        assert!(!shown.contains("SYNTHETIC-CRED"), "{shown}");
+    }
+    assert!(row.last_error.is_some(), "{row:?}");
+    let err = check_webhook_url("https://u:SYNTHETIC-CRED-42@h st/").unwrap_err();
+    assert!(!err.to_string().contains("SYNTHETIC-CRED"), "{err}");
+    for url in [
+        "https://user:SYNTHETIC-CRED-43@hooks.example.test:8443/a/b?token=x",
+        "http://SYNTHETIC-CRED-44@127.0.0.1:9/",
+    ] {
+        let shown = alerts::display_url(url);
+        assert!(!shown.contains("SYNTHETIC-CRED"), "{shown}");
+        assert!(!shown.contains("token"), "{shown}");
+    }
+    assert_eq!(
+        alerts::display_url("https://user:pw@hooks.example.test:8443/a/b?token=x"),
+        "https://hooks.example.test:8443/a/b?..."
+    );
 }

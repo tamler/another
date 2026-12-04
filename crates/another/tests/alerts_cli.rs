@@ -437,3 +437,32 @@ fn a_home_without_alerting_has_no_doctor_rows() {
 fn refs(v: &[String]) -> Vec<&str> {
     v.iter().map(String::as_str).collect()
 }
+
+/// Review P1-4: a user name, password or query token in a hand-edited URL is never shown
+/// by `list`, `show` or `test`, in text or JSON.
+#[test]
+fn a_url_credential_is_never_printed() {
+    let fx = Fx::new();
+    fx.configure(
+        "https://bot:SYNTHETIC-CRED-51@hooks.example.test:8443/in?token=SYNTHETIC-CRED-52",
+        &["queue.done"],
+    );
+    for args in [
+        &["subscribe", "list"][..],
+        &["subscribe", "list", "--json"],
+        &["subscribe", "show", "fleshapron"],
+        &["subscribe", "show", "fleshapron", "--json"],
+    ] {
+        let out = fx.ok(args);
+        assert!(!out.contains("SYNTHETIC-CRED"), "{args:?}: {out}");
+        assert!(
+            out.contains("hooks.example.test:8443/in"),
+            "{args:?}: {out}"
+        );
+    }
+    let out = fx.cmd(false, &["subscribe", "test", "fleshapron"]);
+    let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(!all.contains("SYNTHETIC-CRED"), "{all}");
+    let log = fx.ok(&["subscribe", "log", "--json"]);
+    assert!(!log.contains("SYNTHETIC-CRED"), "{log}");
+}

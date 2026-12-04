@@ -240,7 +240,9 @@ fn sub_line(s: &Subscription, health: Option<&alerts::SubscriptionHealth>) -> St
         .channels
         .iter()
         .map(|c| match c {
-            AlertChannel::Webhook { url, .. } => format!("webhook {}", shown_url(url)),
+            AlertChannel::Webhook { url, .. } => {
+                format!("webhook {}", another_core::alerts::display_url(url))
+            }
         })
         .collect();
     let mut line = format!(
@@ -265,26 +267,12 @@ fn sub_line(s: &Subscription, health: Option<&alerts::SubscriptionHealth>) -> St
     line
 }
 
-/// A URL as printed: scheme, host and path, without a query (which may carry a token).
-fn shown_url(url: &str) -> String {
-    match url.parse::<ureq::http::Uri>() {
-        Ok(u) => format!(
-            "{}://{}{}{}",
-            u.scheme_str().unwrap_or("?"),
-            u.authority().map(|a| a.as_str()).unwrap_or(""),
-            u.path(),
-            if u.query().is_some() { "?..." } else { "" }
-        ),
-        Err(_) => "(invalid URL)".into(),
-    }
-}
-
 /// A subscription as `list --json` and `show --json` give it: the query of a URL is hidden.
 fn public(s: &Subscription) -> Subscription {
     let mut s = s.clone();
     for c in &mut s.channels {
         let AlertChannel::Webhook { url, .. } = c;
-        *url = shown_url(url);
+        *url = another_core::alerts::display_url(url);
     }
     s
 }
@@ -329,7 +317,7 @@ pub fn run_subscribe(
                     .channels
                     .first()
                     .map(|c| match c {
-                        AlertChannel::Webhook { url, .. } => shown_url(url),
+                        AlertChannel::Webhook { url, .. } => another_core::alerts::display_url(url),
                     })
                     .unwrap_or_default()
             );

@@ -415,6 +415,20 @@ pub fn check_webhook_url(url: &str) -> Result<()> {
     }
 }
 
+/// A webhook URL as printed: scheme, host and path, without a query (which may carry a token).
+pub fn display_url(url: &str) -> String {
+    match url.parse::<http::Uri>() {
+        Ok(u) => format!(
+            "{}://{}{}{}",
+            u.scheme_str().unwrap_or("?"),
+            u.authority().map(|a| a.as_str()).unwrap_or(""),
+            u.path(),
+            if u.query().is_some() { "?..." } else { "" }
+        ),
+        Err(_) => "(invalid URL)".into(),
+    }
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
