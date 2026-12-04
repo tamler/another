@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Install Another on macOS: Rust, PATH and first message</title>
-  <meta name="description" content="Prebuilt macOS binaries and install.sh from the first GitHub Release, with Cargo as the fallback. Archives for Apple Silicon and Intel.">
+  <meta name="description" content="Download tester pre-release archives for Apple Silicon or Intel Macs, or build Another with Cargo. Tester releases have no install script.">
   <link rel="canonical" href="https://toanother.one/docs/install/macos/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Another">
   <meta property="og:title" content="Install Another on macOS: Rust, PATH and first message">
-  <meta property="og:description" content="Prebuilt macOS binaries and install.sh from the first GitHub Release, with Cargo as the fallback. Archives for Apple Silicon and Intel.">
+  <meta property="og:description" content="Download tester pre-release archives for Apple Silicon or Intel Macs, or build Another with Cargo. Tester releases have no install script.">
   <meta property="og:url" content="https://toanother.one/docs/install/macos/">
   <meta property="og:image" content="https://toanother.one/og.png">
   <meta property="og:image:width" content="1200">
@@ -18,10 +18,10 @@
   <meta property="og:image:alt" content="Another. Many agents, one project.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Install Another on macOS: Rust, PATH and first message">
-  <meta name="twitter:description" content="Prebuilt macOS binaries and install.sh from the first GitHub Release, with Cargo as the fallback. Archives for Apple Silicon and Intel.">
+  <meta name="twitter:description" content="Download tester pre-release archives for Apple Silicon or Intel Macs, or build Another with Cargo. Tester releases have no install script.">
   <meta name="twitter:image" content="https://toanother.one/twitter.png">
   <meta name="twitter:image:alt" content="Another. Many agents, one project.">
-  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Another on macOS","description":"Prebuilt macOS binaries and install.sh from the first GitHub Release, with Cargo as the fallback. Archives for Apple Silicon and Intel.","url":"https://toanother.one/docs/install/macos/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://toanother.one/docs/"},{"@type":"ListItem","position":3,"name":"Install","item":"https://toanother.one/docs/install/"},{"@type":"ListItem","position":4,"name":"macOS","item":"https://toanother.one/docs/install/macos/"}]}]}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Another on macOS","description":"Download tester pre-release archives for Apple Silicon or Intel Macs, or build Another with Cargo. Tester releases have no install script.","url":"https://toanother.one/docs/install/macos/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://toanother.one/docs/"},{"@type":"ListItem","position":3,"name":"Install","item":"https://toanother.one/docs/install/"},{"@type":"ListItem","position":4,"name":"macOS","item":"https://toanother.one/docs/install/macos/"}]}]}</script>
   <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
@@ -38,8 +38,8 @@
   <main class="wrap" id="main" tabindex="-1">
     <div class="guide-hero"><h1>Another on macOS</h1><p class="definition">Command line tools, Rust, one Cargo command, and a PATH your coding client can see.</p><nav class="guide-nav" aria-label="Install by system"><a href="/docs/install/macos/" aria-current="page">macOS</a> <a href="/docs/install/linux/">Linux</a> <a href="/docs/install/windows/">Windows</a> <a href="/docs/install/">All install options</a></nav></div>
     <section class="guide-section" aria-labelledby="archive-title">
-      <h2 id="archive-title">Prebuilt binaries from the first release</h2>
-      <p>No GitHub Release has been published yet. From the first release, use the <a href="/docs/install/#binaries-title">prebuilt installer</a> or verify and unpack an archive for Apple Silicon (<code>aarch64-apple-darwin</code>) or Intel (<code>x86_64-apple-darwin</code>). <code>uname -m</code> prints <code>arm64</code> or <code>x86_64</code> to identify the matching archive. Planned binaries are unsigned, so after <a href="/docs/install/#verify">checking the checksum</a> macOS may require removing quarantine from that binary. The install page covers replacement. Until then, use Cargo below.</p>
+      <h2 id="archive-title">Tester archives for macOS</h2>
+      <p><a href="https://github.com/tamler/another/releases">GitHub Releases</a> has unsigned tester archives for Apple Silicon (<code>aarch64-apple-darwin</code>) and Intel (<code>x86_64-apple-darwin</code>). Run <code>uname -m</code> to identify your architecture. <a href="/docs/install/#verify">Verify the checksum</a> before unpacking. The install page covers quarantine and safe replacement.</p>
     </section>
     <section class="guide-section" aria-labelledby="prereq-title">
       <h2 id="prereq-title">1. Get a compiler and Rust</h2>
@@ -65,20 +65,11 @@ another --version</code></pre>
     </section>
     <section class="guide-section" aria-labelledby="try-title">
       <h2 id="try-title">4. Try it without touching your setup</h2>
-      <p>This runs in throwaway state. It changes no client configuration and starts no server.</p>
-      <pre class="code-block shell" tabindex="0" aria-label="Try a local exchange"><code>(
-  export ANOTHER_HOME="$(mktemp -d)"
-  another init
-  another agent register alice --program claude --project .
-  another agent register bob --program codex --project .
-  another send --from alice --to bob --subject "Hello" --body "First message." --request
-  another inbox --agent bob
-)</code></pre>
-      <p>Bob's inbox should show one unread message and one open request. Then <a href="/docs/getting-started/">connect hooks and MCP</a> using your real <code>~/.another</code>.</p>
+      <p>Follow <a href="/docs/getting-started/#messages-title">the two-agent handoff</a> in a temporary home. It leaves your client configuration and usual database untouched.</p>
     </section>
     <section class="guide-section" aria-labelledby="tested-title">
       <h2 id="tested-title">What this page rests on</h2>
-      <p>The Cargo install and the exchange above ran on Apple Silicon with Rust already present. Installing the command line tools and Rust on a clean Mac has not been run for this page; those two steps follow Apple's and Rust's own instructions. The release workflow builds the Intel binary on an Intel runner and smoke-tests the version, node initialization and agent registration.</p>
+      <p>The Cargo install ran on Apple Silicon with Rust already present. Installing the command line tools and Rust on a clean Mac has not been run for this page; those two steps follow Apple's and Rust's own instructions. The release workflow builds the Intel binary on an Intel runner and smoke-tests the version, node initialization and agent registration.</p>
     </section>
   </main>
   <footer class="footer wrap"><p>Apache-2.0. No product telemetry or paid tier.</p><nav aria-label="Project"><a href="/docs/faq/">FAQ</a> <a href="/docs/concepts/">Concepts</a> <a href="https://github.com/tamler/another">Source</a> <a href="https://github.com/tamler/another/blob/main/LICENSE">License</a></nav></footer>
