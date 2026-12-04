@@ -117,6 +117,7 @@ fn a_stored_client_name_cannot_add_a_row_to_the_oauth_commands() {
 
     let lines = |args: &[&str]| -> Vec<String> {
         let out = cli::another_cmd(&home)
+            .arg("--unguarded-repair")
             .args(args)
             .current_dir(dir.path())
             .stdin(Stdio::null())
@@ -300,6 +301,7 @@ fn oauth_pending_shows_a_redirect_host_exactly_or_escaped_behind_a_warning() {
     drop(store);
 
     let out = cli::another_cmd(&home)
+        .arg("--unguarded-repair")
         .args(["oauth", "pending"])
         .current_dir(dir.path())
         .stdin(Stdio::null())
@@ -350,6 +352,7 @@ fn oauth_pending_shows_a_redirect_host_exactly_or_escaped_behind_a_warning() {
     // request itself was written for the plain host the request was made with.
     for code in expected.keys() {
         let out = cli::another_cmd(&home)
+            .arg("--unguarded-repair")
             .args(["oauth", "deny", code])
             .current_dir(dir.path())
             .stdin(Stdio::null())
@@ -358,6 +361,7 @@ fn oauth_pending_shows_a_redirect_host_exactly_or_escaped_behind_a_warning() {
         assert!(out.status.success(), "{out:?}");
     }
     let out = cli::another_cmd(&home)
+        .arg("--unguarded-repair")
         .args(["audit", "--limit", "100"])
         .current_dir(dir.path())
         .stdin(Stdio::null())

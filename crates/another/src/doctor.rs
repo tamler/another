@@ -11,8 +11,9 @@ use another_core::{Error, Store};
 use serde::Serialize;
 
 use crate::hooks::{self, Client, HookEnv};
+use crate::http_client::HttpClient;
 
-/// How long the database may stay locked, and how long `/health` may take.
+/// How long doctor waits for a locked database.
 const WAIT: Duration = Duration::from_secs(2);
 /// A hub not synced for this long is worth a warning.
 const HUB_STALE_MS: i64 = 24 * 60 * 60 * 1000;
@@ -95,7 +96,7 @@ pub fn run(inputs: &Inputs) -> Report {
     }
     checks.push(hook_check(&inputs.another_home));
 
-    // launchd and the plist only; the one `/health` call is the server check's, and the
+    // Service manager and definition only; the one `/health` call is the server check's, and the
     // daemon row reuses its answer when both name the same address.
     let daemon = daemon_status(&inputs.another_home);
     let bind = inputs
@@ -417,6 +418,10 @@ fn hook_check(another_home: &Path) -> Check {
             )
             .fix(format!("another hook install --client {}", client.as_str()));
         }
+        if let Some(note) = hooks::missing_recorded_bin_note(&env) {
+            return check("hooks", Level::Warn, note)
+                .fix(format!("another hook install --client {}", client.as_str()));
+        }
         if let Some(other) = paths.iter().find(|p| !same_file(p, &ours)) {
             return check(
                 "hooks",
@@ -509,14 +514,7 @@ fn server(bind: &str, local_node: Option<&str>) -> (Check, bool) {
             false,
         );
     }
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(WAIT))
-            .build(),
-    );
+    let agent = ureq::Agent::new_with_config(HttpClient::Doctor.config());
     match agent.get(&format!("http://{bind}/health")).call() {
         Ok(mut r) if r.status().is_success() => {
             // `another serve` names its node. A server for another home (another node) is
@@ -568,15 +566,15 @@ fn server(bind: &str, local_node: Option<&str>) -> (Check, bool) {
                 Level::Info,
                 format!("nothing answering on {bind}"),
             )
-            .fix("another daemon install (macOS) or run another serve"),
+            .fix("another daemon install or run another serve"),
             false,
         ),
     }
 }
 
 fn daemon_status(another_home: &Path) -> anyhow::Result<crate::daemon::DaemonStatus> {
-    if !cfg!(target_os = "macos") {
-        anyhow::bail!("not macOS");
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        anyhow::bail!("daemon check supports macOS and Linux");
     }
     let env = crate::daemon::DaemonEnv::detect(
         another_home.to_path_buf(),
@@ -605,22 +603,28 @@ fn daemon_check(
     another_home: &Path,
     answered: Option<&str>,
 ) -> Check {
-    if !cfg!(target_os = "macos") {
-        return check("daemon", Level::Skip, "the launchd daemon is macOS only");
-    }
     let s = match status {
         Ok(s) => s,
-        Err(e) => return check("daemon", Level::Skip, format!("could not ask launchd: {e}")),
+        Err(e) => {
+            return check(
+                "daemon",
+                Level::Skip,
+                format!("could not ask service manager: {e}"),
+            )
+        }
     };
     if !s.installed {
         return check("daemon", Level::Info, "not installed")
             .fix("another daemon install, if you want another serve running in the background");
     }
-    // macOS only (`daemon_status`): `file` is the launchd plist.
     let served = std::fs::read_to_string(&s.file)
         .ok()
         .as_deref()
-        .and_then(plist_home);
+        .and_then(|text| match s.manager {
+            crate::daemon::Manager::Launchd => plist_home(text),
+            crate::daemon::Manager::Systemd => crate::daemon::systemd_home(text),
+            crate::daemon::Manager::TaskScheduler => None,
+        });
     if let Some(served) = served.filter(|h| !same_file(h, another_home)) {
         return check(
             "daemon",
@@ -632,6 +636,9 @@ fn daemon_check(
                 another_home.display()
             ),
         );
+    }
+    if let Some(detail) = &s.detail {
+        return check("daemon", Level::Warn, detail.clone());
     }
     if !s.loaded {
         return check(
@@ -646,9 +653,12 @@ fn daemon_check(
         return check(
             "daemon",
             Level::Warn,
-            format!("{} loaded{pid}, but its plist names no --bind", s.label),
+            format!(
+                "{} loaded{pid}, but its definition names no --bind",
+                s.label
+            ),
         )
-        .fix("another daemon install (rewrites the plist)");
+        .fix("another daemon install (rewrites the definition)");
     };
     match answered {
         Some(a) if a == bind => {}
@@ -682,6 +692,11 @@ fn daemon_check(
 }
 
 fn peers(store: &Store) -> Check {
+    let inconsistent = match store.inconsistent_holds(5) {
+        Ok((0, _)) => None,
+        Ok((count, sample)) => Some(format!("{count} inconsistent holds: {}; inert since this build; not removed; ends when it expires or its node releases it", sample.join("; "))),
+        Err(e) => Some(format!("could not check inconsistent holds: {e}")),
+    };
     let peers = match store.peers() {
         Ok(p) => p,
         Err(e) => return check("peers", Level::Warn, format!("could not list peers: {e}")),
@@ -697,9 +712,15 @@ fn peers(store: &Store) -> Check {
         .filter(|p| p.revoked_at.is_none() && p.node_id != store.node_id())
         .collect();
     if live.is_empty() {
-        return match own_row {
-            Some(text) => check("peers", Level::Warn, text),
-            None => check("peers", Level::Info, "no paired nodes"),
+        let warnings: Vec<_> = own_row
+            .map(str::to_owned)
+            .into_iter()
+            .chain(inconsistent)
+            .collect();
+        return if warnings.is_empty() {
+            check("peers", Level::Info, "no paired nodes")
+        } else {
+            check("peers", Level::Warn, warnings.join("; "))
         };
     }
     let now = std::time::SystemTime::now()
@@ -740,6 +761,7 @@ fn peers(store: &Store) -> Check {
     }
     // What is known about how this node reaches its hub. Neither stops a sync.
     let mut warnings = Vec::new();
+    warnings.extend(inconsistent);
     let unchecked = crate::fed::hub_with_unchecked_address(store).map(|p| p.node_id);
     for p in live.iter().filter(|p| p.role == "hub") {
         let Some(url) = p.url.as_deref() else {
@@ -1039,4 +1061,55 @@ pub fn render(r: &Report) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::{DaemonEnv, DaemonStatus, Manager};
+
+    #[test]
+    fn daemon_check_reads_the_home_from_a_systemd_unit_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = DaemonEnv {
+            manager: Manager::Systemd,
+            home: dir.path().join("user"),
+            config_home: None,
+            another_home: dir.path().join("other home % with \\\"quotes\""),
+            exe: PathBuf::from("/work/another"),
+            path: None,
+            user: None,
+            label: "one.toanother.fixture".into(),
+            bind: "127.0.0.1:7466".into(),
+        };
+        let unit = dir.path().join("fixture.service");
+        std::fs::write(&unit, crate::daemon::systemd_unit(&env).unwrap()).unwrap();
+        let status = DaemonStatus {
+            manager: Manager::Systemd,
+            label: env.label.clone(),
+            file: unit.display().to_string(),
+            plist: None,
+            installed: true,
+            loaded: true,
+            detail: None,
+            pid: Some(4242),
+            bind: Some(env.bind.clone()),
+            healthy: false,
+            log: "fixture.log".into(),
+        };
+        let current = dir.path().join("current");
+        let row = daemon_check(Ok(status.clone()), &current, Some(&env.bind));
+        assert_eq!(row.status, Level::Info);
+        assert_eq!(
+            row.detail,
+            format!(
+                "{} serves {}, not {}",
+                env.label,
+                env.another_home.display(),
+                current.display()
+            )
+        );
+        let row = daemon_check(Ok(status), &env.another_home, Some(&env.bind));
+        assert_eq!(row.status, Level::Ok);
+    }
 }

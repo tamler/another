@@ -41,7 +41,7 @@ impl Drop for TestServer {
     }
 }
 
-/// Bind `127.0.0.1:0`, configure `HttpOptions`, and serve `http_router` until `ct` is cancelled.
+/// Bind `127.0.0.1:0` and serve `http_router` in legacy repair mode unless configured otherwise.
 pub async fn start_http(
     store: Store,
     ct: CancellationToken,
@@ -50,6 +50,7 @@ pub async fn start_http(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut opts = HttpOptions {
+        legacy_repair: true,
         bound_port: addr.port(),
         ..Default::default()
     };
@@ -133,7 +134,7 @@ async fn start_fixture(
     extra_agents: &[(&str, Program, Option<&str>)],
 ) -> RemoteServer {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let store = Store::open(dir.path()).unwrap().unguarded_repair();
     let work = dir.path().join("work/shop").to_string_lossy().into_owned();
     let secret = dir
         .path()
@@ -228,7 +229,10 @@ pub async fn connect_unauth(base: &str) -> Client {
 pub async fn in_process(store: Store) -> Client {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let server = AnotherMcp::new(store).serve(server_io).await.unwrap();
+        let server = AnotherMcp::legacy_repair(store)
+            .serve(server_io)
+            .await
+            .unwrap();
         let _ = server.waiting().await;
     });
     ClientConfig::default().serve(client_io).await.unwrap()

@@ -73,6 +73,7 @@ impl Server {
     /// The standard output of the built `another` against this server's home.
     fn cli(&self, args: &[&str]) -> String {
         let out = cli::another_cmd(&self.home())
+            .arg("--unguarded-repair")
             .args(args)
             .current_dir(self.dir.path())
             .stdin(Stdio::null())

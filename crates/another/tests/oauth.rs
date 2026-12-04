@@ -57,7 +57,7 @@ async fn raw_exchange(
 
 async fn start_open(allowed_hosts: Vec<String>) -> OpenServer {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let store = Store::open(dir.path()).unwrap().unguarded_repair();
     let server = start_http(store, CancellationToken::new(), |_, opts| {
         opts.allowed_hosts = allowed_hosts;
     })

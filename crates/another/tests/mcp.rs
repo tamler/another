@@ -90,6 +90,8 @@ async fn exposes_the_tool_surface() {
             "acknowledge",
             "activity_feed",
             "activity_summarize",
+            "another_identity",
+            "another_lease",
             "claim_request",
             "ensure_project",
             "fetch_inbox",
@@ -253,7 +255,7 @@ async fn full_flow_over_mcp() {
     assert_eq!(listed["holds"].as_array().unwrap().len(), 1);
 
     let hb = call_ok(&client, "heartbeat", json!({ "agent": "claude-1" })).await;
-    assert_eq!(hb["renewed_holds"].as_array().unwrap().len(), 1);
+    assert!(hb["renewed_holds"].as_array().unwrap().is_empty());
     let end = call_ok(
         &client,
         "heartbeat",

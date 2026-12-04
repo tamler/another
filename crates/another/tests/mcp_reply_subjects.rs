@@ -21,7 +21,7 @@ async fn call_err(client: &Client, tool: &str, args: Value) -> (String, String) 
 }
 
 fn store(dir: &std::path::Path) -> Store {
-    let s = Store::open(&dir.join("home")).unwrap();
+    let s = Store::open(&dir.join("home")).unwrap().unguarded_repair();
     for name in ["lead", "worker", "other"] {
         s.register_agent(RegisterAgent {
             name: name.into(),
