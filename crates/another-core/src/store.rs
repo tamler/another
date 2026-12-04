@@ -1752,6 +1752,23 @@ ALTER TABLE queue_items_new RENAME TO queue_items;
 CREATE INDEX queue_ready   ON queue_items(state, priority, admitted_at, seq);
 CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
 "#,
+    // v20 (proposed; decision number at merge). v15 ended every live resource lease at the
+    // cutover without stamping `lapsed_at`, so such a resource showed as lapsed with no
+    // lapse time. The old rows cannot say when it really lapsed: the cutover wrote the
+    // lease's last renewal as its release, and a lease renewed minutes before could have
+    // run for hours more. So the stamp is the time of this upgrade, and the reap grace
+    // starts there. Nothing ties a pid recorded before this upgrade to the process that
+    // holds that number now, so `pid_unverified` keeps such a resource from being stopped
+    // until an adoption supplies a pid again.
+    r#"
+ALTER TABLE resources ADD COLUMN pid_unverified INTEGER NOT NULL DEFAULT 0;
+UPDATE resources
+   SET lapsed_at = CAST(ROUND((julianday('now') - 2440587.5) * 86400000.0) AS INTEGER),
+       pid_unverified = (pid IS NOT NULL)
+ WHERE released_at IS NULL AND lapsed_at IS NULL
+   AND NOT EXISTS (SELECT 1 FROM resource_leases l
+                   WHERE l.resource_id = resources.resource_id AND l.released_at IS NULL);
+"#,
 ];
 
 /// Switch to WAL. While several connections convert a new database at once, SQLite answers
@@ -2153,6 +2170,8 @@ const CATALOGS: &[&str] = &[
     // v19 drops a CHECK on queue_items; CHECKs are not in the catalog shape, so the digest
     // is v18's.
     "9f839203f0aabbb8ee9623ebfe95624d0de61efc587fc0cd51ad171548e82292",
+    // v20 adds resources.pid_unverified and stamps lapsed_at on resources v15 left without one.
+    "faf9eead05a35a0046822a873f1dd1768882f1b96a887a5f584647a4d532a5ea",
 ];
 
 /// The digest this build holds for schema `version`.
@@ -2609,6 +2628,7 @@ mod upgrade_tests {
              DROP TABLE contract_participants;
              DROP TABLE fed_request_nonces;
              ALTER TABLE project_repos DROP COLUMN checkout;
+             ALTER TABLE resources DROP COLUMN pid_unverified;
              DROP TABLE transport_sessions;
              DROP TABLE queue_history;
              DROP TABLE queue_items;
