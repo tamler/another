@@ -9,6 +9,7 @@ pub mod dashboard;
 pub mod doctor;
 pub mod fed;
 pub mod hooks;
+mod http_client;
 mod legacy_repair;
 pub mod mcp;
 mod native_hooks;
