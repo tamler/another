@@ -107,6 +107,10 @@ pub enum Command {
         /// (Both run only on a loopback server without --auth.)
         #[arg(long)]
         no_wake: bool,
+        /// Deliver no alerts to subscriptions (docs/ALERTS.md). Alerts run only on a loopback
+        /// server without --auth.
+        #[arg(long)]
+        no_alerts: bool,
         /// Seconds between checks for messages that can wake idle Herdr agents.
         #[arg(long, default_value_t = 2)]
         wake_secs: u64,
@@ -457,6 +461,13 @@ pub enum Command {
     /// The work queue: propose items, admit them, take the next one, record its result.
     #[command(subcommand)]
     Queue(crate::queue_cli::QueueCmd),
+    /// Subscribe to events, delivered to a signed webhook (public beta; docs/ALERTS.md).
+    #[command(subcommand)]
+    Subscribe(crate::alerts_cli::SubscribeCmd),
+    /// Emit facts from outside Another (lane receipts, review verdicts, pull request CI)
+    /// for subscriptions, and manage emitter keys (docs/ALERTS.md).
+    #[command(subcommand)]
+    Event(crate::alerts_cli::EventCmd),
     /// Install, remove or run client hook packs.
     #[command(subcommand)]
     Hook(HookCmd),
@@ -1127,8 +1138,26 @@ fn cli_hint(code: &str, message: &str) -> Option<&'static str> {
 
 fn init_tracing(serving: bool, log_file: Option<&Path>) {
     let default = if serving { "info" } else { "warn" };
-    let filter = tracing_subscriber::EnvFilter::try_from_env("ANOTHER_LOG")
+    use tracing_subscriber::filter::FilterExt;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
+    let user = tracing_subscriber::EnvFilter::try_from_env("ANOTHER_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
+    // The HTTP client logs each request's full URL at debug and trace, and a webhook or
+    // peer URL can carry a token in its path or query. Its log stops at warn whatever
+    // ANOTHER_LOG asks for: this filter is applied after the user's, so no directive,
+    // however specific its module, can let those events through.
+    let http_capped = tracing_subscriber::filter::filter_fn(|meta| {
+        let target = meta.target();
+        let http = ["ureq", "ureq_proto"].iter().any(|krate| {
+            target
+                .strip_prefix(krate)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        });
+        !http || *meta.level() <= tracing::Level::WARN
+    });
+    let filter = user.and(http_capped);
     if let Some(path) = log_file {
         let opened = path
             .parent()
@@ -1141,10 +1170,13 @@ fn init_tracing(serving: bool, log_file: Option<&Path>) {
             });
         match opened {
             Ok(file) => {
-                let _ = tracing_subscriber::fmt()
-                    .with_env_filter(filter)
-                    .with_writer(std::sync::Mutex::new(file))
-                    .with_ansi(false)
+                let _ = tracing_subscriber::registry()
+                    .with(
+                        tracing_subscriber::fmt::layer()
+                            .with_writer(std::sync::Mutex::new(file))
+                            .with_ansi(false)
+                            .with_filter(filter),
+                    )
                     .try_init();
                 return;
             }
@@ -1156,10 +1188,13 @@ fn init_tracing(serving: bool, log_file: Option<&Path>) {
     }
     // Colour only on a terminal: the daemon's log is a file under launchd and systemd.
     use std::io::IsTerminal;
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::stderr().is_terminal())
+                .with_filter(filter),
+        )
         .try_init();
 }
 
@@ -1544,6 +1579,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         no_dashboard,
         sweep_secs,
         no_wake,
+        no_alerts,
         wake_secs,
         log_file: _,
     } = &cli.command
@@ -1574,6 +1610,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         let oauth = match public_url {
             Some(url) => Some(crate::oauth_http::parse_public_url(url)?),
             None => None,
+        };
+        let alerts_home = if *auth || *no_alerts || *federation {
+            None
+        } else {
+            Some(match home {
+                Some(h) => h.to_path_buf(),
+                None => another_core::default_home()?,
+            })
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1606,6 +1650,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     // remote peers (`--auth`), so two servers never wake the same agent.
                     push_every: (!*auth && !*no_wake)
                         .then(|| Duration::from_secs((*wake_secs).max(1))),
+                    // Alerts too: one dispatcher, on the local daemon.
+                    alerts_home: alerts_home.clone(),
                 };
                 crate::serve::serve_http(store, bind, opts, every).await
             }
@@ -1888,6 +1934,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             | HoldCmd::RequestRelease { .. },
         ) => true,
         Command::Queue(cmd) => crate::queue_cli::requires_actor(cmd),
+        Command::Subscribe(cmd) => crate::alerts_cli::requires_actor(cmd),
         _ => false,
     };
     if requires_actor && !cli.unguarded_repair {
@@ -1902,7 +1949,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     | crate::queue_cli::QueueCmd::Edit { .. }
                     | crate::queue_cli::QueueCmd::Release { .. }
             )
-        ) {
+        ) || matches!(cli.command, Command::Subscribe(_))
+        {
             message.push_str(
                 ". To act as the owner at a terminal, add --owner (it asks you to type yes)",
             );
@@ -2719,6 +2767,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
         Command::Queue(cmd) => crate::queue_cli::run(&store, cmd, json)?,
+        Command::Subscribe(cmd) => {
+            crate::alerts_cli::run_subscribe(&store, &another_home()?, cmd, json)?
+        }
+        Command::Event(cmd) => crate::alerts_cli::run_event(&store, &another_home()?, cmd, json)?,
         Command::Audit { limit } => {
             let entries = store.audit_log(limit)?;
             emit(json, &entries, |e| output::audit(e))

@@ -85,6 +85,8 @@ another hook status
 
 In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Hooks register client-based identities and show messages at session start, at prompts, and after a tool call. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
 
+When Grok runs a shared Claude Code or Cursor hook, Another uses the native Grok adapter unless the Grok pack already covers that event. Successful and failed tool calls are checked separately.
+
 For a client that accepts JSON MCP settings, add this server entry:
 
 ```json
@@ -129,6 +131,8 @@ Normal builds expose only signed federation exchange. Library compatibility test
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. The stable release is pending.
+External subagent alerting (subscriptions and signed webhooks) is in as a public
+beta; native channels and MCP tools for it are next ([docs/ALERTS.md](docs/ALERTS.md)).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 ## Install and inspect
@@ -198,7 +202,8 @@ unverified; `another reap` will not stop a marked pid. Only the resources this
 upgrade stamps are marked. Check a marked process and stop it by hand, then, as
 the operator, run
 `another --unguarded-repair release <id> --stopped --agent <agent>` with any
-registered agent. [Upgrade safety](docs/DOCTOR.md).
+registered agent. The reap plan gives the same command when a registered PID
+is no longer running. [Upgrade safety](docs/DOCTOR.md).
 
 In explicit operator repair mode, edit hooks match the physical checkout while
 keeping its registered path spelling. If both a symlink and its resolved path
@@ -233,6 +238,8 @@ The default MCP catalogue contains only `another_identity` and
 `another_lease`. An unbound connection reports/refuses `NO_ACTOR`; it cannot
 substitute its shared root or a model-selected id. The historical catalogue is
 available only when an operator explicitly starts a legacy repair service.
+In legacy repair, ending a waiter's session cancels its pending hold waits
+without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 
 ## Guides
 
@@ -242,6 +249,7 @@ available only when an operator explicitly starts a legacy repair service.
 - [Work queue](docs/QUEUE.md), [requests and mail](docs/REQUESTS.md)
 - [Resource registry and physical cleanup](docs/RESOURCES.md)
 - [Wake transports](docs/WAKE.md), [owner needs](docs/NEEDS.md)
+- [Alerts for subscribers (public beta)](docs/ALERTS.md)
 - [Glossary](docs/GLOSSARY.md), [decisions](docs/DECISIONS.md)
 - [Daemon](docs/DAEMON.md), [doctor and backups](docs/DOCTOR.md)
 - [Federation](docs/FEDERATION.md), [experimental remote peers](docs/REMOTE.md)
@@ -326,7 +334,7 @@ Tool errors are `{"error": {"code", "message", "hint?"}}` with codes `not_found`
 
 Every command takes `--json`. `--agent` and `--from` default to `$ANOTHER_AGENT`, and `--project` defaults to the current directory.
 
-Logs go to stderr: `info` and above for `another serve`, `warn` and above for every other command. Set `$ANOTHER_LOG` to a [tracing filter](https://docs.rs/tracing-subscriber/0.3/tracing_subscriber/filter/struct.EnvFilter.html#directives) such as `debug` or `another::serve=warn` to change this; a value that does not parse is ignored.
+Logs go to stderr: `info` and above for `another serve`, `warn` and above for every other command. Set `$ANOTHER_LOG` to a [tracing filter](https://docs.rs/tracing-subscriber/0.3/tracing_subscriber/filter/struct.EnvFilter.html#directives) such as `debug` or `another::serve=warn` to change this; a value that does not parse is ignored. The HTTP client (`ureq` and `ureq_proto`, every module of them) always logs at `warn` or above, whatever directive asks for more, because its debug lines name full request URLs, which can carry tokens.
 
 | Task | Commands |
 |---|---|
@@ -345,6 +353,7 @@ Logs go to stderr: `info` and above for `another serve`, `warn` and above for ev
 | Remote peers | `another serve --auth`, `another remote up`, `another token create\|list\|revoke`, `another oauth approve\|deny\|list\|revoke`, `another audit` |
 | Federation | `another pair invite\|join\|revoke\|readmit\|release-name`, `another peers`, `another sync [--watch]`, `another sync ack <event-id> --owner` (acknowledge an event that was skipped as too large to send; [docs/FEDERATION.md](docs/FEDERATION.md#an-event-that-is-too-large-to-send)), `another serve --federation` |
 | Wake and transports | `another wake [--agent X\|--all] [--dry-run]`, `another wake set\|clear\|list\|prune`, `another transport status [--attention]` ([docs/WAKE.md](docs/WAKE.md)) |
+| Alerts (public beta) | `another subscribe add --owner --label L --event T --scope S --webhook URL --secret-file PATH`, `another subscribe list\|show\|pause\|resume\|remove\|test\|log\|flush\|types`, `another event emit TYPE` (key in `$ANOTHER_EMIT_KEY`), `another event emitter add\|list\|remove`, `another serve --no-alerts` ([docs/ALERTS.md](docs/ALERTS.md)) |
 | Dashboard | `another dashboard` (loopback UI), or `GET /ui` on a loopback `another serve` |
 | External commands | `another <name> [args]` runs `another-<name>` from `PATH` when `<name>` is not built in, like git ([docs/PLUGINS.md](docs/PLUGINS.md)) |
 

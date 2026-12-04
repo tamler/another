@@ -275,6 +275,16 @@ fn reap_refuses_a_pid_recorded_before_the_v20_upgrade() {
         .split('`')
         .nth(1)
         .unwrap_or_else(|| panic!("no command in {blocker:?}"));
+    let gone = json(home, &["reap", &id, "--grace", "0"]);
+    let missing_pid_hint = gone["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|line| line.starts_with(&format!("pid {pid} is not running;")))
+        .unwrap_or_else(|| panic!("no missing-process hint in {gone}"));
+    assert_eq!(missing_pid_hint.split('`').nth(1), Some(command), "{gone}");
+
     let words: Vec<&str> = command.split_whitespace().collect();
     assert_eq!(words[0], "another", "{command}");
     assert!(words.contains(&"--unguarded-repair"), "{command}");
