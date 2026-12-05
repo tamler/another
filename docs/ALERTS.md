@@ -169,7 +169,7 @@ A hand-written entry needs `id`, `label`, `subscriber`, `events`, `scopes` and `
 | `another subscribe list` / `show L` | Subscriptions, with delivered, waiting and failed counts. A URL is shown as scheme, host and port only |
 | `another subscribe pause L --owner` / `resume L --owner` | Stop and restart queueing alerts for it |
 | `another subscribe remove L --owner` | Remove it; its waiting deliveries are dropped |
-| `another subscribe test L` | Send one `alert.test` to the first configured channel now. Exits 1 if the channel did not accept it |
+| `another subscribe test L` | Send one signed `alert.test` to the subscription's webhook now. Exits 1 if the webhook did not accept it |
 | `another subscribe log [--subscription L] [--limit N]` | The delivery log |
 | `another subscribe flush` | One delivery pass, where no daemon runs |
 | `another subscribe types` | The event types |
