@@ -28,15 +28,15 @@ jobs:
   # An unlocked `cargo install --git` resolves from scratch and reads no project config, so
   # neither the lockfile nor `.cargo/config.toml` can protect it. Cargo finds config from the
   # current directory, so resolving from outside the checkout matches that.
-  msrv-fresh-resolve:
-    name: msrv (Rust 1.89, fresh resolve)
+  stable-fresh-resolve:
+    name: rust stable, fresh resolve
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - name: Install Rust 1.89
-        uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Resolve from scratch
         working-directory: ${{ runner.temp }}
@@ -84,15 +84,15 @@ jobs:
       - name: tester feedback script test
         run: node --test scripts/tester-feedback.test.mjs
 
-  msrv:
-    name: msrv (Rust 1.89)
+  stable:
+    name: rust stable
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - name: Install Rust 1.89
-        uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2

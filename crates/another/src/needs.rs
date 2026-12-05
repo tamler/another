@@ -46,6 +46,8 @@ enum Kind {
     Stuck,
     Unreachable,
     TransportSilent,
+    JoinedStale,
+    JoinedHung,
     QuietClaim,
     NoTaker,
     Proposal,
@@ -70,6 +72,8 @@ const SECTIONS: [(&str, &[Kind]); 5] = [
             Kind::Stuck,
             Kind::Unreachable,
             Kind::TransportSilent,
+            Kind::JoinedStale,
+            Kind::JoinedHung,
         ],
     ),
     ("Claims", &[Kind::QuietClaim, Kind::NoTaker]),
@@ -88,6 +92,8 @@ impl Kind {
             Kind::Stuck => "stuck",
             Kind::Unreachable => "unreachable",
             Kind::TransportSilent => "transport_silent",
+            Kind::JoinedStale => "joined_stale",
+            Kind::JoinedHung => "joined_hung",
             Kind::QuietClaim => "quiet_claim",
             Kind::NoTaker => "no_taker",
             Kind::Proposal => "proposal",
@@ -101,6 +107,7 @@ impl Kind {
             Kind::QuietClaim | Kind::NoTaker => "another queue list --needs-owner",
             Kind::SkippedEvent => "another activity --kinds sync",
             Kind::AlertFailing => "another subscribe log",
+            Kind::JoinedStale | Kind::JoinedHung => "another adapter status",
             _ => "another transport status --attention",
         }
     }
@@ -118,6 +125,8 @@ impl Kind {
             Kind::Stuck => format!("{n} stuck"),
             Kind::Unreachable => format!("{n} unreachable"),
             Kind::TransportSilent => format!("{n} transport silent"),
+            Kind::JoinedStale => format!("{n} joined actor{plural} stale"),
+            Kind::JoinedHung => format!("{n} joined actor{plural} hung"),
             Kind::QuietClaim => format!("{n} quiet claim{plural}"),
             Kind::NoTaker => format!("{n} no taker"),
             Kind::Proposal => format!("{n} proposal{plural}"),
@@ -136,6 +145,8 @@ struct Counts {
     stuck: u32,
     unreachable: u32,
     transport_silent: u32,
+    joined_stale: u32,
+    joined_hung: u32,
     quiet_claim: u32,
     no_taker: u32,
     proposal: u32,
@@ -153,6 +164,8 @@ impl Counts {
             Kind::Stuck => self.stuck,
             Kind::Unreachable => self.unreachable,
             Kind::TransportSilent => self.transport_silent,
+            Kind::JoinedStale => self.joined_stale,
+            Kind::JoinedHung => self.joined_hung,
             Kind::QuietClaim => self.quiet_claim,
             Kind::NoTaker => self.no_taker,
             Kind::Proposal => self.proposal,
@@ -170,6 +183,8 @@ impl Counts {
             Kind::Stuck => &mut self.stuck,
             Kind::Unreachable => &mut self.unreachable,
             Kind::TransportSilent => &mut self.transport_silent,
+            Kind::JoinedStale => &mut self.joined_stale,
+            Kind::JoinedHung => &mut self.joined_hung,
             Kind::QuietClaim => &mut self.quiet_claim,
             Kind::NoTaker => &mut self.no_taker,
             Kind::Proposal => &mut self.proposal,
@@ -649,6 +664,34 @@ pub fn report(store: &Store, limit: u32) -> anyhow::Result<Report> {
                 row.reason = Some("failing".to_string());
                 rows.push(row);
             }
+        }
+    }
+
+    // Joined actors need no transport observation. Keep each alert tied to its actor epoch.
+    for actor in store.joined_actors()? {
+        let agent = clean(&actor.name);
+        for (kind, reason, onset) in [
+            (Kind::JoinedStale, "stale", actor.stale_since),
+            (Kind::JoinedHung, "hung", actor.hung_since),
+        ] {
+            let Some(at) = onset else { continue };
+            let mut row = Row::new(
+                kind,
+                format!(
+                    "{}:{}:{}",
+                    kind.as_str(),
+                    actor.actor_id,
+                    actor.session_epoch
+                ),
+                format!("joined {reason}  {agent}, since {}", fmt_ts(at)),
+            )
+            .since(Some(at), now)
+            .steps(vec![kind.more().to_string()], false);
+            row.agent = Some(agent.clone());
+            row.reason = Some(reason.to_string());
+            row.as_of = Some(fmt_ts(now));
+            row.order.2.clone_from(&agent);
+            rows.push(row);
         }
     }
 

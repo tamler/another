@@ -1,5 +1,6 @@
 //! MCP surface: a small set of tools over the core store, served by `rmcp`.
 
+use crate::adapter_stdio::{valid_request_id, Operation, Session};
 use crate::reap::{self, OrphanReport, ReapPlan};
 use crate::remote::{self, RemotePeer};
 use another_core::{
@@ -19,18 +20,21 @@ use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, Json, RoleServer, ServerHandler};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AnotherMcp {
     store: Store,
     tool_router: ToolRouter<Self>,
     policy: McpPolicy,
+    actor_session: Option<Arc<Session>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum McpPolicy {
     Guarded,
     ReadyWork { scope: Option<String> },
+    Joined,
     LegacyRepair,
 }
 
@@ -41,12 +45,60 @@ impl McpPolicy {
             Self::ReadyWork { .. } => {
                 matches!(name, "another_identity" | "another_lease" | "another_ready")
             }
-            Self::LegacyRepair => name != "another_ready",
+            Self::Joined => matches!(name, "another_identity" | "another_actor_event"),
+            Self::LegacyRepair => !matches!(name, "another_ready" | "another_actor_event"),
         }
     }
 }
 
 type ToolResult<T> = Result<Json<T>, String>;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ActorEventRequest {
+    event: ActorEventArgs,
+    /// Reuse for a retry of the same write. The server generates one if omitted.
+    request_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum ActorEventArgs {
+    Heartbeat {},
+    Status {
+        status: String,
+    },
+    Work {
+        work: Option<String>,
+    },
+    Progress {},
+    Inbox {
+        limit: Option<u32>,
+        unread_only: Option<bool>,
+    },
+    Send {
+        to: String,
+        subject: String,
+        body: String,
+    },
+    Acknowledge {
+        message_id: String,
+    },
+}
+
+impl From<ActorEventArgs> for Operation {
+    fn from(args: ActorEventArgs) -> Self {
+        match args {
+            ActorEventArgs::Heartbeat {} => Self::Heartbeat {},
+            ActorEventArgs::Status { status } => Self::Status { status },
+            ActorEventArgs::Work { work } => Self::Work { work },
+            ActorEventArgs::Progress {} => Self::Progress {},
+            ActorEventArgs::Inbox { limit, unread_only } => Self::Inbox { limit, unread_only },
+            ActorEventArgs::Send { to, subject, body } => Self::Send { to, subject, body },
+            ActorEventArgs::Acknowledge { message_id } => Self::Acknowledge { message_id },
+        }
+    }
+}
 
 enum ToolErr {
     Core(another_core::Error),
@@ -126,6 +178,12 @@ impl AnotherMcp {
         Self::with_surface(store, McpPolicy::ReadyWork { scope })
     }
 
+    pub(crate) fn joined_stdio(store: Store, session: Arc<Session>) -> Self {
+        let mut service = Self::with_surface(store, McpPolicy::Joined);
+        service.actor_session = Some(session);
+        service
+    }
+
     fn with_surface(store: Store, policy: McpPolicy) -> Self {
         let mut tool_router = Self::tool_router();
         // Name-selected mutation needs the explicit repair handle in core too.
@@ -143,6 +201,7 @@ impl AnotherMcp {
             store,
             tool_router,
             policy,
+            actor_session: None,
         }
     }
 
@@ -603,9 +662,51 @@ fn local_project(store: &Store, raw: String, remote: bool) -> String {
 impl AnotherMcp {
     #[tool(description = "Show this connection's actor coverage. No name can select an actor.")]
     async fn another_identity(&self) -> ToolResult<serde_json::Value> {
+        if let Some(session) = &self.actor_session {
+            return Ok(Json(serde_json::json!({
+                "contract": "another.agent/1",
+                "actor": session.identity(),
+                "coverage": "one joined local stdio connection"
+            })));
+        }
         Ok(Json(
             serde_json::json!({"contract":"another.agent/1", "actor":null, "coverage":"NO_ACTOR: this MCP connection has no private per-actor binding; use the authenticated integration channel"}),
         ))
+    }
+
+    #[tool(
+        description = "Act as this joined local stdio connection. Operations: heartbeat, status, work, progress, inbox, send, acknowledge. Use another_identity for the canonical actor address."
+    )]
+    async fn another_actor_event(
+        &self,
+        Parameters(args): Parameters<ActorEventRequest>,
+    ) -> ToolResult<serde_json::Value> {
+        let session = self.actor_session.clone().ok_or_else(|| {
+            tool_error(&ToolErr::Core(another_core::Error::Forbidden(
+                "NO_ACTOR: this MCP connection has no private per-actor binding".into(),
+            )))
+        })?;
+        tokio::task::spawn_blocking(move || {
+            let request_id = match args.request_id {
+                Some(id) if valid_request_id(&id) => id,
+                Some(_) => {
+                    return Err(another_core::Error::Invalid(
+                        "request_id must be 1-128 ASCII letters, digits, '-', '_', '.', or ':'"
+                            .into(),
+                    )
+                    .into());
+                }
+                None => another_core::crypto::request_nonce()?,
+            };
+            session.execute(&request_id, args.event.into())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map(Json)
+        .map_err(|e| match e.downcast_ref::<another_core::Error>() {
+            Some(core) => serde_json::json!({ "error": core.body() }).to_string(),
+            None => e.to_string(),
+        })
     }
 
     #[tool(
@@ -1412,6 +1513,7 @@ mod tests {
     /// contract tools belong to this node's local actors, never a remote reader (SPEC-B7);
     /// `another_ready` is offered only on the local stdio ready-work surface.
     const DENIED_BY_DEFAULT: &[&str] = &[
+        "another_actor_event",
         "another_identity",
         "another_lease",
         "another_ready",

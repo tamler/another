@@ -81,7 +81,7 @@ pub struct Board {
     /// A project named by the filter is listed even when it is quiet.
     pub projects: Vec<BoardProject>,
     /// Agents something is waiting on (unread mail, an acknowledgement, a pending request),
-    /// plus any agent holding a path.
+    /// plus agents holding paths and local joined actors.
     pub agents: Vec<BoardAgent>,
     /// Requests still open, claimed or stale; oldest first.
     pub requests: Vec<BoardRequest>,
@@ -144,9 +144,21 @@ pub struct BoardBlocked {
 pub struct BoardAgent {
     pub address: String,
     pub project: Option<String>,
-    /// `live`, `idle` or `offline`, the same rule as the dashboard.
+    /// `live`, `idle` or `offline` for directory agents. Joined actors use
+    /// `live`, `stale` or `hung` from their authenticated activity and progress.
     pub presence: String,
     pub last_seen_at: Option<String>,
+    /// The joined actor's self-reported status, available on local boards.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Last authenticated activity, including a heartbeat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<String>,
+    /// Declared work tracked for progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress_at: Option<String>,
     pub unread: u32,
     /// Unread and high or urgent.
     pub urgent_unread: u32,
@@ -481,6 +493,15 @@ impl Store {
                 limit,
             )?;
             let mail = load_mail_counts(conn)?;
+            let joined: HashMap<_, _> = if query.confined || query.scope.is_some() {
+                HashMap::new()
+            } else {
+                let (stale, hung) = crate::actor_leases::joined_actor_thresholds()?;
+                crate::actor_leases::joined_actors_in(conn, &local, now, stale, hung)?
+                    .into_iter()
+                    .map(|actor| (actor.actor_id.clone(), actor))
+                    .collect()
+            };
             let mut out_agents = Vec::new();
             for a in &agents {
                 if !agent_ids.contains(a.id.as_str()) {
@@ -490,16 +511,29 @@ impl Store {
                     mail.get(&a.id).copied().unwrap_or((0, 0, 0));
                 let pending = named.get(&a.id).copied().unwrap_or(0);
                 let holds = holders.get(&a.id).copied().unwrap_or(0);
-                if unread + awaiting_ack + pending + holds == 0 {
+                let joined = joined.get(&a.id);
+                if joined.is_none() && unread + awaiting_ack + pending + holds == 0 {
                     continue;
                 }
-                let last_seen = fmt_opt(a.last_seen_at);
+                let last_seen = fmt_opt(
+                    joined.map_or(a.last_seen_at, |actor| Some(actor.last_actor_activity_at)),
+                );
                 let (presence, _) = presence(&a.status, last_seen.as_deref(), now);
+                let presence = match joined {
+                    Some(actor) if actor.stale => "stale",
+                    Some(actor) if actor.hung => "hung",
+                    Some(_) => "live",
+                    None => presence,
+                };
                 out_agents.push(BoardAgent {
                     address: a.address.clone(),
                     project: a.project.clone(),
                     presence: presence.to_string(),
                     last_seen_at: last_seen,
+                    status: joined.and_then(|actor| actor.status.clone()),
+                    last_activity_at: fmt_opt(joined.map(|actor| actor.last_actor_activity_at)),
+                    work: joined.and_then(|actor| actor.work.clone()),
+                    progress_at: fmt_opt(joined.and_then(|actor| actor.last_progress_at)),
                     unread,
                     urgent_unread,
                     awaiting_ack,
