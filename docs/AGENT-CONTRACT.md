@@ -276,7 +276,8 @@ hold taken through the compatibility `hold` operation; it does not see actor fil
 leases from edit admission. That gap is why repair is a visible exit from guarded
 participation, never a mode to run alongside participating actors.
 Read filters and legacy wake/delivery bookkeeping still select by name. M12
-hook alert reads use the hook's private actor proof.
+hook alert reads use the hook's private actor proof. Joined MCP subscriptions
+and reads use the connection's private actor proof.
 
 Manual-clock core tests, CLI/MCP tests and native payload fixtures are separate
 from live client/device proof, measured latency, independent implementation

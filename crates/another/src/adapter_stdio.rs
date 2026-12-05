@@ -266,6 +266,16 @@ impl Session {
         Ok(self.store.actor_heartbeat(&self.proof)?)
     }
 
+    pub(crate) fn alert_access(&self) -> Result<(&Store, &ActorProof, &Path)> {
+        self.touch()?;
+        let home = self
+            .store
+            .db_path()
+            .and_then(Path::parent)
+            .context("alerts require a local Another home")?;
+        Ok((&self.store, &self.proof, home))
+    }
+
     pub(crate) fn identity(&self) -> Value {
         json!({
             "id": self.proof.actor_id,

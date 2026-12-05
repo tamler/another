@@ -1,8 +1,10 @@
 //! MCP surface: a small set of tools over the core store, served by `rmcp`.
 
 use crate::adapter_stdio::{valid_request_id, Operation, Session};
+use crate::alerts_cli::NativeChannel;
 use crate::reap::{self, OrphanReport, ReapPlan};
 use crate::remote::{self, RemotePeer};
+use another_core::alerts::{AlertChannel, NewSubscription, SubscribeCaller, Subscription};
 use another_core::{
     AckOutcome, AcquireHolds, ActivityFeed, ActivityKind, ActivityQuery, ActivitySummary, Agent,
     AuditRecord, DoneItem, HeartbeatReport, Hold, HoldConflict, HoldFilter, Importance, Inbox,
@@ -47,6 +49,9 @@ enum McpPolicy {
 
 impl McpPolicy {
     fn allows(&self, name: &str) -> bool {
+        if matches!(name, "another_subscribe" | "another_alerts") {
+            return matches!(self, Self::Joined | Self::Joinable);
+        }
         match self {
             Self::Guarded => matches!(name, "another_identity" | "another_lease"),
             Self::ReadyWork { .. } => {
@@ -66,6 +71,17 @@ impl McpPolicy {
 }
 
 type ToolResult<T> = Result<Json<T>, String>;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SubscribeRequest {
+    label: String,
+    events: Vec<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    /// Defaults to MCP delivery.
+    channels: Option<Vec<NativeChannel>>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -713,6 +729,58 @@ impl AnotherMcp {
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+
+    #[tool(
+        description = "Subscribe this joined local actor to alerts. Scopes default to the actor and channels default to MCP."
+    )]
+    async fn another_subscribe(
+        &self,
+        Parameters(args): Parameters<SubscribeRequest>,
+    ) -> ToolResult<Subscription> {
+        let session = self
+            .current_actor()?
+            .ok_or("NO_ACTOR: call another_join first")?;
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let (store, proof, home) = session.alert_access()?;
+            let caller = SubscribeCaller::Actor(proof);
+            let channels = args.channels.unwrap_or_else(|| vec![NativeChannel::Mcp]);
+            let sub = store.subscribe(
+                home,
+                &caller,
+                NewSubscription {
+                    label: args.label,
+                    subscriber: None,
+                    events: args.events,
+                    scopes: args.scopes,
+                    channels: channels.into_iter().map(AlertChannel::from).collect(),
+                },
+            )?;
+            Ok(Json(sub))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        description = "Read and consume up to 20 alerts queued for this joined local actor's MCP channel."
+    )]
+    async fn another_alerts(&self) -> ToolResult<Vec<serde_json::Value>> {
+        let session = self
+            .current_actor()?
+            .ok_or("NO_ACTOR: call another_join first")?;
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let (store, proof, home) = session.alert_access()?;
+            Ok(Json(store.take_actor_alerts(
+                home,
+                proof,
+                &AlertChannel::Mcp,
+            )?))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
     }
 
     #[tool(description = "Show this connection's actor coverage. No name can select an actor.")]
@@ -1589,11 +1657,13 @@ mod tests {
     /// `another_ready` is offered only on the local stdio ready-work surface.
     const DENIED_BY_DEFAULT: &[&str] = &[
         "another_actor_event",
+        "another_alerts",
         "another_identity",
         "another_join",
         "another_lease",
         "another_ping",
         "another_ready",
+        "another_subscribe",
         "queue_list",
         "queue_next",
         "queue_propose",

@@ -113,6 +113,7 @@ pub enum NativeChannel {
     Inbox,
     Hook,
     Wake,
+    Mcp,
 }
 
 impl From<NativeChannel> for AlertChannel {
@@ -121,6 +122,7 @@ impl From<NativeChannel> for AlertChannel {
             NativeChannel::Inbox => Self::Inbox,
             NativeChannel::Hook => Self::Hook,
             NativeChannel::Wake => Self::Wake,
+            NativeChannel::Mcp => Self::Mcp,
         }
     }
 }
