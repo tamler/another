@@ -396,7 +396,9 @@ rm -rf "$ANOTHER_HOME"
 Some process/signal tests deliberately refuse local macOS through
 `hosted_ci::require_hosted_runner`; run them on GitHub-hosted Linux/Windows.
 Do not bypass or weaken that guard. A local pass excludes only those exact
-refusals, never another failure. CI also checks MSRV 1.89 and copy lint.
+refusals, never another failure. CI runs copy lint and uses current Rust stable
+for Rust checks, including the `rust stable` and `rust stable, fresh resolve`
+jobs. The package minimum is declared by `rust-version` in `Cargo.toml`.
 Automated, native runtime/device, independent review and human acceptance are
 separate evidence.
 
