@@ -55,6 +55,7 @@ dependencies = [
  "globset",
  "http",
  "jiff",
+ "libc",
  "rusqlite",
  "schemars",
  "serde",
@@ -64,6 +65,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "ulid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
