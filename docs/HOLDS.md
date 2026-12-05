@@ -89,7 +89,7 @@ A marked hold is not a reason to leave a file alone in your own checkout. With `
 | The main checkout and a linked worktree, beside it or inside it (`.claude/worktrees/x`) | Two checkouts. No hold of one applies to a file of the other, also not `**` with `--repo-wide`. |
 | Two clones, on any branches, also the same branch | Two checkouts. |
 | A submodule or a nested repository | Its own checkout. An outer hold does not apply inside it. |
-| A project registered at a subdirectory of a checkout | The same checkout as the top-level project. Paths are compared from the checkout's top, so a hold on `api/**` in a project at `src` overlaps `src/api/x.rs` in the top-level project. |
+| A project registered at a subdirectory of a checkout | The same checkout as the top-level project. Paths are compared from the checkout's top, so a hold on `api/**` in a project at `src` overlaps `src/api/x.rs` in the top-level project. A literal hold keeps each directory name on that path literal, so `f.md` in a project at `app/[id]` does not overlap `app/i`. A pattern written as a glob is joined in front of the directory name as spelled, so `*.md` there is the same pattern as `app/[id]/*.md` and still uses the character class. |
 | A symlink in checkout A to a file in checkout B | The file is B's. A symlinked spelling of a whole checkout is the same checkout. |
 | A checkout that switches branches | Keeps its holds: the unit is the directory, not the branch. |
 | A checkout that is moved or renamed | A new project and a new agent name. Holds under the old path are not seen from the new one until they end. |

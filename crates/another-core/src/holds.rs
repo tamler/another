@@ -579,6 +579,23 @@ fn glob_literal(path: &str) -> String {
     out
 }
 
+/// A hold pattern as seen from the top of its checkout.
+///
+/// `prefix` is a literal directory. Escape it only when `pattern` is itself a literal
+/// path, so a directory such as `app/[id]` does not become the character class `[id]`.
+/// A real glob is joined as spelled. Escaping its prefix would stop [`literal_prefix`]
+/// at the inserted `[` (a project at `app/id]` holding `*.md` would then overlap
+/// `app/id-more/*.md`) and can push a pattern that is within
+/// [`MAX_HOLD_PATTERN_BYTES`] over that limit, where the matcher reports an overlap
+/// with every path.
+fn in_checkout(prefix: &str, pattern: &str) -> String {
+    if literal_pattern(pattern).is_some() {
+        crate::repo::in_repo(&glob_literal(prefix), pattern)
+    } else {
+        crate::repo::in_repo(prefix, pattern)
+    }
+}
+
 /// The project-relative pattern `pattern` is known to name `dir` or something below it,
 /// where `dir` is a literal directory path relative to the same project, read as it is
 /// spelled on disk: its `[`, `*` and the rest are plain characters. Unlike
@@ -1108,8 +1125,8 @@ fn conflicts_for(
             } else if !checkout.is_empty() && *held_checkout == checkout {
                 // Compare as paths from the top of the checkout (D92).
                 overlaps(
-                    &crate::repo::in_repo(&my_prefix, pattern),
-                    &crate::repo::in_repo(held_prefix, theirs),
+                    &in_checkout(&my_prefix, pattern),
+                    &in_checkout(held_prefix, theirs),
                 )
             } else if checkout.is_empty() && held_checkout.is_empty() {
                 if let Some(below) = dir_below(held_dir, &project.abs_path, fold) {
