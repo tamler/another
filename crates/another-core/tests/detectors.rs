@@ -651,6 +651,24 @@ fn two_runs_of_one_job_in_one_directory_alert_once_and_clear_when_one_is_left() 
 }
 
 #[test]
+fn runs_whose_command_line_could_not_be_read_are_never_duplicates() {
+    // macOS and Windows can read a process's name and directory but not its command line.
+    // The probe then leaves the hash empty: two unrelated jobs must not match on that.
+    let fx = Fx::new();
+    let wt = fx.project("unread");
+    fx.subscribe(&["process.duplicate"]);
+    let unread = |pid| ProcSample {
+        verb: None,
+        ..proc(pid, 1, "make", "", &wt)
+    };
+    fx.probe
+        .procs
+        .replace(vec![unread(100), unread(200), unread(300)]);
+    assert!(fx.run(4 * MIN, MIN).is_empty());
+    assert!(fx.run(60 * MIN, MIN).is_empty());
+}
+
+#[test]
 fn host_pressure_alerts_once_per_measure_and_clears_with_hysteresis() {
     let fx = Fx::new();
     fx.subscribe(&["host.pressure"]);

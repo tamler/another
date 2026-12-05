@@ -123,7 +123,31 @@ The summary names the actor, how long the condition has lasted, and the limit in
 
 The detectors look at the processes of the user Another runs as, whatever started them: Herdr, a terminal, cron or an agent. A process is attributed to an agent when its working directory is inside a project where exactly one agent is registered and live; otherwise the alert names the project if there is one, and always the directory and pid.
 
-A duplicate is the same command line (compared by hash, never stored) running more than once with the same working directory, for executables listed in `duplicate_jobs` (by default `cargo`, `pytest`, `npm`, `pnpm`, `yarn`, `bun`, `go` and `make`). A process started by another copy of the same command counts as part of that run.
+A duplicate is the same command line (compared by hash, never stored) running more than once with the same working directory, for executables listed in `duplicate_jobs` (by default `cargo`, `pytest`, `npm`, `pnpm`, `yarn`, `bun`, `go` and `make`). A process started by another copy of the same command counts as part of that run. A process whose command line cannot be read is never counted as a duplicate, even when its name and directory are known.
+
+### Linux, macOS and Windows
+
+The process and host detectors read each system through its own interfaces. The limits, hold times, attribution and payloads are the same everywhere; what is measured differs where the systems differ.
+
+| Measure | Linux | macOS | Windows |
+|---|---|---|---|
+| Whose processes | Owner of `/proc/<pid>` equals Another's user | Effective user ID equals Another's | Token user SID equals Another's |
+| Resident memory | `VmRSS` | Task resident size | Working set |
+| CPU time | `utime + stime` at 100 ticks a second | Task user and system time, converted from Mach time units | Process kernel and user time |
+| Working directory | `/proc/<pid>/cwd` | libproc vnode path | The process parameter block (64-bit processes) |
+| Command line (hashed) | `/proc/<pid>/cmdline` | `KERN_PROCARGS2` arguments | The process parameter block (64-bit processes) |
+| Executable name | File name of the first argument | File name of the first argument | Image file name without `.exe` |
+| Load | One-minute load average | One-minute load average (`getloadavg`) | Busy cores plus the processor queue length, damped over one minute |
+| Memory in use | Total minus available | App memory, wired and compressed, as Activity Monitor counts it | Total physical minus available |
+| Swap in use | Swap used of swap total | Swap files used of their current size | Page file usage (`Paging File(_Total)\% Usage`) |
+
+Differences to know:
+
+- **Windows has no load average.** The load figure is the share of all cores busy since the last sample times the number of cores, plus the threads waiting for a core, smoothed with the same one-minute decay as a Unix load average. A fully busy host with nothing waiting reads 1.0 per core, so the default 3.0 per core needs a long run queue, as it does on Linux. The first sample in a process measures a 250 ms window.
+- **macOS command line.** It comes from `KERN_PROCARGS2`. Where macOS refuses that for a process, the name falls back to the kernel's short process name and the process is never counted as a duplicate.
+- **macOS swap grows on demand.** Swap files are added as needed, so the percent is of the swap that exists now, not of a fixed size. A host that has just started swapping can read high.
+- **Windows directory and command line.** These come from reading the process's own parameter block, which needs query and memory-read access to it. A process that does not grant that (an elevated process seen from a normal session) and 32-bit processes on 64-bit Windows have no directory or command line, so they are never counted as duplicates or attributed to an agent. When the directory is read but the command line is not, the process is attributed but still never counted as a duplicate; where Windows lets Another query them at all, their memory and CPU are still measured.
+- **Detectors still only read.** On every system processes are opened for query and read access only; nothing is killed, signalled, suspended or given a new priority.
 
 ### Settings
 
@@ -327,6 +351,6 @@ With alerts pushed, a coordinator stops polling on a timer. A rare safety sweep 
 - **Session alerts depend on the transport sweep.** `agent.blocked` and `agent.needs_owner` come from the same session rows as `another needs`, so they need the daemon's wake and sweep (not `--no-wake`) and a transport that can see the session.
 - **Webhook retries can repeat a POST.** A crash between a successful POST and recording it sends that alert again. Subscribers deduplicate on `event_id`.
 - **Delivered and failed rows and log lines are kept 7 days.**
-- **Process and host detectors read Linux `/proc`.** On macOS and Windows `process.runaway`, `process.duplicate` and `host.pressure` send nothing yet. `agent.stale` and `agent.hung` work everywhere. CPU time is read in Linux's standard 100 ticks per second.
+- **Process and host detectors run on Linux, macOS and Windows** and send nothing on other systems. Each system measures in its own way; see [Linux, macOS and Windows](#linux-macos-and-windows). `agent.stale` and `agent.hung` work everywhere. Linux CPU time is read in Linux's standard 100 ticks per second.
 - **Joined away and hung follow the actor.** A dedicated joined actor's `agent.stale` uses that actor's away threshold, the same threshold `another needs` shows as `joined_stale`. `agent.hung` uses the hung threshold and is sent on the same signed webhook. `stale_minutes` does not move either of those. Other agents still use `stale_minutes`.
 - **Windows** has no file mode bits; the secret file inherits the folder's ACL, as for adapter grants ([AGENT-CONTRACT.md](AGENT-CONTRACT.md)).

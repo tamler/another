@@ -260,7 +260,8 @@ pub struct ProcSample {
     /// `cargo test`), for the summary.
     pub verb: Option<String>,
     /// A hash of the whole command line, to tell identical runs apart from others. The
-    /// command line itself is never stored or sent: it can carry tokens.
+    /// command line itself is never stored or sent: it can carry tokens. Empty when the
+    /// command line could not be read: such a process is never counted as a duplicate.
     pub command_hash: String,
     pub cwd: Option<PathBuf>,
     pub rss_bytes: u64,
@@ -268,8 +269,9 @@ pub struct ProcSample {
     pub cpu_seconds: f64,
 }
 
-/// Where the detectors read the host from. The system one reads Linux `/proc`; on other
-/// systems it reports nothing, and the process and host detectors stay quiet.
+/// Where the detectors read the host from. The system one reads Linux `/proc`, macOS
+/// libproc and sysctl, or the Windows process and performance APIs; on other systems it
+/// reports nothing, and the process and host detectors stay quiet.
 pub trait HostProbe {
     fn host(&self) -> Option<HostSample>;
     fn processes(&self) -> Vec<ProcSample>;
@@ -280,11 +282,11 @@ pub struct SystemProbe;
 
 impl HostProbe for SystemProbe {
     fn host(&self) -> Option<HostSample> {
-        linux::host()
+        os::host()
     }
 
     fn processes(&self) -> Vec<ProcSample> {
-        linux::processes()
+        os::processes()
     }
 }
 
@@ -430,8 +432,22 @@ mod linux {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-mod linux {
+#[cfg(any(target_os = "macos", windows))]
+mod command;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use linux as os;
+#[cfg(target_os = "macos")]
+use macos as os;
+#[cfg(windows)]
+use windows as os;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+mod os {
     use super::{HostSample, ProcSample};
 
     pub fn host() -> Option<HostSample> {
@@ -812,6 +828,10 @@ fn duplicate_readings(
     let mut groups: BTreeMap<(String, PathBuf), Vec<&ProcSample>> = BTreeMap::new();
     for p in procs {
         let Some(cwd) = &p.cwd else { continue };
+        // An unread command line is unknown, not a match for every other unread one.
+        if p.command_hash.is_empty() {
+            continue;
+        }
         if cfg.duplicate_jobs.iter().any(|j| j == &p.exe) {
             groups
                 .entry((p.command_hash.clone(), cwd.clone()))
