@@ -1,5 +1,5 @@
 //! External subagent alerting (public beta): subscriptions to Another's events, delivered
-//! to a signed HTTP webhook, so an agent or bot waiting on another agent is told without
+//! to signed HTTP webhooks and local channels, so an agent waiting on another is told without
 //! polling. See docs/ALERTS.md.
 //!
 //! Nothing here runs inside the command that caused an event. The dispatcher reads the
@@ -205,6 +205,9 @@ impl AlertScope {
 
 /// `want` names `who`: the same address, or a bare name equal to the address's name part.
 fn agent_matches(want: &str, who: &str) -> bool {
+    if let Some(bare) = want.strip_suffix('@') {
+        return bare.eq_ignore_ascii_case(who);
+    }
     if want.eq_ignore_ascii_case(who) {
         return true;
     }
@@ -264,13 +267,24 @@ fn pr_matches(want: &str, pr: &str) -> bool {
 pub enum AlertChannel {
     /// POST the alert as JSON, signed with HMAC-SHA256 of the body under the secret in
     /// `secret_file` (`X-Hub-Signature-256: sha256=<hex>`).
-    Webhook { url: String, secret_file: PathBuf },
+    Webhook {
+        url: String,
+        secret_file: PathBuf,
+    },
+    Inbox,
+    Hook,
+    Wake,
+    Mcp,
 }
 
 impl AlertChannel {
     pub fn name(&self) -> &'static str {
         match self {
             AlertChannel::Webhook { .. } => "webhook",
+            AlertChannel::Inbox => "inbox",
+            AlertChannel::Hook => "hook",
+            AlertChannel::Wake => "wake",
+            AlertChannel::Mcp => "mcp",
         }
     }
 }
@@ -360,16 +374,12 @@ impl Subscription {
         }
         self.parsed_scopes()?;
         if self.channels.is_empty() {
-            return Err(invalid(
-                "a subscription needs a delivery channel (--webhook)",
-            ));
+            return Err(invalid("a subscription needs a delivery channel"));
         }
         for c in &self.channels {
-            match c {
-                AlertChannel::Webhook { url, secret_file } => {
-                    check_webhook_url(url)?;
-                    read_secret(secret_file)?;
-                }
+            if let AlertChannel::Webhook { url, secret_file } = c {
+                check_webhook_url(url)?;
+                read_secret(secret_file)?;
             }
         }
         Ok(())
@@ -510,34 +520,39 @@ pub fn signature_header(secret: &[u8], body: &[u8]) -> String {
 }
 
 /// Who is changing subscriptions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SubscribeCaller {
+pub enum SubscribeCaller<'a> {
     /// The owner at a terminal: may subscribe anything.
     Owner,
-    /// An agent, by name or address. Only reached by `--unguarded-repair` on the command
-    /// line, where a name is the legacy authority; it may subscribe only to what it may read.
+    /// An agent selected in explicit operator repair.
     Agent(String),
+    /// A private, current local actor credential.
+    Actor(&'a crate::ActorProof),
 }
 
-/// Check that `caller` may subscribe to every scope in `scopes`. Returns the caller's
-/// address for an agent. An agent may read its own events (`agent:` itself), its own
-/// project, the queue (any agent may list it) and pull request facts; not other agents,
-/// other projects, or everything.
-pub fn authorize_scopes(
-    store: &Store,
-    caller: &SubscribeCaller,
-    scopes: &[AlertScope],
-) -> Result<Option<String>> {
-    let SubscribeCaller::Agent(name) = caller else {
-        return Ok(None);
-    };
-    let me = store.agent(name)?;
+fn subscription_agent(store: &Store, caller: &SubscribeCaller<'_>) -> Result<Option<crate::Agent>> {
+    store.read(|conn| {
+        let actor = match caller {
+            SubscribeCaller::Owner => return Ok(None),
+            SubscribeCaller::Agent(name) => {
+                crate::identity::resolve_delivery_agent(conn, store.node_id(), name)?
+            }
+            SubscribeCaller::Actor(proof) => {
+                crate::actor_leases::acting_agent(conn, store.now(), store.node_id(), proof)?
+            }
+        };
+        Ok(Some(crate::identity::get_agent(conn, &actor.id)?))
+    })
+}
+
+fn authorize_scopes(me: &crate::Agent, scopes: &[AlertScope]) -> Result<()> {
     for scope in scopes {
         let allowed = match scope {
             AlertScope::All => false,
             AlertScope::Agent(a) => {
                 a.eq_ignore_ascii_case(&me.address)
-                    || (me.project.is_none() && a.eq_ignore_ascii_case(&me.name))
+                    || (me.project.is_none()
+                        && a.strip_suffix('@')
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&me.name)))
             }
             AlertScope::Project(p) => me.project.as_deref() == Some(p.as_str()),
             AlertScope::Queue(_) | AlertScope::Pr(_) => true,
@@ -551,7 +566,18 @@ pub fn authorize_scopes(
             )));
         }
     }
-    Ok(Some(me.address))
+    Ok(())
+}
+
+fn agent_subscription_author(address: &str) -> String {
+    if ["owner", "config"]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(address))
+    {
+        format!("agent:{address}")
+    } else {
+        address.into()
+    }
 }
 
 /// The subscription list file of `home`.
@@ -708,42 +734,149 @@ fn edit_subscriptions<T>(
 }
 
 impl Store {
+    /// Resolve the current actor through its private connection proof.
+    fn alert_actor(&self, proof: &crate::ActorProof) -> Result<String> {
+        self.read(|conn| {
+            let actor = crate::actor_leases::acting_agent(conn, self.now(), self.node_id(), proof)?;
+            Ok(actor.address)
+        })
+    }
+
+    /// Consume one batch from a local actor's hook or MCP channel.
+    pub fn take_actor_alerts(
+        &self,
+        home: &Path,
+        proof: &crate::ActorProof,
+        channel: &AlertChannel,
+    ) -> Result<Vec<Value>> {
+        if !matches!(channel, AlertChannel::Hook | AlertChannel::Mcp) {
+            return Err(invalid("only hook and MCP alerts can be read here"));
+        }
+        let actor = self.alert_actor(proof)?;
+        let ids: Vec<String> = load_subscriptions(home)?
+            .into_iter()
+            .filter(|s| !s.paused && s.subscriber == actor && s.channels.contains(channel))
+            .map(|s| s.id)
+            .collect();
+        if ids.is_empty() || !home.join(ALERTS_DIR).join(ALERTS_DB).is_file() {
+            return Ok(Vec::new());
+        }
+        let alerts = AlertStore::open(home)?;
+        let mut conn = alerts.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows = {
+            let mut stmt = tx.prepare(
+                "WITH readable AS (
+                    SELECT o.id, o.body, (
+                        SELECT value FROM json_each(NULLIF(CAST(o.body AS TEXT), ''), '$._subscriptions')
+                        WHERE value IN (SELECT value FROM json_each(?2))
+                        ORDER BY key LIMIT 1
+                    ) AS route_id
+                    FROM outbox o
+                    WHERE o.state = 'delivered' AND o.channel = ?1
+                      AND json_extract(NULLIF(CAST(o.body AS TEXT), ''), '$._recipient') = ?3
+                 )
+                 SELECT id, body, route_id FROM readable WHERE route_id IS NOT NULL
+                 ORDER BY id LIMIT 20",
+            )?;
+            let ids = json!(ids).to_string();
+            let rows = stmt.query_map(params![channel.name(), ids, actor], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut batch = Vec::with_capacity(rows.len());
+        for (id, body, route) in rows {
+            let mut alert: Value = serde_json::from_slice(&body)?;
+            let fields = alert
+                .as_object_mut()
+                .ok_or_else(|| invalid("invalid alert body"))?;
+            fields.remove("_recipient");
+            fields.remove("_subscriptions");
+            fields.insert("subscription".into(), json!(route));
+            tx.execute(
+                "INSERT INTO delivery_log (at, sub_id, event_id, event, channel, attempt, outcome)
+                 SELECT ?2, ?3, event_id, event, channel, attempts, 'read' FROM outbox WHERE id = ?1",
+                params![id, self.now(), route],
+            )?;
+            // A consumed delivery keeps its outbox identity for dedupe.
+            tx.execute("UPDATE outbox SET body = X'' WHERE id = ?1", [id])?;
+            batch.push(alert);
+        }
+        tx.commit()?;
+        Ok(batch)
+    }
+
     /// Add a subscription for `caller`. Scopes are checked against what the caller may
     /// read, the URL and secret file are checked, and the entry is saved.
     pub fn subscribe(
         &self,
         home: &Path,
-        caller: &SubscribeCaller,
+        caller: &SubscribeCaller<'_>,
         input: NewSubscription,
     ) -> Result<Subscription> {
-        let mut scopes = input.scopes.clone();
-        if scopes.is_empty() {
-            match caller {
-                SubscribeCaller::Agent(name) => {
-                    scopes.push(format!("agent:{}", self.agent(name)?.address));
-                }
-                SubscribeCaller::Owner => {
-                    return Err(invalid(
-                        "name at least one --scope (all, agent:NAME, project:SLUG, queue:SCOPE_ID or pr:OWNER/REPO#N)",
-                    ))
+        let agent = subscription_agent(self, caller)?;
+        let me = agent.as_ref().map(|agent| agent.address.as_str());
+        let mut parsed = if input.scopes.is_empty() {
+            vec![AlertScope::Agent(
+                me.ok_or_else(|| invalid("name at least one --scope"))?
+                    .into(),
+            )]
+        } else {
+            input
+                .scopes
+                .iter()
+                .map(|s| AlertScope::parse(s))
+                .collect::<Result<Vec<_>>>()?
+        };
+        if let Some(agent) = &agent {
+            authorize_scopes(agent, &parsed)?;
+        }
+        if let Some(me) = me.filter(|me| !me.contains('@')) {
+            for scope in &mut parsed {
+                if let AlertScope::Agent(address) = scope {
+                    *address = format!("{me}@");
                 }
             }
         }
-        let parsed = scopes
+        let mut subscriber = input
+            .subscriber
+            .unwrap_or_else(|| me.unwrap_or("owner").into());
+        if input
+            .channels
             .iter()
-            .map(|s| AlertScope::parse(s))
-            .collect::<Result<Vec<_>>>()?;
-        let me = authorize_scopes(self, caller, &parsed)?;
-        let created_by = me.clone().unwrap_or_else(|| "owner".into());
+            .any(|channel| !matches!(channel, AlertChannel::Webhook { .. }))
+        {
+            let agent = self.agent(&subscriber)?;
+            if agent.node_id != self.node_id() || me.is_some_and(|me| me != agent.address) {
+                return Err(Error::Forbidden(
+                    "native alerts must target the caller or an owner-selected local agent".into(),
+                ));
+            }
+            subscriber = agent.address;
+        }
+        let mut seen = BTreeSet::new();
+        let channels = input
+            .channels
+            .into_iter()
+            .filter(|channel| {
+                matches!(channel, AlertChannel::Webhook { .. }) || seen.insert(channel.name())
+            })
+            .collect();
+        let created_by = me.map_or_else(|| "owner".into(), agent_subscription_author);
         let sub = Subscription {
             id: format!("sub_{}", crate::store::new_id().to_ascii_lowercase()),
             label: input.label,
-            subscriber: input.subscriber.unwrap_or_else(|| created_by.clone()),
+            subscriber,
             created_by,
             created_at: Some(fmt_ts(self.now())),
             events: dedup(input.events),
             scopes: dedup(parsed.iter().map(AlertScope::as_string).collect()),
-            channels: input.channels,
+            channels,
             paused: false,
         };
         sub.validate()?;
@@ -778,18 +911,18 @@ impl Store {
     pub fn change_subscription(
         &self,
         home: &Path,
-        caller: &SubscribeCaller,
+        caller: &SubscribeCaller<'_>,
         which: &str,
         change: SubscriptionChange,
     ) -> Result<Subscription> {
-        let me = match caller {
-            SubscribeCaller::Owner => None,
-            SubscribeCaller::Agent(name) => Some(self.agent(name)?.address),
-        };
+        let me = subscription_agent(self, caller)?.map(|agent| agent.address);
         let changed = edit_subscriptions(home, |subs| {
             let at = find_index(subs, which)?;
             if let Some(me) = &me {
-                if !subs[at].created_by.eq_ignore_ascii_case(me) {
+                if !subs[at]
+                    .created_by
+                    .eq_ignore_ascii_case(&agent_subscription_author(me))
+                {
                     return Err(Error::Forbidden(format!(
                         "{me} did not create subscription {}; the owner changes it with --owner",
                         subs[at].label
@@ -1498,27 +1631,52 @@ impl AlertStore {
         lease_ms: i64,
         active: &[String],
         paused: &[String],
+        native_routes: &Value,
+        wake: bool,
     ) -> Result<Claim> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let paused_json = serde_json::to_string(paused).unwrap_or_else(|_| "[]".into());
-        let row = tx
+        let selected = tx
             .query_row(
                 &format!(
-                    "SELECT {} FROM outbox
-                     WHERE state = 'pending' AND next_at <= ?1
-                       AND (claimed_until IS NULL OR claimed_until <= ?1)
-                       AND sub_id NOT IN (SELECT value FROM json_each(?2))
+                    "WITH due AS (
+                        SELECT *, CASE WHEN channel = 'webhook' THEN sub_id ELSE COALESCE((
+                            SELECT candidate.value
+                            FROM json_each(CAST(body AS TEXT), '$._subscriptions') candidate
+                            JOIN json_each(?3) route ON route.key = candidate.value
+                            WHERE json_extract(route.value, '$.recipient') =
+                                  json_extract(CAST(body AS TEXT), '$._recipient')
+                              AND channel IN (SELECT value FROM json_each(route.value, '$.channels'))
+                            ORDER BY candidate.key LIMIT 1
+                        ), sub_id) END AS route_id
+                        FROM outbox
+                        WHERE state = 'pending' AND next_at <= ?1
+                          AND (claimed_until IS NULL OR claimed_until <= ?1)
+                          AND (?4 OR channel != 'wake')
+                    )
+                    SELECT {}, route_id FROM due
+                     WHERE route_id NOT IN (SELECT value FROM json_each(?2))
                      ORDER BY next_at, id LIMIT 1",
                     Self::COLUMNS
                 ),
-                params![now, paused_json],
-                Self::row,
+                params![now, paused_json, native_routes.to_string(), wake],
+                |row| Ok((Self::row(row)?, row.get::<_, String>(12)?)),
             )
             .optional()?;
-        let Some(row) = row else {
+        let Some((mut row, route)) = selected else {
             return Ok(Claim::Nothing);
         };
+        if route != row.sub_id {
+            let mut body: Value = serde_json::from_slice(&row.body)?;
+            body["subscription"] = json!(route);
+            row.body = serde_json::to_vec(&body)?;
+            row.sub_id = route;
+            tx.execute(
+                "UPDATE outbox SET sub_id = ?2, body = ?3 WHERE id = ?1",
+                params![row.id, row.sub_id, row.body],
+            )?;
+        }
         if active.contains(&row.sub_id)
             && (in_use(&tx, now, Some(&row.sub_id))? >= RATE_PER_SUBSCRIPTION
                 || in_use(&tx, now, None)? >= RATE_GLOBAL)
@@ -1649,9 +1807,9 @@ impl AlertStore {
         }
         // The current run of failures: failed or retried attempts after the last delivery.
         let mut stmt = conn.prepare(
-            "SELECT l.sub_id, MIN(l.at), (SELECT outcome FROM delivery_log WHERE sub_id = l.sub_id ORDER BY seq DESC LIMIT 1)
+            "SELECT l.sub_id, MIN(l.at), (SELECT outcome FROM delivery_log WHERE sub_id = l.sub_id AND outcome != 'read' ORDER BY seq DESC LIMIT 1)
              FROM delivery_log l
-             WHERE l.outcome != 'delivered'
+             WHERE l.outcome NOT IN ('delivered', 'read')
                AND l.seq > COALESCE((SELECT MAX(seq) FROM delivery_log d WHERE d.sub_id = l.sub_id AND d.outcome = 'delivered'), 0)
              GROUP BY l.sub_id",
         )?;
@@ -1768,6 +1926,46 @@ pub trait WebhookSender {
         body: &[u8],
         timeout: Duration,
     ) -> PostOutcome;
+
+    /// Submit one native wake. A transport that may have typed the line must return
+    /// Unknown instead of No, so the dispatcher does not type it again.
+    fn wake(&self, _store: &Store, _agent: &str, _line: &str) -> crate::Tri {
+        crate::Tri::No
+    }
+
+    fn wake_enabled(&self) -> bool {
+        true
+    }
+}
+
+const WAKE_STARTED: &str = "wake submission started; delivery could not be confirmed";
+
+/// One bounded, single-line notice for a hook or transport.
+pub fn native_line(body: &Value) -> String {
+    let fields = [
+        "event", "status", "agent", "item", "pr", "lane", "subject", "summary", "event_id",
+    ];
+    let details = fields
+        .iter()
+        .filter_map(|field| body[*field].as_str())
+        .collect::<Vec<_>>();
+    crate::single_line(&format!("Another alert: {}", details.join(" | ")), 600)
+}
+
+fn channel_body(
+    sub: &Subscription,
+    ev: &AlertEvent,
+    channel: &AlertChannel,
+    candidates: &[&str],
+) -> Result<Vec<u8>> {
+    let body = webhook_body(&sub.id, ev);
+    if matches!(channel, AlertChannel::Webhook { .. }) {
+        return Ok(body);
+    }
+    let mut body: Value = serde_json::from_slice(&body)?;
+    body["_recipient"] = json!(sub.subscriber);
+    body["_subscriptions"] = json!(candidates);
+    Ok(serde_json::to_vec(&body)?)
 }
 
 /// Retry policy. Times are milliseconds.
@@ -1817,7 +2015,7 @@ pub fn system_jitter() -> f64 {
 fn in_use(conn: &Connection, now: i64, sub: Option<&str>) -> Result<u32> {
     let n: i64 = conn.query_row(
         "SELECT (SELECT COUNT(*) FROM delivery_log
-                  WHERE at >= ?1 AND (?3 IS NULL OR sub_id = ?3))
+                  WHERE at >= ?1 AND outcome != 'read' AND (?3 IS NULL OR sub_id = ?3))
               + (SELECT COUNT(*) FROM outbox
                   WHERE claimed_until > ?2 AND (?3 IS NULL OR sub_id = ?3))",
         params![now - 60_000, now, sub],
@@ -1857,6 +2055,8 @@ pub struct Dispatcher<'a> {
     pub policy: RetryPolicy,
     pub jitter: &'a dyn Fn() -> f64,
 }
+
+type Attempt = (&'static str, Option<u16>, Option<String>, bool);
 
 impl Dispatcher<'_> {
     /// One pass. Never fails on a single delivery; an error here is the alerts database
@@ -1918,15 +2118,13 @@ impl Dispatcher<'_> {
             None => {
                 // First pass on this home: start at the end of the log, so turning
                 // alerting on does not replay history.
-                let last = store.read(|conn| {
+                store.read(|conn| {
                     Ok(
                         conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| {
                             r.get::<_, i64>(0)
                         })?,
                     )
-                })?;
-                Self::set_meta(alerts, "cursor", &last.to_string())?;
-                last
+                })?
             }
         };
         let (rows, alerts_of): (Vec<LogRow>, Vec<Option<AlertEvent>>) = store.read(|conn| {
@@ -1950,12 +2148,23 @@ impl Dispatcher<'_> {
             let mapped = rows.iter().map(|row| alert_of(conn, row)).collect();
             Ok((rows, mapped))
         })?;
-        report.events_read = rows.len();
         let mut events: Vec<AlertEvent> = alerts_of.into_iter().flatten().collect();
         // Attention episodes are marked seen in the same transaction that queues their
         // alerts, so a stop between the two cannot lose one.
-        let conn = alerts.lock();
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = alerts.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row("SELECT value FROM meta WHERE key = 'cursor'", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if current
+            .as_deref()
+            .is_some_and(|saved| saved.parse::<i64>().unwrap_or(0) != cursor)
+        {
+            return Ok(());
+        }
+        report.events_read = rows.len();
         events.extend(self.attention_changes(store, &tx, now)?);
         // Detectors run only for the types an active subscription asks for, and their
         // episodes are recorded in this same transaction as the alerts they queue.
@@ -1987,24 +2196,43 @@ impl Dispatcher<'_> {
             }
         }
         for ev in &events {
+            let mut native_targets = BTreeMap::<_, (&AlertChannel, Vec<&Subscription>)>::new();
             for sub in subs.iter().filter(|s| s.wants(ev)) {
-                let body = webhook_body(&sub.id, ev);
                 for channel in &sub.channels {
-                    if AlertStore::enqueue_on(&tx, &sub.id, ev, channel.name(), &body, now)? {
-                        report.queued += 1;
+                    if matches!(channel, AlertChannel::Webhook { .. }) {
+                        let body = webhook_body(&sub.id, ev);
+                        if AlertStore::enqueue_on(&tx, &sub.id, ev, channel.name(), &body, now)? {
+                            report.queued += 1;
+                        }
+                    } else {
+                        let (_, candidates) = native_targets
+                            .entry((sub.subscriber.as_str(), channel.name()))
+                            .or_insert_with(|| (channel, Vec::new()));
+                        if candidates
+                            .last()
+                            .is_none_or(|previous| previous.id != sub.id)
+                        {
+                            candidates.push(sub);
+                        }
                     }
                 }
             }
+            for (channel, candidates) in native_targets.into_values() {
+                let sub = candidates[0];
+                let candidate_ids: Vec<_> = candidates
+                    .iter()
+                    .map(|candidate| candidate.id.as_str())
+                    .collect();
+                let body = channel_body(sub, ev, channel, &candidate_ids)?;
+                if AlertStore::enqueue_on(&tx, &sub.id, ev, channel.name(), &body, now)? {
+                    report.queued += 1;
+                }
+            }
         }
-        if let Some(last) = rows.last() {
-            AlertStore::set_meta(&tx, "cursor", &last.seq.to_string())?;
-        }
+        let through = rows.last().map_or(cursor, |last| last.seq);
+        AlertStore::set_meta(&tx, "cursor", &through.to_string())?;
         tx.commit()?;
         Ok(())
-    }
-
-    fn set_meta(alerts: &AlertStore, key: &str, value: &str) -> Result<()> {
-        AlertStore::set_meta(&alerts.lock(), key, value)
     }
 
     /// Sessions whose attention reason changed to one that needs someone since the last
@@ -2092,7 +2320,32 @@ impl Dispatcher<'_> {
                 .filter(|s| s.paused)
                 .map(|s| s.id.clone())
                 .collect();
-            let (row, token) = match alerts.claim(store.now(), self.lease_ms(), &active, &paused)? {
+            let native_routes: serde_json::Map<String, Value> = subs
+                .iter()
+                .filter(|sub| !sub.paused)
+                .filter_map(|sub| {
+                    let channels: Vec<_> = sub
+                        .channels
+                        .iter()
+                        .filter(|channel| !matches!(channel, AlertChannel::Webhook { .. }))
+                        .map(AlertChannel::name)
+                        .collect();
+                    (!channels.is_empty()).then(|| {
+                        (
+                            sub.id.clone(),
+                            json!({"recipient": sub.subscriber, "channels": channels}),
+                        )
+                    })
+                })
+                .collect();
+            let (row, token) = match alerts.claim(
+                store.now(),
+                self.lease_ms(),
+                &active,
+                &paused,
+                &Value::Object(native_routes),
+                self.sender.wake_enabled(),
+            )? {
                 Claim::Row(row, token) => (*row, token),
                 Claim::Deferred => {
                     report.deferred += 1;
@@ -2149,7 +2402,8 @@ impl Dispatcher<'_> {
                 }
                 continue;
             };
-            let (outcome, status, error, retry) = self.attempt(channel, &row);
+            let (outcome, status, error, retry) =
+                self.attempt(store, alerts, sub, channel, &row, &token)?;
             // Times from the answer, not the start of the pass: a slow answer does not
             // use up the wait before the retry.
             let now = store.now();
@@ -2196,19 +2450,23 @@ impl Dispatcher<'_> {
     /// One attempt: (outcome, HTTP status, error, whether to retry).
     fn attempt(
         &self,
+        store: &Store,
+        alerts: &AlertStore,
+        sub: &Subscription,
         channel: &AlertChannel,
         row: &OutboxRow,
-    ) -> (&'static str, Option<u16>, Option<String>, bool) {
-        match channel {
+        token: &str,
+    ) -> Result<Attempt> {
+        Ok(match channel {
             AlertChannel::Webhook { url, secret_file } => {
                 if let Err(e) = check_webhook_url(url) {
-                    return ("failed", None, Some(e.to_string()), false);
+                    return Ok(("failed", None, Some(e.to_string()), false));
                 }
                 // A secret that cannot be read, or has loosened permissions, is retried:
                 // the owner may fix the file before the attempts run out.
                 let secret = match read_secret(secret_file) {
                     Ok(secret) => secret,
-                    Err(e) => return ("failed", None, Some(e.to_string()), true),
+                    Err(e) => return Ok(("failed", None, Some(e.to_string()), true)),
                 };
                 let headers = [
                     ("Content-Type", "application/json".to_string()),
@@ -2236,7 +2494,73 @@ impl Dispatcher<'_> {
                     PostOutcome::Error(e) => ("failed", None, Some(e), true),
                 }
             }
-        }
+            native => {
+                if !store.agent(&sub.subscriber).is_ok_and(|agent| {
+                    agent.node_id == store.node_id() && agent.address == sub.subscriber
+                }) {
+                    return Ok((
+                        "failed",
+                        None,
+                        Some("native alert recipient is unavailable".into()),
+                        true,
+                    ));
+                }
+                let mut body: Value =
+                    serde_json::from_slice(&row.body).map_err(|_| invalid("invalid alert body"))?;
+                let fields = body
+                    .as_object_mut()
+                    .ok_or_else(|| invalid("invalid alert body"))?;
+                let recipient = fields.remove("_recipient");
+                if recipient.as_ref().and_then(Value::as_str) != Some(sub.subscriber.as_str()) {
+                    return Ok((
+                        "failed",
+                        None,
+                        Some("native alert recipient changed".into()),
+                        false,
+                    ));
+                }
+                fields.remove("_subscriptions");
+                let line = native_line(&body);
+                match native {
+                    AlertChannel::Inbox => match store.deliver_inbox_alert(
+                        &sub.subscriber,
+                        &row.event_id,
+                        line,
+                        serde_json::to_vec(&body)?,
+                    ) {
+                        Ok(()) => ("delivered", None, None, false),
+                        Err(_) => (
+                            "failed",
+                            None,
+                            Some("could not deliver inbox alert".into()),
+                            true,
+                        ),
+                    },
+                    AlertChannel::Hook | AlertChannel::Mcp => ("delivered", None, None, false),
+                    AlertChannel::Wake => {
+                        if row.last_error.as_deref() == Some(WAKE_STARTED) || alerts.lock().execute(
+                            "UPDATE outbox SET last_error = ?3 WHERE id = ?1 AND claim_token = ?2",
+                            params![row.id, token, WAKE_STARTED],
+                        )? == 0 {
+                            return Ok(("failed", None, Some(WAKE_STARTED.into()), false));
+                        }
+                        match self.sender.wake(store, &sub.subscriber, &line) {
+                            crate::Tri::Yes => ("delivered", None, None, false),
+                            crate::Tri::No => (
+                                "failed",
+                                None,
+                                Some("no idle identified wake target accepted the alert".into()),
+                                true,
+                            ),
+                            crate::Tri::Unknown => {
+                                ("failed", None, Some(WAKE_STARTED.into()), false)
+                            }
+                        }
+                    }
+                    AlertChannel::Webhook { .. } => unreachable!(),
+                }
+            }
+        })
     }
 
     /// Send `alert.test` to one subscription now, outside the outbox, and log it.
@@ -2256,7 +2580,7 @@ impl Dispatcher<'_> {
             .channels
             .first()
             .ok_or_else(|| invalid("the subscription has no channel"))?;
-        let body = webhook_body(&sub.id, &ev);
+        let body = channel_body(&sub, &ev, channel, &[&sub.id])?;
         // Queued already claimed, so no dispatcher sends it too, and under the same minute
         // caps as every other delivery.
         let token = random_hex(16)?;
@@ -2277,7 +2601,8 @@ impl Dispatcher<'_> {
         let row = alerts
             .queued(&sub.id, &ev.event_id)?
             .ok_or_else(|| invalid("the test delivery was not queued"))?;
-        let (outcome, status, error, _) = self.attempt(channel, &row);
+        let (outcome, status, error, _) =
+            self.attempt(store, &alerts, &sub, channel, &row, &token)?;
         let after = store.now();
         alerts.settle(
             &row,
@@ -2337,7 +2662,9 @@ pub fn inspect(home: &Path, now: i64) -> Result<AlertsReport> {
     report.subscriptions = subs.len();
     for sub in &subs {
         for c in &sub.channels {
-            let AlertChannel::Webhook { url, secret_file } = c;
+            let AlertChannel::Webhook { url, secret_file } = c else {
+                continue;
+            };
             if let Err(e) = check_webhook_url(url) {
                 report
                     .secret_problems

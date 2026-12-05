@@ -19,6 +19,88 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+#[cfg(unix)]
+#[test]
+fn alert_wake_prompts_one_proof_bound_idle_herdr_session() {
+    use another_core::alerts::{
+        AlertChannel, EmitCaller, ExternalFact, NewSubscription, SubscribeCaller,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fx::new();
+    let store = another_core::Store::open(&fx.home).unwrap();
+    let actor = store.join_actor("wake-test").unwrap();
+    let shim = fx.shop.join("test-herdr");
+    let captures = fx.shop.join("wakes");
+    std::fs::write(&shim, r#"#!/bin/sh
+case "$2" in
+    get) printf '%s\n' '{"result":{"agent":{"agent":"claude","agent_status":"done","agent_session":{"kind":"id","value":"alert-test-session"}}}}' ;;
+    prompt)
+        printf '%s\n' "$3 $4" >> "$TEST_ALERT_WAKES"
+        printf '%s\n' '{"result":{"type":"agent_prompted","agent":{"agent_status":"working"}}}'
+        ;;
+    *) exit 1 ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fx.ok(&["subscribe", "flush"]);
+    store
+        .stamp_actor_transport_session(
+            &actor.proof,
+            "alert-test-session",
+            "herdr",
+            "test:p1",
+            "claude",
+            &fx.shop.to_string_lossy(),
+        )
+        .unwrap();
+    store
+        .subscribe(
+            &fx.home,
+            &SubscribeCaller::Owner,
+            NewSubscription {
+                label: "wake".into(),
+                subscriber: Some(actor.actor.name),
+                events: vec!["lane.done".into()],
+                scopes: vec!["all".into()],
+                channels: vec![AlertChannel::Wake],
+            },
+        )
+        .unwrap();
+    store
+        .emit_external(
+            &fx.home,
+            &EmitCaller::Owner,
+            "lane.done",
+            ExternalFact {
+                lane: Some("wake-lane".into()),
+                status: Some("completed".into()),
+                receipt_path: Some("/fixture/DONE.md".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let flush = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("--home")
+            .arg(&fx.home)
+            .args(["subscribe", "flush", "--json"])
+            .env("HERDR_BIN_PATH", &shim)
+            .env("TEST_ALERT_WAKES", &captures)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let delivered = flush();
+    assert_eq!(delivered["delivered"], 1, "{delivered}");
+    assert_eq!(flush()["delivered"], 0);
+    let line = std::fs::read_to_string(captures).unwrap();
+    assert_eq!(line.lines().count(), 1);
+    assert!(line.starts_with("test:p1 Another alert: lane.done"));
+    assert!(line.contains("wake-lane"));
+}
+
 /// One request a listener received.
 struct Received {
     request_line: String,

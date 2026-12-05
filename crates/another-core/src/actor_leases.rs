@@ -1216,6 +1216,10 @@ fn close_scope(tx: &Tx<'_>, actor: &ActorView, native_event_id: &str) -> Result<
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (owner, name) in owners {
             release_compatibility_tx(tx, &owner, &name)?;
+            tx.execute(
+                "DELETE FROM transport_sessions WHERE agent_id = ?1",
+                [&owner],
+            )?;
         }
         tx.execute(
             "UPDATE session_scopes SET closed_at = ?3 WHERE scope_id = ?1 AND epoch = ?2",

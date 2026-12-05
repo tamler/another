@@ -1,6 +1,6 @@
 # External subagent alerting (public beta)
 
-An agent that waits on another agent should be told when something happens, not poll for it. Alerting lets any agent, harness or outside bot subscribe to Another's events and receive each one as a signed HTTP webhook. Claude Code, Codex, Grok, Herdr, a custom host or a coordinator bot can all use it the same way; nothing in it is specific to one subscriber.
+Agents and outside bots can subscribe to Another's events. Outside subscribers receive signed HTTP webhooks. Local agents can receive inbox messages, hook lines and transport wakes.
 
 This is a **public beta** in v0.1.0. The event names, the webhook body and the signature are meant to stay; the limits at the end of this page are real and are stated plainly. The decision is recorded in [DECISIONS.md](DECISIONS.md) ("External subagent alerting") and the scope row in [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md).
 
@@ -74,7 +74,7 @@ another event emit lane.done --lane lane-a --receipt-path /home/me/.lanes/lane-a
 
 ## Detectors
 
-Some conditions are not events anyone writes down: an agent that went quiet, a test run that has held 4 GB for an hour, the same `cargo test` started twice in one worktree, a host deep in swap. Four detectors watch for them and report through the same subscriptions, outbox, caps and signed webhook as every other alert. There is no second mechanism and nothing extra to install.
+Some conditions are not events anyone writes down: an agent that went quiet, a test run that has held 4 GB for an hour, the same `cargo test` started twice in one worktree, a host deep in swap. Four detectors watch for them and report through the same subscriptions, outbox, caps and delivery channels as every other alert.
 
 ```bash
 another subscribe add --owner --label health \
@@ -164,11 +164,12 @@ A hand-written entry needs `id`, `label`, `subscriber`, `events`, `scopes` and `
 
 | Command | What it does |
 |---|---|
-| `another subscribe add --owner --label L --event T[,T] --scope S[,S] --webhook URL --secret-file PATH` | Add a subscription. Checks the types, scopes, URL and secret file first |
+| `another subscribe add --owner --label L --event T[,T] --scope S[,S] --webhook URL --secret-file PATH` | Add a signed webhook subscription |
+| `another subscribe add --owner --label L --event T[,T] --scope S[,S] --subscriber NAME --channel inbox,hook,wake` | Select one or more native channels for a local agent. A subscription can also include a webhook |
 | `another subscribe list` / `show L` | Subscriptions, with delivered, waiting and failed counts. A URL is shown as scheme, host and port only |
 | `another subscribe pause L --owner` / `resume L --owner` | Stop and restart queueing alerts for it |
 | `another subscribe remove L --owner` | Remove it; its waiting deliveries are dropped |
-| `another subscribe test L` | Send one signed `alert.test` now; exits 1 if it was not delivered |
+| `another subscribe test L` | Send one `alert.test` to the first configured channel now. Exits 1 if the channel did not accept it |
 | `another subscribe log [--subscription L] [--limit N]` | The delivery log |
 | `another subscribe flush` | One delivery pass, where no daemon runs |
 | `another subscribe types` | The event types |
@@ -186,7 +187,19 @@ A hand-written entry needs `id`, `label`, `subscriber`, `events`, `scopes` and `
 A subscription matches when any of its scopes do. Authority follows [AGENT-CONTRACT.md](AGENT-CONTRACT.md): contract-minted actors authorize actions and names are selectors only.
 
 - **The owner** may subscribe anything. On the command line that is `--owner` at a terminal with a typed yes, the same rule as queue admission. Editing `subscriptions.json` is also the owner's act.
-- **An agent** may subscribe only to what it may read: itself (`agent:` its own address, the default), its own project, queue scopes and pull requests. Not `all`, not another agent, not another project. On the command line a name is authority only under `--unguarded-repair`, as for every other name-selected change; without it, `--agent` is refused with `NO_ACTOR`. An agent may pause, resume or remove only subscriptions it created.
+- **An agent** may subscribe to its exact address, its own project, queue scopes and pull requests. It cannot request `all`, another agent or another project. For a bare local address, the generated exact scope ends in `@` to distinguish it from the owner's bare-name wildcard. Name-selected subscription changes on the CLI require explicit operator repair. Joined local stdio MCP subscriptions follow in the next change.
+
+### Local delivery
+
+Put `{"kind":"inbox"}`, `{"kind":"hook"}` or `{"kind":"wake"}` in the configuration's `channels` array. Set `subscriber` to the agent's exact local address. Select the channels that agent needs. Each matching native channel gets one delivery per event and agent. When overlapping subscriptions match, any of those that remain active can accept that delivery.
+
+| Channel | What the agent receives |
+|---|---|
+| `inbox` | An unread inbox message with the alert JSON. It appears as a note to the agent from itself, with an `Another alert` subject |
+| `hook` | A one-line summary at the next supported native session start or prompt |
+| `wake` | A one-line alert through an idle, identified Herdr session. The subscribed actor's native hook binds the target at session start or prompt. Herdr can identify it by session ID or by matching the program and directory of the latest hook at that target. Unavailable targets retry. With `serve --no-wake`, wake deliveries stay queued. An uncertain submission is recorded as a failure and stops retrying to avoid typing the alert twice |
+
+Hook alerts wait in the outbox for up to seven days and are consumed in batches of up to 20. The read is recorded before returning the batch, so a repeated hook cannot show it again. The local channels use the existing private home and actor authentication. Webhook requests continue to carry their HMAC signature.
 
 ## Webhook delivery
 
@@ -301,10 +314,9 @@ With alerts pushed, a coordinator stops polling on a timer. A rare safety sweep 
 
 ## Beta limits
 
-- **One channel in this release: the signed webhook.** Native channels (an inbox message to a named agent, a hook-pack line at session start or prompt, and a wake through the transport) and MCP tools so an agent can subscribe itself are the next step and are not in this build. An agent subscribes itself from the command line only under `--unguarded-repair`.
 - **Each node alerts on its own log.** On a hub, events that federate from a spoke are in the log and can match; queue events, emitted facts and session attention are local to the node they happen on.
 - **Session alerts depend on the transport sweep.** `agent.blocked` and `agent.needs_owner` come from the same session rows as `another needs`, so they need the daemon's wake and sweep (not `--no-wake`) and a transport that can see the session.
-- **At least once, not exactly once.** A crash between a successful POST and recording it sends that alert again. Subscribers deduplicate on `event_id`.
+- **Webhook retries can repeat a POST.** A crash between a successful POST and recording it sends that alert again. Subscribers deduplicate on `event_id`.
 - **Delivered and failed rows and log lines are kept 7 days.**
 - **Process and host detectors read Linux `/proc`.** On macOS and Windows `process.runaway`, `process.duplicate` and `host.pressure` send nothing yet; `agent.stale` works everywhere. CPU time is read in Linux's standard 100 ticks per second.
 - **Stale alerts report silence.** Q54 joined-actor status also tracks progress on declared work.

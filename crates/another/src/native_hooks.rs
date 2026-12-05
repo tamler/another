@@ -424,6 +424,59 @@ pub fn event(
         mail_context = crate::codex_inbox::setup(store, &env.another_home, &registered)
             .unwrap_or_else(|_| Some("Another inbox unavailable. Ask the operator to check the private request directory.".into()));
     }
+    if matches!(event, HookEvent::SessionStart | HookEvent::Prompt)
+        && !(client == Client::Cursor && event == HookEvent::Prompt)
+    {
+        if registered.actor.parent_actor_id.is_none()
+            && std::env::var_os("HERDR_PANE_ID").is_some()
+            && another_core::alerts::load_subscriptions(&env.another_home).is_ok_and(|subs| {
+                subs.iter().any(|sub| {
+                    !sub.paused
+                        && sub.subscriber == registered.actor.name
+                        && sub
+                            .channels
+                            .contains(&another_core::alerts::AlertChannel::Wake)
+                })
+            })
+        {
+            if let (Some(session), Some(cwd), Ok(target)) = (
+                input.session_id.as_deref(),
+                input.cwd.as_deref(),
+                std::env::var("HERDR_PANE_ID"),
+            ) {
+                let cwd = another_core::resolve_dir(cwd);
+                if let Err(error) = store.stamp_actor_transport_session(
+                    proof,
+                    session,
+                    "herdr",
+                    &target,
+                    client.as_str(),
+                    &cwd,
+                ) {
+                    tracing::debug!(%error, "could not bind actor wake target");
+                }
+            }
+        }
+        match store.take_actor_alerts(
+            &env.another_home,
+            proof,
+            &another_core::alerts::AlertChannel::Hook,
+        ) {
+            Ok(alerts) if !alerts.is_empty() => {
+                let notices = alerts
+                    .iter()
+                    .map(another_core::alerts::native_line)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                mail_context = Some(match mail_context {
+                    Some(context) => format!("{context}\n{notices}"),
+                    None => notices,
+                });
+            }
+            Err(error) => tracing::warn!(%error, "could not read hook alerts"),
+            _ => {}
+        }
+    }
     let setup_event = setup_event.filter(|_| mail_context.is_some());
     let reminder = match (activity, mail_context) {
         (Some(reminder), Some(mail)) => Some(format!("{reminder}\n{mail}")),

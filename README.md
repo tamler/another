@@ -144,7 +144,8 @@ for the v0.1.0 single-node queue release. The stable release is pending.
 External subagent alerting (subscriptions, signed webhooks, and detectors for
 stale agents, runaway and duplicate processes and host pressure) is in as a public
 beta. Stale alerts default to 15 minutes of silence on Another's own activity clock.
-Native channels and MCP tools for alerting are next ([docs/ALERTS.md](docs/ALERTS.md)).
+Local agents can receive inbox messages, hook lines or Herdr wakes. See
+[alert configuration](docs/ALERTS.md).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 An [opt-in coordination scenario harness](docs/COORDINATION-EVALS.md) (Q43, M10)

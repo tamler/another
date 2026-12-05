@@ -528,7 +528,13 @@ pub async fn serve_http(
     }
     if let Some(home) = &opts.alerts_home {
         if addr.ip().is_loopback() && !opts.auth {
-            crate::alerts_cli::spawn_alerter(store.clone(), home.clone(), ALERT_EVERY, ct.clone());
+            crate::alerts_cli::spawn_alerter(
+                store.clone(),
+                home.clone(),
+                ALERT_EVERY,
+                ct.clone(),
+                opts.push_every.is_some(),
+            );
             eprintln!("another: alert delivery on (beta): subscriptions in another subscribe list");
         }
     }
