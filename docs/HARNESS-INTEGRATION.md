@@ -248,7 +248,7 @@ hook classifies this MCP call as an unknown tool and denies it. Both
 Claude and Codex hook runners returned that denial for a synthetic
 discovery call. Combining this route with guarded edits is still open.
 
-Use a binary built from this candidate branch. Choose an existing Another
+Use a binary built from main. Choose an existing Another
 home initialized by that binary. Set `ANOTHER_HOME` to its absolute path
 in your shell before running the relevant setup command below. Each client
 must be able to launch `another` on its PATH, or you can give the absolute
@@ -412,9 +412,9 @@ Mailbox access still requires the caller's live proof.
 #### Send from a guarded Claude session
 
 On Unix, an operator can grant one live Claude actor permission to send to
-one live local actor. Use the candidate binary and the same Another home
-as the guarded hooks. Test the candidate in its own home. Builds supporting
-schema 17 or earlier refuse to open a home upgraded to this candidate's schema 18.
+one live local actor. Use matching binaries for the guarded hooks and this
+command in an isolated Another home. The original trial used schema 18.
+Main uses schema 20 as of 5 December 2026.
 See [upgrades and backups](DOCTOR.md#upgrades-and-backups).
 Get the sender's exact address from its inbox read.
 Get the recipient's address from its own inbox read or stdio greeting.
@@ -715,8 +715,10 @@ hook generated a fresh receipt distinct from the tool's result and supplied
 it as additional context. The model returned that exact receipt. This is
 evidence for returning a result after permission and execution in Claude.
 
-This test established which identifiers the clients supply. The default
-lease-candidate MCP catalog still offers only identity and lease diagnostics.
+This test established which identifiers the clients supply. Main's default
+guarded stdio MCP catalog offers identity and lease diagnostics. Dedicated
+local actors can opt into joined stdio MCP with `another serve --stdio --join NAME`.
+See [local agent setup](#onboard-a-local-agent) and [MCP alerts](ALERTS.md#local-delivery).
 The release check requires actual work to pass between fresh Claude Code and
 Codex sessions in both directions using the published setup, including
 discovery of an admitted queue item. A marker call does not deliver that work.
@@ -733,16 +735,17 @@ exercise discovery of a nonempty ready queue in either client.
 
 ## Subscribing to alerts
 
-Public beta. An agent or bot that waits on other agents can subscribe to Another's events instead of polling `another needs`, the queue or lane folders. Alerts arrive as signed HTTP webhooks. The concepts, event types, scopes, retry policy and limits are in [ALERTS.md](ALERTS.md); this section is how each kind of harness uses them.
+An agent or bot that waits on other agents can subscribe to Another's events. Main supports signed HTTP webhooks and native delivery for the upcoming public beta. [Alert setup and limits](ALERTS.md).
 
 ### Which harness subscribes how
 
 | Harness | How it gets alerts |
 | --- | --- |
 | A coordinator bot or outside service (for example a chat bot that runs routines) | Runs an HTTPS endpoint, or a loopback one on the same machine. The owner adds a subscription for it once with `another subscribe add --owner`, or writes it into `alerts/subscriptions.json`. The bot verifies each signature. |
-| Claude Code, Codex and Grok sessions | A session cannot receive an HTTP request. The coordinator that started the session subscribes (for example to `agent:NAME` and `agent.done`, `agent.blocked`) and reacts; the session keeps using its hook pack and inbox. Native channels that reach a session directly (an inbox message, a hook line, a wake) are the next step and not in this build. |
-| Herdr panes | The same: subscribe the process that manages the panes. `agent.blocked` and `agent.needs_owner` carry the pane in `pane` (for example `herdr w1:p2`), from the same session rows as `another needs`. |
-| A custom host with a private integration | Its backend subscribes for the agents it runs. Under `--unguarded-repair` an agent name may subscribe itself to what it may read; otherwise the owner subscribes for it. |
+| Native sessions | The owner can subscribe a local actor to inbox alerts or a hook line at a supported session start or prompt. |
+| Herdr panes | A wake subscription needs an identified idle target bound by a supported native hook. Transport attention events include the pane when available. |
+| Local stdio MCP clients | A joined actor calls `another_subscribe` within its allowed scopes and reads its alerts with `another_alerts`. |
+| A custom host with a private integration | The owner can configure delivery for the local actors the host runs. A host using joined stdio MCP can subscribe as its actor. |
 | Scripts and CI watchers | Report facts with `another event emit` (`lane.done`, `pr.ci_changed`, `review.verdict`, ...) using an emitter key the owner minted, so subscribers hear about them the same way. |
 
 The owner's coordinator bot is the first subscriber in practice; nothing in the feature is specific to it.
@@ -860,7 +863,7 @@ admitted task. [Walkthrough results](#account-wide-hook-walkthrough).
 The [five-platform archive checks](https://github.com/tamler/another/actions/runs/46697089737)
 used the combined packaging and handoff commit `5fb47117`.
 
-This portable-handoff branch includes `another adapter stdio --label NAME` for
+Main includes `another adapter stdio --label NAME` for
 harnesses that can dedicate a child process to each agent. Agents can exchange
 messages, acknowledge a delivery and discover admitted work without a hook
 pack. Reading a message leaves it unread until the recipient acknowledges it.
@@ -870,12 +873,12 @@ proof and routes the newest unread message to that child. Older mail becomes
 visible as newer messages are acknowledged.
 [Integrate a host with its own backend](#private-integration-contract).
 Real Claude Code and Codex sessions exchanged messages in both directions
-through a temporary bridge. For stock clients on this candidate branch,
+through a temporary bridge. For stock clients in the December candidate trials,
 fresh Claude Code and Codex sessions both found the same admitted item
 directly through `another serve --stdio --ready-work`. Neither client saw
 the unadmitted proposal. Add `--ready-scope M6` when a client should see
 ready work from only the `M6` queue scope, even if it asks for another scope.
-This discovery route works in MCP-only sessions. The candidate's guarded
+This discovery route works in MCP-only sessions. The guarded
 PreToolUse hook currently refuses the MCP call.
 On Unix, a guarded Claude Code session can also discover admitted tasks
 through its built-in Read tool. The operator enables one queue scope for

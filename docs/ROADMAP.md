@@ -1,22 +1,22 @@
 # Roadmap
 
-Updated 2 Dec 2026. This page tracks current work against the approved v0.1.0 plan and the owner's 30 Nov handoff acceptance clarification. [VISION.md](VISION.md) says what Another is for and lists its non-goals. [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md) records what v0.1.0 must have, may have, freezes and cuts, and the 1 Dec 2026 tag date. It remains the source of truth for that scope. Decisions are in [DECISIONS.md](DECISIONS.md).
+Updated 5 Dec 2026. [VISION.md](VISION.md) describes the project. [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md) records the approved release scope and acceptance conditions. [DECISIONS.md](DECISIONS.md) records the decisions behind it.
 
 ## What Another is
 
-Another coordinates coding agents on a local machine. On main, agents can exchange mail and coordinate edits by name. The SPEC-B7 candidate in PR #296 adds authenticated actors for edits, work claims, mail and shared resources. Its default MCP tools cover identity and leases. Ordinary two-way handoff between Claude Code and Codex, discovery of ready work, and a documented route for other harnesses remain v0.1.0 acceptance requirements.
+Another coordinates coding agents on a local machine. SPEC-B7 (#296) puts participating file edits, queue claims and shared resources under the authenticated actor lease contract. The portable handoff and archive work landed in #329. The default guarded MCP catalog covers identity and leases. Local agents can opt into a dedicated joined stdio MCP connection.
 
 It is not an inbox or a mail tool for people. A self-hosted hub can connect a few machines one person owns. What Another will not do is listed under Non-goals in [VISION.md](VISION.md).
 
 ## Current state
 
-This is what is on `main` today. Where a done condition from the 17 Nov plan is still open, it says so. The SPEC-B7 lease and actor-admission changes under PR #296 are a separate candidate, not part of this `main` inventory. The portable handoff results below name the build and clients tested.
+The inventory below describes main. The field trials name the builds tested.
 
-- **Queue with admission and atomic `next`** (scope M1, M2). Proposed, ready, claimed and done; only the owner or a delegate admits; `next` hands one item to one agent and refuses an agent at its limit; results, handoffs and claim release are events. See [QUEUE.md](QUEUE.md). Not yet done: the three-day fleet run from this queue, and release of a claim on the transport's confirmed-gone signal (only Claude Code claims are bound to a session today).
+- **Queue with admission and atomic `next`** (M1, M2). Admission records who approved an item and when. `next` hands one ready item to one agent and enforces the owner's claim limit. Participating claims end on authenticated session close or lease expiry. Results and handoffs remain in the event log. [Queue guide](QUEUE.md).
 - **Upgrade safety** (M3, #260 and #261). A checked backup before any migration, unknown schemas refused, development builds kept to their own homes, and `another doctor` reports a build and database mismatch.
-- **Path holds scoped to a checkout** (M4, D92). Main's supported edit hooks enforce holds for Claude Code and Codex, subject to the limits in [HOOKS.md](HOOKS.md). Several admitted hold fixes are still open pull requests (see below).
+- **Path holds scoped to a checkout** (M4, D92). Supported native hooks admit exact edit targets with private actor proof and deny conflicts or unavailable state. Q57 preserves literal bracketed directories in nested checkouts (#356). #351 stabilizes the separate slow-glob sync regression test. [Hold guide](HOLDS.md).
 - **Herdr transport adapter and command transports** (M5, D90, D93, D95). The installed build observed Codex start after a Herdr wake and refused a wake while Claude Code waited for workspace trust. On macOS and Linux, an installed command transport delivered a line through tmux to a controlled receiver. When the receiver stayed idle, Another recorded a failed wake and showed the stuck session. A delivered wake that leaves a stock Herdr agent idle remains unverified. The confirmed-gone signal ships switched off. [Field checks](WAKE.md#installed-build-field-check).
-- **Hook packs** (M6, D96, D97). Claude Code and Codex see new messages and queue lines at session start and at a prompt, with no transport needed. The Grok pack exists (N1).
+- **Native hooks and harness handoff** (M6, #296 and #329). Guarded Claude Code and Codex hooks bind private actors, enforce edits and can show subscribed alert lines. The harness guide covers bidirectional mail, ready-work discovery and no-hook options. [Harness integration](HARNESS-INTEGRATION.md).
 - **`another needs`** (M7, D94). One read-only list of what waits on the owner, and the read-only scan in `another doctor` for lapsed resources and unregistered listeners.
 - **Daemon on macOS and Linux** (M8, D71). Wake and expiry run in the background.
 - **Federation as it exists** (M9). Signed event logs, pairing, and hub and spoke sync of messages, holds and activity. The Q26 to Q31 fixes landed: pairing proves key possession (D101), the hub signs its invites and answers (D103), peer hold patterns are bounded (D102), oversized events are skipped loudly, and the Q31 pre-tag P2 security findings are closed (#281). Cross-node holds are still warnings only (D26), and queue claims are local to one node.
@@ -25,9 +25,9 @@ This is what is on `main` today. Where a done condition from the 17 Nov plan is 
 - **Security fixes on main.** #290 closed P3 findings that needed no wire change. #307 added a warning for an unauthenticated loopback listener. #308 binds signed sync requests to one hub and rejects replays. #309 summarizes unauthenticated audit refusals omitted by the write budget. #310 records the canonical binary path for hooks. #313 implemented federated hold ownership and collision reporting (D111).
 - **FLE-23 follow-through.** M-K part 1, M-Y, M-W, M-N, M-Z, M-O, M-AD and M-P have merged (#295, #291, #298, #299, #300, #303, #302 and #306). The daemon status and doctor follow-through (M8 F2, #297) has also merged.
 
-**Separate SPEC-B7 lease candidate (PR #296; not on `main`).** The candidate replaces name-based participating edit admission with private actor proof and exact file targets; conflicts and unavailable actor state deny the edit. Its routine hooks emit conflict notices and an idle reminder, not mail or queue digests, and participating message-driven wake reservations refuse. A Claude Code 2.1.332 smoke verified one candidate read/write path on 30 Nov; this is not evidence for `main`, Codex runtime, mail or queue coverage. The candidate also carries the owner-added M6 acceptance requirement: ordinary bidirectional Claude Code ↔ Codex handoff and ready-work discovery without a user-authored private adapter, with a documented harness-independent interface and explicit capabilities for harnesses without hooks. The root-session field check passed on the portable candidate. Owner release acceptance remains open.
+**30 November Claude Code field trial.** Claude Code 2.1.332 exercised one guarded read/write path on the SPEC-B7 candidate. [Hook field evidence](HOOKS.md).
 
-**Portable handoff candidate ([draft PR #328](https://github.com/tamler/another/pull/328)).** Stock Codex sent a message to stock Claude Code on macOS. Retrying returned the same ID, and Claude reported the matching body. In a separate operator-paired trial on 1 December, Codex sent a fresh challenge, Claude replied and the original Codex session read the reply. On 2 December both fresh root sessions found the same admitted M6 item and completed a two-way handoff with the published user-level hooks at `774e77ae`. Automated tests cover individual request paths for a parent and two children after a Unix home-wide opt-in. In the stock child trial, the parent reported a guarded pre-tool refusal for its spawn call. Neither child registered. Inbox delivery to stock Codex children remains open. [Setup and field evidence](HARNESS-INTEGRATION.md#stock-mcp-clients).
+**1 and 2 December portable handoff trials ([draft PR #328](https://github.com/tamler/another/pull/328)).** Stock Codex sent a message to stock Claude Code on macOS. Retrying returned the same ID, and Claude reported the matching body. In an operator-paired trial on 1 December, Codex sent a fresh challenge, Claude replied and Codex read the reply. On 2 December fresh root sessions found the same admitted M6 item and completed a two-way handoff with the published user-level hooks at `774e77ae`. Automated tests covered private inbox paths for a parent and two children. The stock child trial stopped at a guarded spawn refusal before either child registered. [Setup and field evidence](HARNESS-INTEGRATION.md#stock-mcp-clients).
 
 Custom hosts can now use private, on-demand inbox calls for individually
 registered agents. On macOS, a parent and two children each received their
@@ -54,25 +54,24 @@ The combined packaging and lease check at `e457e442` built five archives and exe
 
 On 1 December, fresh native runners exercised all five archives for each candidate. Coverage included both macOS architectures, both Linux architectures and Windows x86_64. The [combined handoff and packaging run at 5fb47117](https://github.com/tamler/another/actions/runs/46697089737) subsequently exercised all five archives. The 2 December root-session walkthrough used guide build `774e77ae`. [Packaging run at 3347caab](https://github.com/tamler/another/actions/runs/46678052266). [Combined run at 831b60d9](https://github.com/tamler/another/actions/runs/46678091852).
 
-No release has been tagged and no prebuilt binary is published yet.
+GitHub Releases has tester previews. The v0.1.0 public beta is pending.
 
-## Near term: the foundation
+## Public beta features on main
 
-These are in progress or next. They land on `main` as part of getting to the first tag. The scope page still governs what the tag requires.
+- **Local agent join (M11, Q54 and Q56).** A local agent can join through the CLI or stdio MCP without hooks or a transport. Authenticated calls refresh presence. Away actors stay listed until they leave or the owner removes them. Explicit work and progress signals drive hung detection. #353 delivers joined away and hung transitions through subscriptions. [Joined actor attention](NEEDS.md#joined-actors).
+- **External subagent alerting (M12).** #337 added scoped subscriptions, signed webhooks and a durable outbox. #345 added detectors. #352 extended process and host detection to macOS and Windows alongside Linux. #354 and #355 added native inbox, hook and Herdr wake delivery and scoped joined stdio MCP subscriptions and reads. Lane and pull request facts can be supplied by an authorized emitter. [Alert setup and beta limits](ALERTS.md).
 
-- **External subagent alerting, public beta** (M12; added by the owner on 4 Dec 2026). Agents, harnesses and outside bots subscribe to lane, agent, queue and pull request events and are told by a signed webhook instead of polling. The first pull request has subscriptions, emitted facts, the signed webhook, the durable outbox, and doctor and needs rows. The second adds four detectors on the same path: stale joined agents, runaway processes, duplicate runs in one directory, and host pressure, with the migration note for retiring the interim watcher. The process and host detectors read Linux, macOS and Windows (gap-audit L9, owner decision 5 Dec 2026). Built-in lane receipt and pull request sources, native channels (inbox, hook line, wake) and MCP tools follow. [ALERTS.md](ALERTS.md).
+## Remaining release evidence
 
-- **Prebuilt binaries** (D105, M10). In progress. People install a binary instead of building from source. Publishing a tag or a GitHub Release is the owner's call. The 17 Nov scope named macOS and Linux archives; Windows x86_64 prebuilds are added by the D32 amendment in PR #293, approved by the project owner on 27 Nov 2026 at 4:30 PM Manila.
-- **Universal local agent join** (M11, Q54 and Q56). Required for the first tag. An agent without hooks joins through the CLI or local stdio MCP, exchanges local mail and can post a status line. Authenticated calls and explicit heartbeat refresh presence. An away actor stays visible in the board, adapter status and `another needs`. Away and hung alerts use the [outbound alerting path in #337](https://github.com/tamler/another/pull/337).
-- **Remaining security fixes** (D106). Open work includes pinned dependency audit checks (#292), remote hold confinement (#314) and shared federation HTTP policy (#318). Issue #134 remains open.
-- **Duplication cleanup (FLE-23).** The [27 Nov admissions table](V0.1.0-SCOPE.md#admitted-27-nov-2026-by-the-pm-delegate-fle-23-follow-through) records completed items and the conditions for work still open, including any schema, wire or hook contract changes.
-- **One lease model before the first tag** (D109, SPEC-B7). Holds, resource leases and queue claims share one record, one renewal rule and one session-end rule. This lands before the first tag.
-- **Hold and hook fixes revived from open pull requests.** Each was admitted and needs a rebase and review:
-  - #165: MCP resolves a local caller's project paths the same way the CLI does.
-  - #179: nested projects outside git see each other's holds.
-  - #163: `another hook status` reports drift from what `install` would write.
-  - #149: when a waiting agent's session ends, its waits end too.
-  - #171: live checks of the Claude Code, Codex and Grok hooks, with recorded results.
+- **L2 (M10).** Verify checksums and clean installs from the final candidate archives. Earlier archive checks and source-install CI cover their own builds. Verify the advertised Rust minimum on the release commit separately from stable CI (L3).
+- **L4 (M10).** Jacob alone authorizes the public beta tag and publication after reviewing release evidence. The original 1 December target passed.
+- **L10 (M1), L12 (M4) and L15 (M6).** The fresh fleet run, two-client guarded edit exercise and release-commit handoff rerun were declined. The earlier evidence above still applies to the builds tested. The scope retains the written acceptance conditions.
+- **L11 (M3).** The read-only Mac receipt found installed Another 0.1.0 from 27 November 2026 with schema v13, matching that binary. This is an installed-build receipt. Main uses schema v20.
+- **M5 and M8.** See the [wake field checks](WAKE.md#installed-build-field-check) and [daemon guide](DAEMON.md) for transport and service evidence. The recorded wake trials leave the delivered-but-idle stock Herdr case open.
+
+## Queue receipt pointers
+
+Merged PRs record the implementation for Q4 (#289), Q6 (#292), Q55 (#346), Q56 (#349 and #350), Q57 (#356) and Q58 (#354 and #355). Q54 spans CLI and MCP join (#343 and #344), defaults (#349 and #350), and joined detector delivery (#353). Q2 is owner-admitted for the separate repeat-deny regression (L16). These pointers support queue reconciliation against each item's done condition.
 
 ## Bigger bets, after the foundation
 
