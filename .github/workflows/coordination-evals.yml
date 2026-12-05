@@ -18,7 +18,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: "3.x"
       - name: Fixture accounting tests
         run: python3 -m unittest discover -s scripts -p test_coordination_eval.py -v
       - name: Scripted scenarios and offline judges
