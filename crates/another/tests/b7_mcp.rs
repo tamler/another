@@ -116,6 +116,69 @@ fn initialize(process: &mut McpProcess) {
     process.initialized();
 }
 
+#[test]
+fn joined_mcp_subscribes_and_consumes_only_its_own_scoped_alerts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut agent = McpProcess::start(dir.path(), &["--join", "alerts"]);
+    initialize(&mut agent);
+    let command = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("--home")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    command(&["subscribe", "flush"]);
+    for (id, scope) in [(2, "all"), (3, "agent:other"), (4, "project:other")] {
+        let result = agent.request(id, "tools/call", json!({
+            "name":"another_subscribe","arguments":{"label":"denied","events":["queue.proposed"],"scopes":[scope]}
+        }));
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        assert!(result.to_string().contains("may not subscribe"), "{result}");
+    }
+    let result = agent.request(5, "tools/call", json!({
+        "name":"another_subscribe","arguments":{"label":"queue","events":["queue.proposed"],"scopes":["queue:M12"]}
+    }));
+    assert_ne!(result["result"]["isError"], true, "{result}");
+    for scope in ["M10", "M12"] {
+        store
+            .queue_propose(
+                &QueueCaller::Owner,
+                ProposeItem {
+                    title: "Test alert".into(),
+                    scope: Some(scope.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    command(&["subscribe", "flush"]);
+    let read = |agent: &mut McpProcess, id| {
+        agent.request(id, "tools/call", json!({"name":"another_alerts"}))
+    };
+    let mut other = McpProcess::start(dir.path(), &["--join", "other"]);
+    initialize(&mut other);
+    let unrelated = read(&mut other, 2);
+    assert!(
+        !unrelated.to_string().contains("queue.proposed"),
+        "{unrelated}"
+    );
+    let delivered = read(&mut agent, 6);
+    assert_ne!(delivered["result"]["isError"], true, "{delivered}");
+    assert!(delivered.to_string().contains("M12"), "{delivered}");
+    assert!(!delivered.to_string().contains("M10"), "{delivered}");
+    let again = read(&mut agent, 7);
+    assert_ne!(again["result"]["isError"], true, "{again}");
+    assert!(!again.to_string().contains("queue.proposed"), "{again}");
+}
+
 #[tokio::test]
 async fn default_mcp_has_two_tools_and_no_name_only_mutation() {
     let store = Store::open_in_memory(Clock::System).unwrap();
@@ -163,7 +226,15 @@ fn joined_mcp_uses_the_connection_actor_for_heartbeat_and_mail() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names, vec!["another_actor_event", "another_identity"]);
+    assert_eq!(
+        names,
+        vec![
+            "another_actor_event",
+            "another_alerts",
+            "another_identity",
+            "another_subscribe"
+        ]
+    );
 
     let identity = |process: &mut McpProcess| {
         let response = process.request(3, "tools/call", json!({"name":"another_identity"}));

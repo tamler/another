@@ -1,6 +1,6 @@
 # External subagent alerting (public beta)
 
-Agents and outside bots can subscribe to Another's events. Outside subscribers receive signed HTTP webhooks. Local agents can receive inbox messages, hook lines and transport wakes.
+Agents and outside bots can subscribe to Another's events. Outside subscribers receive signed HTTP webhooks. Local agents can receive inbox messages, hook lines, transport wakes and alerts through joined stdio MCP.
 
 This is a **public beta** in v0.1.0. The event names, the webhook body and the signature are meant to stay; the limits at the end of this page are real and are stated plainly. The decision is recorded in [DECISIONS.md](DECISIONS.md) ("External subagent alerting") and the scope row in [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md).
 
@@ -198,7 +198,7 @@ A hand-written entry needs `id`, `label`, `subscriber`, `events`, `scopes` and `
 | Command | What it does |
 |---|---|
 | `another subscribe add --owner --label L --event T[,T] --scope S[,S] --webhook URL --secret-file PATH` | Add a signed webhook subscription |
-| `another subscribe add --owner --label L --event T[,T] --scope S[,S] --subscriber NAME --channel inbox,hook,wake` | Select one or more native channels for a local agent. A subscription can also include a webhook |
+| `another subscribe add --owner --label L --event T[,T] --scope S[,S] --subscriber NAME --channel inbox,hook,wake,mcp` | Select one or more native channels for a local agent. A subscription can also include a webhook |
 | `another subscribe list` / `show L` | Subscriptions, with delivered, waiting and failed counts. A URL is shown as scheme, host and port only |
 | `another subscribe pause L --owner` / `resume L --owner` | Stop and restart queueing alerts for it |
 | `another subscribe remove L --owner` | Remove it; its waiting deliveries are dropped |
@@ -220,19 +220,22 @@ A hand-written entry needs `id`, `label`, `subscriber`, `events`, `scopes` and `
 A subscription matches when any of its scopes do. Authority follows [AGENT-CONTRACT.md](AGENT-CONTRACT.md): contract-minted actors authorize actions and names are selectors only.
 
 - **The owner** may subscribe anything. On the command line that is `--owner` at a terminal with a typed yes, the same rule as queue admission. Editing `subscriptions.json` is also the owner's act.
-- **An agent** may subscribe to its exact address, its own project, queue scopes and pull requests. It cannot request `all`, another agent or another project. For a bare local address, the generated exact scope ends in `@` to distinguish it from the owner's bare-name wildcard. Name-selected subscription changes on the CLI require explicit operator repair. Joined local stdio MCP subscriptions follow in the next change.
+- **An agent** may subscribe itself through joined local stdio MCP to its exact address, its own project, queue scopes and pull requests. It cannot request `all`, another agent or another project. For a bare local address, the generated exact scope ends in `@` to distinguish it from the owner's bare-name wildcard. Name-selected subscription changes on the CLI require explicit operator repair.
 
 ### Local delivery
 
-Put `{"kind":"inbox"}`, `{"kind":"hook"}` or `{"kind":"wake"}` in the configuration's `channels` array. Set `subscriber` to the agent's exact local address. Select the channels that agent needs. Each matching native channel gets one delivery per event and agent. When overlapping subscriptions match, any of those that remain active can accept that delivery.
+Put `{"kind":"inbox"}`, `{"kind":"hook"}`, `{"kind":"wake"}` or `{"kind":"mcp"}` in the configuration's `channels` array. Set `subscriber` to the agent's exact local address. Select the channels that agent needs. Each matching native channel gets one delivery per event and agent. When overlapping subscriptions match, any of those that remain active can accept that delivery.
 
 | Channel | What the agent receives |
 |---|---|
 | `inbox` | An unread inbox message with the alert JSON. It appears as a note to the agent from itself, with an `Another alert` subject |
 | `hook` | A one-line summary at the next supported native session start or prompt |
 | `wake` | A one-line alert through an idle, identified Herdr session. The subscribed actor's native hook binds the target at session start or prompt. Herdr can identify it by session ID or by matching the program and directory of the latest hook at that target. Unavailable targets retry. With `serve --no-wake`, wake deliveries stay queued. An uncertain submission is recorded as a failure and stops retrying to avoid typing the alert twice |
+| `mcp` | Alert JSON through `another_alerts` on the subscribed actor's local stdio connection |
 
-Hook alerts wait in the outbox for up to seven days and are consumed in batches of up to 20. The read is recorded before returning the batch, so a repeated hook cannot show it again. The local channels use the existing private home and actor authentication. Webhook requests continue to carry their HMAC signature.
+Join with `another serve --stdio --join NAME`, or use the join tool on a joinable local stdio connection. Call `another_subscribe` with `label`, `events`, optional `scopes` and optional `channels`. For example, `{"label":"queue","events":["queue.admitted"],"scopes":["queue:M12"]}` selects MCP delivery. Omitted scopes select the calling actor. Omitted channels select `mcp`. Loopback HTTP, remote MCP and unjoined connections have no subscription authority.
+
+Hook and MCP alerts wait in the outbox for up to seven days and are consumed in batches of up to 20. The read is recorded before returning the batch, so a repeated read cannot show it again. If the caller disconnects while receiving the result, use the delivery log to check what happened. The local channels use the existing private home and actor authentication. Webhook requests continue to carry their HMAC signature.
 
 ## Webhook delivery
 
