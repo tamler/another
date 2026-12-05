@@ -1952,17 +1952,8 @@ pub fn native_line(body: &Value) -> String {
     crate::single_line(&format!("Another alert: {}", details.join(" | ")), 600)
 }
 
-fn channel_body(
-    sub: &Subscription,
-    ev: &AlertEvent,
-    channel: &AlertChannel,
-    candidates: &[&str],
-) -> Result<Vec<u8>> {
-    let body = webhook_body(&sub.id, ev);
-    if matches!(channel, AlertChannel::Webhook { .. }) {
-        return Ok(body);
-    }
-    let mut body: Value = serde_json::from_slice(&body)?;
+fn native_body(sub: &Subscription, ev: &AlertEvent, candidates: &[&str]) -> Result<Vec<u8>> {
+    let mut body: Value = serde_json::from_slice(&webhook_body(&sub.id, ev))?;
     body["_recipient"] = json!(sub.subscriber);
     body["_subscriptions"] = json!(candidates);
     Ok(serde_json::to_vec(&body)?)
@@ -2223,7 +2214,7 @@ impl Dispatcher<'_> {
                     .iter()
                     .map(|candidate| candidate.id.as_str())
                     .collect();
-                let body = channel_body(sub, ev, channel, &candidate_ids)?;
+                let body = native_body(sub, ev, &candidate_ids)?;
                 if AlertStore::enqueue_on(&tx, &sub.id, ev, channel.name(), &body, now)? {
                     report.queued += 1;
                 }
@@ -2563,7 +2554,7 @@ impl Dispatcher<'_> {
         })
     }
 
-    /// Send `alert.test` to one subscription now, outside the outbox, and log it.
+    /// Send a signed `alert.test` to one subscription's webhook and log it.
     pub fn test(&self, store: &Store, which: &str) -> Result<LogLine> {
         let sub = find_subscription(self.home, which)?;
         let alerts = AlertStore::open(self.home)?;
@@ -2578,9 +2569,10 @@ impl Dispatcher<'_> {
         };
         let channel = sub
             .channels
-            .first()
-            .ok_or_else(|| invalid("the subscription has no channel"))?;
-        let body = channel_body(&sub, &ev, channel, &[&sub.id])?;
+            .iter()
+            .find(|channel| matches!(channel, AlertChannel::Webhook { .. }))
+            .ok_or_else(|| invalid("the subscription has no webhook to test"))?;
+        let body = webhook_body(&sub.id, &ev);
         // Queued already claimed, so no dispatcher sends it too, and under the same minute
         // caps as every other delivery.
         let token = random_hex(16)?;

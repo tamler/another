@@ -103,6 +103,17 @@ fn native_channels_deliver_once_and_retry_a_down_wake_target() {
             )
             .unwrap();
     }
+    let diagnostic = Dispatcher {
+        home: &fx.home,
+        sender: &sender,
+        policy: RetryPolicy::default(),
+        jitter: &|| 0.0,
+    };
+    assert!(matches!(
+        diagnostic.test(&fx.store, "native"),
+        Err(Error::Invalid(_))
+    ));
+    assert!(sender.wakes.borrow().is_empty());
     fx.propose("ann", "M10");
     let item = fx.propose("ann", "M12");
     let first = fx.pass(&sender);
