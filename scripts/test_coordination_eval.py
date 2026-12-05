@@ -253,6 +253,14 @@ class MeteredJudgeTests(unittest.TestCase):
             evals.live_judge(self.ledger(0.000001), "openai", "[]", transport=transport)
         transport.assert_not_called()
 
+    def test_non_429_insufficient_credit_is_a_persisted_billing_stop(self):
+        transport = mock.Mock(return_value=evals.spend.HttpResponse(
+            400, '{"error":{"type":"insufficient_credit"}}', {}
+        ))
+        with self.assertRaises(evals.spend.BillingHardStopError):
+            evals.live_judge(self.ledger(), "openai", "[]", transport=transport)
+        self.assertEqual(evals.spend.summarize_ledger(self.path)["hard_stop_sentinels"], 1)
+
     def test_missing_usage_retains_reservation_with_failure_receipt(self):
         transport = mock.Mock(return_value=evals.spend.HttpResponse(200, '{"choices":[]}', {}))
         with self.assertRaises(evals.spend.ProviderRequestError):

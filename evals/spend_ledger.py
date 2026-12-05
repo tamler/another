@@ -148,11 +148,13 @@ class CallResult:
 BILLING_ERROR_CODES = frozenset(
     {
         "insufficient_quota",
+        "quota_exceeded",
         "billing_hard_limit_reached",
         "billing_not_active",
         "account_deactivated",
         "credit_balance_too_low",
         "insufficient_credits",
+        "insufficient_credit",
         "payment_required",
         "billing_error",
         "billing_disabled",
@@ -163,7 +165,8 @@ BILLING_MESSAGE_MARKERS = (
     "insufficient_quota",
     "exceeded your current quota",
     "credit balance is too low",
-    "insufficient credits",
+    "insufficient credit",
+    "quota exceeded",
     "billing hard limit",
     "billing_hard_limit",
     "billing is not active",
