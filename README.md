@@ -325,6 +325,10 @@ out of default CI, defaults to offline fixture mode (zero spend), and requires
 explicit live opt-in, an existing durable spend ledger, per-call/run caps and
 billing-confirmation flags before making paid API calls.
 
+The [opt-in Q43 coordination eval](docs/COORDINATION-EVALS.md) scores four
+scripted scenarios and supports optional metered judge commentary. Its manual
+GitHub workflow runs fixtures only.
+
 ## MCP tools
 
 | Area | Tools |

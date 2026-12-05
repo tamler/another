@@ -1,5 +1,6 @@
 import ast
 import importlib.util
+import json
 import os
 from pathlib import Path
 import signal
@@ -192,6 +193,95 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.receipts(), [])
 
 
+class MeteredJudgeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "spend.jsonl"
+        evals.spend.init_ledger(self.path)
+        loader = mock.patch.object(evals.spend, "load_provider_key", return_value="fake-key")
+        self.loader = loader.start()
+        self.addCleanup(loader.stop)
+
+    def ledger(self, ceiling=40):
+        return evals.spend.SpendLedger(
+            self.path, product=evals.LIVE_PRODUCT, require_existing=True,
+            max_call_usd=evals.LIVE_CALL_CAP, max_run_usd=evals.LIVE_RUN_CAP,
+            max_ledger_usd=ceiling, input_at_output_rate=True,
+        )
+
+    def test_openai_fixture_transport_reserves_before_dispatch(self):
+        def transport(url, headers, body, timeout):
+            payload = json.loads(body)
+            self.assertEqual(payload["model"], "gpt-5.4-mini")
+            self.assertEqual(payload["reasoning_effort"], "none")
+            self.assertEqual(payload["max_completion_tokens"], evals.LIVE_OUTPUT_TOKENS)
+            receipt = evals.spend.summarize_ledger(self.path)["entries"][0]
+            self.assertEqual(receipt["status"], "reserved")
+            self.assertEqual(receipt["product"], evals.LIVE_PRODUCT)
+            self.assertGreaterEqual(
+                receipt["reserved_usd"],
+                (len(body.encode("utf-8")) + evals.LIVE_OUTPUT_TOKENS) * 4.50 / 1_000_000,
+            )
+            response = {
+                "choices": [{"message": {"content": '{"commentary":"Evidence is bounded."}'}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+            return evals.spend.HttpResponse(200, json.dumps(response), {})
+
+        result = evals.live_judge(self.ledger(), "openai", "[]", transport=transport)
+        self.assertEqual(result["commentary"], "Evidence is bounded.")
+        self.assertEqual(result["spent_usd"], 0.000165)
+        self.assertEqual(self.loader.call_args.kwargs["env"], {})
+        self.assertEqual(self.loader.call_args.kwargs["role"], "judge")
+
+    def test_quota_stop_survives_reopening_and_prevents_next_dispatch(self):
+        transport = mock.Mock(return_value=evals.spend.HttpResponse(
+            429, '{"error":{"code":"insufficient_quota"}}', {}
+        ))
+        for _ in range(2):
+            with self.assertRaises(evals.spend.BillingHardStopError):
+                evals.live_judge(self.ledger(), "openai", "[]", transport=transport)
+        transport.assert_called_once()
+        summary = evals.spend.summarize_ledger(self.path)
+        self.assertEqual(summary["hard_stop_sentinels"], 1)
+        self.assertEqual(summary["entries"][0]["status"], "billing_hard_stop")
+
+    def test_ceiling_rejects_before_transport(self):
+        transport = mock.Mock(side_effect=AssertionError("unexpected transport"))
+        with self.assertRaisesRegex(evals.spend.BudgetExceededError, "ledger cap"):
+            evals.live_judge(self.ledger(0.000001), "openai", "[]", transport=transport)
+        transport.assert_not_called()
+
+    def test_missing_usage_retains_reservation_with_failure_receipt(self):
+        transport = mock.Mock(return_value=evals.spend.HttpResponse(200, '{"choices":[]}', {}))
+        with self.assertRaises(evals.spend.ProviderRequestError):
+            evals.live_judge(self.ledger(), "openai", "[]", transport=transport)
+        receipt = evals.spend.summarize_ledger(self.path)["entries"][0]
+        self.assertEqual(receipt["status"], "failed")
+        self.assertEqual(receipt["error_class"], "missing_usage")
+        self.assertIsNone(receipt["spent_usd"])
+
+    def test_anthropic_model_rejects_worker_role_before_key_loading(self):
+        with self.assertRaises(evals.spend.SpendError) as raised:
+            evals.spend.metered_chat_json(
+                ledger=self.ledger(), provider="anthropic", model=evals.LIVE_MODELS["anthropic"],
+                role="worker", system_prompt="", user_prompt="[]",
+                transport=mock.Mock(side_effect=AssertionError("unexpected transport")),
+            )
+        self.assertEqual(raised.exception.error_class, "judge_only_model")
+        self.loader.assert_not_called()
+
+    def test_anthropic_does_not_fall_back_to_environment_key(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(evals.Refused, "ANTHROPIC_JUDGE_KEY_FILE"):
+                evals.live_judge(
+                    self.ledger(), "anthropic", "[]",
+                    transport=mock.Mock(side_effect=AssertionError("unexpected transport")),
+                )
+        self.loader.assert_not_called()
+
+
 class JudgeBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -201,11 +291,26 @@ class JudgeBoundaryTests(unittest.TestCase):
         self.ledger = evals.Ledger(self.path)
 
     def test_live_judge_refuses_without_environment_or_file_reads(self):
-        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sentinel"}, clear=True), \
-             mock.patch.object(Path, "read_text", side_effect=AssertionError("file read")), \
-             mock.patch.object(evals.Ledger, "__init__", side_effect=AssertionError("ledger read")):
-            with self.assertRaises(evals.Refused):
-                evals.live_judge()
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(Path, "read_text", side_effect=AssertionError("file read")):
+            for flag in ([], ["--second-family"]):
+                with self.assertRaises(evals.Refused):
+                    evals.main(["--live", *flag])
+
+    def test_live_confirmations_and_existing_ledger_required(self):
+        with self.assertRaisesRegex(evals.Refused, "credit-only"):
+            evals.check_live_options(False, False, False, None)
+        with self.assertRaisesRegex(evals.Refused, "zero-cash"):
+            evals.check_live_options(True, True, False, None)
+        with self.assertRaisesRegex(evals.Refused, "existing"):
+            evals.check_live_options(True, False, False, self.path.with_suffix(".jsonl"))
+
+    def test_fixture_main_never_loads_credentials(self):
+        with mock.patch.dict(os.environ, {"ANOTHER_RUN_COORDINATION_EVALS": "1"}, clear=True), \
+             mock.patch.object(evals, "run_scenario", return_value={"passed": True}), \
+             mock.patch.object(evals.spend, "load_provider_key", side_effect=AssertionError("key read")), \
+             mock.patch("builtins.print"):
+            self.assertEqual(evals.main(["--second-family"]), 0)
 
     def test_no_network_or_key_imports_in_module(self):
         tree = ast.parse(MODULE_PATH.read_text())
@@ -235,8 +340,8 @@ class JudgeBoundaryTests(unittest.TestCase):
         self.assertEqual(self.ledger.receipts(), [])
 
     def test_judge_cannot_override_scenario_failure(self):
-        self.assertFalse(evals.score([{"passed": False}], [True, True]))
-        self.assertTrue(evals.score([{"passed": True}], [True]))
+        self.assertFalse(evals.score([{"passed": False}]))
+        self.assertTrue(evals.score([{"passed": True}]))
 
     def test_cleanup_refuses_outside_recorded_root(self):
         outside = Path(self.temp.name) / "important"
