@@ -1590,7 +1590,9 @@ mod tests {
     const DENIED_BY_DEFAULT: &[&str] = &[
         "another_actor_event",
         "another_identity",
+        "another_join",
         "another_lease",
+        "another_ping",
         "another_ready",
         "queue_list",
         "queue_next",
