@@ -131,7 +131,8 @@ Normal builds expose only signed federation exchange. Library compatibility test
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. The stable release is pending.
-External subagent alerting (subscriptions and signed webhooks) is in as a public
+External subagent alerting (subscriptions, signed webhooks, and detectors for
+stale agents, runaway and duplicate processes and host pressure) is in as a public
 beta; native channels and MCP tools for it are next ([docs/ALERTS.md](docs/ALERTS.md)).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 

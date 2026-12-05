@@ -70,6 +70,22 @@ pub const ALERT_TYPES: &[(&str, &str)] = &[
         "alert.test",
         "sent only by `another subscribe test`, to the one subscription",
     ),
+    (
+        "agent.stale",
+        "detector: a joined agent has been silent past the limit (status raised), or is back (cleared) or ended",
+    ),
+    (
+        "process.runaway",
+        "detector: one process over the memory or CPU limit for the hold time (raised), back under (cleared) or exited (gone)",
+    ),
+    (
+        "process.duplicate",
+        "detector: the same job command running more than once in one directory (raised), or back to one run (cleared)",
+    ),
+    (
+        "host.pressure",
+        "detector: host load, memory or swap over the limit for the hold time (raised), or back under (cleared)",
+    ),
 ];
 
 /// The types `another event emit` may write. Every other type is Another's own and cannot
@@ -876,6 +892,16 @@ pub struct AlertEvent {
     pub source: String,
     /// Who emitted an external fact: `owner` or `emitter:NAME`.
     pub emitted_by: Option<String>,
+    /// What a detector alert is about: an agent, `pid N exe`, a job in a directory, or a
+    /// host measure. Detector alerts only.
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// One line with the measured value and the limit. Detector alerts only.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// A directory the alert points at, when there is one. Detector alerts only.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// The webhook body. Field order is fixed so the bytes are predictable.
@@ -897,6 +923,13 @@ struct WebhookBody<'a> {
     scope: &'a Option<String>,
     source: &'a str,
     emitted_by: &'a Option<String>,
+    // Detector alerts only, and left out of every other body, so those bytes are as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: &'a Option<String>,
 }
 
 /// The exact JSON bytes posted for `ev` to subscription `sub_id`.
@@ -918,6 +951,9 @@ pub fn webhook_body(sub_id: &str, ev: &AlertEvent) -> Vec<u8> {
         scope: &ev.scope,
         source: &ev.source,
         emitted_by: &ev.emitted_by,
+        subject: &ev.subject,
+        summary: &ev.summary,
+        path: &ev.path,
     };
     serde_json::to_vec(&body).unwrap_or_default()
 }
@@ -1128,7 +1164,7 @@ impl Store {
 // The alerts database
 // ---------------------------------------------------------------------------------------
 
-const ALERTS_SCHEMA: i64 = 2;
+const ALERTS_SCHEMA: i64 = 3;
 const ALERTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -1176,6 +1212,25 @@ CREATE TABLE IF NOT EXISTS emitters (
     name       TEXT PRIMARY KEY,
     key_hash   TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS detector_state (
+    key       TEXT PRIMARY KEY,
+    kind      TEXT,
+    raised    INTEGER,
+    since     INTEGER,
+    raised_at INTEGER,
+    seen_at   INTEGER NOT NULL,
+    subject   TEXT,
+    agent     TEXT,
+    project   TEXT,
+    path      TEXT,
+    prev      REAL,
+    prev_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS detector_state_kind ON detector_state(kind);
+CREATE TABLE IF NOT EXISTS actor_seen (
+    actor TEXT PRIMARY KEY,
+    at    INTEGER NOT NULL
 );
 "#;
 
@@ -1266,6 +1321,7 @@ impl AlertStore {
         }
         if version < ALERTS_SCHEMA {
             tx.execute_batch(ALERTS_SQL)?;
+            // v3 adds the detector tables, created by the schema above.
             // v2: a delivery being sent is claimed until a deadline. Each column is added
             // only if missing, so a database left half way by an older build still opens.
             for (column, ty) in [("claim_token", "TEXT"), ("claimed_until", "INTEGER")] {
@@ -1806,6 +1862,15 @@ impl Dispatcher<'_> {
     /// One pass. Never fails on a single delivery; an error here is the alerts database
     /// or the event log itself.
     pub fn pass(&self, store: &Store) -> Result<PassReport> {
+        self.pass_with_probe(store, &crate::detectors::SystemProbe)
+    }
+
+    /// [`Dispatcher::pass`], with the detectors reading the host from `probe`.
+    pub fn pass_with_probe(
+        &self,
+        store: &Store,
+        probe: &dyn crate::detectors::HostProbe,
+    ) -> Result<PassReport> {
         let alerts = AlertStore::open(self.home)?;
         let mut report = PassReport::default();
         let now = store.now();
@@ -1816,7 +1881,7 @@ impl Dispatcher<'_> {
                 return Ok(report);
             }
         };
-        self.fan_out(store, &alerts, &subs, now, &mut report)?;
+        self.fan_out(store, &alerts, &subs, probe, now, &mut report)?;
         self.deliver(store, &alerts, &mut report)?;
         alerts.prune(now)?;
         Ok(report)
@@ -1844,6 +1909,7 @@ impl Dispatcher<'_> {
         store: &Store,
         alerts: &AlertStore,
         subs: &[Subscription],
+        probe: &dyn crate::detectors::HostProbe,
         now: i64,
         report: &mut PassReport,
     ) -> Result<()> {
@@ -1891,6 +1957,35 @@ impl Dispatcher<'_> {
         let conn = alerts.lock();
         let tx = conn.unchecked_transaction()?;
         events.extend(self.attention_changes(store, &tx, now)?);
+        // Detectors run only for the types an active subscription asks for, and their
+        // episodes are recorded in this same transaction as the alerts they queue.
+        let wanted: BTreeSet<&str> = crate::detectors::DETECTOR_TYPES
+            .iter()
+            .copied()
+            .filter(|ty| {
+                subs.iter()
+                    .any(|s| !s.paused && s.events.iter().any(|e| e == ty))
+            })
+            .collect();
+        if wanted.contains("agent.stale") {
+            let seen: Vec<(String, i64)> = rows
+                .iter()
+                .filter(|r| r.local)
+                .map(|r| (r.actor.clone(), r.ts))
+                .collect();
+            crate::detectors::note_actors(&tx, &seen)?;
+        }
+        if wanted.is_empty() {
+            crate::detectors::forget(&tx)?;
+        } else {
+            match crate::detectors::load_config(self.home) {
+                Ok(cfg) => events.extend(crate::detectors::sample(
+                    store, &tx, &cfg, probe, &wanted, now,
+                )?),
+                // A detector file that does not load stops the detectors, not delivery.
+                Err(e) => report.problems.push(e.to_string()),
+            }
+        }
         for ev in &events {
             for sub in subs.iter().filter(|s| s.wants(ev)) {
                 let body = webhook_body(&sub.id, ev);
