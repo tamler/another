@@ -63,7 +63,7 @@ GitHub Releases has tester previews. The v0.1.0 public beta is pending.
 
 ## Remaining release evidence
 
-- **L2 (M10).** Archive proof merged in #358 as `e770839a`. All five builds and native archive-consumption jobs passed on PR head `a4e54fcf`. The tag workflow builds and verifies its own archives. [Candidate archive run](https://github.com/tamler/another/actions/runs/47539692945).
+- **L2 (M10).** All five builds and native archive-consumption jobs passed in the candidate run at `a4e54fcf`. The verification workflow merged in #358 as `e770839a`. The owner-only L4 tag triggers the archive run on the release commit. L4 also includes an install check from the published archives after publication. [Candidate archive run](https://github.com/tamler/another/actions/runs/47539692945).
 - **L3 (M10).** Verify the advertised Rust minimum on the release commit separately from stable CI.
 - **L4 (M10).** Jacob alone authorizes the public beta tag and publication after reviewing release evidence. The original 1 December target passed.
 - **L10 (M1), L12 (M4) and L15 (M6).** The fresh fleet run, two-client guarded edit exercise and release-commit handoff rerun were declined. The earlier evidence above still applies to the builds tested. The scope retains the written acceptance conditions.
@@ -75,7 +75,7 @@ GitHub Releases has tester previews. The v0.1.0 public beta is pending.
 
 ## Queue receipt pointers
 
-Merged PRs record the implementation for Q4 (#289), Q6 (#292), Q55 (#346), Q56 (#349 and #350), Q57 (#356) and Q58 (#354 and #355), and Q59 (#358). Q54 spans CLI and MCP join (#343 and #344), defaults (#349 and #350), and joined detector delivery (#353). Q2 is owner-admitted for the separate repeat-deny regression (L16). These pointers support queue reconciliation against each item's done condition.
+Merged PRs record the implementation for Q4 (#289), Q6 (#292), Q55 (#346), Q56 (#349 and #350), Q57 (#356) and Q58 (#354 and #355), and Q59 (#358). Q54 spans CLI and MCP join (#343 and #344), defaults (#349 and #350), and joined detector delivery (#353). The Q2 repeat-deny regression (L16) merged in #357 as `49d91a90`. These pointers support queue reconciliation against each item's done condition.
 
 ## Bigger bets, after the foundation
 
