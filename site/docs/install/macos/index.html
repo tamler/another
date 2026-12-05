@@ -46,7 +46,7 @@
       <p>The Cargo install and mail walkthrough on this page follow the installable main branch. For the portable handoff candidate, use the <a href="/guides/claude-code-codex/">Claude Code and Codex guide</a> or its <a href="https://github.com/tamler/another/blob/774e77aef7740c8264f6910d6fa58d401230b59e/docs/AGENT-CONTRACT.md">actor integration contract</a>.</p>
       <p>Cargo needs a C toolchain to link, and Another's SQLite is compiled from bundled C source. Apple's command line tools provide it:</p>
       <pre class="code-block shell" tabindex="0" aria-label="Install command line tools"><code>xcode-select --install</code></pre>
-      <p>That opens a system dialog, and it reports an error if the tools are already installed. Then install Rust with the official installer, or skip this if <code>rustc --version</code> already prints 1.88 or newer:</p>
+      <p>That opens a system dialog, and it reports an error if the tools are already installed. Then install Rust with the official installer, or skip this if <code>rustc --version</code> already prints 1.89 or newer:</p>
       <pre class="code-block shell" tabindex="0" aria-label="Install Rust"><code>curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 rustc --version</code></pre>
       <p>If <code>rustc</code> is not found, open a new terminal. The installer's <code>PATH</code> change <a href="https://rust-lang.org/tools/install/">may not apply until the console restarts</a>.</p>

@@ -10,7 +10,7 @@
 - [Changelog](https://toanother.one/changelog/): What is on main, and what is not shipped.
 - [How I use it](https://toanother.one/building/): Running Claude Code and Codex on this repo.
 - [Getting started](https://toanother.one/docs/getting-started/): Run a tester archive or build main, hand off a message between two agent processes, then preview hooks.
-- [Install](https://toanother.one/docs/install/): Rust 1.88+, source builds, release checksums and macOS binary replacement.
+- [Install](https://toanother.one/docs/install/): Rust 1.89+, source builds, release checksums and macOS binary replacement.
 - [Documentation](https://toanother.one/docs/): Quickstart, messaging, hooks, holds, wake, resources and remote peers.
 - [Install on macOS](https://toanother.one/docs/install/macos/): Command line tools, Rust, zsh and client PATH.
 - [Install on Linux](https://toanother.one/docs/install/linux/): C compiler, rustup, PATH and orphan-scan tools.

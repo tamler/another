@@ -50,7 +50,7 @@
     </section>
     <section class="guide-section" id="quickstart" aria-labelledby="quickstart-title">
       <h2 id="quickstart-title">Quickstart</h2>
-      <p>No stable release or install script is published yet. Tester pre-releases on <a href="https://github.com/tamler/another/releases">GitHub Releases</a> attach archives for macOS (arm64 or Intel), Linux musl (x86_64 or arm64) and experimental Windows x86_64, each with a <code>.sha256</code> file. Each archive includes <code>try-another.mjs</code>, a guided two-agent exchange you run with Node.js 18 or newer. Or build <code>main</code> with Rust 1.88 or newer, with Cargo's bin directory on your <code>PATH</code>:</p>
+      <p>No stable release or install script is published yet. Tester pre-releases on <a href="https://github.com/tamler/another/releases">GitHub Releases</a> attach archives for macOS (arm64 or Intel), Linux musl (x86_64 or arm64) and experimental Windows x86_64, each with a <code>.sha256</code> file. Each archive includes <code>try-another.mjs</code>, a guided two-agent exchange you run with Node.js 18 or newer. Or build <code>main</code> with Rust 1.89 or newer, with Cargo's bin directory on your <code>PATH</code>:</p>
       <pre class="code-block shell" tabindex="0" aria-label="Install with Cargo"><code>cargo install <span class="token">--locked</span> <span class="token">--git</span> <span class="token">https://github.com/tamler/another</span> another
 another <span class="token">--version</span></code></pre>
       <p>Then start two agent processes on one fresh data directory, one per terminal. Each prints a JSON greeting with its address and reads one-line JSON requests:</p>
