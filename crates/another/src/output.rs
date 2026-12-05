@@ -992,7 +992,7 @@ pub fn board(b: &another_core::Board) -> String {
     if b.agents.is_empty() {
         let _ = writeln!(
             out,
-            "  none with holds, unread messages, acknowledgements or requests"
+            "  none with holds, unread messages, acknowledgements or requests, and no joined actors"
         );
     }
     for a in &b.agents {
@@ -1013,18 +1013,32 @@ pub fn board(b: &another_core::Board) -> String {
         if a.holds > 0 {
             bits.push(format!("{} hold(s)", a.holds));
         }
-        let seen = a
-            .last_seen_at
-            .as_deref()
-            .map(|t| format!(", seen {}", ago(t, now)))
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "  {}  {}{seen}: {}",
-            a.address,
-            a.presence,
-            bits.join(", ")
-        );
+        if let Some(status) = &a.status {
+            bits.push(format!(
+                "status {}",
+                another_core::display_line(status, 200)
+            ));
+        }
+        if let Some(work) = &a.work {
+            bits.push(format!("work {}", another_core::display_line(work, 200)));
+        }
+        if let Some(at) = &a.progress_at {
+            bits.push(format!("progress {}", ago(at, now)));
+        }
+        let seen = if let Some(at) = &a.last_activity_at {
+            format!(", authenticated activity {}", ago(at, now))
+        } else {
+            a.last_seen_at
+                .as_deref()
+                .map(|t| format!(", seen {}", ago(t, now)))
+                .unwrap_or_default()
+        };
+        let detail = if bits.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", bits.join(", "))
+        };
+        let _ = writeln!(out, "  {}  {}{seen}{detail}", a.address, a.presence);
     }
     if !b.requests.is_empty() {
         let _ = writeln!(out, "\nPending requests");

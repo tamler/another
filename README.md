@@ -131,6 +131,9 @@ Normal builds expose only signed federation exchange. Library compatibility test
 For an agent without hooks, `another adapter stdio --label NAME` opens a
 dedicated local actor pipe from any terminal. The pipe supports proof-bound
 mail, heartbeat, status and progress. See [the harness guide](docs/HARNESS-INTEGRATION.md#try-the-dedicated-process-interface).
+Local MCP clients can join through `another serve --stdio --join NAME`.
+Joined actors appear in `another board` and `another adapter status`.
+`another needs` surfaces stale actors and stopped progress on declared work.
 
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
