@@ -128,18 +128,23 @@ Normal builds expose only signed federation exchange. Library compatibility test
 
 ## Status
 
-For an agent without hooks, `another adapter stdio --label NAME` opens a
-dedicated local actor pipe from any terminal. The pipe supports proof-bound
-mail, heartbeat, status and progress. See [the harness guide](docs/HARNESS-INTEGRATION.md#try-the-dedicated-process-interface).
-Local MCP clients can join through `another serve --stdio --join NAME`.
-Joined actors appear in `another board` and `another adapter status`.
-`another needs` surfaces stale actors and stopped progress on declared work.
+On macOS or Linux, onboard an agent with `another join --name NAME` and
+paste the printed line into its instructions. A local stdio MCP client can
+call `another_join`. Authenticated calls refresh presence. Quiet agents can
+call `another heartbeat` or MCP `another_ping`. After 15 minutes by default,
+the actor goes away and stays visible on the board, adapter status and
+needs until it leaves or the owner removes it. See
+[the harness guide](docs/HARNESS-INTEGRATION.md#onboard-a-local-agent).
+The dedicated stdio transports remain available through
+`another adapter stdio --label NAME` and `another serve --stdio --join NAME`.
 
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. The stable release is pending.
-External subagent alerting (subscriptions and signed webhooks) is in as a public
-beta; native channels and MCP tools for it are next ([docs/ALERTS.md](docs/ALERTS.md)).
+External subagent alerting (subscriptions, signed webhooks, and detectors for
+stale agents, runaway and duplicate processes and host pressure) is in as a public
+beta. Stale alerts default to 15 minutes of silence on Another's own activity clock.
+Native channels and MCP tools for alerting are next ([docs/ALERTS.md](docs/ALERTS.md)).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 An [opt-in coordination scenario harness](docs/COORDINATION-EVALS.md) (Q43, M10)
@@ -328,6 +333,10 @@ out of default CI and defaults to offline fixture mode (zero spend). The
 OpenAI player and optional OpenAI judge default to `gpt-5.4-mini`. Paid calls
 require explicit live opt-in, billing confirmation, and an existing durable
 quickstart ledger with a $20 cumulative reservation ceiling.
+
+The [opt-in Q43 coordination eval](docs/COORDINATION-EVALS.md) scores four
+scripted scenarios and supports optional metered judge commentary. Its manual
+GitHub workflow runs fixtures only.
 
 ## MCP tools
 

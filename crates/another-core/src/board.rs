@@ -145,7 +145,7 @@ pub struct BoardAgent {
     pub address: String,
     pub project: Option<String>,
     /// `live`, `idle` or `offline` for directory agents. Joined actors use
-    /// `live`, `stale` or `hung` from their authenticated activity and progress.
+    /// `live`, `away` or `hung` from their authenticated activity and progress.
     pub presence: String,
     pub last_seen_at: Option<String>,
     /// The joined actor's self-reported status, available on local boards.
@@ -519,12 +519,7 @@ impl Store {
                     joined.map_or(a.last_seen_at, |actor| Some(actor.last_actor_activity_at)),
                 );
                 let (presence, _) = presence(&a.status, last_seen.as_deref(), now);
-                let presence = match joined {
-                    Some(actor) if actor.stale => "stale",
-                    Some(actor) if actor.hung => "hung",
-                    Some(_) => "live",
-                    None => presence,
-                };
+                let presence = joined.map_or(presence, |actor| &actor.presence);
                 out_agents.push(BoardAgent {
                     address: a.address.clone(),
                     project: a.project.clone(),
@@ -644,22 +639,31 @@ fn load_agents(conn: &Connection, local: &str) -> Result<Vec<AgentRow>> {
     let mut stmt = conn.prepare(
         "SELECT a.agent_id, a.address, a.name, a.project_id, p.slug, a.status, a.last_seen_at
          FROM agents a LEFT JOIN projects p ON p.project_id = a.project_id
-         WHERE a.node_id = ?1
+         WHERE a.node_id = ?1 AND NOT EXISTS (
+             SELECT 1 FROM contract_actors ca JOIN session_scopes s
+               ON s.scope_id = ca.session_scope_id
+             WHERE ca.actor_id = a.agent_id AND ca.native_key = ?2 AND ca.parent_actor_id IS NULL
+               AND (ca.retired_at IS NOT NULL OR s.closed_at IS NOT NULL)
+         )
          ORDER BY a.name",
     )?;
-    let rows = stmt.query_map([local], |r| {
-        let name: String = r.get(2)?;
-        let slug: Option<String> = r.get(4)?;
-        let address: Option<String> = r.get(1)?;
-        Ok(AgentRow {
-            id: r.get(0)?,
-            address: address.unwrap_or_else(|| crate::identity::address(&name, slug.as_deref())),
-            project_id: r.get(3)?,
-            project: slug,
-            status: r.get(5)?,
-            last_seen_at: r.get(6)?,
-        })
-    })?;
+    let rows = stmt.query_map(
+        rusqlite::params![local, crate::actor_leases::JOIN_NATIVE_KEY],
+        |r| {
+            let name: String = r.get(2)?;
+            let slug: Option<String> = r.get(4)?;
+            let address: Option<String> = r.get(1)?;
+            Ok(AgentRow {
+                id: r.get(0)?,
+                address: address
+                    .unwrap_or_else(|| crate::identity::address(&name, slug.as_deref())),
+                project_id: r.get(3)?,
+                project: slug,
+                status: r.get(5)?,
+                last_seen_at: r.get(6)?,
+            })
+        },
+    )?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 

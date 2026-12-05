@@ -21,7 +21,7 @@ The daemon (`another serve`, or `another daemon install`) delivers in the backgr
 ## How it works
 
 1. Commands do their work and append events to the signed event log, as they always have. They never read or wait on alerting, so a subscriber that is down, slow or misconfigured cannot block or fail them.
-2. Every two seconds the daemon reads the log after the point it last reached, turns events into alerts, and matches them against the subscriptions. It also watches agent sessions for the same attention reasons `another needs` shows.
+2. Every two seconds the daemon reads the log after the point it last reached, turns events into alerts, and matches them against the subscriptions. It also watches agent sessions for the same attention reasons `another needs` shows, and runs the [detectors](#detectors) that a subscription asks for.
 3. A matching alert is written to a durable outbox (one row per subscription, event and channel) and delivered from there. The outbox survives a restart.
 4. A delivery that cannot get through is retried with backoff. When it gives up, Another records an `alert.delivery_failed` event; `another doctor` and `another needs` show the subscription.
 
@@ -48,6 +48,10 @@ Names are stable. `another subscribe types` prints this list.
 | `pr.ci_changed` | Emitted: a pull request's CI state changed | `pr`, `head_sha`, `status` |
 | `pr.mergeable` | Emitted: a pull request's mergeable state | `pr`, `head_sha`, `status` |
 | `alert.test` | Sent only by `another subscribe test`, to that one subscription | |
+| `agent.stale` | Detector: a joined agent has been silent past the limit, or is back, or ended | `agent`, `project`, `subject`, `summary`, `status: "raised"`, `"cleared"` or `"ended"` |
+| `process.runaway` | Detector: one process over the memory or CPU limit for the hold time, or back under, or exited | `subject` (`pid N exe`), `summary`, `path`, `agent` and `project` when known, `status: "raised"`, `"cleared"` or `"gone"` |
+| `process.duplicate` | Detector: one job command running more than once in one directory, or back to one run | `subject`, `summary` (with the pids), `path`, `agent` and `project` when known, `status: "raised"` or `"cleared"` |
+| `host.pressure` | Detector: host load, memory or swap over the limit for the hold time, or back under | `subject` (`host load`, `host memory` or `host swap`), `summary`, `status: "raised"` or `"cleared"` |
 
 An agent session alert fires once per episode: when the reason appears or changes, not again while it lasts. A session that recovers and is blocked again is a new episode.
 
@@ -63,10 +67,74 @@ another event emit pr.ci_changed --pr tamler/another#336 --head-sha 5b04c2e0 --s
 another event emit lane.done --lane lane-a --receipt-path /home/me/.lanes/lane-a/DONE.md --status completed
 ```
 
-- Only the six emitted types above can be emitted. Another's own types (`agent.*`, `queue.*`, `alert.*`) cannot: an emitted fact is stored as `external.<type>`, and the dispatcher reads only those six from that prefix. A row of any other `external.*` kind is ignored.
+- Only the six emitted types above can be emitted. Another's own types (`agent.*`, `queue.*`, `alert.*`, `process.*`, `host.*`) cannot: an emitted fact is stored as `external.<type>`, and the dispatcher reads only those six from that prefix. A row of any other `external.*` kind is ignored.
 - An emitted fact is attributed. With a key it is recorded as `emitter:<name>`; with `--owner` at a terminal, as `owner`. The webhook body carries it as `emitted_by` and `source: "external"`, so a subscriber can tell a fact Another observed from one an emitter reported.
 - Values are checked: one line each, no control characters, `--head-sha` 7 to 64 hex digits, `--status` one lowercase word, `--pr` as `OWNER/REPO#N`, `#N` or `N`. The whole fact is at most 4 KiB.
 - Emitter keys are minted and removed by the owner (`another event emitter add|remove NAME --owner`) and read only from `$ANOTHER_EMIT_KEY`, never from a flag. Only a hash is kept.
+
+## Detectors
+
+Some conditions are not events anyone writes down: an agent that went quiet, a test run that has held 4 GB for an hour, the same `cargo test` started twice in one worktree, a host deep in swap. Four detectors watch for them and report through the same subscriptions, outbox, caps and signed webhook as every other alert. There is no second mechanism and nothing extra to install.
+
+```bash
+another subscribe add --owner --label health \
+  --event agent.stale,process.runaway,process.duplicate,host.pressure \
+  --scope all \
+  --webhook https://bot.example.net/another \
+  --secret-file ~/.config/another/bot-webhook.secret
+```
+
+How every detector behaves:
+
+- **One alert per real crossing.** A value must stay at or over its limit for the hold time before `raised` is sent. Nothing is sent again while it stays over.
+- **Hysteresis on clear.** Once raised, the value must fall under a lower clear limit and stay there for a clear hold time before `cleared` is sent. A value that hovers between the two limits stays raised and sends nothing. An announced stale episode sends `ended` if the agent leaves or is removed. A process that exits while raised sends `gone`. Duplicate runs that all finish send `cleared`.
+- **Minimal payload.** The type, the subject (an agent's Another address, `pid N exe`, a job and its directory, or a host measure), one line with the measured value and the limit, and the directory where there is one. Never a command line (it can carry tokens), output or a log.
+- **Alert only.** Detectors read. They never kill, signal or renice anything.
+- **Only when asked.** A detector runs only while an active subscription names its type, and it samples at most every 30 seconds (`sample_every_s`). With no such subscription nothing is read from the host. A subscription added later starts fresh.
+
+| Type | Measures | Raised at | For | Cleared under | For |
+|---|---|---|---|---|---|
+| `agent.stale` | Minutes since the agent was last alive | 15 min | (the silence itself) | 5 min | at once |
+| `process.runaway` | One process's resident memory | 3 GiB | 15 min | 2.5 GiB | 5 min |
+| `process.runaway` | One process's CPU, in percent of one core | 90% | 15 min | 70% | 5 min |
+| `process.duplicate` | Runs of one job command in one directory | 2 runs | 5 min | 1 run | 2 min |
+| `host.pressure` | One-minute load average per core | 3.0 (load 24 on 8 cores) | 5 min | 2.0 | 5 min |
+| `host.pressure` | Memory in use (total minus available) | 90% | 5 min | 80% | 5 min |
+| `host.pressure` | Swap in use (not checked on a host without swap) | 80% | 5 min | 60% | 5 min |
+
+### `agent.stale`: any joined agent, on Another's own clock
+
+An agent is alive when Another hears from it: an authenticated heartbeat or activity on its actor (`another adapter event` activity, renewing its presence lease), a legacy `another heartbeat`, or any event it writes to the log (mail, holds, queue actions, status). Its clock starts when it joins and stops when its session ends or it is retired. The detector never reads a terminal pane, a transport session or a lane receipt file, so an agent in cmux, Ghostty, Herdr or any plain terminal is treated the same, with or without hooks. The alert names the agent by its Another address.
+
+An agent that stays silent is away and stays listed until it leaves or is removed. An episode already past the raise threshold when the detector is enabled stays quiet through recovery or departure. A later crossing can raise a new alert. The `stale_minutes` setting in `alerts/detectors.json` overrides the default for all agents on the node.
+
+Stale means silent. The [dedicated process interface](HARNESS-INTEGRATION.md#try-the-dedicated-process-interface) reports progress on declared work separately.
+
+### `process.runaway` and `process.duplicate`: processes on this machine
+
+The detectors look at the processes of the user Another runs as, whatever started them: Herdr, a terminal, cron or an agent. A process is attributed to an agent when its working directory is inside a project where exactly one agent is registered and live; otherwise the alert names the project if there is one, and always the directory and pid.
+
+A duplicate is the same command line (compared by hash, never stored) running more than once with the same working directory, for executables listed in `duplicate_jobs` (by default `cargo`, `pytest`, `npm`, `pnpm`, `yarn`, `bun`, `go` and `make`). A process started by another copy of the same command counts as part of that run.
+
+### Settings
+
+The limits are in an optional `alerts/detectors.json` in the home; a missing file is all defaults, and every field may be left out. A limit is given whole:
+
+```json
+{
+  "sample_every_s": 30,
+  "stale_minutes":       {"raise_at": 15,  "clear_below": 5,   "raise_after_s": 0,   "clear_after_s": 0},
+  "process_rss_gib":     {"raise_at": 3.0, "clear_below": 2.5, "raise_after_s": 900, "clear_after_s": 300},
+  "process_cpu_percent": {"raise_at": 90,  "clear_below": 70,  "raise_after_s": 900, "clear_after_s": 300},
+  "duplicate_runs":      {"raise_at": 2,   "clear_below": 1.5, "raise_after_s": 300, "clear_after_s": 120},
+  "duplicate_jobs": ["cargo", "pytest", "npm", "pnpm", "yarn", "bun", "go", "make"],
+  "host_load_per_core":  {"raise_at": 3.0, "clear_below": 2.0, "raise_after_s": 300, "clear_after_s": 300},
+  "host_memory_percent": {"raise_at": 90,  "clear_below": 80,  "raise_after_s": 300, "clear_after_s": 300},
+  "host_swap_percent":   {"raise_at": 80,  "clear_below": 60,  "raise_after_s": 300, "clear_after_s": 300}
+}
+```
+
+`clear_below` must be lower than `raise_at`, and hold times are at most a week. A file that does not parse, or holds an invalid limit, stops the detectors (the daemon logs the problem, naming the file and the field) and nothing else: other alerts are still delivered.
 
 ## Subscriptions
 
@@ -153,7 +221,29 @@ The body (fields that do not apply are `null`):
 }
 ```
 
-It never carries a message body, an item's title or text, a URL or a secret. Verify the signature before you parse the body, with a constant-time compare; [HARNESS-INTEGRATION.md](HARNESS-INTEGRATION.md#subscribing-to-alerts) has shell and Python versions. Deduplicate on `event_id` and `subscription`: delivery is at least once.
+A detector alert has three more fields at the end, `subject`, `summary` and `path`, which no other alert carries (other bodies are byte for byte as above):
+
+```json
+{
+  "event": "process.duplicate",
+  "lane": null, "pane": null, "pr": null, "head_sha": null,
+  "status": "raised",
+  "receipt_path": null,
+  "ts": "2026-12-05T03:10:00.000Z",
+  "subscription": "sub_01kbx...",
+  "event_id": "det_6f1c...",
+  "agent": "codex@another",
+  "project": "another",
+  "item": null, "scope": null,
+  "source": "another",
+  "emitted_by": null,
+  "subject": "cargo test in /home/me/worktrees/another/pr292",
+  "summary": "2 runs of cargo test in /home/me/worktrees/another/pr292 (pids 4101, 4388), for 5 min",
+  "path": "/home/me/worktrees/another/pr292"
+}
+```
+
+It never carries a message body, an item's title or text, a command line, a URL or a secret. Verify the signature before you parse the body, with a constant-time compare; [HARNESS-INTEGRATION.md](HARNESS-INTEGRATION.md#subscribing-to-alerts) has shell and Python versions. Deduplicate on `event_id` and `subscription`: delivery is at least once.
 
 ### Retry policy
 
@@ -179,6 +269,29 @@ At most 30 deliveries per subscription and 120 in all go out in any minute. More
 - **Only on the local daemon.** The dispatcher runs in `another serve` on a loopback server without `--auth` (the same rule as waking), never on a server published for remote peers or a federation-only server. `another serve --no-alerts` turns it off.
 - **Same-user trust.** Any process running as you can edit the home, as it can edit the database. Alerting does not defend against that; it keeps agent names from being authority, keeps secrets out of argv and logs, and keeps Another's own event types from being emitted.
 
+## Replacing the interim watcher
+
+Before alerting existed, one installation ran a stopgap: a Python service (`fleshapron-events`) that polled lane receipt files and GitHub and posted signed webhooks to a coordinator bot. The owner's decision is one tool, not two: Another takes over every use of that watcher, and the watcher is retired.
+
+| The watcher sent | Another sends |
+|---|---|
+| `lane.done` (a completed `DONE.md`, never a "Not done" placeholder) | `lane.done` |
+| `lane.blocked`, `lane.needs_input` | the same types |
+| `review.verdict` | `review.verdict` |
+| `pr.ci_change` | `pr.ci_changed` |
+| `pr.merged` | `pr.mergeable` with `status: "merged"` |
+| `watcher.overflow` | nothing: Another's outbox never drops an alert; over a rate cap it waits for the next minute |
+| (nothing) | `agent.stale`, `process.runaway`, `process.duplicate`, `host.pressure` |
+
+Steps, in order:
+
+1. Configure the bot as an Another subscription. Write the entry in `alerts/subscriptions.json` (see [Subscriptions](#subscriptions)) with the bot's URL and `"secret_file"` pointing at the existing secret file, so neither passes through a command line. Choose decision-worthy types only.
+2. `another subscribe test <label>` must show `delivered`.
+3. Until Another records lane receipts and pull request state itself, whatever observes them records them with `another event emit` and an emitter key, so they reach the subscription. Built-in receipt and pull request sources are the follow-up to this release; the watcher keeps running until they ship.
+4. Then the owner disables the watcher: `systemctl --user disable --now fleshapron-events.service`, removes the unit and runs `systemctl --user daemon-reload`. Another never stops it.
+
+With alerts pushed, a coordinator stops polling on a timer. A rare safety sweep (`another needs`, `another subscribe log`) replaces the hourly check: it catches a subscription that has been failing, not the events themselves.
+
 ## Seeing how it is doing
 
 - `another subscribe list` and `another subscribe log`.
@@ -193,4 +306,6 @@ At most 30 deliveries per subscription and 120 in all go out in any minute. More
 - **Session alerts depend on the transport sweep.** `agent.blocked` and `agent.needs_owner` come from the same session rows as `another needs`, so they need the daemon's wake and sweep (not `--no-wake`) and a transport that can see the session.
 - **At least once, not exactly once.** A crash between a successful POST and recording it sends that alert again. Subscribers deduplicate on `event_id`.
 - **Delivered and failed rows and log lines are kept 7 days.**
+- **Process and host detectors read Linux `/proc`.** On macOS and Windows `process.runaway`, `process.duplicate` and `host.pressure` send nothing yet; `agent.stale` works everywhere. CPU time is read in Linux's standard 100 ticks per second.
+- **Stale alerts report silence.** Q54 joined-actor status also tracks progress on declared work.
 - **Windows** has no file mode bits; the secret file inherits the folder's ACL, as for adapter grants ([AGENT-CONTRACT.md](AGENT-CONTRACT.md)).

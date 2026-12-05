@@ -673,10 +673,11 @@ fn joined_actor_without_hooks_or_transport_goes_stale_and_recovers_in_needs() {
         .unwrap();
     let stale = one(&needs(), "joined_stale");
     assert_eq!(stale["agent"], name);
+    assert_eq!(stale["reason"], "away");
     assert!(stale["transport"].is_null());
     assert_eq!(one(&needs(), "joined_stale")["key"], stale["key"]);
     let stale_board = board();
-    assert_eq!(stale_board["presence"], "stale");
+    assert_eq!(stale_board["presence"], "away");
 
     let request = json!({
         "major": 1, "minor": 0, "request_id": "beat",

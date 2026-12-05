@@ -5,12 +5,13 @@
 //! guard for writes outside Another's operations.
 
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 
 use another_core::{
-    AgentOperation, CompatibilityAction, InboxQuery, LeaseRef, QueueFilter, QueueState,
+    ActorProof, AgentOperation, CompatibilityAction, InboxQuery, LeaseRef, QueueFilter, QueueState,
     RegisteredActor, Store,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -31,7 +32,7 @@ struct Request {
     operation: Operation,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
     Heartbeat {},
@@ -42,6 +43,16 @@ pub(crate) enum Operation {
         work: Option<String>,
     },
     Progress {},
+    AwayAfter {
+        seconds: i64,
+    },
+    Holds {},
+    Hold {
+        project: String,
+        paths: Vec<String>,
+        ttl_seconds: Option<i64>,
+    },
+    StatusView {},
     Inbox {
         limit: Option<u32>,
         unread_only: Option<bool>,
@@ -74,7 +85,7 @@ pub(crate) enum Operation {
     },
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExactLeaseRef {
     lease_id: String,
@@ -105,8 +116,10 @@ struct Response<'a> {
 
 pub(crate) struct Session {
     store: Store,
-    actor: RegisteredActor,
+    proof: ActorProof,
+    name: String,
     end_id: String,
+    credential: Option<PathBuf>,
 }
 
 impl Session {
@@ -121,17 +134,142 @@ impl Session {
         }
         let end_id = format!("stdio-{}", another_core::crypto::request_nonce()?);
         let actor = store.join_actor(label)?;
+        Ok(Self::from_actor(store, actor, end_id))
+    }
+
+    fn from_actor(store: Store, actor: RegisteredActor, end_id: String) -> Self {
+        Self {
+            store,
+            proof: actor.proof,
+            name: actor.actor.name,
+            end_id,
+            credential: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn enroll(store: Store, name: &str, away_after: Option<i64>) -> Result<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        if let Some(seconds) = away_after {
+            anyhow::ensure!(
+                (1..=i64::MAX / 1000).contains(&seconds),
+                "away threshold must be positive seconds"
+            );
+        }
+        let home = store
+            .db_path()
+            .and_then(Path::parent)
+            .context("join requires an on-disk Another home")?
+            .canonicalize()?;
+        anyhow::ensure!(
+            home.to_str()
+                .is_some_and(|path| !path.chars().any(char::is_control)),
+            "join requires a UTF-8 home path without control characters"
+        );
+        let mut session = Self::open(store, name)?;
+        let result = (|| -> Result<()> {
+            if let Some(seconds) = away_after {
+                session
+                    .store
+                    .set_actor_away_after(&session.proof, seconds)?;
+            }
+            let path = credential_path(&home, &session.proof.actor_id);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .context("creating private actor credential")?;
+            session.credential = Some(path);
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            serde_json::to_writer(&mut file, &session.proof)
+                .map_err(|_| anyhow!("writing private actor credential failed"))?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            session.close().context("closing incomplete join")?;
+            return Err(error);
+        }
+        Ok(session)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn enroll(_store: Store, _name: &str, _away_after: Option<i64>) -> Result<Self> {
+        bail!("file-backed join requires Unix owner-only file permissions")
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn from_credential(store: Store, path: &Path) -> Result<Self> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .context("opening private actor credential")?;
+        let metadata = file.metadata()?;
+        anyhow::ensure!(
+            metadata.is_file()
+                && metadata.mode() & 0o777 == 0o600
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.len() <= 4096,
+            "actor credential must be an owner-only regular file"
+        );
+        let proof: ActorProof = serde_json::from_reader(file.take(4096))
+            .map_err(|_| anyhow!("invalid private actor credential"))?;
+        let name = store.agent(&proof.actor_id)?.address;
+        let expected = credential_path(
+            store
+                .db_path()
+                .and_then(Path::parent)
+                .context("missing Another home")?,
+            &proof.actor_id,
+        );
+        anyhow::ensure!(
+            path.canonicalize()? == expected.canonicalize()?,
+            "use the credential path printed by join"
+        );
+        store.actor_heartbeat(&proof)?;
         Ok(Self {
             store,
-            actor,
-            end_id,
+            proof,
+            name,
+            end_id: format!("leave-{}", another_core::crypto::request_nonce()?),
+            credential: Some(expected),
         })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn from_credential(_store: Store, _path: &Path) -> Result<Self> {
+        bail!("file-backed join requires Unix owner-only file permissions")
+    }
+
+    pub(crate) fn onboarding(&self) -> Result<Value> {
+        let path = self
+            .credential
+            .as_ref()
+            .context("join did not create a credential")?;
+        let home = path
+            .parent()
+            .context("credential must be inside the Another home")?;
+        let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"));
+        let instruction = format!(
+            "You are {}. Use ANOTHER_HOME={} and ANOTHER_CREDENTIAL={} with another heartbeat or another adapter call.",
+            self.name, quote(home), quote(path),
+        );
+        Ok(json!({"actor": self.identity(), "credential_path": path, "instruction": instruction}))
+    }
+
+    pub(crate) fn touch(&self) -> Result<()> {
+        Ok(self.store.actor_heartbeat(&self.proof)?)
     }
 
     pub(crate) fn identity(&self) -> Value {
         json!({
-            "id": self.actor.actor.actor_id,
-            "name": self.actor.actor.name,
+            "id": self.proof.actor_id,
+            "name": self.name,
         })
     }
 
@@ -188,7 +326,8 @@ impl Session {
     }
 
     pub(crate) fn execute(&self, request_id: &str, operation: Operation) -> Result<Value> {
-        let actor = &self.actor.proof;
+        let actor = &self.proof;
+        self.touch()?;
         match operation {
             Operation::Heartbeat {} => self.contract(
                 request_id,
@@ -216,6 +355,29 @@ impl Session {
                     actor: actor.clone(),
                 },
             ),
+            Operation::AwayAfter { seconds } => self.contract(
+                request_id,
+                AgentOperation::SetAwayAfter {
+                    actor: actor.clone(),
+                    seconds,
+                },
+            ),
+            Operation::Holds {} => Ok(serde_json::to_value(
+                self.store.holds(another_core::HoldFilter::default())?,
+            )?),
+            Operation::Hold {
+                project,
+                paths,
+                ttl_seconds,
+            } => self.compatibility(
+                request_id,
+                CompatibilityAction::Hold {
+                    project,
+                    paths,
+                    ttl_seconds,
+                },
+            ),
+            Operation::StatusView {} => self.contract(request_id, AgentOperation::Status),
             Operation::Inbox { limit, unread_only } => {
                 let limit = bounded_limit(limit, DEFAULT_INBOX_LIMIT, MAX_INBOX_LIMIT)?;
                 Ok(serde_json::to_value(self.store.actor_inbox(
@@ -304,7 +466,7 @@ impl Session {
         let mut response = self.contract(
             request_id,
             AgentOperation::Compatibility {
-                actor: self.actor.proof.clone(),
+                actor: self.proof.clone(),
                 action,
             },
         )?;
@@ -323,10 +485,45 @@ impl Session {
     }
 
     pub(crate) fn close(&self) -> Result<()> {
-        self.store
-            .end_actor_session(&self.actor.proof, &self.end_id)?;
+        if let Err(error) = self.store.end_actor_session(&self.proof, &self.end_id) {
+            if self.store.contract_actor_closed(&self.proof.actor_id)? != Some(true) {
+                return Err(error.into());
+            }
+        }
+        if let Some(path) = &self.credential {
+            remove_credential(path)?;
+        }
         Ok(())
     }
+}
+
+pub(crate) fn credential_path(home: &Path, actor_id: &str) -> PathBuf {
+    home.join(format!("joined-{actor_id}.json"))
+}
+
+pub(crate) fn remove_credential(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn call(session: &Session) -> Result<Value> {
+    let mut line = Vec::new();
+    std::io::stdin()
+        .take(MAX_REQUEST_BYTES as u64 + 1)
+        .read_to_end(&mut line)?;
+    anyhow::ensure!(
+        line.len() <= MAX_REQUEST_BYTES,
+        "adapter request exceeds 64 KiB"
+    );
+    let request: Request =
+        serde_json::from_slice(&line).map_err(|_| anyhow!("invalid adapter request"))?;
+    session
+        .validate(&request)
+        .map_err(|failure| anyhow!(failure.0))?;
+    session.execute(&request.request_id, request.operation)
 }
 
 fn compact_compatibility_response(response: &mut Value, keep_queue_lease: bool) {

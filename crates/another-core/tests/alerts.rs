@@ -1123,7 +1123,7 @@ fn a_v1_alerts_database_is_upgraded() {
     let v: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 2);
+    assert_eq!(v, 3);
 }
 
 /// Review rv2 P1-2: a subscription file that is missing for a moment, while deliveries
@@ -1191,7 +1191,7 @@ fn a_half_done_v2_upgrade_is_finished() {
     let v: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 2);
+    assert_eq!(v, 3);
 }
 
 /// Review rv2 P2: `subscribe test` takes a slot under the same caps as delivery, global

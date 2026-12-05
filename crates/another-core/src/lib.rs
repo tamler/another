@@ -14,6 +14,8 @@ mod board;
 mod checkout;
 pub mod crypto;
 mod dashboard;
+/// Alert detectors: stale agents, runaway and duplicate processes, host pressure.
+pub mod detectors;
 mod error;
 mod federation;
 mod holds;

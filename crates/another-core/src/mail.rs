@@ -464,6 +464,11 @@ fn deliver_tx(
     foreign_nodes.sort();
     foreign_nodes.dedup();
     if !foreign_nodes.is_empty() {
+        if crate::actor_leases::reserved_presence(tx, &sender.id)? {
+            return Err(Error::Forbidden(
+                "joined actor mail is local to this node".into(),
+            ));
+        }
         if input.request.is_some() {
             return Err(Error::Invalid(
                 "requests are node-local: open them only with agents on this node".into(),
@@ -668,8 +673,10 @@ impl Store {
     }
 
     /// Proof-bound actor inbox page, newest first, without the unbounded request list.
-    /// It is read-only: reading messages does not mark them read or update actor activity.
+    /// Reading messages leaves their delivery state untouched. Joined actors report
+    /// presence with the call.
     pub fn actor_inbox(&self, proof: &ActorProof, query: InboxQuery) -> Result<ActorInbox> {
+        self.touch_joined_actor(proof, false)?;
         if query.limit > MAX_ACTOR_INBOX_MESSAGES {
             return Err(Error::Invalid(format!(
                 "actor inbox limit exceeds {MAX_ACTOR_INBOX_MESSAGES}"

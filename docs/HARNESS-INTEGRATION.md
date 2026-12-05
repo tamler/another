@@ -107,6 +107,23 @@ rights can persist until their deadlines. A multiplexer must allocate separate
 pipes to its agents. Giving multiple agents one pipe gives them the same
 authority. The stdio adapter has no visibility into edits performed elsewhere.
 
+### Onboard a local agent
+
+On macOS and Linux, run `another join --name reviewer`. Paste the single
+output line into the agent's instructions. It names the actor and gives
+the path to its local credential file, which is readable and writable only
+by the file owner (mode `0600`). Keep the file contents private. The
+credential acts for one actor on this node.
+
+Use the printed `ANOTHER_HOME` and `ANOTHER_CREDENTIAL` values when invoking
+`another heartbeat`, `another adapter call`, or `another leave`. The adapter
+call accepts a single request on stdin in the JSON format below and prints
+the result. For example, send `{"major":1,"minor":0,"request_id":"check-1","operation":{"op":"inbox"}}`
+to fetch the actor's inbox. The same interface supports mail, status, holds
+and queue operations. `another leave` closes the actor and removes its
+credential. The local operator can revoke an actor with
+`another remove-joined <exact-address> --owner` and confirm at the terminal.
+
 ### Report liveness, status and progress
 
 The same process works from a plain terminal or a terminal multiplexer.
@@ -120,26 +137,30 @@ Keep one pipe per agent and use fresh request IDs for fresh operations:
 {"major":1,"minor":0,"request_id":"work-2","operation":{"op":"work","work":null}}
 ```
 
-Heartbeat renews presence using the actor's in-process proof. It does not
-renew file, resource or queue leases, and it does not record progress.
+Every authenticated call refreshes the actor's presence clock. A quiet agent
+can send a heartbeat, which updates only that clock.
 Status is a short public line describing what the agent is doing.
 Declare work to start watching for stopped progress. Send a progress
 operation when that work advances and clear the work when it ends.
 
 `another adapter status` reports joined actors and their latest authenticated
-activity. It defaults to stale after 120 seconds without authenticated
-activity and hung after 900 seconds without progress on declared work. Set
-`ANOTHER_JOIN_STALE_SECONDS` or `ANOTHER_JOIN_HUNG_SECONDS` to positive whole
-seconds to use different thresholds.
+activity. An actor goes away after 15 minutes without a call by default.
+Set its threshold with `join --away-after SECONDS` or send
+`{"op":"away_after","seconds":SECONDS}` as an actor operation with a positive
+whole number. An actor with continuing calls goes hung after 900 seconds
+without progress on declared work. `ANOTHER_JOIN_STALE_SECONDS` sets the
+fallback away threshold and `ANOTHER_JOIN_HUNG_SECONDS` sets the hung threshold.
 
 ### Join from a local MCP client
 
-Configure one dedicated stdio server per agent with the arguments
-`another --home /path/to/state serve --stdio --join reviewer`. The home
-must be a local Another home that this client is trusted to use. Call
-`another_identity` for the canonical address, then send operations to
-`another_actor_event`. For example, its heartbeat arguments are
-`{"request_id":"live-1","event":{"op":"heartbeat"}}`.
+Configure one local stdio server per agent with
+`another --home /path/to/state serve --stdio`. On macOS or Linux call
+`another_join` with `{"name":"reviewer"}`. It returns the same onboarding
+instruction and credential path as the CLI and binds the actor to the MCP
+connection. Call `another_ping` or send an MCP protocol ping during quiet periods and
+`another_identity` for the canonical address. The existing `serve --stdio
+--join reviewer` form opens a process-scoped actor directly. Send operations
+to `another_actor_event` on either form.
 
 The same tool accepts `status`, `work`, `progress`, `send`, `inbox`, and
 `acknowledge` events with the fields shown for the dedicated process above.
@@ -148,7 +169,7 @@ arguments for that retry. One connection represents one actor. Closing the
 connection ends its epoch, and a new connection joins under a new address.
 
 `another board` shows local joined actors with status and activity freshness,
-including quiet actors. `another needs` lists stale actors and actors whose
+including away actors. `another needs` lists away actors and actors whose
 declared work has stopped making progress while they remain reachable.
 
 ## Sizing a worker pool
