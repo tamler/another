@@ -532,12 +532,7 @@ fn a_minted_actors_mail_is_delivered_across_federation() {
     let spoke = Store::open_in_memory(Clock::System).unwrap();
     hub.set_node_name("hub").unwrap();
     spoke.set_node_name("spoke").unwrap();
-    let code = hub
-        .create_invite("https://hub.example", &Perm::ALL, 3600)
-        .unwrap();
-    let (invite, req) = spoke.prepare_join(&code).unwrap();
-    let resp = hub.accept_pairing(&req).unwrap();
-    spoke.complete_join(&invite, &resp).unwrap();
+    test_support::pair(&hub, &spoke, &Perm::ALL);
     hub.register_agent(RegisterAgent {
         name: "owner".into(),
         program: Program::Other,
@@ -682,12 +677,7 @@ fn contract_lease_and_edit_records_never_federate_and_the_feed_shows_no_payload(
     spoke.set_node_name("spoke").unwrap();
     peer.set_node_name("peer").unwrap();
     for joiner in [&spoke, &peer] {
-        let code = hub
-            .create_invite("https://hub.example", &Perm::ALL, 3600)
-            .unwrap();
-        let (invite, req) = joiner.prepare_join(&code).unwrap();
-        let resp = hub.accept_pairing(&req).unwrap();
-        joiner.complete_join(&invite, &resp).unwrap();
+        test_support::pair(&hub, joiner, &Perm::ALL);
     }
 
     // Push: the spoke's records never leave it.

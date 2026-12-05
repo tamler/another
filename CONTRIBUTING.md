@@ -18,7 +18,7 @@ Thanks for helping. Another is free and open source, always: every feature ships
 
 ## Setup
 
-You need Rust **1.88 or newer**; that is the MSRV and CI checks it.
+You need Rust **1.89 or newer**; that is the MSRV and CI checks it.
 
 ```bash
 git clone https://github.com/tamler/another
@@ -57,7 +57,7 @@ cargo test
 ```
 
 ```bash
-cargo +1.88 check --workspace --all-targets --locked
+cargo +1.89 check --workspace --all-targets --locked
 ```
 
 Tests guarded by `require_hosted_runner` in `crates/another/tests/common/hosted_ci.rs` can stop child processes or signal process groups. They deliberately fail outside GitHub-hosted Linux and Windows Actions runners. These tests are in the `command_transport`, `transport`, `dashboard`, `resources` (MCP reaping), `push`, `wake`, `daemon` and `examples` (`federation_hub_two_spokes`) integration targets. Leave them to hosted CI; do not set runner environment variables to bypass the guard.
@@ -82,7 +82,7 @@ This conservative selection also omits local-safe tests in the excluded targets.
 
 - Add tests for new behaviour. Core logic gets tests in `crates/another-core/tests`; CLI, MCP, hooks and HTTP get tests in `crates/another/tests`, which run the real binary, with a temporary `HOME` / `ANOTHER_HOME` where relevant.
 - Keep the **Status** section of [README.md](README.md) and the current [AGENTS.md](AGENTS.md) brief accurate when milestone progress changes.
-- Dependency updates must keep building on Rust 1.88. `resolver = "3"` in `Cargo.toml` makes `cargo update` prefer compatible versions.
+- Dependency updates must keep building on Rust 1.89. `resolver = "3"` in `Cargo.toml` makes `cargo update` prefer compatible versions.
 - Copy lint: `python3 scripts/check-copy.py`.
 - Tester script: `node --test scripts/try-another.test.mjs` with Node.js 18 or newer. Set `ANOTHER_BIN` to a built `another` to include the real handoff.
 - Website edits: `sh site/build.sh` with Python 3. That regenerates `site/dist`, checks links and SEO metadata, and runs `scripts/check-copy.py` (em dashes, en dashes, and banned phrases in `site/`, `docs/`, and CLI strings in `crates/another/src/cli.rs`). Deploying the site is a maintainer action.

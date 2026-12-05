@@ -44,5 +44,5 @@ These are in the [plugins proposal](ROADMAP.md) and each needs its own spec:
 
 - listing external commands (`another help` does not show them);
 - MCP tool add-ons;
-- event or webhook subscribers;
+- event or webhook subscribers as plugins. Outbound alerting itself is built in as a public beta: subscriptions and signed webhooks, see [ALERTS.md](ALERTS.md);
 - hold and request policy hooks.

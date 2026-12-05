@@ -8,6 +8,8 @@
 mod activity;
 mod actor_leases;
 mod agent_contract;
+/// External subagent alerting (public beta): subscriptions and signed webhooks.
+pub mod alerts;
 mod board;
 mod checkout;
 pub mod crypto;
@@ -34,6 +36,7 @@ pub mod test_support;
 mod time;
 mod tokens;
 mod transport;
+mod visibility;
 mod wake;
 
 pub use activity::{
@@ -41,14 +44,15 @@ pub use activity::{
     DigestMessage, DigestRequest, RequestCounts, Since, WhatsNew,
 };
 pub use actor_leases::{
-    ActorProof, ActorView, CheckoutRight, EditOutcome, EditReceipt, LeaseRef, OperationView,
-    OutboxSubmission, ParticipantProof, RegisteredActor, RightLease, SubjectKind, IDLE_REMINDER,
+    joined_actor_thresholds, ActorProof, ActorView, CheckoutRight, EditOutcome, EditReceipt,
+    JoinedActorView, LeaseRef, OperationView, OutboxSubmission, ParticipantProof, RegisteredActor,
+    RightLease, SubjectKind, DEFAULT_JOIN_HUNG_SECONDS, DEFAULT_JOIN_STALE_SECONDS, IDLE_REMINDER,
 };
 pub use agent_contract::{AgentEnvelope, AgentOperation, CompatibilityAction};
 pub use board::{
     Board, BoardAgent, BoardBlocked, BoardEdit, BoardHold, BoardProject, BoardQuery, BoardRequest,
-    BOARD_EVENT_SCAN_CAP, DEFAULT_BOARD_LIMIT, DEFAULT_BOARD_WINDOW_MS, EDIT_HOOK_HOLD_REASON,
-    MAX_BOARD_LIMIT,
+    BOARD_EVENT_SCAN_CAP, BOARD_VIEW_SCAN_CAP, DEFAULT_BOARD_LIMIT, DEFAULT_BOARD_WINDOW_MS,
+    EDIT_HOOK_HOLD_REASON, MAX_BOARD_LIMIT,
 };
 pub use checkout::{shell_word, ListedHold, PathRelease, ReleasePath};
 pub use dashboard::{

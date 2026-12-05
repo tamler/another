@@ -30,6 +30,37 @@ no backup, so uninstall edits it in place. Grok's file is Another's own:
 uninstall deletes it when no hooks remain. Files that are not strict JSON are
 refused, as at install.
 
+`hook status` also reports drift: how an installed pack differs from what `hook install` would write now.
+- **What counts as drift:**
+  - an event with no Another hook;
+  - an Another entry whose command, timeout, matcher or label was changed;
+  - a wrapper that is missing, is not a regular file, has a mode other than the 0755 that install sets (an execute bit for group or other does not let the owner run it), or calls a different `another` binary or home than the one running `status`;
+  - a managed event whose config value is the wrong shape (for example a string where an array is required);
+  - install-managed top-level defaults that `hook install` would write when they are missing (Cursor `version`, a blank Codex `description`);
+  - a leftover pre-rename Grok hook file that install or uninstall for Grok would remove.
+- **How it shows:** such a client reads `out of date` in text, with one line per difference. JSON gives a `drift` list, empty when current. When `hook install` can repair the pack, the last drift line is that command (the Codex trust note and a missing-binary note follow it); for a pack that belongs to another Another home, the `ANOTHER_HOME` value is shell-quoted. When a managed event has the wrong shape, status names the problem and says to fix the config first: `hook install` will still refuse until the shape is valid. The install it names for afterwards carries the quoted `ANOTHER_HOME` of a foreign home, so following it does not move the hooks.
+- **What does not count:** formatting, other tools' hooks, and other keys the installer does not manage.
+- **Reading only:** status reads the files and writes nothing. It opens a wrapper only if it is a regular file, and reads at most 64 KiB of it.
+
+Uninstall deletes the current wrapper once no remaining client config
+references `another-hook.sh`. Install and uninstall also clean up entries left
+by development builds from before the project was renamed (they referenced
+`wyres-hook.sh`, and Grok's file was `~/.grok/hooks/wyres.json`): install
+replaces them with current entries, and uninstall removes them.
+`another hook status` counts legacy `wyres-hook.sh` configs as installed.
+`another doctor` warns about them, and rerunning
+`another hook install --client <client>` upgrades them.
+
+Grok also executes hooks from Claude Code and Cursor config files. To keep one
+Grok event from running Another twice, those entries stand down when
+`GROK_HOOK_EVENT` is set and the Grok pack has a runnable wrapper for that
+event. A runnable `PostToolUse` wrapper only covers successful tool calls.
+Failed tool calls use the separate `PostToolUseFailure` entry. When the Grok
+pack lacks a runnable wrapper for the event, the shared entry uses the native
+Grok adapter and its canonical `agent@session` or `child.agent@session` actor.
+The default `grok@<project>` address applies only in explicit
+`--unguarded-repair` mode.
+
 Codex requires the user to review/trust new or changed hooks in `/hooks`.
 Configuration presence is not execution evidence. Another cannot grant trust,
 and does not recommend `--dangerously-bypass-hook-trust`.
@@ -69,6 +100,28 @@ independent lifetime.
 | Session end | Close the authenticated epoch and release its complete dependent scope tree immediately |
 | Late Post/failure | Record old outcome history without restoring released or expired rights |
 
+## Check it live
+
+Run `another hook status` with the home you normally use for the install.
+Use its drift list to check the configuration. For Codex, review and trust
+the installed hooks in `/hooks`. To verify execution, start a fresh client
+process from a scratch Git project with its own Another home. The installed
+wrapper honors `ANOTHER_HOME` from the client environment.
+
+```sh
+trial=$(mktemp -d) && mkdir "$trial/project" &&
+  git init -q "$trial/project" && cd "$trial/project" &&
+  export ANOTHER_HOME="$trial/state" && another init
+```
+
+From that shell, launch the client whose current hook pack you want to check.
+Ask it to create `hello.txt` with a distinctive marker using its native
+structured edit tool. End the session normally and run
+`another --json activity --since 10m` from the same shell. Check the file
+contents and look for actor registration, checkout, edit completion, lease
+release and session close. A successful Post can also record a renewal.
+Remove the scratch directory after the check.
+
 ## Runtime evidence
 
 On 30 Nov 2026, a Claude Code 2.1.332 session completed a read/write smoke in a
@@ -87,6 +140,27 @@ Pre waits 300 ms and may use another 2700 ms when SQLite remains locked, within
 a 3-second total bound. Post uses a short 50 ms store budget and may leave an
 outcome unconfirmed; it cannot extend the prior lease because of a failure.
 These are IO budgets, not lease clocks.
+
+### Earlier name-based checks
+
+**Results on 16 Nov 2026,** with Another 0.1.0 on macOS, using the former name-based ping and hold check:
+
+| Client | Result |
+|---|---|
+| Claude Code 2.1.325 | all three checks pass |
+| Codex CLI 0.169.0 | hooks already trusted under `/hooks`. The model named the ping, and session start and end were recorded. The model took its hold itself, so the edit hook found that hold and took none of its own; `PreToolUse` ran for `apply_patch`. Automatic hold acquisition by the edit hook was not verified, so this does not count as all three checks passing. |
+| Grok CLI 1.0.77 | session start, digest announcement, edit guard hold and session end all ran. A headless `grok -p` did not approve the write (even with `--permission-mode acceptEdits`), and the model did not name the ping in two runs, so delivery of the digest to the model is not confirmed for headless Grok. Check it in an interactive session. |
+| Cursor | not checked (not installed on the test machine) |
+
+**Refresh attempted on 27 Nov 2026,** with the installed Another 0.1.0 on macOS, using separate temporary projects and `ANOTHER_HOME` directories, without Herdr. These attempts used the existing user hook configuration; no hooks were installed and no client configuration or hook trust was changed. The temporary directories were removed afterwards. These attempts used the former name-based check and provide no runtime evidence for the guarded hook path.
+
+| Client | Observed result |
+|---|---|
+| Claude Code 2.1.332 | `claude -p` with `--no-session-persistence --tools Write --permission-mode acceptEdits` exited 1: `Not logged in`. Activity recorded a prompt notice for the seeded message and session end. Session start, model receipt of `PING-1`, editing and edit-hook holds were not confirmed. |
+| Codex CLI 0.171.0 | `codex exec --ephemeral --sandbox workspace-write` exited 1: `failed to initialize in-process app-server client: Operation not permitted`. No lifecycle hook activity or file creation was observed. Digest delivery, session start/end and edit-hook holds remain unchecked. |
+| Grok CLI 1.0.92 (b06756fd6256) | `grok --no-memory --no-subagents --max-turns 2 -p` exited 1: `Couldn't create session: Permission denied` (`FS_PERMISSION_DENIED`). No lifecycle hook activity or file creation was observed. Digest delivery, session start/end and edit-hook holds remain unchecked. |
+| Cursor | not checked (absent from PATH) |
+| Gemini | not checked |
 
 ## Quiet output and idle reminder
 
@@ -150,3 +224,18 @@ the experimental legacy catalogue. Its requested views are not native hook
 injections, and its advisory records cannot mint or adopt contract rights.
 It cannot mutate a minted actor by selecting its name. No installed hook uses
 it; no internal error selects it automatically.
+
+### Waiting for a held file
+
+The legacy edit guard records a wait when a hold blocks an edit. Repeat attempts
+against the same blockers use a backoff from 30 to 300 seconds. Release of the
+blocking hold or an expiry sweep rechecks the checkout, including replacement
+holds. Once every blocker clears, the waiter receives one `Hold free` inbox
+message and the wait is cleared. The notice leaves the file free for another
+agent to claim. If Another cannot record the wait, the denial says that no ping
+will follow.
+
+A legacy session end cancels the waiter's waits before it sweeps expired holds
+or releases the waiter's own holds. A remote end cancels waits only within the
+token's projects. Each cancellation records `hold.wait.finished` with reason
+`session_end`, so the next conflict starts a fresh wait. See [Path holds](HOLDS.md).

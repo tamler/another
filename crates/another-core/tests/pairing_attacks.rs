@@ -36,14 +36,8 @@ impl Node {
     fn at(dir: &Path, home: &str, name: &str) -> Node {
         let home = dir.join(home);
         let (clock, _) = Clock::manual(T0);
-        let store = Store::open_with_clock(&home, clock)
-            .unwrap()
-            .unguarded_repair();
-        store.set_node_name(name).unwrap();
-        Node {
-            store,
-            db: home.join(DB_FILE),
-        }
+        let test_support::Node { store, db } = test_support::Node::open_repair(&home, name, clock);
+        Node { store, db }
     }
 
     fn new(dir: &Path, name: &str) -> Node {
@@ -92,7 +86,7 @@ impl Node {
             let mut stmt = conn
                 .prepare(&format!("SELECT * FROM {table} ORDER BY 1"))
                 .unwrap();
-            let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+            let names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
             let mut found = stmt.query([]).unwrap();
             while let Some(row) = found.next().unwrap() {
                 let mut line = table.to_string();
@@ -309,10 +303,7 @@ fn new_key() -> (String, String) {
 }
 
 fn pair_with(hub: &Node, spoke: &Node, perms: &[Perm]) {
-    let (code, _) = invite(hub, perms);
-    let (invite, req) = spoke.store.prepare_join(&code).unwrap();
-    let resp = hub.store.accept_pairing(&req).unwrap();
-    spoke.store.complete_join(&invite, &resp).unwrap();
+    test_support::pair(&hub.store, &spoke.store, perms);
 }
 
 fn pair(hub: &Node, spoke: &Node) {

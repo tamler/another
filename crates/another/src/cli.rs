@@ -107,6 +107,10 @@ pub enum Command {
         /// (Both run only on a loopback server without --auth.)
         #[arg(long)]
         no_wake: bool,
+        /// Deliver no alerts to subscriptions (docs/ALERTS.md). Alerts run only on a loopback
+        /// server without --auth.
+        #[arg(long)]
+        no_alerts: bool,
         /// Seconds between checks for messages that can wake idle Herdr agents.
         #[arg(long, default_value_t = 2)]
         wake_secs: u64,
@@ -457,6 +461,13 @@ pub enum Command {
     /// The work queue: propose items, admit them, take the next one, record its result.
     #[command(subcommand)]
     Queue(crate::queue_cli::QueueCmd),
+    /// Subscribe to events, delivered to a signed webhook (public beta; docs/ALERTS.md).
+    #[command(subcommand)]
+    Subscribe(crate::alerts_cli::SubscribeCmd),
+    /// Emit facts from outside Another (lane receipts, review verdicts, pull request CI)
+    /// for subscriptions, and manage emitter keys (docs/ALERTS.md).
+    #[command(subcommand)]
+    Event(crate::alerts_cli::EventCmd),
     /// Install, remove or run client hook packs.
     #[command(subcommand)]
     Hook(HookCmd),
@@ -1127,8 +1138,26 @@ fn cli_hint(code: &str, message: &str) -> Option<&'static str> {
 
 fn init_tracing(serving: bool, log_file: Option<&Path>) {
     let default = if serving { "info" } else { "warn" };
-    let filter = tracing_subscriber::EnvFilter::try_from_env("ANOTHER_LOG")
+    use tracing_subscriber::filter::FilterExt;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
+    let user = tracing_subscriber::EnvFilter::try_from_env("ANOTHER_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
+    // The HTTP client logs each request's full URL at debug and trace, and a webhook or
+    // peer URL can carry a token in its path or query. Its log stops at warn whatever
+    // ANOTHER_LOG asks for: this filter is applied after the user's, so no directive,
+    // however specific its module, can let those events through.
+    let http_capped = tracing_subscriber::filter::filter_fn(|meta| {
+        let target = meta.target();
+        let http = ["ureq", "ureq_proto"].iter().any(|krate| {
+            target
+                .strip_prefix(krate)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        });
+        !http || *meta.level() <= tracing::Level::WARN
+    });
+    let filter = user.and(http_capped);
     if let Some(path) = log_file {
         let opened = path
             .parent()
@@ -1141,10 +1170,13 @@ fn init_tracing(serving: bool, log_file: Option<&Path>) {
             });
         match opened {
             Ok(file) => {
-                let _ = tracing_subscriber::fmt()
-                    .with_env_filter(filter)
-                    .with_writer(std::sync::Mutex::new(file))
-                    .with_ansi(false)
+                let _ = tracing_subscriber::registry()
+                    .with(
+                        tracing_subscriber::fmt::layer()
+                            .with_writer(std::sync::Mutex::new(file))
+                            .with_ansi(false)
+                            .with_filter(filter),
+                    )
                     .try_init();
                 return;
             }
@@ -1156,10 +1188,13 @@ fn init_tracing(serving: bool, log_file: Option<&Path>) {
     }
     // Colour only on a terminal: the daemon's log is a file under launchd and systemd.
     use std::io::IsTerminal;
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::stderr().is_terminal())
+                .with_filter(filter),
+        )
         .try_init();
 }
 
@@ -1199,11 +1234,13 @@ fn abs(path: &Path) -> anyhow::Result<String> {
 /// so a symlinked spelling names the same project instead of registering a second one. A
 /// project already registered under the spelling as given, and not under the resolved one
 /// (rows from before paths were resolved), keeps its row.
-fn project_dir(store: &Store, path: &Path) -> anyhow::Result<String> {
+pub(crate) fn project_dir(store: &Store, path: &Path) -> anyhow::Result<String> {
     let given = abs(path)?;
-    let real = hooks::resolve_existing(Path::new(&given))
-        .to_string_lossy()
-        .into_owned();
+    // Without Windows' `\\?\` verbatim prefix, which canonicalizing adds and no client
+    // sends: the store rewrites separators to `/`, and a verbatim path does not accept them.
+    let real = crate::bin_path::strip_win32_verbatim(
+        &hooks::resolve_existing(Path::new(&given)).to_string_lossy(),
+    );
     if real != given && store.project(&real).is_err() && store.project(&given).is_ok() {
         return Ok(given);
     }
@@ -1246,14 +1283,9 @@ fn board_command(
     limit: u32,
 ) -> anyhow::Result<ExitCode> {
     let store = open_read_only(home, Duration::from_secs(5))?;
-    let since_ms = match Since::parse(since, store.now())? {
-        Since::Time(t) => t,
-        Since::After(_) => anyhow::bail!(
-            "board --since takes bare seconds like 3600, a duration like 24h or an RFC 3339 time, not an event id"
-        ),
-    };
+    let since_ms = Since::parse_time(since, store.now())?;
     let project = match project {
-        Some(p) if looks_like_path(p) => Some(abs(Path::new(p))?),
+        Some(p) if looks_like_path(p) => Some(project_dir(&store, Path::new(p))?),
         Some(p) => Some(p.to_string()),
         None => None,
     };
@@ -1262,6 +1294,7 @@ fn board_command(
         since_ms: Some(since_ms),
         limit,
         confined: false,
+        scope: None,
     })?;
     Ok(emit(json, &board, output::board))
 }
@@ -1284,7 +1317,7 @@ fn project_key(store: &Store, actor: &str, project: Option<String>) -> anyhow::R
 /// its literal directory part is resolved and the pattern kept (`alias/**` with
 /// `alias -> src` becomes `src/**`). Paths that resolve outside the project are passed on
 /// as given.
-fn resolve_hold_paths(store: &Store, project: &str, paths: Vec<String>) -> Vec<String> {
+pub(crate) fn resolve_hold_paths(store: &Store, project: &str, paths: Vec<String>) -> Vec<String> {
     let Ok(p) = store.project(project) else {
         return paths;
     };
@@ -1546,6 +1579,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         no_dashboard,
         sweep_secs,
         no_wake,
+        no_alerts,
         wake_secs,
         log_file: _,
     } = &cli.command
@@ -1576,6 +1610,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         let oauth = match public_url {
             Some(url) => Some(crate::oauth_http::parse_public_url(url)?),
             None => None,
+        };
+        let alerts_home = if *auth || *no_alerts || *federation {
+            None
+        } else {
+            Some(match home {
+                Some(h) => h.to_path_buf(),
+                None => another_core::default_home()?,
+            })
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1608,6 +1650,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     // remote peers (`--auth`), so two servers never wake the same agent.
                     push_every: (!*auth && !*no_wake)
                         .then(|| Duration::from_secs((*wake_secs).max(1))),
+                    // Alerts too: one dispatcher, on the local daemon.
+                    alerts_home: alerts_home.clone(),
                 };
                 crate::serve::serve_http(store, bind, opts, every).await
             }
@@ -1890,6 +1934,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             | HoldCmd::RequestRelease { .. },
         ) => true,
         Command::Queue(cmd) => crate::queue_cli::requires_actor(cmd),
+        Command::Subscribe(cmd) => crate::alerts_cli::requires_actor(cmd),
         _ => false,
     };
     if requires_actor && !cli.unguarded_repair {
@@ -1904,7 +1949,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     | crate::queue_cli::QueueCmd::Edit { .. }
                     | crate::queue_cli::QueueCmd::Release { .. }
             )
-        ) {
+        ) || matches!(cli.command, Command::Subscribe(_))
+        {
             message.push_str(
                 ". To act as the owner at a terminal, add --owner (it asks you to type yes)",
             );
@@ -1965,7 +2011,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             model,
             description,
         }) => {
-            let project = project.as_deref().map(abs).transpose()?;
+            // Resolved like every other project path, so the spelling used here (a
+            // symlink, a Windows short name) names the project MCP and hooks name.
+            let project = project
+                .as_deref()
+                .map(|p| project_dir(&store, Path::new(p)))
+                .transpose()?;
             let a = store.register_agent(RegisterAgent {
                 name,
                 program: program.parse::<Program>()?,
@@ -2716,6 +2767,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
         Command::Queue(cmd) => crate::queue_cli::run(&store, cmd, json)?,
+        Command::Subscribe(cmd) => {
+            crate::alerts_cli::run_subscribe(&store, &another_home()?, cmd, json)?
+        }
+        Command::Event(cmd) => crate::alerts_cli::run_event(&store, &another_home()?, cmd, json)?,
         Command::Audit { limit } => {
             let entries = store.audit_log(limit)?;
             emit(json, &entries, |e| output::audit(e))
@@ -2955,15 +3010,16 @@ fn hook_command(
             let rows: Vec<output::HookStatus> = Client::ALL
                 .iter()
                 .map(|c| {
-                    let path = c.config_path(&env.home);
-                    let installed =
-                        std::fs::read_to_string(&path).is_ok_and(|t| t.contains(hooks::MARKER));
+                    let config = c.installed_configs(&env.home).next();
+                    let installed = config.is_some();
+                    let path = config.map_or_else(|| c.config_path(&env.home), |(path, _)| path);
                     output::HookStatus {
                         client: c.as_str().to_string(),
                         installed,
                         config: path.display().to_string(),
                         trust_note: (*c == Client::Codex).then_some(hooks::CODEX_TRUST_NOTE),
                         note: installed.then(|| missing_bin.clone()).flatten(),
+                        drift: hooks::drift(&env, *c),
                     }
                 })
                 .collect();

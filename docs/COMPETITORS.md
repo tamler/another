@@ -1,6 +1,6 @@
 # Competitors
 
-Status: reviewed by the project owner, 17 Nov 2026. Read-only review from public pages, repositories and directory listings retrieved on 17 Nov 2026. Nobody installed or ran these tools, so every statement about them is what their own material says, not observed behaviour. "Unverified" marks a point the public material does not settle. Scope ids (M1 to M10, N1 to N5) refer to [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md); principles refer to [VISION.md](VISION.md).
+Status: reviewed by the project owner, 17 Nov 2026. Read-only review from public pages, repositories and directory listings retrieved on 17 Nov 2026. Nobody installed or ran these tools, so every statement about them is what their own material says, not observed behaviour. "Unverified" marks a point the public material does not settle. Scope ids (M1 to M12, N1 to N5) refer to [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md); principles refer to [VISION.md](VISION.md).
 
 Another's column describes `main` today. Where a capability is in the v0.1.0 scope but not built, the cell says so.
 

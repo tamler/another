@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::actor_leases::JoinedMutation;
 use crate::{
     ActorProof, CheckoutRight, EditOutcome, Error, LeaseRef, ParticipantProof, Result, Store,
 };
@@ -104,6 +105,20 @@ pub enum AgentOperation {
         outcome: EditOutcome,
     },
     Activity {
+        actor: ActorProof,
+    },
+    Heartbeat {
+        actor: ActorProof,
+    },
+    SetStatus {
+        actor: ActorProof,
+        status: String,
+    },
+    SetWork {
+        actor: ActorProof,
+        work: Option<String>,
+    },
+    Progress {
         actor: ActorProof,
     },
     SessionEnd {
@@ -448,11 +463,31 @@ impl Store {
                 outcome,
             } => serde_json::to_value(self.complete_actor_edit(&actor, &call_id, outcome)?)?,
             AgentOperation::Activity { actor } => json!({"reminder": self.actor_activity(&actor)?}),
+            AgentOperation::Heartbeat { actor } => {
+                self.apply_joined_mutation(&actor, Some(id), JoinedMutation::Heartbeat)?;
+                json!({})
+            }
+            AgentOperation::SetStatus { actor, status } => {
+                self.apply_joined_mutation(&actor, Some(id), JoinedMutation::Status(&status))?;
+                json!({})
+            }
+            AgentOperation::SetWork { actor, work } => {
+                self.apply_joined_mutation(
+                    &actor,
+                    Some(id),
+                    JoinedMutation::Work(work.as_deref()),
+                )?;
+                json!({})
+            }
+            AgentOperation::Progress { actor } => {
+                self.apply_joined_mutation(&actor, Some(id), JoinedMutation::Progress)?;
+                json!({})
+            }
             AgentOperation::SessionEnd { actor } => {
                 json!({"released": self.end_actor_session(&actor, id)?})
             }
             AgentOperation::Status => {
-                json!({"actors": self.contract_actors()?, "leases": self.right_leases()?, "operations": self.actor_operations()?, "cursor": crate::CURSOR_COVERAGE})
+                json!({"actors": self.contract_actors()?, "joined_actors": self.joined_actors()?, "leases": self.right_leases()?, "operations": self.actor_operations()?, "cursor": crate::CURSOR_COVERAGE})
             }
         };
         let mut reply = json!({"contract": "another.agent/1", "major": 1, "minor": 0, "request_id": request.request_id, "authority_now": self.now(), "reminder": reminder, "result": result});

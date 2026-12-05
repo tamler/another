@@ -114,7 +114,7 @@ impl Node {
             let mut stmt = conn
                 .prepare(&format!("SELECT * FROM {table} ORDER BY 1"))
                 .unwrap();
-            let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+            let names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
             let mut found = stmt.query([]).unwrap();
             while let Some(row) = found.next().unwrap() {
                 let mut line = table.to_string();
@@ -279,11 +279,7 @@ fn new_key() -> (String, String) {
 }
 
 fn pair_with(hub: &Node, spoke: &Node, perms: &[Perm]) -> Value {
-    let (code, decoded) = invite(hub, perms);
-    let (invite, req) = spoke.store.prepare_join(&code).unwrap();
-    let resp = hub.store.accept_pairing(&req).unwrap();
-    spoke.store.complete_join(&invite, &resp).unwrap();
-    decoded
+    decode(&test_support::pair(&hub.store, &spoke.store, perms))
 }
 
 fn pair(hub: &Node, spoke: &Node) -> Value {

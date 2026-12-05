@@ -50,6 +50,9 @@ pub struct HttpOptions {
     /// mail). `None` turns off every transport call; only the local loopback daemon should
     /// run one.
     pub push_every: Option<Duration>,
+    /// Run the alert dispatcher on this home (docs/ALERTS.md). `None` delivers no alerts;
+    /// only the local loopback daemon without auth should run one.
+    pub alerts_home: Option<std::path::PathBuf>,
 }
 
 /// Resolve a bind address and refuse anything that is not loopback.
@@ -117,6 +120,8 @@ pub fn spawn_sweeper(store: Store, every: Duration, ct: CancellationToken) {
 
 /// How often the waker also drops wake targets and session rows that have aged out.
 const PRUNE_EVERY: Duration = Duration::from_secs(600);
+/// How often the daemon runs the alert dispatcher.
+const ALERT_EVERY: Duration = Duration::from_secs(2);
 
 /// Run the waker (see [`crate::wake::Waker`]): the transport sweep when it is due, the
 /// wake pass, and periodic pruning, on one task until cancelled. Each pass runs on the
@@ -486,6 +491,12 @@ pub async fn serve_http(
             "another: push delivery on: idle Herdr agents with new messages are woken (every {}s)",
             every.as_secs().max(1)
         );
+    }
+    if let Some(home) = &opts.alerts_home {
+        if addr.ip().is_loopback() && !opts.auth {
+            crate::alerts_cli::spawn_alerter(store.clone(), home.clone(), ALERT_EVERY, ct.clone());
+            eprintln!("another: alert delivery on (beta): subscriptions in another subscribe list");
+        }
     }
     let local = listener.local_addr()?;
     opts.bound_port = local.port();
