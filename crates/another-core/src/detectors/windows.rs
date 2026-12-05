@@ -24,9 +24,8 @@ use windows_sys::Win32::System::Threading::{
     OpenProcessToken, ALL_PROCESSOR_GROUPS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 
-use super::command::{exe_name, verb};
+use super::command::{command_hash, exe_name, verb};
 use super::{HostSample, ProcSample};
-use crate::crypto::sha256_hex;
 
 /// A handle closed when dropped.
 struct Owned(HANDLE);
@@ -210,11 +209,21 @@ fn user_of(process: HANDLE) -> Option<Vec<u8>> {
     {
         return None;
     }
-    // SAFETY: the call filled a TOKEN_USER at the start of buf, whose SID lies in buf.
+    // SAFETY: the call filled a TOKEN_USER at the start of buf.
     let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    // SAFETY: sid is a valid SID.
+    // The SID must lie inside buf, past the TOKEN_USER, before it is read.
+    let start = buf.as_ptr() as usize;
+    let end = start + len as usize;
+    let at = sid as usize;
+    if sid.is_null() || at < start + size_of::<TOKEN_USER>() || at >= end {
+        return None;
+    }
+    // SAFETY: sid points inside the filled buffer.
     let sid_len = unsafe { GetLengthSid(sid) } as usize;
-    // SAFETY: the SID is sid_len bytes long.
+    if sid_len == 0 || sid_len > end - at {
+        return None;
+    }
+    // SAFETY: the SID is sid_len bytes long and lies inside buf.
     Some(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), sid_len) }.to_vec())
 }
 
@@ -297,21 +306,30 @@ fn one(entry: &PROCESSENTRY32W, me: &[u8]) -> Option<ProcSample> {
         .position(|c| *c == 0)
         .unwrap_or(entry.szExeFile.len());
     let image = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
-    let command = command
-        .map(|c| String::from_utf16_lossy(&c))
-        .unwrap_or_default();
+    let (verb, command_hash) = command_fields(command.as_deref());
     Some(ProcSample {
         pid,
         ppid: entry.th32ParentProcessID,
         started: ticks(created),
         exe: exe_name(&image),
-        verb: verb(second_word(&command)),
-        command_hash: sha256_hex(command.as_bytes()),
+        verb,
+        command_hash,
         cwd,
         rss_bytes: rss,
         // FILETIME durations count 100-nanosecond intervals.
         cpu_seconds: ticks(kernel).saturating_add(ticks(user)) as f64 / 1e7,
     })
+}
+
+/// The verb and the command hash from a command line read from the parameter block. A
+/// command line that could not be read is unknown: no verb and an empty hash, so the
+/// process is never counted as a duplicate even when its directory was read.
+fn command_fields(command: Option<&[u16]>) -> (Option<String>, String) {
+    let command = command.map(String::from_utf16_lossy).unwrap_or_default();
+    (
+        verb(second_word(&command)),
+        command_hash(command.as_bytes()),
+    )
 }
 
 /// The second word of a Windows command line. The first is the program, which may be
@@ -415,21 +433,27 @@ mod peb {
         if status < 0 || info.PebBaseAddress.is_null() {
             return (None, None);
         }
-        let Some(params) = read::<usize>(
-            process,
-            info.PebBaseAddress as usize + PEB_PROCESS_PARAMETERS,
-        )
-        .filter(|p| *p != 0) else {
+        // The addresses come from the other process's memory: never let them wrap.
+        let Some(params) = (info.PebBaseAddress as usize)
+            .checked_add(PEB_PROCESS_PARAMETERS)
+            .and_then(|at| read::<usize>(process, at))
+            .filter(|p| *p != 0)
+        else {
             return (None, None);
         };
-        let command = read_string(process, params + PARAMS_COMMAND_LINE);
-        let cwd = read_string(process, params + PARAMS_CURRENT_DIRECTORY).map(|mut w| {
-            // The directory ends in a backslash; drop it unless it is a drive root.
-            if w.len() > 3 && w.last() == Some(&u16::from(b'\\')) {
-                w.pop();
-            }
-            PathBuf::from(OsString::from_wide(&w))
-        });
+        let command = params
+            .checked_add(PARAMS_COMMAND_LINE)
+            .and_then(|at| read_string(process, at));
+        let cwd = params
+            .checked_add(PARAMS_CURRENT_DIRECTORY)
+            .and_then(|at| read_string(process, at))
+            .map(|mut w| {
+                // The directory ends in a backslash; drop it unless it is a drive root.
+                if w.len() > 3 && w.last() == Some(&u16::from(b'\\')) {
+                    w.pop();
+                }
+                PathBuf::from(OsString::from_wide(&w))
+            });
         (command, cwd)
     }
 }
@@ -446,7 +470,16 @@ mod peb {
 
 #[cfg(test)]
 mod tests {
-    use super::second_word;
+    use super::{command_fields, second_word};
+
+    #[test]
+    fn an_unread_command_line_leaves_the_command_unknown() {
+        assert_eq!(command_fields(None), (None, String::new()));
+        let line: Vec<u16> = r"C:\bin\cargo.exe test".encode_utf16().collect();
+        let (verb, hash) = command_fields(Some(&line));
+        assert_eq!(verb.as_deref(), Some("test"));
+        assert_eq!(hash.len(), 64);
+    }
 
     #[test]
     fn second_word_skips_a_quoted_program() {

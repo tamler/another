@@ -1,6 +1,20 @@
 //! The fields the macOS and Windows probes derive from a command line, the same way the
 //! Linux probe derives them from `/proc/<pid>/cmdline`.
 
+use crate::crypto::sha256_hex;
+
+/// The hash of a whole command line, or an empty string when the command line could not
+/// be read. An unread command line is unknown, not empty: hashing nothing would give every
+/// such process the same hash, so unrelated jobs in one directory would look like
+/// duplicates. Duplicate detection skips an empty hash.
+pub(super) fn command_hash(cmdline: &[u8]) -> String {
+    if cmdline.is_empty() {
+        String::new()
+    } else {
+        sha256_hex(cmdline)
+    }
+}
+
 /// The executable's file name from its first argument: the last path component, without
 /// `.exe` on Windows.
 pub(super) fn exe_name(first: &str) -> String {
@@ -29,7 +43,17 @@ pub(super) fn verb(second: Option<&str>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{exe_name, verb};
+    use super::{command_hash, exe_name, verb};
+
+    #[test]
+    fn an_unread_command_line_has_no_hash() {
+        assert_eq!(command_hash(b""), "");
+        assert_eq!(command_hash(b"cargo\0test\0").len(), 64);
+        assert_ne!(
+            command_hash(b"cargo\0test\0"),
+            command_hash(b"cargo\0build\0")
+        );
+    }
 
     #[test]
     fn exe_name_is_the_file_name() {

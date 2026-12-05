@@ -7,14 +7,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use super::command::{exe_name, verb};
+use super::command::{command_hash, exe_name, verb};
 use super::{HostSample, ProcSample};
-use crate::crypto::sha256_hex;
 
 pub fn host() -> Option<HostSample> {
     let mut loads = [0f64; 3];
     // SAFETY: the buffer holds the three values asked for.
-    if unsafe { libc::getloadavg(loads.as_mut_ptr(), 3) } < 1 {
+    if unsafe { libc::getloadavg(loads.as_mut_ptr(), 3) } < 1
+        || !loads[0].is_finite()
+        || loads[0] < 0.0
+    {
         return None;
     }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -53,7 +55,7 @@ pub fn host() -> Option<HostSample> {
         memory_percent,
         swap_percent: swap
             .filter(|s| s.xsu_total > 0)
-            .map(|s| s.xsu_used as f64 / s.xsu_total as f64 * 100.0),
+            .map(|s| (s.xsu_used as f64 / s.xsu_total as f64 * 100.0).clamp(0.0, 100.0)),
     })
 }
 
@@ -98,24 +100,18 @@ fn one(pid: libc::pid_t, me: libc::uid_t) -> Option<ProcSample> {
         return None;
     }
     let block = procargs(pid).unwrap_or_default();
-    let args = parse_procargs(&block);
-    let first = args
-        .first()
-        .map(|a| String::from_utf8_lossy(a).into_owned());
+    let (first, verb, command_hash) = command_fields(&parse_procargs(&block));
     let exe = match first {
         Some(a) => exe_name(&a),
-        // SAFETY: pbi_comm is a NUL-terminated name the kernel filled in.
-        None => unsafe { CStr::from_ptr(info.pbsd.pbi_comm.as_ptr()) }
-            .to_string_lossy()
-            .into_owned(),
+        None => {
+            let comm = &info.pbsd.pbi_comm;
+            // SAFETY: pbi_comm is a contiguous array of c_char, viewed as bytes.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(comm.as_ptr().cast::<u8>(), comm.len()) };
+            let name = CStr::from_bytes_until_nul(bytes).map_or(bytes, CStr::to_bytes);
+            String::from_utf8_lossy(name).into_owned()
+        }
     };
-    let second = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned());
-    // The same shape as Linux `/proc/<pid>/cmdline`: each argument ends in a NUL.
-    let mut cmdline = Vec::new();
-    for a in &args {
-        cmdline.extend_from_slice(a);
-        cmdline.push(0);
-    }
     let task = info.ptinfo;
     let ticks = task.pti_total_user.saturating_add(task.pti_total_system);
     Some(ProcSample {
@@ -127,8 +123,8 @@ fn one(pid: libc::pid_t, me: libc::uid_t) -> Option<ProcSample> {
             .saturating_mul(1_000_000)
             .saturating_add(info.pbsd.pbi_start_tvusec),
         exe,
-        verb: verb(second.as_deref()),
-        command_hash: sha256_hex(&cmdline),
+        verb,
+        command_hash,
         cwd: cwd(pid),
         rss_bytes: task.pti_resident_size,
         cpu_seconds: ticks as f64 * tick_nanos() / 1e9,
@@ -156,10 +152,7 @@ fn cwd(pid: libc::pid_t) -> Option<PathBuf> {
     let raw = &info.pvi_cdir.vip_path;
     // SAFETY: the path is a contiguous array of c_char, viewed as bytes.
     let bytes = unsafe {
-        std::slice::from_raw_parts(
-            raw.as_ptr().cast::<u8>(),
-            size_of::<[[libc::c_char; 32]; 32]>(),
-        )
+        std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), std::mem::size_of_val(raw))
     };
     let path = CStr::from_bytes_until_nul(bytes).ok()?.to_bytes();
     (!path.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
@@ -168,30 +161,7 @@ fn cwd(pid: libc::pid_t) -> Option<PathBuf> {
 /// The raw `KERN_PROCARGS2` block of `pid`: the argument count, the executable path,
 /// then the arguments and the environment.
 fn procargs(pid: libc::pid_t) -> Option<Vec<u8>> {
-    let max = *ARGMAX.get_or_init(|| {
-        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
-        let mut value: c_int = 0;
-        let mut len = size_of::<c_int>();
-        // SAFETY: value and len describe one writable c_int.
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                2,
-                (&raw mut value).cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 {
-            usize::try_from(value).unwrap_or(0)
-        } else {
-            0
-        }
-    });
-    if max == 0 {
-        return None;
-    }
+    let max = argmax()?;
     let mut buf = vec![0u8; max];
     let mut len = buf.len();
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
@@ -213,7 +183,48 @@ fn procargs(pid: libc::pid_t) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-static ARGMAX: OnceLock<usize> = OnceLock::new();
+/// The kernel's largest argument block, asked for until one call succeeds. A failed call
+/// is not cached, so one failure does not hide every later command line.
+fn argmax() -> Option<usize> {
+    static ARGMAX: OnceLock<usize> = OnceLock::new();
+    if let Some(max) = ARGMAX.get() {
+        return Some(*max);
+    }
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    let mut value: c_int = 0;
+    let mut len = size_of::<c_int>();
+    // SAFETY: value and len describe one writable c_int.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&raw mut value).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let max = usize::try_from(value).ok().filter(|m| rc == 0 && *m > 0)?;
+    Some(*ARGMAX.get_or_init(|| max))
+}
+
+/// The first argument, the verb and the command hash from the arguments of a
+/// `KERN_PROCARGS2` block. No arguments (the block could not be read) means the command
+/// line is unknown: no first argument, no verb and an empty hash, so the process is never
+/// counted as a duplicate.
+fn command_fields(args: &[&[u8]]) -> (Option<String>, Option<String>, String) {
+    let first = args
+        .first()
+        .map(|a| String::from_utf8_lossy(a).into_owned());
+    let second = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned());
+    // The same shape as Linux `/proc/<pid>/cmdline`: each argument ends in a NUL.
+    let mut cmdline = Vec::new();
+    for a in args {
+        cmdline.extend_from_slice(a);
+        cmdline.push(0);
+    }
+    (first, verb(second.as_deref()), command_hash(&cmdline))
+}
 
 /// The arguments in a `KERN_PROCARGS2` block. The environment after them is never read.
 fn parse_procargs(buf: &[u8]) -> Vec<&[u8]> {
@@ -276,7 +287,7 @@ fn sysctl_by_name<T: Copy>(name: &CStr) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_procargs;
+    use super::{command_fields, parse_procargs};
 
     #[test]
     fn procargs_skip_the_path_and_padding_and_stop_before_the_environment() {
@@ -285,5 +296,23 @@ mod tests {
         assert_eq!(parse_procargs(&buf), vec![&b"cargo"[..], &b"test"[..]]);
         assert!(parse_procargs(b"\x01\0").is_empty());
         assert!(parse_procargs(&[]).is_empty());
+    }
+
+    #[test]
+    fn an_unread_argument_block_leaves_the_command_unknown() {
+        // procargs failed: the block is empty, so there are no arguments.
+        let (first, verb, hash) = command_fields(&parse_procargs(&[]));
+        assert_eq!((first, verb, hash), (None, None, String::new()));
+    }
+
+    #[test]
+    fn a_read_argument_block_is_hashed() {
+        let mut block = 2i32.to_ne_bytes().to_vec();
+        block.extend_from_slice(b"/usr/bin/make\0\0\0make\0all\0HOME=/x\0");
+        let args = parse_procargs(&block);
+        let (first, verb, hash) = command_fields(&args);
+        assert_eq!(first.as_deref(), Some("make"));
+        assert_eq!(verb.as_deref(), Some("all"));
+        assert_eq!(hash.len(), 64);
     }
 }

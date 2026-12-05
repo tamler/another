@@ -123,7 +123,7 @@ The summary names the actor, how long the condition has lasted, and the limit in
 
 The detectors look at the processes of the user Another runs as, whatever started them: Herdr, a terminal, cron or an agent. A process is attributed to an agent when its working directory is inside a project where exactly one agent is registered and live; otherwise the alert names the project if there is one, and always the directory and pid.
 
-A duplicate is the same command line (compared by hash, never stored) running more than once with the same working directory, for executables listed in `duplicate_jobs` (by default `cargo`, `pytest`, `npm`, `pnpm`, `yarn`, `bun`, `go` and `make`). A process started by another copy of the same command counts as part of that run.
+A duplicate is the same command line (compared by hash, never stored) running more than once with the same working directory, for executables listed in `duplicate_jobs` (by default `cargo`, `pytest`, `npm`, `pnpm`, `yarn`, `bun`, `go` and `make`). A process started by another copy of the same command counts as part of that run. A process whose command line cannot be read is never counted as a duplicate, even when its name and directory are known.
 
 ### Linux, macOS and Windows
 
@@ -144,8 +144,9 @@ The process and host detectors read each system through its own interfaces. The 
 Differences to know:
 
 - **Windows has no load average.** The load figure is the share of all cores busy since the last sample times the number of cores, plus the threads waiting for a core, smoothed with the same one-minute decay as a Unix load average. A fully busy host with nothing waiting reads 1.0 per core, so the default 3.0 per core needs a long run queue, as it does on Linux. The first sample in a process measures a 250 ms window.
+- **macOS command line.** It comes from `KERN_PROCARGS2`. Where macOS refuses that for a process, the name falls back to the kernel's short process name and the process is never counted as a duplicate.
 - **macOS swap grows on demand.** Swap files are added as needed, so the percent is of the swap that exists now, not of a fixed size. A host that has just started swapping can read high.
-- **Windows directory and command line.** These come from reading the process's own parameter block, which needs query and memory-read access to it. A process that does not grant that (an elevated process seen from a normal session) and 32-bit processes on 64-bit Windows have no directory or command line, so they are never counted as duplicates or attributed to an agent.; where Windows lets Another query them at all, their memory and CPU are still measured.
+- **Windows directory and command line.** These come from reading the process's own parameter block, which needs query and memory-read access to it. A process that does not grant that (an elevated process seen from a normal session) and 32-bit processes on 64-bit Windows have no directory or command line, so they are never counted as duplicates or attributed to an agent. When the directory is read but the command line is not, the process is attributed but still never counted as a duplicate; where Windows lets Another query them at all, their memory and CPU are still measured.
 - **Detectors still only read.** On every system processes are opened for query and read access only; nothing is killed, signalled, suspended or given a new priority.
 
 ### Settings

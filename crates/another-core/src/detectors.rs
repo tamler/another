@@ -260,7 +260,8 @@ pub struct ProcSample {
     /// `cargo test`), for the summary.
     pub verb: Option<String>,
     /// A hash of the whole command line, to tell identical runs apart from others. The
-    /// command line itself is never stored or sent: it can carry tokens.
+    /// command line itself is never stored or sent: it can carry tokens. Empty when the
+    /// command line could not be read: such a process is never counted as a duplicate.
     pub command_hash: String,
     pub cwd: Option<PathBuf>,
     pub rss_bytes: u64,
@@ -827,6 +828,10 @@ fn duplicate_readings(
     let mut groups: BTreeMap<(String, PathBuf), Vec<&ProcSample>> = BTreeMap::new();
     for p in procs {
         let Some(cwd) = &p.cwd else { continue };
+        // An unread command line is unknown, not a match for every other unread one.
+        if p.command_hash.is_empty() {
+            continue;
+        }
         if cfg.duplicate_jobs.iter().any(|j| j == &p.exe) {
             groups
                 .entry((p.command_hash.clone(), cwd.clone()))
