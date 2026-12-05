@@ -224,7 +224,7 @@ def assert_conflict(
         fail(f"{label} did not receive the expected held-subject conflict")
 
 
-def verify_sidecar(archive: Path) -> None:
+def verify_sidecar(archive: Path) -> str:
     sidecar = archive.with_name(archive.name + ".sha256")
     try:
         lines = sidecar.read_text(encoding="ascii").splitlines()
@@ -239,6 +239,7 @@ def verify_sidecar(archive: Path) -> None:
     if digest.lower() != match.group(1).lower():
         fail("archive SHA-256 does not match its sidecar")
     print("PASS: exact sidecar and SHA-256")
+    return digest
 
 
 def safe_member(name: str, root: str, filename: str) -> bool:
@@ -388,20 +389,12 @@ def main() -> None:
         fail("usage: e2e-release-archive.py TARGET DIST_DIR")
     target = sys.argv[1]
     extension, binary_name = TARGETS[target]
-    ref = os.environ.get("GITHUB_REF", "")
-    version = (
-        os.environ.get("GITHUB_REF_NAME", "") if ref.startswith("refs/tags/v") else "dev"
-    )
-    if ref.startswith("refs/tags/v"):
-        version = version.removeprefix("v")
-    if not version or "/" in version or "\\" in version:
-        fail(f"invalid artifact version {version!r}")
-    archive = Path(sys.argv[2]) / f"another-{version}-{target}{extension}"
-    if not archive.is_file():
-        fail(f"expected artifact is missing: {archive.name}")
     with Path("Cargo.toml").open("rb") as manifest:
         crate_version = tomllib.load(manifest)["workspace"]["package"]["version"]
-    verify_sidecar(archive)
+    archive = Path(sys.argv[2]) / f"another-{crate_version}-{target}{extension}"
+    if not archive.is_file():
+        fail(f"expected artifact is missing: {archive.name}")
+    digest = verify_sidecar(archive)
     with tempfile.TemporaryDirectory(prefix="another-archive-e2e-") as temp:
         scratch = Path(temp)
         binary = extract_verified(archive, target, binary_name, scratch).resolve()
@@ -447,6 +440,9 @@ def main() -> None:
         if any(trial_temp.iterdir()):
             fail("tester handoff left temporary data after an unsuccessful run")
         print("PASS: tester handoff and missing-binary failure")
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(summary).open("a", encoding="utf-8") as output:
+            output.write(f"Verified archive SHA-256\n\n```text\n{digest}  {archive.name}\n```\n")
     print("PASS: packaged archive consumption")
 
 

@@ -56,22 +56,25 @@ jobs:
             musl: true
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Check tag matches crate version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Resolve archive version and check release tag
+        id: archive
         shell: bash
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          crate_version=$(cargo pkgid -p another | sed 's/.*[#@]//')
-          if [[ "$crate_version" != "$version" ]]; then
+          crate_version=$(cargo pkgid --locked -p another | sed 's/.*[#@]//')
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$crate_version" != "${GITHUB_REF_NAME#v}" ]]; then
             echo "tag $GITHUB_REF_NAME does not match the crate version $crate_version" >&2
             exit 1
           fi
+          echo "version=$crate_version" >> "$GITHUB_OUTPUT"
 
       - name: Install musl tools
         if: matrix.musl
@@ -107,13 +110,10 @@ jobs:
       - name: Package
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          ARCHIVE_VERSION: ${{ steps.archive.outputs.version }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="dev"
-          fi
-          name="another-${version}-${{ matrix.target }}"
+          name="another-${ARCHIVE_VERSION}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp "target/${{ matrix.target }}/release/another" "dist/$name/"
           # Apache-2.0 section 4(d): redistributions carry the NOTICE file.
@@ -134,13 +134,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          ARCHIVE_VERSION: ${{ steps.archive.outputs.version }}
           TARGET: ${{ matrix.target }}
         run: |
-          $version = 'dev'
-          if ($env:GITHUB_REF.StartsWith('refs/tags/v')) {
-            $version = $env:GITHUB_REF_NAME.Substring(1)
-          }
-          $name = "another-$version-$env:TARGET"
+          $name = "another-${env:ARCHIVE_VERSION}-$env:TARGET"
           $archive = "$name.zip"
           New-Item -ItemType Directory -Path "dist/$name" | Out-Null
           Copy-Item "target/$env:TARGET/release/another.exe", LICENSE, NOTICE, README.md, docs/START-HERE.md, scripts/try-another.mjs, scripts/tester-feedback.mjs "dist/$name/"
@@ -197,6 +194,9 @@ jobs:
             os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
