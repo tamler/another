@@ -37,6 +37,14 @@ pub struct Cli {
     /// Explicitly leave guarded participation to repair legacy records. Does not grant actor rights.
     #[arg(long, global = true)]
     pub unguarded_repair: bool,
+    /// Path printed by local join (default: $ANOTHER_CREDENTIAL).
+    #[arg(
+        long,
+        global = true,
+        env = "ANOTHER_CREDENTIAL",
+        conflicts_with = "unguarded_repair"
+    )]
+    pub credential: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -48,8 +56,31 @@ pub struct AgentArg {
     pub agent: String,
 }
 
+#[derive(Debug, Args)]
+pub struct OptionalHeartbeatAgent {
+    #[arg(long, short = 'a', env = "ANOTHER_AGENT")]
+    pub agent: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Join as a local actor and print one line to paste into its instructions.
+    Join {
+        #[arg(long)]
+        name: String,
+        /// Seconds without an authenticated call before this actor goes away.
+        #[arg(long)]
+        away_after: Option<i64>,
+    },
+    /// Close your joined actor and release its rights.
+    Leave,
+    /// Permanently revoke one joined actor by exact address.
+    RemoveJoined {
+        address: String,
+        /// Confirm local owner authority at a terminal.
+        #[arg(long)]
+        owner: bool,
+    },
     /// Use the private another.agent/1 integration channel.
     #[command(subcommand)]
     Adapter(AdapterCmd),
@@ -276,7 +307,7 @@ pub enum Command {
     /// Observe presence; --end releases session rights immediately.
     Heartbeat {
         #[command(flatten)]
-        agent: AgentArg,
+        agent: OptionalHeartbeatAgent,
         /// Session is starting: record a `session.started` event.
         #[arg(long, conflicts_with = "end")]
         start: bool,
@@ -486,6 +517,8 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum AdapterCmd {
+    /// Read one actor operation from stdin using --credential.
+    Call,
     /// Create the harmless file a Claude session can explicitly Read to check its own inbox.
     InboxMarker,
     /// Manage operator-approved native inbox delivery grants.
@@ -1555,6 +1588,65 @@ fn client_shown(text: &str) -> String {
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let json = cli.json;
     let home = cli.home.as_deref();
+    if let Some(path) = &cli.credential {
+        use crate::adapter_stdio::Session;
+        let home = home
+            .map(Path::to_path_buf)
+            .map_or_else(another_core::default_home, Ok)?;
+        let session = || {
+            Session::from_credential(Store::open_quick(&home, Duration::from_millis(300))?, path)
+        };
+        match &cli.command {
+            Command::Heartbeat {
+                start: false,
+                end: false,
+                keep: false,
+                ..
+            } => {
+                session()?;
+            }
+            Command::Leave => session()?.close()?,
+            Command::Adapter(AdapterCmd::Call) => {
+                println!("{}", crate::adapter_stdio::call(&session()?)?);
+            }
+            _ => anyhow::bail!("use --credential with heartbeat, leave or adapter call"),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    match &cli.command {
+        Command::Join { name, away_after } => {
+            anyhow::ensure!(!cli.unguarded_repair, "join requires guarded participation");
+            let result = crate::adapter_stdio::Session::enroll(open(home)?, name, *away_after)?
+                .onboarding()?;
+            if json {
+                println!("{result}");
+            } else if let Some(line) = result["instruction"].as_str() {
+                println!("{line}");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::RemoveJoined { address, owner } => {
+            anyhow::ensure!(*owner, "removing a joined actor requires --owner");
+            crate::queue_cli::owner_terminal()?;
+            crate::queue_cli::owner_confirm("Remove this joined actor and revoke its credential")?;
+            let store = open(home)?;
+            let actor = store.agent(address)?;
+            store.remove_joined_actor(address)?;
+            let db = store
+                .db_path()
+                .and_then(Path::parent)
+                .context("missing Another home")?;
+            crate::adapter_stdio::remove_credential(&crate::adapter_stdio::credential_path(
+                db,
+                &actor.agent_id,
+            ))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Leave | Command::Adapter(AdapterCmd::Call) => {
+            anyhow::bail!("this command requires --credential")
+        }
+        _ => {}
+    }
     // The template listing needs no sender, recipient or database (FINDINGS-177 T1, T2).
     if let Command::Send {
         template: Some(t), ..
@@ -1861,6 +1953,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         let envelope = match cmd {
+            AdapterCmd::Call => unreachable!("handled above"),
             AdapterCmd::InboxMarker => {
                 anyhow::ensure!(!cli.unguarded_repair, "inbox marker requires guarded hooks");
                 let path = crate::native_inbox::install(&another_home()?)?;
@@ -1904,8 +1997,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             },
         };
         let store = match envelope.operation {
-            another_core::AgentOperation::Inbox { .. } => {
-                Store::open_read_only(&another_home()?, Duration::from_millis(300))?
+            another_core::AgentOperation::Inbox { ref actor } => {
+                let dir = another_home()?;
+                let read = Store::open_read_only(&dir, Duration::from_millis(300))?;
+                if read.is_joined_actor(&actor.actor_id)? {
+                    Store::open_quick(&dir, Duration::from_millis(300))?
+                } else {
+                    read
+                }
             }
             another_core::AgentOperation::Status => {
                 Store::open_quick(&another_home()?, Duration::from_millis(300))?
@@ -1969,7 +2068,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         return Err(another_core::Error::Forbidden(message).into());
     }
     let code = match cli.command {
-        Command::Adapter(_) => unreachable!("handled above"),
+        Command::Adapter(_)
+        | Command::Join { .. }
+        | Command::Leave
+        | Command::RemoveJoined { .. } => {
+            unreachable!("handled above")
+        }
         Command::Serve { .. }
         | Command::Dashboard { .. }
         | Command::Hook(_)
@@ -2263,7 +2367,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         } => {
             let phase = SessionPhase::from_flags(start, end)?;
             let hb = store.session(
-                &agent.agent,
+                &agent
+                    .agent
+                    .context("heartbeat needs --agent or --credential")?,
                 phase,
                 SessionInfo {
                     keep_resources: keep,

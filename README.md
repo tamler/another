@@ -128,12 +128,15 @@ Normal builds expose only signed federation exchange. Library compatibility test
 
 ## Status
 
-For an agent without hooks, `another adapter stdio --label NAME` opens a
-dedicated local actor pipe from any terminal. The pipe supports proof-bound
-mail, heartbeat, status and progress. See [the harness guide](docs/HARNESS-INTEGRATION.md#try-the-dedicated-process-interface).
-Local MCP clients can join through `another serve --stdio --join NAME`.
-Joined actors appear in `another board` and `another adapter status`.
-`another needs` surfaces stale actors and stopped progress on declared work.
+On macOS or Linux, onboard an agent with `another join --name NAME` and
+paste the printed line into its instructions. A local stdio MCP client can
+call `another_join`. Authenticated calls refresh presence. Quiet agents can
+call `another heartbeat` or MCP `another_ping`. After 15 minutes by default,
+the actor goes away and stays visible on the board, adapter status and
+needs until it leaves or the owner removes it. See
+[the harness guide](docs/HARNESS-INTEGRATION.md#onboard-a-local-agent).
+The dedicated stdio transports remain available through
+`another adapter stdio --label NAME` and `another serve --stdio --join NAME`.
 
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate

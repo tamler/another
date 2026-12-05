@@ -270,13 +270,23 @@ pub async fn serve_stdio_with_policy(
     let ct = CancellationToken::new();
     spawn_sweeper(store.clone(), sweep_every, ct.clone());
     tracing::info!(node_id = store.node_id(), "serving MCP on stdio");
-    let service = AnotherMcp::with_policy(store, legacy_repair)
-        .serve(rmcp::transport::stdio())
-        .await
-        .context("starting stdio MCP server")?;
-    service.waiting().await?;
+    let handler = if legacy_repair {
+        AnotherMcp::legacy_repair(store)
+    } else {
+        AnotherMcp::joinable_stdio(store)
+    };
+    let result = async {
+        let service = handler
+            .clone()
+            .serve(rmcp::transport::stdio())
+            .await
+            .context("starting stdio MCP server")?;
+        service.waiting().await?;
+        Ok(())
+    }
+    .await;
     ct.cancel();
-    Ok(())
+    result.and(handler.close_joined())
 }
 
 /// Largest request body a route reads through an axum extractor, unless the route states

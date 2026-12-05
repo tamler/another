@@ -359,13 +359,31 @@ impl Store {
         let peers = self.peers()?;
         let hour = self.activity_summary(Some(Since::Time(now - HOUR_MS)))?;
         let day = self.activity_summary(Some(Since::Time(now - DAY_MS)))?;
-        let extra = self.read(|conn| load_extra(conn, self.node_id(), view.bodies))?;
+        let (away_seconds, hung_seconds) = crate::joined_actor_thresholds()?;
+        let (extra, joined) = self.read(|conn| {
+            let extra = load_extra(conn, self.node_id(), view.bodies)?;
+            let joined = crate::actor_leases::joined_actors_in(
+                conn,
+                self.node_id(),
+                now,
+                away_seconds,
+                hung_seconds,
+            )?
+            .into_iter()
+            .map(|actor| (actor.actor_id.clone(), actor))
+            .collect::<HashMap<_, _>>();
+            Ok((extra, joined))
+        })?;
 
         let mut agents: Vec<DashAgent> = extra
             .agents
             .into_iter()
             .map(|agent| {
-                let (presence, stale) = presence(&agent.status, agent.last_seen_at.as_deref(), now);
+                let joined = joined.get(&agent.agent_id);
+                let (presence, stale) = joined.map_or_else(
+                    || presence(&agent.status, agent.last_seen_at.as_deref(), now),
+                    |actor| (actor.presence.as_str(), false),
+                );
                 DashAgent {
                     unread: extra.unread.get(&agent.agent_id).copied().unwrap_or(0),
                     local: agent.node.is_none(),
@@ -379,7 +397,9 @@ impl Store {
                     model: agent.model,
                     description: agent.description,
                     status: agent.status,
-                    last_seen_at: agent.last_seen_at,
+                    last_seen_at: joined.map_or(agent.last_seen_at, |actor| {
+                        Some(crate::time::fmt_ts(actor.last_actor_activity_at))
+                    }),
                     node: agent.node,
                 }
             })
@@ -787,9 +807,15 @@ fn load_extra(conn: &Connection, local: &str, include_bodies: bool) -> Result<Ex
         let mut stmt = conn.prepare(&format!(
             "SELECT {AGENT_COLUMNS} FROM agents a
              LEFT JOIN projects p ON p.project_id = a.project_id
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM contract_actors ca JOIN session_scopes s
+                   ON s.scope_id = ca.session_scope_id
+                 WHERE ca.actor_id = a.agent_id AND ca.native_key = ?1 AND ca.parent_actor_id IS NULL
+                   AND (ca.retired_at IS NOT NULL OR s.closed_at IS NOT NULL)
+             )
              ORDER BY a.name"
         ))?;
-        let rows = stmt.query_map([], agent_from_row)?;
+        let rows = stmt.query_map([crate::actor_leases::JOIN_NATIVE_KEY], agent_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let unread = {

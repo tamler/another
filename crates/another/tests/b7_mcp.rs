@@ -240,6 +240,53 @@ fn joined_mcp_uses_the_connection_actor_for_heartbeat_and_mail() {
     assert_eq!(store.contract_actor_closed(&sender_id).unwrap(), Some(true));
 }
 
+#[cfg(unix)]
+#[test]
+fn local_mcp_join_creates_a_private_credential_and_eof_leaves() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = McpProcess::start(dir.path(), &[]);
+    initialize(&mut client);
+    let store = Store::open(dir.path()).unwrap();
+    assert!(store.joined_actors().unwrap().is_empty());
+    let ping = |client: &mut McpProcess, id| {
+        client.request(id, "tools/call", json!({"name":"another_ping"}))
+    };
+    assert_eq!(ping(&mut client, 2)["result"]["isError"], true);
+    let join = client.request(
+        3,
+        "tools/call",
+        json!({
+            "name":"another_join", "arguments":{"name":"reviewer","away_after":7}
+        }),
+    );
+    let result = &join["result"]["structuredContent"];
+    let path = Path::new(result["credential_path"].as_str().unwrap());
+    let instruction = result["instruction"].as_str().unwrap();
+    assert_eq!(instruction.lines().count(), 1);
+    assert!(instruction.contains("ANOTHER_CREDENTIAL="));
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        store.joined_actors().unwrap()[0].name,
+        result["actor"]["name"]
+    );
+    assert_ne!(ping(&mut client, 4)["result"]["isError"], true);
+    let db = rusqlite::Connection::open(dir.path().join(another_core::DB_FILE)).unwrap();
+    db.execute("UPDATE contract_actors SET last_actor_activity_at = 0", [])
+        .unwrap();
+    assert!(store.joined_actors().unwrap()[0].away);
+    let reply = client.request(5, "ping", json!({}));
+    assert!(reply.get("error").is_none());
+    assert!(!store.joined_actors().unwrap()[0].away);
+    client.close();
+    assert!(store.joined_actors().unwrap().is_empty());
+    assert!(!path.exists());
+}
+
 #[test]
 fn ready_work_stdio_lists_only_bounded_unassigned_work() {
     let dir = tempfile::tempdir().unwrap();

@@ -114,6 +114,10 @@ pub enum AgentOperation {
         actor: ActorProof,
         status: String,
     },
+    SetAwayAfter {
+        actor: ActorProof,
+        seconds: i64,
+    },
     SetWork {
         actor: ActorProof,
         work: Option<String>,
@@ -213,6 +217,19 @@ impl Store {
             ));
         }
         let id = &request.request_id;
+        match &request.operation {
+            AgentOperation::Check { actor, .. }
+            | AgentOperation::CheckEdit { actor, .. }
+            | AgentOperation::Compatibility { actor, .. }
+            | AgentOperation::Checkout { actor, .. }
+            | AgentOperation::Renew { actor, .. }
+            | AgentOperation::Release { actor, .. }
+            | AgentOperation::EditBegin { actor, .. }
+            | AgentOperation::EditComplete { actor, .. } => {
+                self.touch_joined_actor(actor, false)?;
+            }
+            _ => {}
+        }
         let reminder = match &request.operation {
             AgentOperation::Checkout { actor, .. }
             | AgentOperation::Renew { actor, .. }
@@ -469,6 +486,10 @@ impl Store {
             }
             AgentOperation::SetStatus { actor, status } => {
                 self.apply_joined_mutation(&actor, Some(id), JoinedMutation::Status(&status))?;
+                json!({})
+            }
+            AgentOperation::SetAwayAfter { actor, seconds } => {
+                self.apply_joined_mutation(&actor, Some(id), JoinedMutation::AwayAfter(seconds))?;
                 json!({})
             }
             AgentOperation::SetWork { actor, work } => {
