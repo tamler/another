@@ -72,7 +72,11 @@ pub const ALERT_TYPES: &[(&str, &str)] = &[
     ),
     (
         "agent.stale",
-        "detector: a joined agent has been silent past the limit (status raised), or is back (cleared) or ended",
+        "detector: an agent has been silent past its limit (status raised), or is back (cleared) or ended. A dedicated joined actor uses its own away threshold",
+    ),
+    (
+        "agent.hung",
+        "detector: a joined actor's declared work has not progressed while the actor is still calling (status raised), or that episode recovered (cleared) or the actor ended",
     ),
     (
         "process.runaway",

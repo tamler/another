@@ -93,7 +93,7 @@ $ another needs --brief
 needs you: 7 (1 decide now, 1 blocked, 1 stuck, 1 unreachable, 1 quiet claim, 1 no taker, 1 proposal)
 ```
 
-Only kinds above zero are named, in the order of the sections. `checks_stopped` reads `checks stopped`, `transport_config` reads `transports.json refused` and `skipped_event` reads `1 skipped event` or `<n> skipped events`.
+Only kinds above zero are named, in the order of the sections. `checks_stopped` reads `checks stopped`, `transport_config` reads `transports.json refused` and `skipped_event` reads `1 skipped event` or `<n> skipped events`. `joined_stale` reads `1 joined actor away` (or `<n> joined actors away`) and `joined_hung` reads `1 joined actor hung` (or `<n> joined actors hung`).
 
 ## Sections and kinds
 
@@ -101,7 +101,7 @@ Only kinds above zero are named, in the order of the sections. `checks_stopped` 
 |---|---|
 | `Another` | `checks_stopped`, `transport_config`, `skipped_event`, `alert_failing` |
 | `Decide now` | `decide_now` |
-| `Agents` | `blocked`, `stuck`, `unreachable`, `transport_silent` |
+| `Agents` | `blocked`, `stuck`, `unreachable`, `transport_silent`, `joined_stale`, `joined_hung` |
 | `Claims` | `quiet_claim`, `no_taker` |
 | `Proposals` | `proposal` |
 
@@ -147,6 +147,17 @@ What a row shows of the queue:
 - `as of <time>`: the row was not checked in the last 5 minutes.
 
 **No step on an agent row acts on the agent name.** On a machine that runs several sessions under one name, `another wake clear --agent` deletes every session row of the name, and `another wake --agent` picks whichever session ran a hook last. Neither is printed here. A blocked or stuck session is cleared in its own pane.
+
+### Joined actors
+
+A dedicated joined actor has no pane and no hooks. Its rows come from its own presence, not from a transport session. The same facts drive the `agent.stale` and `agent.hung` webhooks when a subscription names those types ([ALERTS.md](ALERTS.md#joined-away-and-hung)). This list does not send the webhook. The signed webhook is the delivery route in this beta. Inbox, hook and wake delivery are not in this build.
+
+| Kind | Raised | Cleared | Next |
+|---|---|---|---|
+| `joined_stale` | No authenticated call has arrived within the actor's away threshold. That threshold is the actor's own away-after setting when it has one, otherwise `ANOTHER_JOIN_STALE_SECONDS`, otherwise 15 minutes. The node-wide `stale_minutes` detector setting does not apply | An authenticated call or heartbeat arrives inside that threshold, or the session ends | `another adapter status` |
+| `joined_hung` | Declared work has had no progress for `ANOTHER_JOIN_HUNG_SECONDS` (default 15 minutes) and the actor is still inside its away threshold. A heartbeat is not progress. Status text does not move the clock | Progress is recorded, the work is cleared, or the actor goes away | `another adapter status` |
+
+An actor that is away is not also hung. Hung is only while calls are still arriving. One row per actor and session epoch. The key is `joined_stale:<actor id>:<epoch>` or `joined_hung:<actor id>:<epoch>`. The text line is `joined away` or `joined hung`, then the actor address and the time it began. `reason` is `away` or `hung`. There is no transport and no pane.
 
 **A stuck session.** Sending any prompt in the pane runs the session's hook, which lifts the stop and announces its messages, and the row leaves the list at once. `another transport status --attention` keeps showing the row until the next check.
 
@@ -210,8 +221,8 @@ One object. Every key is always present; a value that does not apply is `null` o
   "total": 7,
   "limit": 10,
   "counts": {
-    "checks_stopped": 0, "transport_config": 0, "skipped_event": 0, "decide_now": 1, "blocked": 1, "stuck": 1,
-    "unreachable": 1, "transport_silent": 0, "quiet_claim": 1, "no_taker": 1, "proposal": 1
+    "checks_stopped": 0, "transport_config": 0, "skipped_event": 0, "alert_failing": 0, "decide_now": 1, "blocked": 1, "stuck": 1,
+    "unreachable": 1, "transport_silent": 0, "joined_stale": 0, "joined_hung": 0, "quiet_claim": 1, "no_taker": 1, "proposal": 1
   },
   "closing": {
     "gone_idle": 4,
@@ -249,7 +260,7 @@ One object. Every key is always present; a value that does not apply is `null` o
 |---|---|
 | `total` | The sum of `counts`. Nothing under `closing` is in it |
 | `rows` | At most `limit` rows per kind, in the order of the sections. `[]` with `--brief` |
-| `key` | Stable while the condition lasts: `<kind>:<item>` for item rows, `<kind>:<agent>:<first 8 characters of the session id>` for session rows, `transport_silent:<transport>`, `skipped_event:<id of the node whose log holds the event>:<event id>`, and the bare kind for the other two `Another` rows |
+| `key` | Stable while the condition lasts: `<kind>:<item>` for item rows, `<kind>:<agent>:<first 8 characters of the session id>` for session rows, `joined_stale:<actor id>:<epoch>` and `joined_hung:<actor id>:<epoch>` for a dedicated joined actor, `transport_silent:<transport>`, `skipped_event:<id of the node whose log holds the event>:<event id>`, and the bare kind for the other `Another` rows |
 | `who` | `owner`, or `admitter` where a delegate's key covers the step that clears the row |
 | `next` | The steps. An entry that is not a command never starts with `another`. A step that explains a command, as most steps of a `skipped_event` row do, starts with a word and has the command in backticks, with placeholders such as `<program>` for you to fill; such a step may start with `note:` when a value in the report could not be put into a command |
 | `next_delegate` | The same steps as a delegate runs them: `--agent <delegate>` in place of `--owner`, with its key in `ANOTHER_ADMIT_KEY`. `[]` when `who` is `owner`; it never holds an owner-only command |
