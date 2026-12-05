@@ -11,14 +11,19 @@ from pathlib import Path
 from evals.spend_ledger import (
     BillingHardStopError,
     BudgetExceededError,
+    DEFAULT_PER_CALL_CAP_USD,
+    DEFAULT_RUN_CAP_USD,
     HttpResponse,
     KeyConfigError,
     LedgerError,
+    MAX_REQUEST_BODY_BYTES,
     ProviderRequestError,
     SpendError,
     SpendLedger,
     _NoRedirectHandler,
     default_http_transport,
+    estimate_reservation_micros,
+    get_model_spec,
     init_ledger,
     load_provider_key,
     metered_chat_json,
@@ -39,6 +44,18 @@ class SpendLedgerTests(unittest.TestCase):
     def test_requires_absolute_ledger_path(self) -> None:
         with self.assertRaises(LedgerError):
             SpendLedger("relative/spend.jsonl")
+
+    def test_larger_models_are_priced_and_sol_fits_default_reservation_caps(self) -> None:
+        terra = get_model_spec("gpt-6.1-terra")
+        sol = get_model_spec("gpt-6.2-sol")
+        self.assertEqual((terra.input_per_million, terra.output_per_million), (1.0, 5.0))
+        self.assertEqual((sol.input_per_million, sol.output_per_million), (2.0, 10.0))
+        max_body = "x" * MAX_REQUEST_BODY_BYTES
+        player = estimate_reservation_micros(max_body, 3000, sol)
+        judge = estimate_reservation_micros(max_body, 2000, sol)
+        self.assertEqual((player, judge), (538192, 528192))
+        self.assertLessEqual(player / 1_000_000, DEFAULT_PER_CALL_CAP_USD)
+        self.assertLessEqual((player + judge) / 1_000_000, DEFAULT_RUN_CAP_USD)
 
     def test_rejects_retired_gpt5_mini_before_reserving(self) -> None:
         ledger = SpendLedger(self.ledger_path)

@@ -163,8 +163,9 @@ class QuickstartClarityTests(unittest.TestCase):
         self.assertEqual(report["eval"], "quickstart-clarity")
         self.assertEqual(report["scope_id"], "M10")
         self.assertEqual(report["stranger_call"]["provider"], "openai")
-        self.assertEqual(report["stranger_call"]["model"], "gpt-5.4-nano")
+        self.assertEqual(report["stranger_call"]["model"], "gpt-5.4-mini")
         self.assertEqual(report["judge_call"]["provider"], "anthropic")
+        self.assertEqual(report["judge_call"]["model"], "claude-haiku-4-5-20251001")
         self.assertEqual(report["judge_result"]["verdict"], "needs_doc_fixes")
         # Fixture simulations are strictly excluded from actual live spend totals.
         self.assertEqual(report["spend_receipt"]["totals"]["reservations"], 0)
@@ -184,6 +185,43 @@ class QuickstartClarityTests(unittest.TestCase):
                 "docs/VERIFY.md",
             },
         )
+
+    def test_fixture_defaults_to_mini_for_openai_judge(self) -> None:
+        report = run_eval(
+            repo_root=REPO_ROOT,
+            ledger_path=self.root / "openai-judge.jsonl",
+            mode="fixture",
+            judge_provider="openai",
+        )
+        self.assertEqual(report["judge_call"]["model"], "gpt-5.4-mini")
+
+    def test_larger_player_models_use_bounded_chat_requests(self) -> None:
+        fixture_response = json.loads(DEFAULT_FIXTURE_PATH.read_text(encoding="utf-8"))["stranger_response"]
+        for model in ("gpt-6.1-terra", "gpt-6.2-sol"):
+            with self.subTest(model=model):
+                def transport(url: str, headers: dict[str, str], body: str, timeout_s: float) -> HttpResponse:
+                    payload = json.loads(body)
+                    self.assertEqual(url, "https://api.openai.com/v1/chat/completions")
+                    self.assertEqual(payload["model"], model)
+                    self.assertEqual(payload["max_completion_tokens"], 3000)
+                    self.assertNotIn("temperature", payload)
+                    self.assertEqual(payload["reasoning_effort"], "low")
+                    self.assertEqual(payload["prompt_cache_options"], {"mode": "explicit"})
+                    return HttpResponse(200, json.dumps(fixture_response), {})
+
+                report = run_eval(
+                    repo_root=REPO_ROOT,
+                    ledger_path=self.root / f"{model}.jsonl",
+                    player_model=model,
+                    transport=transport,
+                )
+                self.assertEqual(report["stranger_call"]["model"], model)
+
+    def test_quickstart_ceiling_rejects_higher_cap(self) -> None:
+        ledger_path = self.root / "over-ceiling.jsonl"
+        with self.assertRaisesRegex(ValueError, "cannot exceed"):
+            run_eval(repo_root=REPO_ROOT, ledger_path=ledger_path, max_ledger_usd=20.01)
+        self.assertFalse(ledger_path.exists())
 
     def test_live_mode_fails_closed_without_opt_in_env_or_credit_only_confirmation(self) -> None:
         ledger_path = self.root / "live-blocked.jsonl"

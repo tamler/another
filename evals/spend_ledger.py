@@ -7,8 +7,7 @@ Implements the spend controls required by SPEND-RULES.md:
 4. Zero retries into billing or ambiguous 429 errors; transient non-billing retries reuse
    the existing reservation without reserving again.
 5. Per-product key loading from mode-600 files or explicit env vars, never printed or logged.
-   Anthropic judge keys are read ONLY from ANTHROPIC_JUDGE_KEY_FILE or
-   ANTHROPIC_JUDGE_API_KEY (never ANTHROPIC_API_KEY).
+   Anthropic judge keys are read only from ANTHROPIC_JUDGE_KEY_FILE.
 6. Fleshapron weekly receipt fields on every ledger row and summary helper.
 """
 from __future__ import annotations
@@ -34,14 +33,16 @@ MAX_REQUEST_BODY_BYTES = 250_000
 MAX_OUTPUT_TOKENS_CEILING = 8192
 INPUT_FRAMING_MARGIN_TOKENS = 4096
 
-DEFAULT_OPENAI_MODEL = "gpt-5.4-nano"
+DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
 DEFAULT_ANTHROPIC_JUDGE_MODEL = "claude-haiku-4-5-20251001"
-DEFAULT_PER_CALL_CAP_USD = 0.10
-DEFAULT_RUN_CAP_USD = 0.25
+# Sol at 250,000 request bytes plus framing and 3,000 completion tokens
+# reserves $0.538192. A second call with 2,000 completion tokens fits the run cap.
+DEFAULT_PER_CALL_CAP_USD = 0.55
+DEFAULT_RUN_CAP_USD = 1.10
 
 # Explicit retired/disallowed models that must be rejected before reservation.
 RETIRED_MODELS: dict[str, str] = {
-    "gpt-5-mini": "shuts down 11 Dec 2026; use gpt-5.4-nano or gpt-5.4-mini",
+    "gpt-5-mini": "shuts down 11 Dec 2026; use gpt-5.4-mini",
 }
 
 
@@ -56,8 +57,10 @@ class ModelSpec:
 
 # Conservative pricing ceilings (USD per 1M tokens). Unlisted models fail closed.
 MODEL_CATALOG: dict[str, ModelSpec] = {
-    "gpt-5.4-nano": ModelSpec("openai", "gpt-5.4-nano", 0.20, 1.25),
+    "gpt-5.4-nano": ModelSpec("openai", "gpt-5.4-nano", 0.20, 1.25),  # Deprecated.
     "gpt-5.4-mini": ModelSpec("openai", "gpt-5.4-mini", 0.75, 4.50),
+    "gpt-6.1-terra": ModelSpec("openai", "gpt-6.1-terra", 1.00, 5.00),
+    "gpt-6.2-sol": ModelSpec("openai", "gpt-6.2-sol", 2.00, 10.00),
     "claude-haiku-4-5-20251001": ModelSpec(
         "anthropic", "claude-haiku-4-5-20251001", 1.00, 5.00, judge_only=True
     ),
@@ -370,12 +373,8 @@ def load_provider_key(
                 "ANTHROPIC_JUDGE_KEY_FILE does not exist",
                 error_class="key_file_missing",
             )
-        judge_env_raw = source_env.get("ANTHROPIC_JUDGE_API_KEY", "")
-        if judge_env_raw.strip():
-            return validate_api_key(judge_env_raw, "anthropic")
         raise KeyConfigError(
-            "Anthropic judge key unavailable: set ANTHROPIC_JUDGE_KEY_FILE (mode 600) or "
-            "ANTHROPIC_JUDGE_API_KEY (ANTHROPIC_API_KEY is intentionally ignored)",
+            "Anthropic judge key unavailable: set ANTHROPIC_JUDGE_KEY_FILE (mode 600)",
             error_class="key_missing",
         )
 
@@ -1066,7 +1065,6 @@ def metered_chat_json(
         }
         payload: dict[str, Any] = {
             "model": model,
-            "temperature": 0,
             "max_completion_tokens": max_output_tokens,
             "response_format": {"type": "json_object"},
             "messages": [
@@ -1074,10 +1072,12 @@ def metered_chat_json(
                 {"role": "user", "content": user_prompt},
             ],
         }
-        if model == "gpt-5.4-mini":
-            payload["reasoning_effort"] = "none"
-            # Use the provider default sampling configuration for this model.
-            del payload["temperature"]
+        if model in ("gpt-5.4-mini", "gpt-5.4-nano"):
+            payload["temperature"] = 0
+        else:
+            payload["reasoning_effort"] = "low"
+            # With no explicit breakpoints, this avoids billable prompt cache writes.
+            payload["prompt_cache_options"] = {"mode": "explicit"}
     elif provider == "anthropic":
         url = "https://api.anthropic.com/v1/messages"
         headers = {

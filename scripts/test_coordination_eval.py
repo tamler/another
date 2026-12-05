@@ -214,7 +214,8 @@ class MeteredJudgeTests(unittest.TestCase):
         def transport(url, headers, body, timeout):
             payload = json.loads(body)
             self.assertEqual(payload["model"], "gpt-5.4-mini")
-            self.assertEqual(payload["reasoning_effort"], "none")
+            self.assertEqual(payload["temperature"], 0)
+            self.assertNotIn("reasoning_effort", payload)
             self.assertEqual(payload["max_completion_tokens"], evals.LIVE_OUTPUT_TOKENS)
             receipt = evals.spend.summarize_ledger(self.path)["entries"][0]
             self.assertEqual(receipt["status"], "reserved")

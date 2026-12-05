@@ -66,6 +66,10 @@ pub enum Command {
         /// Serve MCP on stdin/stdout instead of HTTP (for MCP client configs).
         #[arg(long)]
         stdio: bool,
+        /// Join as one dedicated local actor for the lifetime of this stdio connection.
+        #[arg(long, value_name = "LABEL", requires = "stdio",
+            conflicts_with_all = ["ready_work", "unguarded_repair", "auth", "federation"])]
+        join: Option<String>,
         /// Opt in to the bounded read-only admitted-work catalog (requires --stdio).
         #[arg(long, requires = "stdio", conflicts_with = "unguarded_repair")]
         ready_work: bool,
@@ -1567,6 +1571,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     if let Command::Serve {
         stdio,
+        join,
         ready_work,
         ready_scope,
         bind,
@@ -1632,7 +1637,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         let result = rt.block_on(async {
             if *stdio {
-                crate::serve::serve_stdio_with_policy(store, every, cli.unguarded_repair).await
+                match join {
+                    Some(label) => crate::serve::serve_joined_stdio(store, every, label).await,
+                    None => {
+                        crate::serve::serve_stdio_with_policy(store, every, cli.unguarded_repair)
+                            .await
+                    }
+                }
             } else {
                 let opts = crate::serve::HttpOptions {
                     legacy_repair: cli.unguarded_repair,
