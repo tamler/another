@@ -276,6 +276,143 @@ fn a_joined_agent_with_no_pane_or_hooks_goes_stale_and_recovers() {
     assert!(fx.run(60 * MIN, MIN).is_empty());
 }
 
+/// Needs and the webhook share one away flag. `(stale, hung)`.
+fn needs_flags(store: &Store, name: &str) -> (bool, bool) {
+    let row = store
+        .joined_actors()
+        .unwrap()
+        .into_iter()
+        .find(|actor| actor.name == name)
+        .unwrap_or_else(|| panic!("no joined actor {name}"));
+    assert_eq!(
+        row.away, row.stale,
+        "needs away and stale diverged for {name}"
+    );
+    (row.stale, row.hung)
+}
+
+fn one_alert(got: Vec<(String, String, String)>, event: &str, status: &str) -> String {
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, event, "{got:?}");
+    assert_eq!(got[0].1, status, "{got:?}");
+    got[0].2.clone()
+}
+
+/// A non-default per-actor away threshold raises and clears once, at the same
+/// moment `another needs` lists the actor.
+#[test]
+fn a_non_default_joined_away_threshold_drives_needs_and_the_webhook_once() {
+    let fx = Fx::new();
+    fx.subscribe(&["agent.stale"]);
+    let actor = fx.store.join_actor("worker").unwrap();
+    let name = actor.actor.name.clone();
+    // Two minutes. The node-wide detector default is 15 minutes.
+    fx.store.set_actor_away_after(&actor.proof, 120).unwrap();
+    assert!(fx.store.transport_sessions().unwrap().is_empty());
+
+    assert!(fx.run(MIN, MIN).is_empty());
+    assert_eq!(needs_flags(&fx.store, &name), (false, false));
+
+    let summary = one_alert(fx.run(MIN, MIN), "agent.stale", "raised");
+    assert!(summary.contains(&name), "{summary}");
+    assert!(summary.contains("limit 120 s"), "{summary}");
+    assert_eq!(needs_flags(&fx.store, &name), (true, false));
+    // Still away: the episode does not repeat.
+    assert!(fx.run(MIN, MIN).is_empty());
+    assert_eq!(needs_flags(&fx.store, &name), (true, false));
+
+    fx.store.actor_heartbeat(&actor.proof).unwrap();
+    let summary = one_alert(fx.run(MIN, MIN), "agent.stale", "cleared");
+    assert!(summary.contains(&name), "{summary}");
+    assert_eq!(needs_flags(&fx.store, &name), (false, false));
+    // Still inside the two minute window: the clear does not repeat.
+    assert!(fx.run(30_000, 30_000).is_empty());
+    assert_eq!(needs_flags(&fx.store, &name), (false, false));
+    // The next crossing is a new episode, once.
+    let summary = one_alert(fx.run(30_000, 30_000), "agent.stale", "raised");
+    assert!(summary.contains("limit 120 s"), "{summary}");
+    assert_eq!(needs_flags(&fx.store, &name), (true, false));
+    assert!(fx.run(30_000, 30_000).is_empty());
+}
+
+/// Hung uses the shared hung threshold while the actor's own away threshold is
+/// still open. Raise, clear, a later away episode, and session end each fire once.
+#[test]
+fn joined_hung_and_away_each_raise_and_clear_once_on_the_webhook() {
+    let fx = Fx::new();
+    fx.subscribe(&["agent.stale", "agent.hung"]);
+    let actor = fx.store.join_actor("worker").unwrap();
+    let name = actor.actor.name.clone();
+    // Longer than the 15 minute hung default, and longer than the node-wide
+    // 15 minute stale rule, so a node-wide sample would go stale too early.
+    fx.store
+        .set_actor_away_after(&actor.proof, 30 * 60)
+        .unwrap();
+    fx.store
+        .set_actor_work(&actor.proof, Some("review the checkout"))
+        .unwrap();
+    fx.store.actor_progress(&actor.proof).unwrap();
+
+    assert!(fx.run(14 * MIN, MIN).is_empty());
+    assert_eq!(needs_flags(&fx.store, &name), (false, false));
+    let summary = one_alert(fx.run(MIN, MIN), "agent.hung", "raised");
+    assert!(
+        summary.contains(&name) && summary.contains("limit 900 s"),
+        "{summary}"
+    );
+    assert!(summary.contains("review the checkout"), "{summary}");
+    assert_eq!(needs_flags(&fx.store, &name), (false, true));
+    assert!(fx.run(MIN, MIN).is_empty());
+
+    // A heartbeat keeps the actor inside the away window and is not progress.
+    fx.store.actor_heartbeat(&actor.proof).unwrap();
+    assert!(fx.run(MIN, MIN).is_empty());
+    assert_eq!(needs_flags(&fx.store, &name), (false, true));
+
+    fx.store.actor_progress(&actor.proof).unwrap();
+    let summary = one_alert(fx.run(MIN, MIN), "agent.hung", "cleared");
+    assert!(summary.contains(&name), "{summary}");
+    assert_eq!(needs_flags(&fx.store, &name), (false, false));
+
+    // No declared work, so hung cannot start again. Fifteen minutes of silence
+    // is the node-wide rule and must not raise. Thirty minutes is this actor's rule.
+    fx.store.set_actor_work(&actor.proof, None).unwrap();
+    assert!(fx.run(15 * MIN, MIN).is_empty());
+    assert_eq!(needs_flags(&fx.store, &name), (false, false));
+    assert!(fx.run(14 * MIN, MIN).is_empty());
+    assert_eq!(needs_flags(&fx.store, &name), (false, false));
+    let summary = one_alert(fx.run(MIN, MIN), "agent.stale", "raised");
+    assert!(
+        summary.contains(&name) && summary.contains("limit 1800 s"),
+        "{summary}"
+    );
+    assert_eq!(needs_flags(&fx.store, &name), (true, false));
+    assert!(fx.run(MIN, MIN).is_empty());
+
+    fx.store.actor_heartbeat(&actor.proof).unwrap();
+    one_alert(fx.run(MIN, MIN), "agent.stale", "cleared");
+    assert_eq!(needs_flags(&fx.store, &name), (false, false));
+    assert!(fx.run(MIN, MIN).is_empty());
+
+    // A new hung episode, then the session ends: one `ended`, and nothing after.
+    fx.store
+        .set_actor_work(&actor.proof, Some("review the checkout"))
+        .unwrap();
+    fx.store.actor_progress(&actor.proof).unwrap();
+    assert!(fx.run(14 * MIN, MIN).is_empty());
+    one_alert(fx.run(MIN, MIN), "agent.hung", "raised");
+    assert_eq!(needs_flags(&fx.store, &name), (false, true));
+    fx.store.end_actor_session(&actor.proof, "bye").unwrap();
+    one_alert(fx.run(MIN, MIN), "agent.hung", "ended");
+    assert!(fx
+        .store
+        .joined_actors()
+        .unwrap()
+        .iter()
+        .all(|actor| actor.name != name));
+    assert!(fx.run(30 * MIN, MIN).is_empty());
+}
+
 /// The body names the agent by its Another address and carries the minimal fields.
 #[test]
 fn a_stale_alert_body_is_minimal_and_names_the_actor() {
