@@ -584,7 +584,7 @@ fn wait_record_failure_tells_the_agent_no_ping_is_coming() {
         let next = denial(&env.hook("pre-edit", "codex", &edit));
         assert!(
             next.starts_with(
-                "Another: this edit is still blocked. src/a.rs is held by claude@shop."
+                "Another: this edit is still blocked. \"src/a.rs\" is held by claude@shop."
             ),
             "{next}"
         );
