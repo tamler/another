@@ -2,7 +2,7 @@
 
 Agents and outside bots can subscribe to Another's events. Outside subscribers receive signed HTTP webhooks. Local agents can receive inbox messages, hook lines, transport wakes and alerts through joined stdio MCP.
 
-This is a **public beta** in v0.1.0. The event names, the webhook body and the signature are meant to stay; the limits at the end of this page are real and are stated plainly. The decision is recorded in [DECISIONS.md](DECISIONS.md) ("External subagent alerting") and the scope row in [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md).
+Alerting is on main for the upcoming v0.1.0 **public beta**. The event names, webhook body and signature are intended to stay stable. See the [beta limits](#beta-limits), [decision log](DECISIONS.md) and [release scope](V0.1.0-SCOPE.md).
 
 ```bash
 # The owner, at a terminal: tell a bot when any lane finishes or a PR's CI changes.
@@ -111,7 +111,7 @@ A dedicated joined actor (one that joined through `another join` or local stdio,
 - **Away (`agent.stale`).** Silent past that actor's own away threshold. The threshold is the one the actor set (`another join --away-after`, or an `away_after` operation), otherwise `ANOTHER_JOIN_STALE_SECONDS`, otherwise 15 minutes. Liveness is the actor's authenticated activity clock: a heartbeat, a status post, declared work, a progress signal, or any other authenticated call. `stale_minutes` does not apply to these actors.
 - **Hung (`agent.hung`).** Declared work whose progress has stopped for `ANOTHER_JOIN_HUNG_SECONDS` (default 15 minutes) while the actor is still inside its away threshold. A heartbeat keeps the actor from going away and does not count as progress. Recording progress or clearing the work clears the episode. Going away clears it too, because hung is only listed while calls are still arriving.
 
-Each condition sends one `raised` when it becomes true and one `cleared` when it becomes false. Nothing repeats while it holds. An episode that was already true when the detector was turned on stays quiet through recovery or departure. A later crossing can raise a new alert. A session that ends while an episode is raised sends `ended`. Both types go out through the same signed webhook and durable outbox as every other alert. Subscribe to the type you want; one subscription can name both.
+Each condition sends one `raised` when it becomes true and one `cleared` when it becomes false. Nothing repeats while it holds. An episode that was already true when the detector was turned on stays quiet through recovery or departure. A later crossing can raise a new alert. A session that ends while an episode is raised sends `ended`. Both types use the durable outbox and reach matching webhook or native subscriptions. Subscribe to the type you want; one subscription can name both.
 
 The summary names the actor, how long the condition has lasted, and the limit in seconds. A hung summary also names the declared work.
 
@@ -355,5 +355,5 @@ With alerts pushed, a coordinator stops polling on a timer. A rare safety sweep 
 - **Webhook retries can repeat a POST.** A crash between a successful POST and recording it sends that alert again. Subscribers deduplicate on `event_id`.
 - **Delivered and failed rows and log lines are kept 7 days.**
 - **Process and host detectors run on Linux, macOS and Windows** and send nothing on other systems. Each system measures in its own way; see [Linux, macOS and Windows](#linux-macos-and-windows). `agent.stale` and `agent.hung` work everywhere. Linux CPU time is read in Linux's standard 100 ticks per second.
-- **Joined away and hung follow the actor.** A dedicated joined actor's `agent.stale` uses that actor's away threshold, the same threshold `another needs` shows as `joined_stale`. `agent.hung` uses the hung threshold and is sent on the same signed webhook. `stale_minutes` does not move either of those. Other agents still use `stale_minutes`.
+- **Joined away and hung follow the actor.** A dedicated joined actor's `agent.stale` uses that actor's away threshold, the same threshold `another needs` shows as `joined_stale`. `agent.hung` uses the hung threshold on the same delivery routes. `stale_minutes` does not move either of those. Other agents still use `stale_minutes`.
 - **Windows** has no file mode bits; the secret file inherits the folder's ACL, as for adapter grants ([AGENT-CONTRACT.md](AGENT-CONTRACT.md)).

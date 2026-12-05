@@ -4,7 +4,7 @@ Can two independently running agents deliver a review request and its reply? Thi
 
 ## Pick your download
 
-On the tester release page, download the archive for your computer and its matching `.sha256` file into a new folder. The automatically generated “Source code” downloads contain source files.
+On the [GitHub releases page](https://github.com/tamler/another/releases), choose a tester preview and download the archive for your computer and its matching `.sha256` file into a new folder. The automatically generated “Source code” downloads contain source files. The v0.1.0 public beta is pending. L2 added checksum and clean-install checks for all five archives (#358). The release workflow verifies the archives it builds for the tag.
 
 | Computer | Filename ends with |
 | --- | --- |

@@ -150,7 +150,7 @@ What a row shows of the queue:
 
 ### Joined actors
 
-A dedicated joined actor has no pane and no hooks. Its rows come from its own presence, not from a transport session. The same facts drive the `agent.stale` and `agent.hung` webhooks when a subscription names those types ([ALERTS.md](ALERTS.md#joined-away-and-hung)). This list does not send the webhook. The signed webhook is the delivery route in this beta. Inbox, hook and wake delivery are not in this build.
+Dedicated actors can join without a pane or hooks. Needs reads their authenticated presence and declared work. The alert dispatcher uses the same thresholds for `agent.stale` and `agent.hung`, with signed webhooks and matching native channels available through [subscriptions](ALERTS.md#local-delivery). `another needs` is read-only.
 
 | Kind | Raised | Cleared | Next |
 |---|---|---|---|

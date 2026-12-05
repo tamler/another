@@ -1,12 +1,12 @@
 # Waking agents through a transport
 
-Current participating policy: wake and delivery reservation routes are not converted to private actor carriage and refuse for participating actors. Name-based wake commands work only under explicit `--unguarded-repair`, for operator repair; never use repair mode alongside participating actors. Routine hooks do not announce messages or send wake digests. The operational examples below describe legacy compatibility only. See [AGENT-CONTRACT.md](AGENT-CONTRACT.md).
+Participating actors exchange mail through the [private actor contract](AGENT-CONTRACT.md). Ordinary mail wake and delivery reservations still refuse for participating actors. The name-based mail wake examples below are for operator repair under `--unguarded-repair` only.
 
-The candidate supports authenticated mail through the private actor contract. Automatic mail notifications and transport wakes still require separate integration. See [supported hook events](HOOKS.md) and [the actor contract](AGENT-CONTRACT.md).
+[Native alert wake](ALERTS.md#local-delivery) is a separate subscription route on main. The daemon sends one alert line to an identified idle Herdr target bound by a supported native hook. A joined actor's away or hung state comes from authenticated activity and declared progress, independent of transport status.
 
 ## Installed-build field check
 
-On 30 November 2026, an untagged macOS build reporting `another 0.1.0` exercised the name-based wake command available on main. The installed binary had SHA-256 `97b4afd6752e2e8d0559f36114907942d8b2f2511892aa1c570a9a2410efd21a`. Its source commit was not recorded. The SPEC-B7 candidate's actor wake path remains unverified.
+On 30 November 2026, an untagged macOS build reporting `another 0.1.0` exercised the name-based wake command available on main. The installed binary had SHA-256 `97b4afd6752e2e8d0559f36114907942d8b2f2511892aa1c570a9a2410efd21a`. Its source commit was not recorded. This trial predates native alert wake.
 
 With unread mail and the unique Herdr agent name as the wake target, Another woke a disposable Codex CLI 0.172.0 agent in Herdr 0.9.5. It reported `outcome: started`, `delivered: yes` and `started: yes`. Herdr later reported `done`. That session looked for the message in its global Another home. In a separate session that inherited the sender's test `ANOTHER_HOME`, Codex read and acknowledged the exact message. The inbox then showed zero unread messages and the event log recorded `delivery.acked`.
 
@@ -34,7 +34,7 @@ foreground process. It could distinguish its own idle reader from the
 needs a status signal that can distinguish that agent's idle and working
 states. In the idle case, `another transport status` recorded the session
 as `stuck`. All eight inboxes still held their original unread delivery.
-Guarded actor wakes on the SPEC-B7 candidate remain unverified.
+This tmux trial exercised legacy mail wake. See [native Herdr alert delivery](ALERTS.md#local-delivery) for the subscribed wake route.
 
 ## Transport operations
 

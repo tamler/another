@@ -6,7 +6,7 @@
 
 The seven original build milestones are complete and on `main` (they are not the scope ids M1 to M10 below): local core (tamler/another#1), mail checking and the activity feed (#2), the resource registry (#3), the authenticated remote peer (#4), federation (#5), wake adapters and release builds (M6), and hosted connectors (#99). Their briefs are in this file's git history and their decisions are D1 to D81.
 
-The current work is **v0.1.0, the single-node queue release**, approved by the project owner on 17 Nov 2026. Target tag date: 1 Dec 2026.
+The current work is **v0.1.0, the single-node queue public beta**, approved by the project owner on 17 Nov 2026. The original 1 Dec target passed. The archive verification workflow is on main (#358). The owner's tag decision is pending.
 
 ## v0.1.0, in scope
 
@@ -15,13 +15,15 @@ The scope page is the source of truth; this is the short form. Every item has an
 - **M1** Queue with admission: proposed, ready, claimed, done; each admitted item records who admitted it and when; atomic `next`, which refuses an agent at its owner-set limit of claimed, unfinished items.
 - **M2** Durable claims, handoffs and results. SPEC-B7 participating claims use the common 120-second default TTL, requested bounds of 30 seconds through 24 hours, and immediate authenticated session-end release including dependent actors.
 - **M3** Upgrade safety: backup before migrate, refuse unknown schemas, doctor flags a build and database mismatch.
-- **M4** Path holds: existing behaviour, admitted fixes only.
+- **M4** Private actor admission for exact edit targets, with checkout-scoped holds. Q57 preserves literal brackets in nested checkout paths.
 - **M5** Transport adapter interface (`wake`, `status`, `list`), the Herdr adapter and a generic command adapter.
-- **M6** Native hooks bind contract-minted actors with private adapter grants. Participating edits fail closed; routine output is limited to conflict notices and one idle release reminder. Presence never renews files. Cursor stays installed and unguarded. SPEC-B7 supersedes D96; see [docs/HOOKS.md](docs/HOOKS.md).
+- **M6** Native hooks bind contract-minted actors with private adapter grants. Participating edits fail closed. Hooks show conflict notices, an idle release reminder and subscribed alerts. Presence never renews files. Claude Code and Codex can exchange work and discover ready items through the [documented harness setup](docs/HARNESS-INTEGRATION.md).
 - **M7** One place that lists what needs the owner; the read-only scan for lapsed resources and unregistered listeners in `another doctor`.
 - **M8** Daemon on macOS and Linux.
 - **M9** Today's hub and spoke between the owner's Mac and VPS, with hub backups.
-- **M10** A release people can install.
+- **M10** A release people can install from macOS, Linux and Windows archives.
+- **M11** Local CLI or stdio MCP join, heartbeat, status and progress. Joined actors can go away or show hung work without a transport.
+- **M12** Scoped subscriptions, signed webhooks and native inbox, hook, Herdr wake and MCP delivery. Process and host detectors cover Linux, macOS and Windows.
 
 Nice to have (N1 to N5), frozen and cut lists are on the scope page. Frozen surfaces stay in the tree, are treated as experimental, and get only admitted security and data-loss fixes.
 
