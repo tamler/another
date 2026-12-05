@@ -39,7 +39,7 @@ pub struct SubscribeWho {
 
 #[derive(Debug, Subcommand)]
 pub enum SubscribeCmd {
-    /// Subscribe to events, delivered to a signed webhook.
+    /// Subscribe to events through a signed webhook or local channels.
     Add {
         #[command(flatten)]
         who: SubscribeWho,
@@ -57,11 +57,14 @@ pub enum SubscribeCmd {
         #[arg(long = "scope", value_delimiter = ',')]
         scopes: Vec<String>,
         /// Webhook URL: https, or http to a loopback host.
-        #[arg(long)]
-        webhook: String,
+        #[arg(long, requires = "secret_file")]
+        webhook: Option<String>,
         /// File holding the HMAC secret (owner-only permissions; never printed).
-        #[arg(long)]
-        secret_file: PathBuf,
+        #[arg(long, requires = "webhook")]
+        secret_file: Option<PathBuf>,
+        /// Local delivery channel (repeat or comma-separate).
+        #[arg(long = "channel", value_delimiter = ',')]
+        native: Vec<NativeChannel>,
     },
     /// List subscriptions with how their deliveries are doing.
     List,
@@ -102,6 +105,24 @@ pub enum SubscribeCmd {
     Flush,
     /// List the event types a subscription may name.
     Types,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeChannel {
+    Inbox,
+    Hook,
+    Wake,
+}
+
+impl From<NativeChannel> for AlertChannel {
+    fn from(channel: NativeChannel) -> Self {
+        match channel {
+            NativeChannel::Inbox => Self::Inbox,
+            NativeChannel::Hook => Self::Hook,
+            NativeChannel::Wake => Self::Wake,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -157,9 +178,19 @@ pub enum EmitterCmd {
 
 /// The sender the daemon and the command line use: the shared HTTP client policy, which
 /// refuses redirects.
-pub struct HttpSender;
+pub struct HttpSender {
+    wake: bool,
+}
 
 impl WebhookSender for HttpSender {
+    fn wake_enabled(&self) -> bool {
+        self.wake
+    }
+
+    fn wake(&self, store: &Store, agent: &str, line: &str) -> another_core::Tri {
+        crate::wake::wake_alert(store, agent, line)
+    }
+
     fn post(
         &self,
         url: &str,
@@ -223,7 +254,10 @@ pub(crate) fn requires_actor(cmd: &SubscribeCmd) -> bool {
     }
 }
 
-fn caller(who: SubscribeWho, what: impl FnOnce() -> String) -> anyhow::Result<SubscribeCaller> {
+fn caller(
+    who: SubscribeWho,
+    what: impl FnOnce() -> String,
+) -> anyhow::Result<SubscribeCaller<'static>> {
     if who.owner {
         crate::queue_cli::owner_terminal()?;
         crate::queue_cli::owner_confirm(&what())?;
@@ -243,6 +277,7 @@ fn sub_line(s: &Subscription, health: Option<&alerts::SubscriptionHealth>) -> St
             AlertChannel::Webhook { url, .. } => {
                 format!("webhook {}", another_core::alerts::display_url(url))
             }
+            native => native.name().into(),
         })
         .collect();
     let mut line = format!(
@@ -271,8 +306,9 @@ fn sub_line(s: &Subscription, health: Option<&alerts::SubscriptionHealth>) -> St
 fn public(s: &Subscription) -> Subscription {
     let mut s = s.clone();
     for c in &mut s.channels {
-        let AlertChannel::Webhook { url, .. } = c;
-        *url = another_core::alerts::display_url(url);
+        if let AlertChannel::Webhook { url, .. } = c {
+            *url = another_core::alerts::display_url(url);
+        }
     }
     s
 }
@@ -292,34 +328,46 @@ pub fn run_subscribe(
             scopes,
             webhook,
             secret_file,
+            native,
         } => {
-            let secret_file = if secret_file.is_absolute() {
-                secret_file
-            } else {
-                std::env::current_dir()?.join(secret_file)
-            };
+            let mut channels = Vec::new();
+            if let (Some(url), Some(secret_file)) = (webhook, secret_file) {
+                let secret_file = if secret_file.is_absolute() {
+                    secret_file
+                } else {
+                    std::env::current_dir()?.join(secret_file)
+                };
+                channels.push(AlertChannel::Webhook { url, secret_file });
+            }
+            channels.extend(native.into_iter().map(AlertChannel::from));
+            if channels.is_empty() {
+                return Err(crate::templates::UsageError(
+                    "select at least one --channel or --webhook".into(),
+                )
+                .into());
+            }
             let input = NewSubscription {
                 label,
                 subscriber,
                 events,
                 scopes,
-                channels: vec![AlertChannel::Webhook {
-                    url: webhook,
-                    secret_file,
-                }],
+                channels,
             };
             let shown = format!(
-                "Subscribe as the owner:\n  label    {}\n  events   {}\n  scopes   {}\n  webhook  {}",
+                "Subscribe as the owner:\n  label    {}\n  events   {}\n  scopes   {}\n  recipient {}\n  channels {}",
                 input.label,
                 input.events.join(","),
                 input.scopes.join(","),
+                input.subscriber.as_deref().unwrap_or("owner"),
                 input
                     .channels
-                    .first()
+                    .iter()
                     .map(|c| match c {
                         AlertChannel::Webhook { url, .. } => another_core::alerts::display_url(url),
+                        native => native.name().to_owned(),
                     })
-                    .unwrap_or_default()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
             let caller = caller(who, || shown)?;
             let sub = store.subscribe(home, &caller, input)?;
@@ -373,7 +421,7 @@ pub fn run_subscribe(
             change(store, home, which, who, SubscriptionChange::Resume, json)?
         }
         SubscribeCmd::Test { which } => {
-            let sender = HttpSender;
+            let sender = HttpSender { wake: true };
             let line = dispatcher(home, &sender).test(store, &which)?;
             let ok = line.outcome == "delivered";
             let _printed = emit(json, &line, |l| {
@@ -425,7 +473,7 @@ pub fn run_subscribe(
             })
         }
         SubscribeCmd::Flush => {
-            let sender = HttpSender;
+            let sender = HttpSender { wake: true };
             let report = dispatcher(home, &sender).pass(store)?;
             emit(json, &report, |r| {
                 let mut text = format!(
@@ -590,7 +638,13 @@ fn owner_only(owner: bool, what: &str) -> anyhow::Result<()> {
 
 /// Run the dispatcher every `every` until cancelled, on the blocking pool. A pass that
 /// fails is logged and the next one runs; delivery never touches a command's own work.
-pub fn spawn_alerter(store: Store, home: PathBuf, every: Duration, ct: CancellationToken) {
+pub fn spawn_alerter(
+    store: Store,
+    home: PathBuf,
+    every: Duration,
+    ct: CancellationToken,
+    wake: bool,
+) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -601,7 +655,7 @@ pub fn spawn_alerter(store: Store, home: PathBuf, every: Duration, ct: Cancellat
                     let store = store.clone();
                     let home = home.clone();
                     let pass = tokio::task::spawn_blocking(move || {
-                        let sender = HttpSender;
+                        let sender = HttpSender { wake };
                         dispatcher(&home, &sender).pass(&store)
                     })
                     .await;

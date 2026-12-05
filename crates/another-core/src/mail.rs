@@ -348,7 +348,14 @@ fn send_inner_tx(tx: &Tx<'_>, input: &SendMessage, touch_sender: bool) -> Result
     let sender = crate::identity::resolve_acting_agent(tx, tx.node_id, &input.from)?;
     let to = resolve_all(tx, &input.to)?;
     let cc = resolve_all(tx, &input.cc)?;
-    deliver_tx(tx, input, &sender, &to, &cc, touch_sender)
+    deliver_tx(
+        tx,
+        input,
+        &sender,
+        &to,
+        &cc,
+        DeliverySource::Agent { touch_sender },
+    )
 }
 
 /// An automatic notice from one local agent to another, both known by id. Nothing is
@@ -375,7 +382,14 @@ pub(crate) fn send_by_id_tx(
     check_text(&input.subject, &input.body)?;
     let sender = agent_by_id(tx, from_id)?;
     let to = [agent_by_id(tx, to_id)?];
-    deliver_tx(tx, input, &sender, &to, &[], touch_sender)
+    deliver_tx(
+        tx,
+        input,
+        &sender,
+        &to,
+        &[],
+        DeliverySource::Agent { touch_sender },
+    )
 }
 
 fn agent_by_id(tx: &Tx<'_>, agent_id: &str) -> Result<AgentRef> {
@@ -394,6 +408,11 @@ fn agent_by_id(tx: &Tx<'_>, agent_id: &str) -> Result<AgentRef> {
     .ok_or_else(|| Error::NotFound(format!("unknown agent id {agent_id:?}")))
 }
 
+enum DeliverySource {
+    Agent { touch_sender: bool },
+    Alert(String),
+}
+
 /// Store and deliver a message whose sender and recipients are already resolved.
 fn deliver_tx(
     tx: &Tx<'_>,
@@ -401,9 +420,12 @@ fn deliver_tx(
     sender: &AgentRef,
     to: &[AgentRef],
     cc: &[AgentRef],
-    touch_sender: bool,
+    source: DeliverySource,
 ) -> Result<Message> {
-    let message_id = new_id();
+    let (message_id, event_actor, touch_sender) = match source {
+        DeliverySource::Agent { touch_sender } => (new_id(), sender.address.as_str(), touch_sender),
+        DeliverySource::Alert(id) => (id, "system", false),
+    };
     let thread_id = match (&input.reply_to, &input.thread_id) {
         (Some(parent), given) => {
             let parent_thread: String = tx
@@ -482,7 +504,7 @@ fn deliver_tx(
     recipient_nodes.extend(foreign_nodes);
     let request_id = input.request.as_ref().map(|_| new_id());
     let event_id = tx.emit(
-        &sender.address,
+        event_actor,
         "message.sent",
         json!({
             "message_id": message_id,
@@ -613,6 +635,55 @@ pub(crate) fn inbox_page(
 }
 
 impl Store {
+    pub(crate) fn deliver_inbox_alert(
+        &self,
+        subscriber: &str,
+        event_id: &str,
+        subject: String,
+        body: Vec<u8>,
+    ) -> Result<()> {
+        self.write(|tx| {
+            let agent = crate::identity::resolve_any(tx, tx.node_id, subscriber)?;
+            if agent.node_id != tx.node_id || agent.address != subscriber {
+                return Err(Error::Forbidden(
+                    "alert recipient must be an exact local address".into(),
+                ));
+            }
+            let id = format!(
+                "alert_{}",
+                crate::crypto::sha256_hex(format!("{}:{event_id}", agent.id).as_bytes())
+            );
+            if tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = ?1)",
+                [&id],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Ok(());
+            }
+            let message = SendMessage {
+                subject,
+                body: String::from_utf8(body)
+                    .map_err(|_| Error::Invalid("invalid alert body".into()))?,
+                ..Default::default()
+            };
+            deliver_tx(
+                tx,
+                &message,
+                &agent,
+                std::slice::from_ref(&agent),
+                &[],
+                DeliverySource::Alert(id.clone()),
+            )?;
+            // Inbox, hook and wake are independently selected alert channels.
+            tx.execute(
+                "INSERT INTO announcements (agent_id, message_id, channel, announced_at)
+                 VALUES (?1, ?2, 'alert_inbox', ?3)",
+                params![agent.id, id, tx.now],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Send a message (optionally opening a request) to one or more agents.
     pub fn send_message(&self, input: SendMessage) -> Result<Message> {
         self.write(|tx| send_tx(tx, &input))

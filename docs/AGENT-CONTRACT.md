@@ -129,9 +129,10 @@ A subsequent poll returns the newest remaining unread message.
 Generic file/presence checkout uses the common core directly. Business subjects
 must use the corresponding authenticated admission/projection operation: a
 generic queue checkout cannot bypass item admission or the owner's limit.
-Unconverted wake/delivery reservation routes refuse for participating actors
-until their actual private carriage exists. They do not fall back to a legacy
-name or introduce another ownership deadline.
+Ordinary mail wake reservations for participating actors still require private
+carriage. For M12 alert wakes, a subscribed root actor's native hook binds its
+Herdr session using its private proof. The dispatcher checks that the bound
+session is current and idle before it delivers a notification. See [ALERTS.md](ALERTS.md).
 
 Compatibility operations replace sender/worker identity with authenticated proof.
 They expose common lease metadata with the business projection. Queue/resource
@@ -274,9 +275,8 @@ admission or for a compatibility `hold`. A repair hold yields only to an actor
 hold taken through the compatibility `hold` operation; it does not see actor file
 leases from edit admission. That gap is why repair is a visible exit from guarded
 participation, never a mode to run alongside participating actors.
-Read filters and wake/delivery bookkeeping still select by name; those grant no
-right, and wake/delivery carriage is M-M work. Legacy repair fixtures
-test that compatibility surface, not guarded participation.
+Read filters and legacy wake/delivery bookkeeping still select by name. M12
+hook alert reads use the hook's private actor proof.
 
 Manual-clock core tests, CLI/MCP tests and native payload fixtures are separate
 from live client/device proof, measured latency, independent implementation

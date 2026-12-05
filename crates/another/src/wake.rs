@@ -343,12 +343,16 @@ fn wake_row(
     // the row again: a hook that announced the mail while the transport was answering has
     // already won it, and a pass that woke or stopped this row meanwhile is seen.
     let gaps = (ROW_GAP_MS, UNDELIVERED_GAP_MS);
-    let claimed =
-        match store.reserve_transport_wake(&row.agent, &row.session_id, claim, weak, gaps)? {
-            Reservation::Reserved(claimed) => claimed,
-            Reservation::AlreadyAnnounced => return Ok(Step::AlreadyAnnounced),
-            Reservation::Refused(why) => return Ok(Step::Refused(format!("{} {why}", row.target))),
-        };
+    let reservation = if trigger == "alert" {
+        store.reserve_alert_wake(row, weak, gaps)?
+    } else {
+        store.reserve_transport_wake(&row.agent, &row.session_id, claim, weak, gaps)?
+    };
+    let claimed = match reservation {
+        Reservation::Reserved(claimed) => claimed,
+        Reservation::AlreadyAnnounced => return Ok(Step::AlreadyAnnounced),
+        Reservation::Refused(why) => return Ok(Step::Refused(format!("{} {why}", row.target))),
+    };
     let result = transport.wake(&row.target, line, cancel);
     let recorded = record(store, row, &result, claimed, trigger);
     Ok(Step::Woke { result, recorded })
@@ -359,6 +363,37 @@ fn refusal(row: &TransportSession, reason: &str) -> String {
         format!("{} does not show this session", row.target)
     } else {
         format!("{}: {reason}", row.target)
+    }
+}
+
+/// Deliver a native alert through the same idle-session and identity checks as mail.
+pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
+    let Ok(rows) = store.transport_sessions() else {
+        return Tri::No;
+    };
+    let Ok(row) = pick_row(
+        &rows,
+        agent,
+        None,
+        HERDR_WAKES_WEAK_MATCH,
+        store.now(),
+        |_| None,
+    ) else {
+        return Tri::No;
+    };
+    match wake_row(
+        store,
+        &HerdrTransport::from_env(),
+        row,
+        &rows,
+        line,
+        None,
+        HERDR_WAKES_WEAK_MATCH,
+        "alert",
+        None,
+    ) {
+        Ok(Step::Woke { result, .. }) => result.delivered(),
+        _ => Tri::No,
     }
 }
 
@@ -376,7 +411,11 @@ fn record(
         target: row.target.clone(),
         outcome: result.outcome,
         detail: result.detail.clone(),
-        kind: WakeKind::Mail,
+        kind: if trigger == "alert" {
+            WakeKind::Alert
+        } else {
+            WakeKind::Mail
+        },
         message_ids,
         trigger: trigger.to_string(),
     };

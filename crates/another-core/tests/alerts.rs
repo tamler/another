@@ -23,6 +23,8 @@ type Sent = (String, Vec<(String, String)>, Vec<u8>);
 struct FakeSender {
     answers: RefCell<VecDeque<PostOutcome>>,
     sent: RefCell<Vec<Sent>>,
+    wakes: RefCell<Vec<(String, String)>>,
+    wake_answers: RefCell<VecDeque<Tri>>,
 }
 
 impl FakeSender {
@@ -43,6 +45,14 @@ impl FakeSender {
 }
 
 impl WebhookSender for FakeSender {
+    fn wake(&self, _store: &Store, agent: &str, line: &str) -> Tri {
+        self.wakes.borrow_mut().push((agent.into(), line.into()));
+        self.wake_answers
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Tri::Yes)
+    }
+
     fn post(
         &self,
         url: &str,
@@ -63,6 +73,143 @@ impl WebhookSender for FakeSender {
             .pop_front()
             .unwrap_or(PostOutcome::Status(200))
     }
+}
+
+#[test]
+fn native_channels_deliver_once_and_retry_a_down_wake_target() {
+    let fx = Fx::new();
+    let actor = fx.store.join_actor("alerts").unwrap();
+    let sender = FakeSender::default();
+    sender.wake_answers.borrow_mut().push_back(Tri::No);
+    fx.pass(&sender);
+    for label in ["native", "overlap"] {
+        fx.store
+            .subscribe(
+                &fx.home,
+                &SubscribeCaller::Owner,
+                NewSubscription {
+                    label: label.into(),
+                    subscriber: Some(actor.actor.name.clone()),
+                    events: vec!["queue.proposed".into()],
+                    scopes: vec!["queue:M12".into()],
+                    channels: vec![
+                        AlertChannel::Inbox,
+                        AlertChannel::Hook,
+                        AlertChannel::Wake,
+                        AlertChannel::Mcp,
+                        AlertChannel::Hook,
+                    ],
+                },
+            )
+            .unwrap();
+    }
+    let diagnostic = Dispatcher {
+        home: &fx.home,
+        sender: &sender,
+        policy: RetryPolicy::default(),
+        jitter: &|| 0.0,
+    };
+    assert!(matches!(
+        diagnostic.test(&fx.store, "native"),
+        Err(Error::Invalid(_))
+    ));
+    assert!(sender.wakes.borrow().is_empty());
+    fx.propose("ann", "M10");
+    let item = fx.propose("ann", "M12");
+    let first = fx.pass(&sender);
+    assert_eq!((first.queued, first.delivered, first.retried), (4, 3, 1));
+
+    let inbox = fx
+        .store
+        .actor_inbox(&actor.proof, InboxQuery::default())
+        .unwrap();
+    assert_eq!(inbox.messages.len(), 1);
+    let body: Value = serde_json::from_str(&inbox.messages[0].message.body).unwrap();
+    assert_eq!(body["item"], item.label);
+    fx.store
+        .change_subscription(
+            &fx.home,
+            &SubscribeCaller::Owner,
+            "native",
+            SubscriptionChange::Pause,
+        )
+        .unwrap();
+    let fallback = find_subscription(&fx.home, "overlap").unwrap();
+    let mut expected = body;
+    expected["subscription"] = serde_json::json!(fallback.id);
+    for channel in [AlertChannel::Hook, AlertChannel::Mcp] {
+        let batch = fx
+            .store
+            .take_actor_alerts(&fx.home, &actor.proof, &channel)
+            .unwrap();
+        assert_eq!(batch, vec![expected.clone()]);
+        assert!(fx
+            .store
+            .take_actor_alerts(&fx.home, &actor.proof, &channel)
+            .unwrap()
+            .is_empty());
+    }
+    fx.advance(6000);
+    let resumed = FakeSender::default();
+    assert_eq!(fx.pass(&resumed).delivered, 1);
+    assert_eq!(fx.pass(&resumed).delivered, 0);
+    assert!(fx
+        .alerts()
+        .log(Some(&fallback.id), 10)
+        .unwrap()
+        .iter()
+        .any(|line| line.channel == "wake" && line.outcome == "delivered"));
+    let wakes = resumed.wakes.borrow();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].0, actor.actor.name);
+    assert!(wakes[0].1.contains(&item.label));
+    assert!(sender.sent.borrow().is_empty());
+}
+
+#[test]
+fn joined_subscription_requires_the_current_private_actor() {
+    let fx = Fx::new();
+    let actor = fx.store.join_actor("subscriber").unwrap();
+    let input = || NewSubscription {
+        label: "self".into(),
+        subscriber: None,
+        events: vec!["agent.done".into()],
+        scopes: Vec::new(),
+        channels: vec![AlertChannel::Mcp],
+    };
+    assert!(matches!(
+        fx.store.subscribe(
+            &fx.home,
+            &SubscribeCaller::Agent(actor.actor.name.clone()),
+            input()
+        ),
+        Err(Error::Forbidden(_))
+    ));
+    let sub = fx
+        .store
+        .subscribe(&fx.home, &SubscribeCaller::Actor(&actor.proof), input())
+        .unwrap();
+    assert_eq!(sub.scopes, vec![format!("agent:{}", actor.actor.name)]);
+    assert!(sub.wants(&AlertEvent {
+        event: "agent.done".into(),
+        agent: Some(actor.actor.name.clone()),
+        ts_ms: T0,
+        ..Default::default()
+    }));
+    assert!(!sub.wants(&AlertEvent {
+        event: "agent.done".into(),
+        agent: Some(format!("{}@other", actor.actor.name)),
+        ts_ms: T0,
+        ..Default::default()
+    }));
+    fx.store
+        .end_actor_session(&actor.proof, "end-alert-fixture")
+        .unwrap();
+    assert!(matches!(
+        fx.store
+            .take_actor_alerts(&fx.home, &actor.proof, &AlertChannel::Mcp),
+        Err(Error::Forbidden(_))
+    ));
 }
 
 struct Fx {
@@ -1399,8 +1546,13 @@ fn a_subscription_that_appears_after_the_claim_still_respects_the_caps() {
     let sender = FakeSender::default();
     let report = fx.pass(&sender);
     stop.store(true, Ordering::SeqCst);
-    // Unblock the writer if it waits for another reader.
-    let _ = std::fs::read_to_string(&path);
+    // Keep a reader open while joining the writer. Opening read-only would block
+    // if the writer saw the stop flag before opening the pipe again.
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
     writer.join().unwrap();
     assert!(sender.sent.borrow().is_empty(), "sent over the global cap");
     assert_eq!(report.delivered, 0, "{report:?}");

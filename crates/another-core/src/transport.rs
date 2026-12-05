@@ -201,6 +201,8 @@ impl WakeOutcome {
 pub enum WakeKind {
     /// Unannounced mail, claimed in `announcements`.
     Mail,
+    /// A local outbox alert, independent of mail announcements.
+    Alert,
 }
 
 /// One wake call to record.
@@ -647,6 +649,38 @@ impl Store {
         client: &str,
         cwd: &str,
     ) -> Result<()> {
+        self.stamp_session(agent, session_id, transport, target, client, cwd, None)
+    }
+
+    /// Bind a captured transport session to a private root actor proof.
+    pub fn stamp_actor_transport_session(
+        &self,
+        proof: &crate::ActorProof,
+        session_id: &str,
+        transport: &str,
+        target: &str,
+        client: &str,
+        cwd: &str,
+    ) -> Result<()> {
+        if session_id.is_empty() {
+            return Err(crate::Error::Invalid(
+                "actor wake requires a transport session id".into(),
+            ));
+        }
+        self.stamp_session("", session_id, transport, target, client, cwd, Some(proof))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_session(
+        &self,
+        agent: &str,
+        session_id: &str,
+        transport: &str,
+        target: &str,
+        client: &str,
+        cwd: &str,
+        proof: Option<&crate::ActorProof>,
+    ) -> Result<()> {
         crate::wake::validate_target(target)?;
         if !crate::wake::valid_transport_name(transport) {
             return Err(Error::Invalid(format!(
@@ -654,7 +688,17 @@ impl Store {
             )));
         }
         self.write(|tx| {
-            let me = crate::identity::resolve_delivery_agent(tx, tx.node_id, agent)?;
+            let me = if let Some(proof) = proof {
+                let actor = crate::actor_leases::actor_for_read(tx, proof, tx.now)?;
+                if actor.parent_actor_id.is_some() {
+                    return Err(crate::Error::Forbidden("actor wake requires a root session".into()));
+                }
+                crate::identity::AgentRef {
+                    id: actor.actor_id, address: actor.name, node_id: tx.node_id.to_owned(),
+                }
+            } else {
+                crate::identity::resolve_delivery_agent(tx, tx.node_id, agent)?
+            };
             let existing: Option<(String, String)> = tx
                 .query_row(
                     "SELECT transport, target FROM transport_sessions
@@ -845,11 +889,41 @@ impl Store {
         weak: bool,
         (gap_ms, slow_gap_ms): (i64, i64),
     ) -> Result<Reservation> {
+        self.reserve_wake(agent, session_id, claim, weak, (gap_ms, slow_gap_ms), None)
+    }
+
+    /// Reserve an alert wake for the same transport session just observed idle.
+    pub fn reserve_alert_wake(
+        &self,
+        observed: &TransportSession,
+        weak: bool,
+        gaps: (i64, i64),
+    ) -> Result<Reservation> {
+        self.reserve_wake(
+            &observed.agent,
+            &observed.session_id,
+            None,
+            weak,
+            gaps,
+            Some(observed),
+        )
+    }
+
+    fn reserve_wake(
+        &self,
+        agent: &str,
+        session_id: &str,
+        claim: Option<&[String]>,
+        weak: bool,
+        (gap_ms, slow_gap_ms): (i64, i64),
+        alert: Option<&TransportSession>,
+    ) -> Result<Reservation> {
         self.write(|tx| {
-            let me = crate::identity::resolve_delivery_agent(tx, tx.node_id, agent)?;
-            if tx.query_row("SELECT 1 FROM contract_actors WHERE actor_id = ?1", [&me.id], |_| Ok(())).optional()?.is_some() {
-                return Err(crate::Error::Forbidden("NO_CALL_CONTEXT: this transport has no tested private actor reservation carriage".into()));
-            }
+            let me = if alert.is_some() {
+                crate::identity::resolve_agent(tx, tx.node_id, agent)?
+            } else {
+                crate::identity::resolve_delivery_agent(tx, tx.node_id, agent)?
+            };
             let rows = load(tx, "s.hook_seen_at IS NOT NULL", &[])?;
             let Some(row) = rows
                 .iter()
@@ -857,6 +931,27 @@ impl Store {
             else {
                 return Ok(Reservation::Refused("its session row is gone"));
             };
+            if let Some(observed) = alert {
+                if row.agent_id != observed.agent_id
+                    || row.target != observed.target
+                    || row.transport != observed.transport
+                {
+                    return Ok(Reservation::Refused("its session row changed"));
+                }
+                let actor_live: Option<bool> = tx
+                    .query_row(
+                        "SELECT a.retired_at IS NULL AND a.parent_actor_id IS NULL
+                            AND s.closed_at IS NULL AND s.opened_at <= ?2
+                     FROM contract_actors a JOIN session_scopes s ON s.scope_id = a.session_scope_id
+                     WHERE a.actor_id = ?1",
+                        params![me.id, row.hook_seen_at],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if actor_live == Some(false) {
+                    return Ok(Reservation::Refused("its actor session is closed"));
+                }
+            }
             if row.stopped() {
                 return Ok(Reservation::Refused(
                     "stopped after a wake that did not start work",
@@ -902,7 +997,10 @@ impl Store {
     /// is left alone, and the outcome is then in the event only.
     pub fn record_transport_wake(&self, wake: &TransportWake) -> Result<String> {
         self.write(|tx| {
-            let me = crate::identity::resolve_delivery_agent(tx, tx.node_id, &wake.agent)?;
+            let me = match wake.kind {
+                WakeKind::Mail => crate::identity::resolve_delivery_agent(tx, tx.node_id, &wake.agent)?,
+                WakeKind::Alert => crate::identity::resolve_agent(tx, tx.node_id, &wake.agent)?,
+            };
             let outcome = wake.outcome;
             let event_id = tx.emit(
                 &me.address,
@@ -930,7 +1028,7 @@ impl Store {
                 "s.agent_id = ?1 AND s.transport = ?2 AND s.target = ?3",
                 &[&me.id, &wake.transport, &wake.target],
             )?;
-            if rows.is_empty() {
+            if rows.is_empty() && wake.kind == WakeKind::Mail {
                 let bare = load(tx, "s.agent_id = ?1 AND s.session_id = ''", &[&me.id])?;
                 match bare.first() {
                     Some(row) if row.hook_made() => {}

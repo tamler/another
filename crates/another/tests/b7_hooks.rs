@@ -130,6 +130,78 @@ fn marker_response(path: &std::path::Path, content: &str) -> Value {
     json!({"type":"text","file":{"filePath":path,"content":content,"startLine":1,"numLines":2,"totalLines":2}})
 }
 
+#[test]
+fn native_alert_hook_consumes_once_at_prompt_or_session_start() {
+    use another_core::alerts::{
+        AlertChannel, EmitCaller, ExternalFact, NewSubscription, SubscribeCaller,
+    };
+    use std::process::Command;
+
+    let f = Fixture::new();
+    let payload = json!({"session_id":"alert-session","source":"startup"});
+    f.event(Client::Claude, HookEvent::SessionStart, payload.clone());
+    let recipient = f.store.contract_actors().unwrap().remove(0).name;
+    let flush = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("--home")
+            .arg(&f.env.another_home)
+            .args(["subscribe", "flush"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    flush();
+    f.store
+        .subscribe(
+            &f.env.another_home,
+            &SubscribeCaller::Owner,
+            NewSubscription {
+                label: "hook".into(),
+                subscriber: Some(recipient),
+                events: vec!["lane.done".into()],
+                scopes: vec!["all".into()],
+                channels: vec![AlertChannel::Hook],
+            },
+        )
+        .unwrap();
+    for (event, lane) in [
+        (HookEvent::Prompt, "native-alert-first"),
+        (HookEvent::SessionStart, "native-alert-second"),
+    ] {
+        f.store
+            .emit_external(
+                &f.env.another_home,
+                &EmitCaller::Owner,
+                "lane.done",
+                ExternalFact {
+                    lane: Some(lane.into()),
+                    status: Some("completed".into()),
+                    receipt_path: Some("/fixture/DONE.md".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        flush();
+        let other = f.event(
+            Client::Claude,
+            HookEvent::Prompt,
+            json!({"session_id":"other-session"}),
+        );
+        assert!(!other.contains(lane), "{other}");
+        let first = f.event(Client::Claude, event, payload.clone());
+        assert!(
+            first.contains("Another alert: lane.done") && first.contains(lane),
+            "{first}"
+        );
+        let repeated = f.event(Client::Claude, HookEvent::Prompt, payload.clone());
+        assert!(!repeated.contains(lane), "{repeated}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn native_ready_marker_discloses_only_the_enabled_scope_until_revoked() {
