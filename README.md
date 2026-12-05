@@ -135,6 +135,8 @@ call `another heartbeat` or MCP `another_ping`. After 15 minutes by default,
 the actor goes away and stays visible on the board, adapter status and
 needs until it leaves or the owner removes it. See
 [the harness guide](docs/HARNESS-INTEGRATION.md#onboard-a-local-agent).
+The dedicated stdio transports remain available through
+`another adapter stdio --label NAME` and `another serve --stdio --join NAME`.
 
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
@@ -142,6 +144,11 @@ for the v0.1.0 single-node queue release. The stable release is pending.
 External subagent alerting (subscriptions and signed webhooks) is in as a public
 beta; native channels and MCP tools for it are next ([docs/ALERTS.md](docs/ALERTS.md)).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
+
+An [opt-in coordination scenario harness](docs/COORDINATION-EVALS.md) (Q43, M10)
+checks holds, claims and queue races with offline judge fixtures. It runs only
+when explicitly requested locally or through `workflow_dispatch`, outside default
+CI. Live paid judging remains disabled pending a separate reviewed integration.
 
 ## Install and inspect
 
@@ -320,9 +327,10 @@ returns `invalid`.
 An opt-in docs/quickstart clarity eval (a model plays a stranger seeing only the
 public docs) is documented in
 [evals/quickstart_clarity/README.md](evals/quickstart_clarity/README.md). It stays
-out of default CI, defaults to offline fixture mode (zero spend), and requires
-explicit live opt-in, an existing durable spend ledger, per-call/run caps and
-billing-confirmation flags before making paid API calls.
+out of default CI and defaults to offline fixture mode (zero spend). The
+OpenAI player and optional OpenAI judge default to `gpt-5.4-mini`. Paid calls
+require explicit live opt-in, billing confirmation, and an existing durable
+quickstart ledger with a $20 cumulative reservation ceiling.
 
 ## MCP tools
 
@@ -400,7 +408,9 @@ rm -rf "$ANOTHER_HOME"
 Some process/signal tests deliberately refuse local macOS through
 `hosted_ci::require_hosted_runner`; run them on GitHub-hosted Linux/Windows.
 Do not bypass or weaken that guard. A local pass excludes only those exact
-refusals, never another failure. CI also checks MSRV 1.89 and copy lint.
+refusals, never another failure. CI runs copy lint and uses current Rust stable
+for Rust checks, including the `rust stable` and `rust stable, fresh resolve`
+jobs. The package minimum is declared by `rust-version` in `Cargo.toml`.
 Automated, native runtime/device, independent review and human acceptance are
 separate evidence.
 

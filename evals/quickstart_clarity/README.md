@@ -26,35 +26,37 @@ Run the harness in default `fixture` mode (always uses an isolated temporary fix
 python3 evals/quickstart_clarity/runner.py --mode fixture --judge anthropic
 ```
 
+Records replay historical responses. Fixture model selection exercises the current request and pricing code.
+
 ## Running live opt-in evals (after merge and key setup)
 
 Live paid API calls are disabled by default and fail closed unless all of the following are provided:
 
 1. `--mode live`, `ANOTHER_EVAL_ALLOW_LIVE=1`, AND explicit credit-only / no-auto-recharge confirmation (`--confirm-no-auto-recharge` or `ANOTHER_EVAL_NO_AUTO_RECHARGE_CONFIRMED=1`).
 2. An explicit, **already-provisioned** absolute durable spend ledger path via `--ledger /abs/path/to/spend.jsonl` or `ANOTHER_EVAL_LEDGER=/abs/path/to/spend.jsonl`. Provision once before the first live run with `python3 evals/quickstart_clarity/runner.py --init-ledger /abs/path/to/spend.jsonl`. Live mode fails closed if the ledger file is missing rather than creating an empty ledger. On GitHub Actions, hosted runners and Actions caches are ephemeral and cannot guarantee billing-stop continuity, so `mode: live` fails closed unless a persistent runner provides an authoritative pre-existing file via `vars.ANOTHER_EVAL_DURABLE_LEDGER` outside runner temp directories.
-3. Per-call (`--max-call-usd`, default `$0.10`), per-run (`--max-run-usd`, default `$0.25`), and optional cumulative ledger (`--max-ledger-usd` or `ANOTHER_EVAL_MAX_LEDGER_USD`) reservation caps.
+3. Reserve up to $0.55 per call and $1.10 per run by default (`--max-call-usd` and `--max-run-usd`). Use a dedicated quickstart ledger with `--max-ledger-usd 20` to cap cumulative reservations on the single OpenAI key. The runner defaults to $20 and accepts a smaller ceiling. Reuse the existing quickstart ledger and its hard-stop sidecars if already provisioned.
 4. Provider keys on an authorized host or CI secret (never copied onto the `agents` server, never printed; validated against whitespace, newlines, and control characters before header construction):
-   - OpenAI (default player `gpt-5.4-nano`; `gpt-5-mini` is explicitly rejected): `OPENAI_API_KEY` or a mode-`0600` file at `$HOME/.config/openai/key`.
-   - Optional Anthropic second-family judge (`--judge anthropic`): `ANTHROPIC_JUDGE_KEY_FILE` (absolute path to a mode-`0600` file) or `ANTHROPIC_JUDGE_API_KEY`. `ANTHROPIC_API_KEY` is intentionally never read. Before any live Anthropic judge call, confirm `$0` cash balance and auto-recharge disabled by passing `--confirm-anthropic-zero-cash` (or `ANOTHER_EVAL_ANTHROPIC_ZERO_CASH_CONFIRMED=1`).
+   - OpenAI uses `OPENAI_API_KEY` or a mode-`0600` file at `$HOME/.config/openai/key`. The player and optional OpenAI judge default to `gpt-5.4-mini`. Select `gpt-6.1-terra` or `gpt-6.2-sol` to try a larger model. The deprecated `gpt-5.4-nano` remains priced for compatibility.
+   - The optional Anthropic judge (`--judge anthropic`) defaults to judge-only `claude-haiku-4-5-20251001`. Set `ANTHROPIC_JUDGE_KEY_FILE` to an absolute path to a mode-`0600` file. After verifying $0 cash balance and disabled auto-recharge, replace the OpenAI judge choice with `--judge anthropic` and add the operator-approved `--confirm-anthropic-zero-cash` flag.
 
-Example live run (with optional sandbox CLI verification against an installed binary in a temporary `ANOTHER_HOME`):
+First live run on the authorized host, after approval. Provision the ledger once if needed, then substitute the operator-approved live opt-in value and credit-only confirmation flag below.
 
 ```bash
-python3 evals/quickstart_clarity/runner.py --init-ledger /var/lib/another-eval/spend.jsonl
+python3 evals/quickstart_clarity/runner.py --init-ledger /var/lib/another-eval/quickstart-clarity.jsonl
 
-ANOTHER_EVAL_ALLOW_LIVE=1 \
-ANOTHER_EVAL_NO_AUTO_RECHARGE_CONFIRMED=1 \
-ANOTHER_EVAL_LEDGER=/var/lib/another-eval/spend.jsonl \
-ANOTHER_EVAL_MAX_LEDGER_USD=5.00 \
+ANOTHER_EVAL_ALLOW_LIVE='<approved-live-opt-in>' \
 python3 evals/quickstart_clarity/runner.py \
   --mode live \
-  --player-model gpt-5.4-nano \
-  --judge anthropic \
-  --confirm-anthropic-zero-cash \
-  --verify-bin "$(command -v another)" \
+  --ledger /var/lib/another-eval/quickstart-clarity.jsonl \
+  --max-ledger-usd 20 \
+  --player-model gpt-5.4-mini \
+  --judge openai \
+  '<approved-credit-only-confirmation-flag>' \
   --output /tmp/clarity-report.json \
   --receipt-out /tmp/clarity-receipt.json
 ```
+
+For two calls at 60,000 input tokens each and the full 3,000 and 2,000 completion token limits, estimated standard-rate spend is $0.1125 with Mini, $0.145 with Terra, or $0.29 with Sol. Reservations use serialized UTF-8 bytes plus framing and the full completion allowance, including reasoning tokens. At the 250,000-byte request limit, two Sol calls reserve at most $1.066384.
 
 ## Spend ledger, retry policy, and Fleshapron receipt
 

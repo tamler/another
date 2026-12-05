@@ -18,7 +18,7 @@ Thanks for helping. Another is free and open source, always: every feature ships
 
 ## Setup
 
-You need Rust **1.89 or newer**; that is the MSRV and CI checks it.
+You need Rust **1.89 or newer**. The package minimum is declared by `rust-version` in `Cargo.toml`.
 
 ```bash
 git clone https://github.com/tamler/another
@@ -42,7 +42,7 @@ Schema changes are new entries at the end of `MIGRATIONS` in `crates/another-cor
 
 A PR needs a ready queue item and must name its scope ID. See [AGENTS.md](AGENTS.md) for admission rules and [the queue guide](docs/QUEUE.md) for commands.
 
-CI runs the following checks. The full `cargo test` suite needs a GitHub-hosted Linux or Windows Actions runner; see the local test commands below.
+CI runs the following Rust checks on current stable. The `rust stable` job checks the committed lockfile and `rust stable, fresh resolve` generates a fresh lockfile before checking the workspace. The full `cargo test` suite needs a GitHub-hosted Linux or Windows Actions runner. See the local test commands below.
 
 ```bash
 cargo fmt --all -- --check
@@ -57,7 +57,7 @@ cargo test
 ```
 
 ```bash
-cargo +1.89 check --workspace --all-targets --locked
+cargo +stable check --workspace --all-targets --locked
 ```
 
 Tests guarded by `require_hosted_runner` in `crates/another/tests/common/hosted_ci.rs` can stop child processes or signal process groups. They deliberately fail outside GitHub-hosted Linux and Windows Actions runners. These tests are in the `command_transport`, `transport`, `dashboard`, `resources` (MCP reaping), `push`, `wake`, `daemon` and `examples` (`federation_hub_two_spokes`) integration targets. Leave them to hosted CI; do not set runner environment variables to bypass the guard.

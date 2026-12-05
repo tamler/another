@@ -49,6 +49,7 @@ from evals.spend_ledger import (
 )
 
 DEFAULT_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "recorded_run.json"
+QUICKSTART_LEDGER_CEILING_USD = 20.0
 
 
 def _make_fixture_transport(fixture_data: dict[str, Any]) -> TransportFn:
@@ -115,6 +116,11 @@ def run_eval(
                 "(--confirm-no-auto-recharge or ANOTHER_EVAL_NO_AUTO_RECHARGE_CONFIRMED=1)"
             )
 
+    if max_ledger_usd is None:
+        max_ledger_usd = QUICKSTART_LEDGER_CEILING_USD
+    elif max_ledger_usd > QUICKSTART_LEDGER_CEILING_USD:
+        raise ValueError(f"Quickstart ledger cap cannot exceed ${QUICKSTART_LEDGER_CEILING_USD:.2f}")
+
     bundle: StrangerBundle = build_stranger_bundle(
         repo_root,
         doc_paths=DEFAULT_PUBLIC_DOCS,
@@ -124,7 +130,7 @@ def run_eval(
 
     ledger = SpendLedger(
         ledger_path,
-        product="another",
+        product="another-quickstart-clarity",
         eval_name="quickstart-clarity",
         max_call_usd=max_call_usd,
         max_run_usd=max_run_usd,
@@ -295,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
         "--max-ledger-usd",
         type=float,
         default=None,
-        help="Optional cumulative durable ledger cap in USD (or set ANOTHER_EVAL_MAX_LEDGER_USD).",
+        help="Cumulative durable ledger cap in USD (default and maximum: $20, or set ANOTHER_EVAL_MAX_LEDGER_USD).",
     )
     parser.add_argument(
         "--extra-doc",

@@ -43,8 +43,6 @@ jobs:
 
       - name: Install scanner toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (2026-11-27)
-        with:
-          toolchain: 1.96.0
 
       - name: Install pinned scanner
         run: cargo install --locked --version '${{ matrix.version }}' 'cargo-${{ matrix.tool }}'
