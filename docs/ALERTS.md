@@ -48,7 +48,8 @@ Names are stable. `another subscribe types` prints this list.
 | `pr.ci_changed` | Emitted: a pull request's CI state changed | `pr`, `head_sha`, `status` |
 | `pr.mergeable` | Emitted: a pull request's mergeable state | `pr`, `head_sha`, `status` |
 | `alert.test` | Sent only by `another subscribe test`, to that one subscription | |
-| `agent.stale` | Detector: a joined agent has been silent past the limit, or is back, or ended | `agent`, `project`, `subject`, `summary`, `status: "raised"`, `"cleared"` or `"ended"` |
+| `agent.stale` | Detector: an agent has been silent past its limit, or is back, or ended. A dedicated joined actor uses its own away threshold, the same one `another needs` uses | `agent`, `project`, `subject`, `summary`, `status: "raised"`, `"cleared"` or `"ended"` |
+| `agent.hung` | Detector: a dedicated joined actor's declared work has not progressed while the actor is still calling, or that episode recovered, or the actor ended | `agent`, `project`, `subject`, `summary`, `status: "raised"`, `"cleared"` or `"ended"` |
 | `process.runaway` | Detector: one process over the memory or CPU limit for the hold time, or back under, or exited | `subject` (`pid N exe`), `summary`, `path`, `agent` and `project` when known, `status: "raised"`, `"cleared"` or `"gone"` |
 | `process.duplicate` | Detector: one job command running more than once in one directory, or back to one run | `subject`, `summary` (with the pids), `path`, `agent` and `project` when known, `status: "raised"` or `"cleared"` |
 | `host.pressure` | Detector: host load, memory or swap over the limit for the hold time, or back under | `subject` (`host load`, `host memory` or `host swap`), `summary`, `status: "raised"` or `"cleared"` |
@@ -74,11 +75,11 @@ another event emit lane.done --lane lane-a --receipt-path /home/me/.lanes/lane-a
 
 ## Detectors
 
-Some conditions are not events anyone writes down: an agent that went quiet, a test run that has held 4 GB for an hour, the same `cargo test` started twice in one worktree, a host deep in swap. Four detectors watch for them and report through the same subscriptions, outbox, caps and delivery channels as every other alert.
+Some conditions are not events anyone writes down: an agent that went quiet, a joined actor whose declared work stopped moving, a test run that has held 4 GB for an hour, the same `cargo test` started twice in one worktree, a host deep in swap. Five detectors watch for them and report through the same subscriptions, outbox, caps and delivery channels as every other alert.
 
 ```bash
 another subscribe add --owner --label health \
-  --event agent.stale,process.runaway,process.duplicate,host.pressure \
+  --event agent.stale,agent.hung,process.runaway,process.duplicate,host.pressure \
   --scope all \
   --webhook https://bot.example.net/another \
   --secret-file ~/.config/another/bot-webhook.secret
@@ -87,14 +88,15 @@ another subscribe add --owner --label health \
 How every detector behaves:
 
 - **One alert per real crossing.** A value must stay at or over its limit for the hold time before `raised` is sent. Nothing is sent again while it stays over.
-- **Hysteresis on clear.** Once raised, the value must fall under a lower clear limit and stay there for a clear hold time before `cleared` is sent. A value that hovers between the two limits stays raised and sends nothing. An announced stale episode sends `ended` if the agent leaves or is removed. A process that exits while raised sends `gone`. Duplicate runs that all finish send `cleared`.
+- **Hysteresis on clear.** Once raised, the value must fall under a lower clear limit and stay there for a clear hold time before `cleared` is sent. A value that hovers between the two limits stays raised and sends nothing. Joined away and hung are the exception: they clear when `another needs` stops listing them, with no second band. An announced stale or hung episode sends `ended` if the actor leaves or is removed. A process that exits while raised sends `gone`. Duplicate runs that all finish send `cleared`.
 - **Minimal payload.** The type, the subject (an agent's Another address, `pid N exe`, a job and its directory, or a host measure), one line with the measured value and the limit, and the directory where there is one. Never a command line (it can carry tokens), output or a log.
 - **Alert only.** Detectors read. They never kill, signal or renice anything.
 - **Only when asked.** A detector runs only while an active subscription names its type, and it samples at most every 30 seconds (`sample_every_s`). With no such subscription nothing is read from the host. A subscription added later starts fresh.
 
 | Type | Measures | Raised at | For | Cleared under | For |
 |---|---|---|---|---|---|
-| `agent.stale` | Minutes since the agent was last alive | 15 min | (the silence itself) | 5 min | at once |
+| `agent.stale` | Dedicated joined actor: silence past that actor's away threshold. Other agents: minutes since last alive | actor threshold, else 15 min; other agents 15 min | (the silence itself) | back inside the actor threshold, at once; other agents under 5 min | at once |
+| `agent.hung` | Dedicated joined actor: time since progress on declared work, while still inside the away threshold | 15 min (`ANOTHER_JOIN_HUNG_SECONDS`) | (the stall itself) | progress, cleared work, or going away | at once |
 | `process.runaway` | One process's resident memory | 3 GiB | 15 min | 2.5 GiB | 5 min |
 | `process.runaway` | One process's CPU, in percent of one core | 90% | 15 min | 70% | 5 min |
 | `process.duplicate` | Runs of one job command in one directory | 2 runs | 5 min | 1 run | 2 min |
@@ -102,13 +104,20 @@ How every detector behaves:
 | `host.pressure` | Memory in use (total minus available) | 90% | 5 min | 80% | 5 min |
 | `host.pressure` | Swap in use (not checked on a host without swap) | 80% | 5 min | 60% | 5 min |
 
-### `agent.stale`: any joined agent, on Another's own clock
+### Joined away and hung
 
-An agent is alive when Another hears from it: an authenticated heartbeat or activity on its actor (`another adapter event` activity, renewing its presence lease), a legacy `another heartbeat`, or any event it writes to the log (mail, holds, queue actions, status). Its clock starts when it joins and stops when its session ends or it is retired. The detector never reads a terminal pane, a transport session or a lane receipt file, so an agent in cmux, Ghostty, Herdr or any plain terminal is treated the same, with or without hooks. The alert names the agent by its Another address.
+A dedicated joined actor (one that joined through `another join` or local stdio, with no pane and no hooks) is away or hung on the same view [`another needs`](NEEDS.md#joined-actors) uses. The detector never reads a terminal pane, a transport session or a lane receipt file. The alert names the actor by its Another address.
 
-An agent that stays silent is away and stays listed until it leaves or is removed. An episode already past the raise threshold when the detector is enabled stays quiet through recovery or departure. A later crossing can raise a new alert. The `stale_minutes` setting in `alerts/detectors.json` overrides the default for all agents on the node.
+- **Away (`agent.stale`).** Silent past that actor's own away threshold. The threshold is the one the actor set (`another join --away-after`, or an `away_after` operation), otherwise `ANOTHER_JOIN_STALE_SECONDS`, otherwise 15 minutes. Liveness is the actor's authenticated activity clock: a heartbeat, a status post, declared work, a progress signal, or any other authenticated call. `stale_minutes` does not apply to these actors.
+- **Hung (`agent.hung`).** Declared work whose progress has stopped for `ANOTHER_JOIN_HUNG_SECONDS` (default 15 minutes) while the actor is still inside its away threshold. A heartbeat keeps the actor from going away and does not count as progress. Recording progress or clearing the work clears the episode. Going away clears it too, because hung is only listed while calls are still arriving.
 
-Stale means silent. The [dedicated process interface](HARNESS-INTEGRATION.md#try-the-dedicated-process-interface) reports progress on declared work separately.
+Each condition sends one `raised` when it becomes true and one `cleared` when it becomes false. Nothing repeats while it holds. An episode that was already true when the detector was turned on stays quiet through recovery or departure. A later crossing can raise a new alert. A session that ends while an episode is raised sends `ended`. Both types go out through the same signed webhook and durable outbox as every other alert. Subscribe to the type you want; one subscription can name both.
+
+The summary names the actor, how long the condition has lasted, and the limit in seconds. A hung summary also names the declared work.
+
+### Other agents, `agent.stale`
+
+`stale_minutes` in `alerts/detectors.json` is the silence rule for every other registered agent. The default raises at 15 minutes and clears under 5 minutes, at once. An agent counts as alive on a legacy `another heartbeat`, its directory last-seen time, or any event it writes to the log (mail, holds, queue actions, status). The same baseline applies: agents already silent when the detector is enabled are not announced. The alert names the agent by its Another address.
 
 ### `process.runaway` and `process.duplicate`: processes on this machine
 
@@ -294,7 +303,7 @@ Before alerting existed, one installation ran a stopgap: a Python service (`fles
 | `pr.ci_change` | `pr.ci_changed` |
 | `pr.merged` | `pr.mergeable` with `status: "merged"` |
 | `watcher.overflow` | nothing: Another's outbox never drops an alert; over a rate cap it waits for the next minute |
-| (nothing) | `agent.stale`, `process.runaway`, `process.duplicate`, `host.pressure` |
+| (nothing) | `agent.stale`, `agent.hung`, `process.runaway`, `process.duplicate`, `host.pressure` |
 
 Steps, in order:
 
@@ -318,6 +327,6 @@ With alerts pushed, a coordinator stops polling on a timer. A rare safety sweep 
 - **Session alerts depend on the transport sweep.** `agent.blocked` and `agent.needs_owner` come from the same session rows as `another needs`, so they need the daemon's wake and sweep (not `--no-wake`) and a transport that can see the session.
 - **Webhook retries can repeat a POST.** A crash between a successful POST and recording it sends that alert again. Subscribers deduplicate on `event_id`.
 - **Delivered and failed rows and log lines are kept 7 days.**
-- **Process and host detectors read Linux `/proc`.** On macOS and Windows `process.runaway`, `process.duplicate` and `host.pressure` send nothing yet; `agent.stale` works everywhere. CPU time is read in Linux's standard 100 ticks per second.
-- **Stale alerts report silence.** Q54 joined-actor status also tracks progress on declared work.
+- **Process and host detectors read Linux `/proc`.** On macOS and Windows `process.runaway`, `process.duplicate` and `host.pressure` send nothing yet. `agent.stale` and `agent.hung` work everywhere. CPU time is read in Linux's standard 100 ticks per second.
+- **Joined away and hung follow the actor.** A dedicated joined actor's `agent.stale` uses that actor's away threshold, the same threshold `another needs` shows as `joined_stale`. `agent.hung` uses the hung threshold and is sent on the same signed webhook. `stale_minutes` does not move either of those. Other agents still use `stale_minutes`.
 - **Windows** has no file mode bits; the secret file inherits the folder's ACL, as for adapter grants ([AGENT-CONTRACT.md](AGENT-CONTRACT.md)).

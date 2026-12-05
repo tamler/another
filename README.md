@@ -142,10 +142,11 @@ The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. The stable release is pending.
 External subagent alerting (subscriptions, signed webhooks, and detectors for
-stale agents, runaway and duplicate processes and host pressure) is in as a public
-beta. Stale alerts default to 15 minutes of silence on Another's own activity clock.
-Local agents can receive inbox messages, hook lines or Herdr wakes. See
-[alert configuration](docs/ALERTS.md).
+stale agents, hung joined work, runaway and duplicate processes and host pressure)
+is in as a public beta. A dedicated joined actor's away webhook uses that actor's
+own threshold, the same one `another needs` uses (15 minutes unless the actor set
+one). Hung declared work is delivered as `agent.hung`. Local agents can receive
+inbox messages, hook lines or Herdr wakes. See [alert configuration](docs/ALERTS.md).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 An [opt-in coordination scenario harness](docs/COORDINATION-EVALS.md) (Q43, M10)

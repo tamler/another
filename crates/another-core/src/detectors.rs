@@ -1,9 +1,15 @@
 //! Alert detectors (public beta, part 2): conditions Another notices itself and reports
 //! through the same subscriptions and outbox as every other alert. See docs/ALERTS.md.
 //!
-//! - `agent.stale`: a joined agent has been silent past a limit. Liveness is Another's
-//!   own: the actor's activity clock, the directory's last-seen time and the agent's own
-//!   events in the log. No pane, transport session or receipt file is read.
+//! - `agent.stale`: an agent has been silent past a limit. A dedicated joined actor uses
+//!   its own away threshold, the same one `another needs` reads. Every other agent uses
+//!   the node-wide `stale_minutes` rule. Liveness for a joined actor is its authenticated
+//!   activity clock. For any other agent it is that clock, the directory's last-seen time
+//!   and the agent's own events in the log. No pane, transport session or receipt file
+//!   is read.
+//! - `agent.hung`: a dedicated joined actor still inside its away threshold whose declared
+//!   work has not progressed. Same evidence and the same once-per-episode webhook path as
+//!   away.
 //! - `process.runaway`: one process over a memory (RSS) or CPU limit for a sustained time.
 //! - `process.duplicate`: the same job command running more than once in one directory.
 //! - `host.pressure`: load average, memory or swap over a limit for a sustained time.
@@ -27,6 +33,7 @@ use crate::store::Store;
 /// The alert types detectors raise.
 pub const DETECTOR_TYPES: &[&str] = &[
     "agent.stale",
+    "agent.hung",
     "process.runaway",
     "process.duplicate",
     "host.pressure",
@@ -463,6 +470,9 @@ struct Agent {
     project_path: Option<String>,
     alive_at: i64,
     ended: bool,
+    /// Dedicated local join (`another join` or stdio). Its away and hung alerts follow
+    /// the per-actor view, not [`DetectorConfig::stale_minutes`].
+    joined: bool,
 }
 
 fn agents(store: &Store, alerts: &Connection) -> Result<Vec<Agent>> {
@@ -470,7 +480,7 @@ fn agents(store: &Store, alerts: &Connection) -> Result<Vec<Agent>> {
         let mut stmt = conn.prepare(
             "SELECT a.agent_id, a.name, p.slug, a.address, a.status, a.created_at,
                     a.last_seen_at, p.abs_path, c.name, c.last_actor_activity_at,
-                    s.closed_at, c.retired_at
+                    s.closed_at, c.retired_at, c.native_key, c.parent_actor_id
              FROM agents a
              LEFT JOIN projects p ON p.project_id = a.project_id
              LEFT JOIN contract_actors c ON c.actor_id = a.agent_id
@@ -492,12 +502,16 @@ fn agents(store: &Store, alerts: &Connection) -> Result<Vec<Agent>> {
                 let activity: Option<i64> = r.get(9)?;
                 let closed: Option<i64> = r.get(10)?;
                 let retired: Option<i64> = r.get(11)?;
+                let native_key: Option<String> = r.get(12)?;
+                let parent: Option<String> = r.get(13)?;
                 Ok(Agent {
                     address,
                     project: slug,
                     project_path: r.get(7)?,
                     alive_at: created.max(seen.unwrap_or(0)).max(activity.unwrap_or(0)),
                     ended: status == "offline" || closed.is_some() || retired.is_some(),
+                    joined: parent.is_none()
+                        && native_key.as_deref() == Some(crate::actor_leases::JOIN_NATIVE_KEY),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -550,7 +564,8 @@ fn stale_readings(
     let rule = cfg.stale_minutes;
     let mut out = Vec::new();
     for a in agents(store, tx)? {
-        if a.ended {
+        // Dedicated joined actors are read with their own away threshold below.
+        if a.ended || a.joined {
             continue;
         }
         let silent = now - a.alive_at;
@@ -571,6 +586,95 @@ fn stale_readings(
             ),
             cleared: format!("{} is active again", a.address),
         });
+    }
+    Ok(out)
+}
+
+/// Joined away and hung are the boolean `another needs` already shows. A value of 1
+/// raises on this sample and a value of 0 clears on this sample, so the webhook cannot
+/// lag the list by the node-wide silence band.
+fn presence_rule() -> Rule {
+    Rule::new(1.0, 0.5, 0, 0)
+}
+
+fn limit_seconds(ms: i64) -> String {
+    format!("{} s", ms.max(0) / 1000)
+}
+
+fn joined_presence_readings(
+    store: &Store,
+    tx: &Connection,
+    wanted: &BTreeSet<&str>,
+    now: i64,
+) -> Result<Vec<Reading>> {
+    let want_stale = wanted.contains("agent.stale");
+    let want_hung = wanted.contains("agent.hung");
+    if !want_stale && !want_hung {
+        return Ok(Vec::new());
+    }
+    let known = agents(store, tx)?;
+    let rule = presence_rule();
+    let mut out = Vec::new();
+    for actor in store.joined_actors()? {
+        let project = known
+            .iter()
+            .find(|agent| agent.address == actor.name)
+            .and_then(|agent| agent.project.clone());
+        if want_stale {
+            let silent = now.saturating_sub(actor.last_actor_activity_at);
+            let away_ms = actor
+                .stale_since
+                .map(|at| at.saturating_sub(actor.last_actor_activity_at))
+                .unwrap_or(0);
+            out.push(Reading {
+                key: format!("stale:{}", actor.name),
+                ty: "agent.stale",
+                value: if actor.stale { 1.0 } else { 0.0 },
+                rule,
+                agent: Some(actor.name.clone()),
+                project: project.clone(),
+                path: None,
+                subject: actor.name.clone(),
+                raised: format!(
+                    "{} has been silent for {} (limit {})",
+                    actor.name,
+                    minutes(silent),
+                    limit_seconds(away_ms)
+                ),
+                cleared: format!("{} is active again", actor.name),
+            });
+        }
+        if want_hung {
+            let stalled = actor
+                .last_progress_at
+                .map(|at| now.saturating_sub(at))
+                .unwrap_or(0);
+            let hung_ms = match (actor.hung_since, actor.last_progress_at) {
+                (Some(at), Some(progress)) => at.saturating_sub(progress),
+                _ => 0,
+            };
+            let work = actor
+                .work
+                .clone()
+                .unwrap_or_else(|| "declared work".to_string());
+            out.push(Reading {
+                key: format!("hung:{}", actor.name),
+                ty: "agent.hung",
+                value: if actor.hung { 1.0 } else { 0.0 },
+                rule,
+                agent: Some(actor.name.clone()),
+                project,
+                path: None,
+                subject: actor.name.clone(),
+                raised: format!(
+                    "{} has not progressed on {work} for {} (limit {})",
+                    actor.name,
+                    minutes(stalled),
+                    limit_seconds(hung_ms)
+                ),
+                cleared: format!("{} is no longer hung", actor.name),
+            });
+        }
     }
     Ok(out)
 }
@@ -868,6 +972,9 @@ pub(crate) fn sample(
         [now.to_string()],
     )?;
     let mut readings = Vec::new();
+    if wanted.contains("agent.stale") || wanted.contains("agent.hung") {
+        readings.extend(joined_presence_readings(store, tx, wanted, now)?);
+    }
     if wanted.contains("agent.stale") {
         readings.extend(stale_readings(store, tx, cfg, now)?);
     }
@@ -905,8 +1012,9 @@ fn settle(
     let mut out = Vec::new();
     let mut present = BTreeSet::new();
     for ty in wanted {
-        // The first sample of `agent.stale` takes agents already silent as they are:
-        // turning the detector on does not report every agent that went quiet long ago.
+        // The first sample of `agent.stale` or `agent.hung` takes actors already in
+        // that state as they are: turning the detector on does not report every agent
+        // that went quiet, or whose work had already stalled, long ago.
         let started: bool = tx
             .query_row(
                 "SELECT 1 FROM meta WHERE key = ?1",
@@ -915,7 +1023,7 @@ fn settle(
             )
             .optional()?
             .is_some();
-        let baseline = *ty == "agent.stale" && !started;
+        let baseline = matches!(*ty, "agent.stale" | "agent.hung") && !started;
         for r in readings.iter().filter(|r| r.ty == *ty) {
             present.insert(r.key.clone());
             let stored: Option<(bool, Option<i64>, i64)> = tx
@@ -1033,7 +1141,7 @@ fn settle(
             continue;
         }
         let subject = subject.unwrap_or_default();
-        let (status, summary) = if *ty == "agent.stale" {
+        let (status, summary) = if *ty == "agent.stale" || *ty == "agent.hung" {
             ("ended", format!("{subject} ended its session"))
         } else if *ty == "process.duplicate" {
             ("cleared", format!("{subject}: the runs finished"))
