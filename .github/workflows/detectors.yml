@@ -47,7 +47,7 @@ jobs:
         run: cargo clippy -p another-core --all-targets --all-features --locked -- -D warnings
 
       - name: probe unit tests
-        run: cargo test -p another-core --all-features --locked --lib detectors::
+        run: "cargo test -p another-core --all-features --locked --lib detectors::"
 
       - name: probe and detector tests
         run: cargo test -p another-core --all-features --locked --test detector_probe --test detectors
