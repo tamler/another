@@ -4,7 +4,7 @@ Updated 5 Dec 2026. [VISION.md](VISION.md) describes the project. [V0.1.0-SCOPE.
 
 ## What Another is
 
-Another coordinates coding agents on a local machine. SPEC-B7 (#296) puts participating file edits, queue claims and shared resources under the authenticated actor lease contract. The portable handoff and archive work landed in #329. The default guarded MCP catalog covers identity and leases. Local agents can opt into a dedicated joined stdio MCP connection.
+Another coordinates coding agents on a local machine. SPEC-B7 (designed in #296 and merged in #329) puts participating file edits, queue claims and shared resources under the authenticated actor lease contract. The portable handoff and archive work landed in #329. The default guarded MCP catalog covers identity and leases. Local agents can opt into a dedicated joined stdio MCP connection.
 
 It is not an inbox or a mail tool for people. A self-hosted hub can connect a few machines one person owns. What Another will not do is listed under Non-goals in [VISION.md](VISION.md).
 
@@ -16,7 +16,7 @@ The inventory below describes main. The field trials name the builds tested.
 - **Upgrade safety** (M3, #260 and #261). A checked backup before any migration, unknown schemas refused, development builds kept to their own homes, and `another doctor` reports a build and database mismatch.
 - **Path holds scoped to a checkout** (M4, D92). Supported native hooks admit exact edit targets with private actor proof and deny conflicts or unavailable state. Q57 preserves literal bracketed directories in nested checkouts (#356). #351 stabilizes the separate slow-glob sync regression test. [Hold guide](HOLDS.md).
 - **Herdr transport adapter and command transports** (M5, D90, D93, D95). The installed build observed Codex start after a Herdr wake and refused a wake while Claude Code waited for workspace trust. On macOS and Linux, an installed command transport delivered a line through tmux to a controlled receiver. When the receiver stayed idle, Another recorded a failed wake and showed the stuck session. A delivered wake that leaves a stock Herdr agent idle remains unverified. The confirmed-gone signal ships switched off. [Field checks](WAKE.md#installed-build-field-check).
-- **Native hooks and harness handoff** (M6, #296 and #329). Guarded Claude Code and Codex hooks bind private actors, enforce edits and can show subscribed alert lines. The harness guide covers bidirectional mail, ready-work discovery and no-hook options. [Harness integration](HARNESS-INTEGRATION.md).
+- **Native hooks and harness handoff** (M6, #329). Guarded Claude Code and Codex hooks bind private actors, enforce edits and can show subscribed alert lines. The harness guide covers bidirectional mail, ready-work discovery and no-hook options. [Harness integration](HARNESS-INTEGRATION.md).
 - **`another needs`** (M7, D94). One read-only list of what waits on the owner, and the read-only scan in `another doctor` for lapsed resources and unregistered listeners.
 - **Daemon on macOS and Linux** (M8, D71). Wake and expiry run in the background.
 - **Federation as it exists** (M9). Signed event logs, pairing, and hub and spoke sync of messages, holds and activity. The Q26 to Q31 fixes landed: pairing proves key possession (D101), the hub signs its invites and answers (D103), peer hold patterns are bounded (D102), oversized events are skipped loudly, and the Q31 pre-tag P2 security findings are closed (#281). Cross-node holds are still warnings only (D26), and queue claims are local to one node.
@@ -63,15 +63,19 @@ GitHub Releases has tester previews. The v0.1.0 public beta is pending.
 
 ## Remaining release evidence
 
-- **L2 (M10).** Verify checksums and clean installs from the final candidate archives. Earlier archive checks and source-install CI cover their own builds. Verify the advertised Rust minimum on the release commit separately from stable CI (L3).
+- **L2 (M10).** Archive proof merged in #358 as `e770839a`. All five builds and native archive-consumption jobs passed on PR head `a4e54fcf`. The tag workflow builds and verifies its own archives. [Candidate archive run](https://github.com/tamler/another/actions/runs/47539692945).
+- **L3 (M10).** Verify the advertised Rust minimum on the release commit separately from stable CI.
 - **L4 (M10).** Jacob alone authorizes the public beta tag and publication after reviewing release evidence. The original 1 December target passed.
 - **L10 (M1), L12 (M4) and L15 (M6).** The fresh fleet run, two-client guarded edit exercise and release-commit handoff rerun were declined. The earlier evidence above still applies to the builds tested. The scope retains the written acceptance conditions.
 - **L11 (M3).** The read-only Mac receipt found installed Another 0.1.0 from 27 November 2026 with schema v13, matching that binary. This is an installed-build receipt. Main uses schema v20.
-- **M5 and M8.** See the [wake field checks](WAKE.md#installed-build-field-check) and [daemon guide](DAEMON.md) for transport and service evidence. The recorded wake trials leave the delivered-but-idle stock Herdr case open.
+- **L7 (M11 and M12).** The Linux field run at `f158bd62` verified no-hook CLI and stdio MCP join, scope isolation, and signed away and hung alerts with one raise and one clear per episode. The Mac walkthrough remains open.
+- **L17 (M8 and M9).** The VPS and Mac receipts cover isolated daemon install, restart, status and cleanup. Read-only receipts record recent sync from both sides. The runs used installed or development builds. Release-to-release upgrade still needs evidence.
+- **M5.** The recorded wake trials leave the delivered-but-idle stock Herdr case open. [Wake field checks](WAKE.md#installed-build-field-check).
+- **M4 and M9.** Federated hold ownership and collision reporting remains open in [issue #134](https://github.com/tamler/another/issues/134).
 
 ## Queue receipt pointers
 
-Merged PRs record the implementation for Q4 (#289), Q6 (#292), Q55 (#346), Q56 (#349 and #350), Q57 (#356) and Q58 (#354 and #355). Q54 spans CLI and MCP join (#343 and #344), defaults (#349 and #350), and joined detector delivery (#353). Q2 is owner-admitted for the separate repeat-deny regression (L16). These pointers support queue reconciliation against each item's done condition.
+Merged PRs record the implementation for Q4 (#289), Q6 (#292), Q55 (#346), Q56 (#349 and #350), Q57 (#356) and Q58 (#354 and #355), and Q59 (#358). Q54 spans CLI and MCP join (#343 and #344), defaults (#349 and #350), and joined detector delivery (#353). Q2 is owner-admitted for the separate repeat-deny regression (L16). These pointers support queue reconciliation against each item's done condition.
 
 ## Bigger bets, after the foundation
 

@@ -139,7 +139,7 @@ The dedicated stdio transports remain available through
 `another adapter stdio --label NAME` and `another serve --stdio --join NAME`.
 
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
-cutover (one lease model, owner decision Q1) is on main. The v0.1.0 public beta is pending archive verification and the owner's tag decision.
+cutover (one lease model, owner decision Q1) is on main. The v0.1.0 public beta is pending the owner's tag decision. The five-platform archive verification workflow is on main (#358).
 External subagent alerting (subscriptions, signed webhooks, and detectors for
 stale agents, hung joined work, runaway and duplicate processes and host pressure)
 is on main for the public beta, with process and host detectors on Linux, macOS and Windows. A dedicated joined actor's away
