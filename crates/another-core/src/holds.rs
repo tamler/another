@@ -1106,10 +1106,13 @@ fn conflicts_for(
             let overlap = if *held_project == project.project_id {
                 overlaps(pattern, theirs)
             } else if !checkout.is_empty() && *held_checkout == checkout {
-                // Compare as paths from the top of the checkout (D92).
+                // Compare as paths from the top of the checkout (D92). A prefix is a
+                // literal directory, so a name such as `app/[id]` is escaped before the
+                // hold pattern is joined. The pattern itself is unchanged: a real glob
+                // keeps its character class.
                 overlaps(
-                    &crate::repo::in_repo(&my_prefix, pattern),
-                    &crate::repo::in_repo(held_prefix, theirs),
+                    &crate::repo::in_repo(&glob_literal(&my_prefix), pattern),
+                    &crate::repo::in_repo(&glob_literal(held_prefix), theirs),
                 )
             } else if checkout.is_empty() && held_checkout.is_empty() {
                 if let Some(below) = dir_below(held_dir, &project.abs_path, fold) {

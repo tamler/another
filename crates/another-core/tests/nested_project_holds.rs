@@ -158,6 +158,99 @@ fn a_child_directory_with_glob_characters_stays_literal() {
     );
 }
 
+/// A git checkout whose project sits at `app/[id]`. The `.git` directory is created here,
+/// so the two projects share one checkout whatever directory the temp folder lives in.
+fn bracketed_checkout() -> (tempfile::TempDir, Store, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("work");
+    let child = parent.join("app/[id]");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir_all(parent.join("app/i")).unwrap();
+    std::fs::create_dir_all(parent.join(".git")).unwrap();
+    std::fs::write(child.join("f.md"), "x\n").unwrap();
+    std::fs::write(parent.join("app/i/f.md"), "y\n").unwrap();
+    let store = Store::open_in_memory(Clock::System)
+        .unwrap()
+        .unguarded_repair();
+    for name in ["alpha", "beta"] {
+        store
+            .register_agent(RegisterAgent {
+                name: name.into(),
+                program: Program::Claude,
+                project: None,
+                model: None,
+                description: None,
+            })
+            .unwrap();
+    }
+    let parent_p = store
+        .ensure_project("test", parent.to_str().unwrap())
+        .unwrap()
+        .abs_path;
+    let child_p = store
+        .ensure_project("test", child.to_str().unwrap())
+        .unwrap()
+        .abs_path;
+    (dir, store, parent_p, child_p)
+}
+
+#[test]
+fn inside_git_a_bracketed_child_directory_stays_literal() {
+    // The child project is `app/[id]` in the same checkout as `work`. Comparing from the
+    // checkout top must keep that directory literal: it is not the character class `[id]`.
+    let (_d, store, parent, child) = bracketed_checkout();
+    assert_eq!(hold(&store, "beta", &child, "f.md"), 1);
+    assert_eq!(
+        hold(&store, "alpha", &parent, "app/i/f.md"),
+        1,
+        "`[id]` in the checkout prefix is a directory name, not a character class"
+    );
+    assert_eq!(
+        hold(&store, "alpha", &parent, "app/[[]id[]]/f.md"),
+        0,
+        "the same file through the parent"
+    );
+}
+
+#[test]
+fn inside_git_a_real_glob_still_overlaps_and_a_child_glob_stays_in_its_directory() {
+    // A pattern the caller wrote as a glob keeps its character class, including against a
+    // literal hold in the bracketed child. A glob taken in that child stays there.
+    let (_d, store, parent, _child) = bracketed_checkout();
+    assert_eq!(hold(&store, "alpha", &parent, "app/i/f.md"), 1);
+    assert_eq!(
+        hold(&store, "beta", &parent, "app/[id]/f.md"),
+        0,
+        "a character class still matches the directory i"
+    );
+
+    let (_d, store, parent, child) = bracketed_checkout();
+    assert_eq!(hold(&store, "beta", &child, "f.md"), 1);
+    assert_eq!(
+        hold(&store, "alpha", &parent, "app/[id]/f.md"),
+        0,
+        "the same glob also names the literal directory [id]"
+    );
+    assert_eq!(
+        hold(&store, "alpha", &parent, "app/[xy]/f.md"),
+        1,
+        "a class of x or y does not name [id]"
+    );
+
+    let (_d, store, parent, child) = bracketed_checkout();
+    assert_eq!(hold(&store, "beta", &child, "*.md"), 1);
+    assert_eq!(
+        hold(&store, "alpha", &parent, "app/i/f.md"),
+        1,
+        "a glob held under the literal directory [id] does not cover app/i"
+    );
+    assert_eq!(
+        hold(&store, "alpha", &parent, "app/[[]id[]]/note.md"),
+        0,
+        "that glob does cover a file in the literal directory"
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn nested_projects_compare_case_insensitively_where_the_volume_folds_case() {
