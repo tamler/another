@@ -1488,19 +1488,23 @@ fn dot_dot_after_a_symlink_does_not_escape_the_guard() {
     );
     assert_eq!(held, "");
     // Lexically `shop/a.rs`; physically `shop/src/a.rs`, the held file.
-    for path in [
-        "deeplink/../a.rs".to_string(),
-        format!("{}/deeplink/../a.rs", env.main.display()),
+    for (path, expected) in [
+        (
+            "deeplink/../a.rs".to_string(),
+            "Another stopped this edit: src/a.rs is held by claude@shop",
+        ),
+        (
+            format!("{}/deeplink/../a.rs", env.main.display()),
+            "Another: this edit is still blocked. \"src/a.rs\" is held by claude@shop.",
+        ),
     ] {
         let out = env.hook(
             "pre-edit",
             "codex",
             &tool(&env.main, "Edit", json!({ "file_path": path })),
         );
-        assert!(
-            denial(&out).contains("src/a.rs is held by claude@shop"),
-            "{path}"
-        );
+        let reason = denial(&out);
+        assert!(reason.starts_with(expected), "{path}: {reason}");
     }
     // A plain `..` with no symlink still resolves the ordinary way.
     let out = env.hook(
