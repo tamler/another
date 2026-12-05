@@ -8,6 +8,7 @@
 #[path = "common/transports.rs"]
 mod transports;
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -20,7 +21,7 @@ use serde_json::{json, Value};
 
 const MIN: i64 = 60_000;
 const CANNOT_READ: &str = "needs: cannot read, run another doctor\n";
-const KINDS: [&str; 12] = [
+const KINDS: [&str; 14] = [
     "checks_stopped",
     "transport_config",
     "skipped_event",
@@ -30,6 +31,8 @@ const KINDS: [&str; 12] = [
     "stuck",
     "unreachable",
     "transport_silent",
+    "joined_stale",
+    "joined_hung",
     "quiet_claim",
     "no_taker",
     "proposal",
@@ -571,8 +574,14 @@ fn sections_are_in_the_fixed_order() {
         .iter()
         .map(|r| r["kind"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds, KINDS);
-    assert!(v["counts"].as_object().unwrap().values().all(|n| n == 1));
+    let existing_kinds: Vec<_> = KINDS
+        .into_iter()
+        .filter(|kind| !kind.starts_with("joined_"))
+        .collect();
+    assert_eq!(kinds, existing_kinds);
+    assert!(existing_kinds.iter().all(|kind| v["counts"][*kind] == 1));
+    assert_eq!(v["counts"]["joined_stale"], 0);
+    assert_eq!(v["counts"]["joined_hung"], 0);
     assert_eq!(v["closing"]["gone_idle"], 1);
     assert_eq!(v["closing"]["failed_notices"].as_array().unwrap().len(), 1);
     assert_eq!(v["closing"]["self_admitted"]["total"], 1);
@@ -613,6 +622,79 @@ fn sections_are_in_the_fixed_order() {
     );
     // Every row has its own next block.
     assert_eq!(human.matches("    next: ").count(), 12, "{human}");
+}
+
+#[test]
+fn joined_actor_without_hooks_or_transport_goes_stale_and_recovers_in_needs() {
+    let fx = Fx::empty();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
+        .args(["adapter", "stdio", "--label", "plain"])
+        .env("ANOTHER_HOME", &fx.home)
+        .env_remove("ANOTHER_AGENT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let read = |output: &mut BufReader<_>| -> Value {
+        let mut line = String::new();
+        assert!(output.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str(&line).unwrap()
+    };
+    let hello = read(&mut output);
+    let name = hello["actor"]["name"].as_str().unwrap();
+    let board = || -> Value {
+        let out = another(
+            &fx.home,
+            &["--json", "board"],
+            &[("ANOTHER_JOIN_STALE_SECONDS", "120")],
+        );
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["agents"][0].clone()
+    };
+    let needs = || {
+        let out = another(
+            &fx.home,
+            &["--json", "needs"],
+            &[("ANOTHER_JOIN_STALE_SECONDS", "120")],
+        );
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(board()["address"], name);
+    assert!(rows_of(&needs(), "joined_stale").is_empty());
+
+    fx.db()
+        .execute(
+            "UPDATE contract_actors SET last_actor_activity_at = ?1 WHERE actor_id = ?2",
+            rusqlite::params![now_ms() - 3 * MIN, hello["actor"]["id"].as_str().unwrap()],
+        )
+        .unwrap();
+    let stale = one(&needs(), "joined_stale");
+    assert_eq!(stale["agent"], name);
+    assert!(stale["transport"].is_null());
+    assert_eq!(one(&needs(), "joined_stale")["key"], stale["key"]);
+    let stale_board = board();
+    assert_eq!(stale_board["presence"], "stale");
+
+    let request = json!({
+        "major": 1, "minor": 0, "request_id": "beat",
+        "operation": {"op": "heartbeat"}
+    });
+    writeln!(input, "{request}").unwrap();
+    input.flush().unwrap();
+    assert_eq!(read(&mut output)["ok"], true);
+    assert!(rows_of(&needs(), "joined_stale").is_empty());
+    let recovered = board();
+    assert_eq!(recovered["presence"], "live");
+    assert_ne!(
+        recovered["last_activity_at"],
+        stale_board["last_activity_at"]
+    );
+
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }
 
 /// The steps `another needs` prints under a skipped registration of agent `wordy`, then the

@@ -132,6 +132,25 @@ activity and hung after 900 seconds without progress on declared work. Set
 `ANOTHER_JOIN_STALE_SECONDS` or `ANOTHER_JOIN_HUNG_SECONDS` to positive whole
 seconds to use different thresholds.
 
+### Join from a local MCP client
+
+Configure one dedicated stdio server per agent with the arguments
+`another --home /path/to/state serve --stdio --join reviewer`. The home
+must be a local Another home that this client is trusted to use. Call
+`another_identity` for the canonical address, then send operations to
+`another_actor_event`. For example, its heartbeat arguments are
+`{"request_id":"live-1","event":{"op":"heartbeat"}}`.
+
+The same tool accepts `status`, `work`, `progress`, `send`, `inbox`, and
+`acknowledge` events with the fields shown for the dedicated process above.
+Supply a request ID for a write you might retry, and reuse the same ID and
+arguments for that retry. One connection represents one actor. Closing the
+connection ends its epoch, and a new connection joins under a new address.
+
+`another board` shows local joined actors with status and activity freshness,
+including quiet actors. `another needs` lists stale actors and actors whose
+declared work has stopped making progress while they remain reachable.
+
 ## Sizing a worker pool
 
 Each live stdio adapter holds a process, a private pipe pair and a SQLite
