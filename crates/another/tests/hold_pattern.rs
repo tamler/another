@@ -692,7 +692,17 @@ mod over_http {
     /// the database locked for seconds and most pre-edit hooks in that time let their edit
     /// through. Nothing is compiled when an event is stored now: the hooks run while the
     /// victim's `another sync` pulls them keep denying an edit of a file another agent
-    /// holds, and the sync ends well inside a bound that is wide for a debug build.
+    /// holds, and every hold is applied.
+    ///
+    /// That nothing is compiled while an event is stored is checked by counting compiles in
+    /// `federation::tests::ingesting_a_peers_slow_globs_compiles_none_of_them`, not by
+    /// timing this sync. With that compile put back, this test fails too: a hook during the
+    /// sync lets the edit through. A bound of 60 s on the sync failed intermittently on CI
+    /// and on a loaded host with no regression: about 600 pull pages, each a debug-build
+    /// request, while this test runs pre-edit hooks back to back against the same
+    /// database, took up to 75 s. Mallory's push only sets the test up, so it goes in small
+    /// batches: one 4 MiB push of these events can outlast the federation client's 30 s
+    /// request timeout on a loaded machine.
     ///
     /// The hub here closes a pull page at 16 KiB, three or four of these events, where the
     /// build's page is 500 events. A debug build stores an event about ten times slower
@@ -715,7 +725,14 @@ mod over_http {
         join(&hub, &mallory);
         join(&hub, &victim);
         mallory_holds_globs(&mallory, 2_000, |i| format!("{}{i:05}", "*?".repeat(2030)));
-        fed::sync(&mallory.store).unwrap();
+        fed::sync_with(
+            &mallory.store,
+            &fed::Limits {
+                push_budget: 256 * 1024,
+                ..fed::Limits::CURRENT
+            },
+        )
+        .unwrap();
 
         let repo = std::fs::canonicalize(victim.dir.path())
             .unwrap()
@@ -740,7 +757,6 @@ mod over_http {
         };
         denied("before the sync");
 
-        let started = std::time::Instant::now();
         let mut sync = Running::start(&victim, &["sync"]);
         let mut runs = 0;
         while runs < 3 || sync.running() {
@@ -748,9 +764,7 @@ mod over_http {
             runs += 1;
         }
         let out = sync.finish();
-        let took = started.elapsed();
         assert!(out.status.success(), "{}", text(&out.stderr));
-        assert!(took < std::time::Duration::from_secs(60), "took {took:?}");
         let stored: i64 = Connection::open(victim.dir.path().join(DB_FILE))
             .unwrap()
             .query_row(

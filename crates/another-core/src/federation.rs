@@ -3715,6 +3715,131 @@ mod tests {
         assert_eq!(peer_expiry, 2_800_000, "checkout replay does not renew");
     }
 
+    /// Review R2 of Q30, P1-A: storing a peer's holds compiles none of their globs. Ingest
+    /// runs inside the write transaction, and a 4 KB glob that is slow to compile there
+    /// kept the database locked for seconds a page. This counts compiles instead of timing
+    /// a sync, so it does not depend on the machine's speed or load.
+    #[test]
+    fn ingesting_a_peers_slow_globs_compiles_none_of_them() {
+        let (clock, _) = crate::Clock::manual(1_000_000);
+        let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
+        let (peer_clock, _) = crate::Clock::manual(1_000_000);
+        let peer = Store::open_in_memory(peer_clock)
+            .unwrap()
+            .unguarded_repair();
+        let dir = tempfile::tempdir().unwrap();
+        let shop = |node: &str| {
+            let path = dir.path().join(node).join("shop");
+            std::fs::create_dir_all(&path).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let (peer_shop, local_shop) = (shop("mallory"), shop("victim"));
+        let mal = peer
+            .register_agent(crate::RegisterAgent {
+                name: "mal".into(),
+                program: crate::Program::Claude,
+                project: Some(peer_shop.clone()),
+                model: None,
+                description: None,
+            })
+            .unwrap()
+            .address;
+        let holds = 50;
+        peer.acquire_holds(crate::AcquireHolds {
+            agent: mal,
+            project: peer_shop,
+            paths: (0..holds).map(|i| format!("src/f{i}.rs")).collect(),
+            ttl_seconds: None,
+            exclusive: true,
+            reason: None,
+            repo_wide: false,
+        })
+        .unwrap();
+        let (mut events, _) = peer.outbound_events(0, 1_000).unwrap();
+        let mut slow = 0;
+        for ev in events.iter_mut().filter(|ev| ev.kind == "hold.acquired") {
+            let mut p: Value = serde_json::from_str(&ev.payload).unwrap();
+            p["pattern"] = json!(format!("{}{slow:05}", "*?".repeat(2030)));
+            ev.payload = p.to_string();
+            ev.sig = crypto::sign(
+                peer.signing_key(),
+                &crypto::event_message(
+                    &ev.event_id,
+                    &ev.node_id,
+                    ev.ts,
+                    &ev.actor,
+                    &ev.kind,
+                    &ev.payload,
+                ),
+            );
+            slow += 1;
+        }
+        assert_eq!(slow, holds);
+        let peer_id = peer.node_id().to_owned();
+        store
+            .write(|tx| {
+                upsert_node(
+                    tx,
+                    &NodeEntry {
+                        node_id: peer_id.clone(),
+                        display_name: "mallory".into(),
+                        public_key: crypto::public_of(peer.signing_key()),
+                    },
+                )?;
+                tx.execute(
+                    "INSERT INTO peers(node_id,role,perms,paired_at) VALUES (?1,'spoke','[]',?2)",
+                    params![peer_id, tx.now],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let before = crate::holds::compiled_globs();
+        let report = store.ingest(&peer_id, &events, &[]).unwrap();
+        assert_eq!(
+            crate::holds::compiled_globs(),
+            before,
+            "storing a peer's events compiled a glob inside the write transaction"
+        );
+        assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+        assert!(report.not_applied.is_empty(), "{:?}", report.not_applied);
+        let stored: i64 = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM holds WHERE node_id = ?1",
+                    [&peer_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored, holds as i64, "every one is applied");
+
+        // The count is not vacuous: comparing with these holds, which happens outside any
+        // write, does compile them.
+        let local = store
+            .register_agent(crate::RegisterAgent {
+                name: "claude".into(),
+                program: crate::Program::Claude,
+                project: Some(local_shop.clone()),
+                model: None,
+                description: None,
+            })
+            .unwrap()
+            .address;
+        store
+            .acquire_holds(crate::AcquireHolds {
+                agent: local,
+                project: local_shop,
+                paths: vec!["src/a.rs".into()],
+                ttl_seconds: None,
+                exclusive: true,
+                reason: None,
+                repo_wide: false,
+            })
+            .unwrap();
+        assert!(crate::holds::compiled_globs() > before);
+    }
+
     #[test]
     fn extreme_request_times_are_refused_without_overflow() {
         // `x-another-time` is read from an unauthenticated header before any signature

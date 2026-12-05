@@ -396,6 +396,8 @@ impl<'a> DirectMatch<'a> {
 /// glob, because globset returns an error from a set when the compiled form passes its own
 /// size limit (10 MiB) where `Glob::compile_matcher` panics.
 fn compile(pattern: &str) -> Result<GlobSet> {
+    #[cfg(test)]
+    COMPILED_GLOBS.with(|n| n.set(n.get() + 1));
     crate::queue::within_bytes("hold pattern", pattern, MAX_HOLD_PATTERN_BYTES)?;
     let glob = GlobBuilder::new(pattern)
         .literal_separator(true)
@@ -407,6 +409,18 @@ fn compile(pattern: &str) -> Result<GlobSet> {
             pattern_brief(pattern)
         ))
     })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static COMPILED_GLOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many hold globs this thread has compiled, so a test can show that storing a peer's
+/// events compiles none, whatever the machine's speed.
+#[cfg(test)]
+pub(crate) fn compiled_globs() -> usize {
+    COMPILED_GLOBS.with(|n| n.get())
 }
 
 /// A stored pattern this build cannot use: a glob longer than the limit, or one that does
