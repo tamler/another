@@ -142,6 +142,11 @@ External subagent alerting (subscriptions and signed webhooks) is in as a public
 beta; native channels and MCP tools for it are next ([docs/ALERTS.md](docs/ALERTS.md)).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
+An [opt-in coordination scenario harness](docs/COORDINATION-EVALS.md) (Q43, M10)
+checks holds, claims and queue races with offline judge fixtures. It runs only
+when explicitly requested locally or through `workflow_dispatch`, outside default
+CI. Live paid judging remains disabled pending a separate reviewed integration.
+
 ## Install and inspect
 
 The `cargo install --locked --git https://github.com/tamler/another another`
