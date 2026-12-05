@@ -49,6 +49,13 @@ impl Fixture {
     fn inbox_marker(&self) -> std::path::PathBuf {
         let directory = self.env.another_home.join("native-mail");
         std::fs::create_dir_all(&directory).unwrap();
+        // create_dir_all applies the process umask. Set the mode after
+        // create so verify_directory accepts this directory on every host.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let marker = directory.join("inbox.txt");
         std::fs::write(&marker, "another.native-inbox/1\n").unwrap();
         marker.canonicalize().unwrap()
