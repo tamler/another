@@ -285,7 +285,8 @@ part of this cutover.
 dashboard. Add `--auth` for token-gated MCP and activity routes; an explicitly
 enabled dashboard on that federation listener also needs a token. Unauthenticated
 rejection audits are capped at 32 rows per server store per 60 seconds. Wake
-subjects and edit-denial hold values use the hook quoting rules. Foreign
+subjects and edit-denial hold values use the hook quoting rules. Legacy repair
+uses those rules for the path and holder in repeat edit denials. Foreign
 resource checks use IP literals only and a bounded probe budget.
 
 Normal builds expose only signed federation exchange. Library compatibility tests

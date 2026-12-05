@@ -1708,6 +1708,23 @@ pub const AUTO_HOLD_REASON: &str = "editing (taken by the edit hook)";
 const NO_PING_NOTICE: &str =
     "Another could not record your wait for this file, so no inbox ping will come.";
 
+pub(crate) fn repeat_deny_message(
+    conflict: &HoldConflict,
+    wait_recorded: bool,
+    retry_after: i64,
+) -> String {
+    let path = quoted(&conflict.path);
+    let holder = shown_address(&conflict.held.agent);
+    let notice = if wait_recorded {
+        "Another will ping when the holds clear."
+    } else {
+        "no inbox ping will come. Retry after 30 seconds, or work on other files."
+    };
+    format!(
+        "Another: this edit is still blocked. {path} is held by {holder}. Back off for {retry_after} seconds. {notice}"
+    )
+}
+
 /// The text shown when an edit is stopped the first time. `wait_recorded` says whether a
 /// durable wait exists for it: only then may the text promise an inbox message. When the
 /// wait could not be recorded, the agent is told to check again itself after
@@ -2421,6 +2438,12 @@ mod tests {
         );
         assert!(msg.contains("--agent \"claude' hidden\""), "{msg:?}");
         assert!(!msg.contains('\u{e0001}'), "{msg:?}");
+        let repeat = repeat_deny_message(&conflict, true, 30);
+        assert!(
+            repeat.contains("\"src/a.rs\" is held by \"mallory' hidden\""),
+            "{repeat:?}"
+        );
+        assert!(!repeat.contains('\u{e0001}'), "{repeat:?}");
     }
 
     #[test]

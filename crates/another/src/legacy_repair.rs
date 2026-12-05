@@ -141,7 +141,7 @@ pub(crate) fn event(
         let reason = if first {
             hooks::deny_message(&agent, &conflicts, wait, retry)
         } else {
-            format!("Another: this edit is still blocked. {} is held by {}. Back off for {retry} seconds. {}", conflicts[0].path, conflicts[0].held.agent, if wait { "Another will ping when the holds clear." } else { "no inbox ping will come. Retry after 30 seconds, or work on other files." })
+            hooks::repeat_deny_message(&conflicts[0], wait, retry)
         };
         return Ok(crate::native_hooks::deny(client, &reason));
     }

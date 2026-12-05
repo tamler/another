@@ -335,6 +335,24 @@ fn two_clones_on_one_branch_do_not_block() {
     assert_eq!(env.holds().len(), 4);
 }
 
+#[test]
+fn repeat_denial_quotes_the_edit_path() {
+    let env = Env::new();
+    let shop = env.repo("work/shop");
+    env.start("claude", &shop);
+    env.start("codex", &shop);
+    let path = "src/a\u{e0001}b.rs";
+    assert_eq!(env.edit("claude", &shop, path), "");
+    denial(&env.edit("codex", &shop, path));
+    let repeat = denial(&env.edit("codex", &shop, path));
+    assert!(
+        repeat.starts_with(
+            "Another: this edit is still blocked. \"src/a b.rs\" is held by claude@shop."
+        ),
+        "{repeat:?}"
+    );
+}
+
 /// A3. Inside one checkout the second actor is stopped until release or expiry.
 #[test]
 fn two_agents_in_one_checkout_block_on_the_same_file() {
@@ -362,8 +380,9 @@ fn two_agents_in_one_checkout_block_on_the_same_file() {
              free it: another hold release --agent codex@shop <path>"
         )
     );
-    assert!(env.edit("codex", &shop, "src/api/routes.rs").contains(
-        "Another: this edit is still blocked. src/api/routes.rs is held by claude@shop."
+    let repeat = denial(&env.edit("codex", &shop, "src/api/routes.rs"));
+    assert!(repeat.starts_with(
+        "Another: this edit is still blocked. \"src/api/routes.rs\" is held by claude@shop."
     ));
     assert_eq!(env.events("hold.blocked").len(), 1);
     // A different file passes.
