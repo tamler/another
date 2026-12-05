@@ -978,9 +978,6 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
-
-
 def default_http_transport(url: str, headers: dict[str, str], body: str, timeout_s: float) -> HttpResponse:
     if not url.startswith(ALLOWED_API_PREFIXES):
         raise ProviderRequestError(
@@ -995,7 +992,10 @@ def default_http_transport(url: str, headers: dict[str, str], body: str, timeout
             headers=headers,
             method="POST",
         )
-        with _NO_REDIRECT_OPENER.open(req, timeout=timeout_s) as resp:
+        # Build the opener only for HTTP dispatch. Proxy discovery reads the
+        # process environment, which fixture runs do not need.
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(req, timeout=timeout_s) as resp:
             resp_body = resp.read().decode("utf-8", errors="replace")
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             return HttpResponse(status=int(resp.status), body=resp_body, headers=resp_headers)
