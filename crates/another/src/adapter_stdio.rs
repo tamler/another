@@ -33,7 +33,15 @@ struct Request {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Operation {
+pub(crate) enum Operation {
+    Heartbeat {},
+    Status {
+        status: String,
+    },
+    Work {
+        work: Option<String>,
+    },
+    Progress {},
     Inbox {
         limit: Option<u32>,
         unread_only: Option<bool>,
@@ -68,7 +76,7 @@ enum Operation {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ExactLeaseRef {
+pub(crate) struct ExactLeaseRef {
     lease_id: String,
     generation: i64,
 }
@@ -95,14 +103,14 @@ struct Response<'a> {
     error: Option<Value>,
 }
 
-struct Session {
+pub(crate) struct Session {
     store: Store,
     actor: RegisteredActor,
     end_id: String,
 }
 
 impl Session {
-    fn open(store: Store, label: &str) -> Result<Self> {
+    pub(crate) fn open(store: Store, label: &str) -> Result<Self> {
         if label.is_empty()
             || label.len() > 64
             || !label
@@ -111,14 +119,19 @@ impl Session {
         {
             bail!("label must be 1-64 ASCII letters, digits, '-', '_' or '.'");
         }
-        let native_key = format!("stdio-{}", another_core::crypto::request_nonce()?);
         let end_id = format!("stdio-{}", another_core::crypto::request_nonce()?);
-        let participant = store.enroll_participant()?;
-        let actor = store.register_actor(&participant, &native_key, label, None)?;
+        let actor = store.join_actor(label)?;
         Ok(Self {
             store,
             actor,
             end_id,
+        })
+    }
+
+    pub(crate) fn identity(&self) -> Value {
+        json!({
+            "id": self.actor.actor.actor_id,
+            "name": self.actor.actor.name,
         })
     }
 
@@ -127,16 +140,17 @@ impl Session {
             "protocol": PROTOCOL,
             "major": 1,
             "minor": 0,
-            "actor": {
-                "id": self.actor.actor.actor_id,
-                "name": self.actor.actor.name,
-            },
+            "actor": self.identity(),
             "scope": "one process root; child actors are not inferred",
             "capabilities": [
                 "inbox",
                 "acknowledge",
                 "ready",
                 "send",
+                "heartbeat",
+                "status",
+                "work",
+                "progress",
                 "queue_next",
                 "queue_done",
                 "lease_renew",
@@ -165,13 +179,7 @@ impl Session {
                 "unsupported protocol version; expected 1.0",
             ));
         }
-        if request.request_id.is_empty()
-            || request.request_id.len() > 128
-            || !request
-                .request_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
-        {
+        if !valid_request_id(&request.request_id) {
             return Err(ProtocolFailure(
                 "request_id must be 1-128 visible ASCII letters, digits, '-', '_', '.', or ':'",
             ));
@@ -179,9 +187,35 @@ impl Session {
         Ok(())
     }
 
-    fn execute(&self, request_id: &str, operation: Operation) -> Result<Value> {
+    pub(crate) fn execute(&self, request_id: &str, operation: Operation) -> Result<Value> {
         let actor = &self.actor.proof;
         match operation {
+            Operation::Heartbeat {} => self.contract(
+                request_id,
+                AgentOperation::Heartbeat {
+                    actor: actor.clone(),
+                },
+            ),
+            Operation::Status { status } => self.contract(
+                request_id,
+                AgentOperation::SetStatus {
+                    actor: actor.clone(),
+                    status,
+                },
+            ),
+            Operation::Work { work } => self.contract(
+                request_id,
+                AgentOperation::SetWork {
+                    actor: actor.clone(),
+                    work,
+                },
+            ),
+            Operation::Progress {} => self.contract(
+                request_id,
+                AgentOperation::Progress {
+                    actor: actor.clone(),
+                },
+            ),
             Operation::Inbox { limit, unread_only } => {
                 let limit = bounded_limit(limit, DEFAULT_INBOX_LIMIT, MAX_INBOX_LIMIT)?;
                 Ok(serde_json::to_value(self.store.actor_inbox(
@@ -288,7 +322,7 @@ impl Session {
         })?)
     }
 
-    fn close(&self) -> Result<()> {
+    pub(crate) fn close(&self) -> Result<()> {
         self.store
             .end_actor_session(&self.actor.proof, &self.end_id)?;
         Ok(())
@@ -331,6 +365,14 @@ fn compact_compatibility_response(response: &mut Value, keep_queue_lease: bool) 
 
 #[derive(Debug)]
 struct ProtocolFailure(&'static str);
+
+pub(crate) fn valid_request_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+}
 
 fn bounded_limit(value: Option<u32>, default: u32, maximum: u32) -> Result<u32> {
     let value = value.unwrap_or(default);

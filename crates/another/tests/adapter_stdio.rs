@@ -100,6 +100,32 @@ fn project(value: &Value) -> &Value {
 }
 
 #[test]
+fn a_portable_adapter_reports_heartbeat_status_and_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("another");
+    let _store = Store::open(&home).unwrap();
+    let mut adapter = AdapterProcess::start(&home, "plain-shell");
+    let hello = adapter.read_value();
+    let capabilities = hello["capabilities"].as_array().unwrap();
+    for (id, operation) in [
+        ("beat-1", json!({"op":"heartbeat"})),
+        (
+            "status-1",
+            json!({"op":"status","status":"Reviewing the checkout"}),
+        ),
+        ("work-1", json!({"op":"work","work":"Review the change"})),
+        ("progress-1", json!({"op":"progress"})),
+        ("work-clear", json!({"op":"work","work":null})),
+    ] {
+        assert!(capabilities.contains(&operation["op"]), "{id}");
+        let reply = adapter.request(request(id, operation));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    adapter.close_stdin();
+    assert!(adapter.wait().success());
+}
+
+#[test]
 fn two_processes_exchange_private_actor_messages_and_replay_writes() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("another");

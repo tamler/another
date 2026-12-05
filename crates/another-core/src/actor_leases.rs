@@ -12,6 +12,11 @@ use crate::{checkout_ttl, Error, Result, DEFAULT_TTL_SECONDS};
 mod outbox;
 pub use outbox::OutboxSubmission;
 mod codex_inbox;
+mod joined;
+pub use joined::{
+    joined_actor_thresholds, JoinedActorView, DEFAULT_JOIN_HUNG_SECONDS, DEFAULT_JOIN_STALE_SECONDS,
+};
+pub(crate) use joined::{joined_actors_in, JoinedMutation};
 
 /// `now` is the store clock of the calling transaction, never the process clock.
 pub(crate) fn acting_agent(
@@ -630,6 +635,14 @@ fn checkout_tx(
     if input.subject_kind == SubjectKind::File {
         input.subject_key = file_subject_key(&input.subject_key)?;
     }
+    if input.subject_kind == SubjectKind::Presence
+        && input.subject_key != actor.actor_id
+        && joined::reserved_presence(tx, &input.subject_key)?
+    {
+        return Err(Error::Forbidden(
+            "joined presence belongs to its authenticated actor".into(),
+        ));
+    }
     if input.subject_key.is_empty()
         || input.subject_key.len() > 8192
         || input.subject_key.contains('\0')
@@ -741,6 +754,37 @@ fn renew_tx(tx: &Tx<'_>, actor: &ActorView, target: &LeaseRef, source: &str) -> 
         params![lease.lease_id, tx.now, lease.expires_at, source])?;
     tx.emit(&actor.name, "lease.renewed", json!({"lease_id": lease.lease_id, "generation": lease.generation, "expires_at": lease.expires_at, "evidence_source": source}))?;
     Ok(lease)
+}
+
+fn refresh_presence(tx: &Tx<'_>, actor: &ActorView, source: &str) -> Result<()> {
+    let presence = checkout_tx(
+        tx,
+        actor,
+        &CheckoutRight {
+            subject_kind: SubjectKind::Presence,
+            subject_key: actor.actor_id.clone(),
+            ttl_seconds: None,
+        },
+        source,
+    )?;
+    if presence.last_update_at != tx.now {
+        renew_tx(tx, actor, &LeaseRef::from(&presence), source)?;
+    }
+    Ok(())
+}
+
+fn record_actor_activity(
+    tx: &Tx<'_>,
+    actor: &ActorView,
+    source: &str,
+    reminded_activity_at: Option<i64>,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE contract_actors SET last_actor_activity_at = ?2,
+          reminded_activity_at = COALESCE(?3, reminded_activity_at) WHERE actor_id = ?1",
+        params![actor.actor_id, tx.now, reminded_activity_at],
+    )?;
+    refresh_presence(tx, actor, source)
 }
 
 fn fingerprint(operation: &str, input: &impl Serialize) -> Result<String> {
@@ -933,6 +977,9 @@ impl Store {
             let actor = actor_view(tx, &actor_id, tx.now)?;
             if actor.parent_actor_id.as_deref() != parent.as_ref().map(|p| p.actor_id.as_str()) {
                 return Err(Error::Conflict("native binding has a different parent".into()));
+            }
+            if existing.is_none() && joined::is_joined(&actor) {
+                refresh_presence(tx, &actor, "joined")?;
             }
             Ok(RegisteredActor { proof: ActorProof { actor_id, session_epoch: actor.session_epoch, secret }, actor })
         })
@@ -1137,12 +1184,12 @@ impl Store {
         self.write(|tx| {
             let actor = check_actor(tx, proof, tx.now, true)?;
             let reminder = actor.reminder.clone();
-            tx.execute("UPDATE contract_actors SET last_actor_activity_at = ?2, reminded_activity_at = CASE WHEN ?3 THEN ?4 ELSE reminded_activity_at END WHERE actor_id = ?1",
-                params![actor.actor_id, tx.now, reminder.is_some(), actor.last_actor_activity_at])?;
-            let presence = checkout_tx(tx, &actor, &CheckoutRight { subject_kind: SubjectKind::Presence, subject_key: actor.actor_id.clone(), ttl_seconds: None }, "attributed_activity")?;
-            if presence.last_update_at != tx.now {
-                renew_tx(tx, &actor, &LeaseRef::from(&presence), "attributed_activity")?;
-            }
+            record_actor_activity(
+                tx,
+                &actor,
+                "attributed_activity",
+                reminder.as_ref().map(|_| actor.last_actor_activity_at),
+            )?;
             Ok(reminder)
         })
     }
