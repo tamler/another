@@ -97,7 +97,7 @@ fn status_heartbeat_and_declared_work_progress_are_independent() {
 }
 
 #[test]
-fn protocol_retries_do_not_replay_status_progress_or_liveness() {
+fn protocol_retries_refresh_liveness_without_replaying_status_or_progress() {
     let start = 1_800_000_000_000;
     let (clock, now) = Clock::manual(start);
     let store = Store::open_in_memory(clock).unwrap();
@@ -143,10 +143,41 @@ fn protocol_retries_do_not_replay_status_progress_or_liveness() {
         .joined_actors_with_thresholds(15, 30)
         .unwrap()
         .remove(0);
-    assert!(view.stale);
+    assert!(!view.away);
     assert_eq!(view.status.as_deref(), Some("Second"));
-    assert_eq!(view.last_actor_activity_at, start + 1000);
+    assert_eq!(view.last_actor_activity_at, start + 20_000);
     assert_eq!(view.last_progress_at, Some(start));
+}
+
+#[test]
+fn joined_away_threshold_is_individual_and_removal_revokes_the_proof() {
+    let start = 1_800_000_000_000;
+    let (clock, now) = Clock::manual(start);
+    let store = Store::open_in_memory(clock).unwrap();
+    let default = store.join_actor("default").unwrap();
+    let quiet = store.join_actor("quiet").unwrap();
+    store.set_actor_away_after(&quiet.proof, 5).unwrap();
+    let view = || {
+        store
+            .joined_actors_with_thresholds(another_core::DEFAULT_JOIN_STALE_SECONDS, 900)
+            .unwrap()
+    };
+    now.store(start + 899_000, Ordering::SeqCst);
+    assert_eq!(view().iter().filter(|a| a.away).count(), 1);
+    assert_eq!(
+        view().iter().find(|a| a.away).unwrap().actor_id,
+        quiet.proof.actor_id
+    );
+    now.store(start + 900_000, Ordering::SeqCst);
+    assert!(view().iter().all(|a| a.presence == "away"));
+    let count = store.events(100).unwrap().len();
+    store.actor_heartbeat(&quiet.proof).unwrap();
+    assert_eq!(store.events(100).unwrap().len(), count);
+    assert_eq!(view().iter().filter(|a| a.away).count(), 1);
+    store.remove_joined_actor(&default.actor.name).unwrap();
+    assert_eq!(view().len(), 1);
+    assert!(store.resume_actor(&default.proof, None).is_err());
+    assert!(store.actor_heartbeat(&default.proof).is_err());
 }
 
 #[test]

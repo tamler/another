@@ -1,17 +1,14 @@
 //! Local, proof-bound join and presence for a dedicated connection.
 
-use super::{
-    check_actor, fingerprint, record_actor_activity, replay, save, ActorProof, ActorView,
-    RegisteredActor,
-};
+use super::{check_actor, fingerprint, replay, save, ActorProof, ActorView, RegisteredActor};
 use crate::{Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-const JOIN_NATIVE_KEY: &str = "another.local-join/1";
+pub(crate) const JOIN_NATIVE_KEY: &str = "another.local-join/1";
 const LINE_LIMIT: usize = 200;
-pub const DEFAULT_JOIN_STALE_SECONDS: i64 = 120;
+pub const DEFAULT_JOIN_STALE_SECONDS: i64 = 900;
 pub const DEFAULT_JOIN_HUNG_SECONDS: i64 = 900;
 
 /// Local operator thresholds for joined-actor views.
@@ -42,6 +39,8 @@ pub struct JoinedActorView {
     pub work: Option<String>,
     pub last_progress_at: Option<i64>,
     pub stale: bool,
+    pub away: bool,
+    pub presence: String,
     pub hung: bool,
     pub stale_since: Option<i64>,
     pub hung_since: Option<i64>,
@@ -51,7 +50,7 @@ pub(super) fn is_joined(actor: &ActorView) -> bool {
     actor.parent_actor_id.is_none() && actor.native_key == JOIN_NATIVE_KEY
 }
 
-pub(super) fn reserved_presence(conn: &Connection, actor_id: &str) -> Result<bool> {
+pub(crate) fn reserved_presence(conn: &Connection, actor_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM contract_actors
          WHERE actor_id = ?1 AND native_key = ?2 AND parent_actor_id IS NULL)",
@@ -96,6 +95,7 @@ fn declared_work(conn: &Connection, node: &str, actor: &ActorView) -> Result<Opt
 #[derive(Serialize)]
 pub(crate) enum JoinedMutation<'a> {
     Heartbeat,
+    AwayAfter(i64),
     Status(&'a str),
     Work(Option<&'a str>),
     Progress,
@@ -109,9 +109,36 @@ impl Store {
         self.register_actor(&participant, JOIN_NATIVE_KEY, label, None)
     }
 
-    /// Refresh the existing authenticated activity clock and its presence right.
+    /// Refresh the authenticated activity clock.
     pub fn actor_heartbeat(&self, proof: &ActorProof) -> Result<()> {
-        self.apply_joined_mutation(proof, None, JoinedMutation::Heartbeat)
+        self.touch_joined_actor(proof, true)
+    }
+
+    /// Count a proof-bearing call without extending any right or logging an event.
+    pub(crate) fn touch_joined_actor(&self, proof: &ActorProof, required: bool) -> Result<()> {
+        if !required && !self.is_joined_actor(&proof.actor_id)? {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let actor = if required {
+                check_joined(tx, proof, tx.now)?
+            } else {
+                check_actor(tx, proof, tx.now, false)?
+            };
+            // A late completion can still report its outcome after session end.
+            if actor.closed_at.is_some() {
+                return Ok(());
+            }
+            touch(tx, &actor)
+        })
+    }
+
+    pub fn is_joined_actor(&self, id: &str) -> Result<bool> {
+        self.read(|conn| reserved_presence(conn, id))
+    }
+
+    pub fn set_actor_away_after(&self, proof: &ActorProof, seconds: i64) -> Result<()> {
+        self.apply_joined_mutation(proof, None, JoinedMutation::AwayAfter(seconds))
     }
 
     /// Post a single line of status for this epoch. An empty line clears it.
@@ -129,8 +156,8 @@ impl Store {
         self.apply_joined_mutation(proof, None, JoinedMutation::Progress)
     }
 
-    /// A protocol mutation and its receipt commit together. A retry must not
-    /// refresh either clock or overwrite a newer status.
+    /// A protocol mutation and its receipt commit together. A retry records
+    /// liveness without replaying progress or overwriting a newer status.
     pub(crate) fn apply_joined_mutation(
         &self,
         proof: &ActorProof,
@@ -142,13 +169,23 @@ impl Store {
             .transpose()?;
         self.write(|tx| {
             let actor = check_joined(tx, proof, tx.now)?;
+            touch(tx, &actor)?;
             if let Some((id, hash)) = &receipt {
                 if replay::<()>(tx, &actor, id, hash)?.is_some() {
                     return Ok(());
                 }
             }
-            let source = match mutation {
-                JoinedMutation::Heartbeat => "heartbeat",
+            match mutation {
+                JoinedMutation::Heartbeat => {}
+                JoinedMutation::AwayAfter(seconds) => {
+                    if !(1..=i64::MAX / 1000).contains(&seconds) {
+                        return Err(Error::Invalid("away threshold must be positive seconds".into()));
+                    }
+                    tx.emit(&actor.name, "actor.away_after", json!({
+                        "actor_id": actor.actor_id,
+                        "seconds": seconds
+                    }))?;
+                }
                 JoinedMutation::Status(status) => {
                     let status = line(status)?;
                     let status = (!status.is_empty()).then_some(status);
@@ -157,7 +194,6 @@ impl Store {
                         "actor.status",
                         json!({"actor_id": actor.actor_id, "epoch": actor.session_epoch, "status": status}),
                     )?;
-                    "attributed_activity"
                 }
                 JoinedMutation::Work(work) => {
                     let work = work.map(line).transpose()?;
@@ -171,7 +207,6 @@ impl Store {
                             json!({"actor_id": actor.actor_id, "epoch": actor.session_epoch, "work": work}),
                         )?;
                     }
-                    "attributed_activity"
                 }
                 JoinedMutation::Progress => {
                     if declared_work(tx, tx.node_id, &actor)?.is_none() {
@@ -184,10 +219,8 @@ impl Store {
                         "actor.progress",
                         json!({"actor_id": actor.actor_id, "epoch": actor.session_epoch}),
                     )?;
-                    "attributed_activity"
                 }
-            };
-            record_actor_activity(tx, &actor, source, None)?;
+            }
             if let Some((id, hash)) = receipt {
                 save(tx, &actor, id, &hash, &())?;
             }
@@ -212,6 +245,15 @@ impl Store {
             super::joined_actors_in(conn, self.node_id(), now, stale_seconds, hung_seconds)
         })
     }
+}
+
+fn touch(tx: &crate::store::Tx<'_>, actor: &ActorView) -> Result<()> {
+    tx.execute(
+        "UPDATE contract_actors SET last_actor_activity_at = max(last_actor_activity_at, ?2)
+         WHERE actor_id = ?1",
+        params![actor.actor_id, tx.now],
+    )?;
+    Ok(())
 }
 
 /// Read joined actor state inside a caller's existing database snapshot.
@@ -248,7 +290,11 @@ pub(crate) fn joined_actors_in(
          SELECT l.actor_id, l.name, l.epoch, l.activity,
                 json_extract(status.payload, '$.status'), json_extract(work.payload, '$.work'),
                 CASE WHEN json_extract(work.payload, '$.work') IS NOT NULL THEN
-                     CASE WHEN progress.seq > work.seq THEN progress.ts ELSE work.ts END END
+                     CASE WHEN progress.seq > work.seq THEN progress.ts ELSE work.ts END END,
+                (SELECT json_extract(e.payload, '$.seconds') FROM events e
+                 WHERE e.node_id = ?2 AND e.kind = 'actor.away_after'
+                   AND json_extract(e.payload, '$.actor_id') = l.actor_id
+                 ORDER BY e.seq DESC LIMIT 1)
          FROM live l
          LEFT JOIN latest status ON status.actor_id = l.actor_id AND status.kind = 'actor.status' AND status.rank = 1
          LEFT JOIN latest work ON work.actor_id = l.actor_id AND work.kind = 'actor.work' AND work.rank = 1
@@ -258,7 +304,9 @@ pub(crate) fn joined_actors_in(
     let rows = stmt.query_map(params![JOIN_NATIVE_KEY, node], |row| {
         let activity: i64 = row.get(3)?;
         let progress: Option<i64> = row.get(6)?;
-        let stale_since = Some(activity.saturating_add(stale_ms)).filter(|&at| at <= now);
+        let override_seconds: Option<i64> = row.get(7)?;
+        let away_ms = override_seconds.map_or(stale_ms, |seconds| seconds.saturating_mul(1000));
+        let stale_since = Some(activity.saturating_add(away_ms)).filter(|&at| at <= now);
         let hung_since = progress
             .map(|at| at.saturating_add(hung_ms))
             .filter(|&at| stale_since.is_none() && at <= now);
@@ -271,6 +319,15 @@ pub(crate) fn joined_actors_in(
             work: row.get(5)?,
             last_progress_at: progress,
             stale: stale_since.is_some(),
+            away: stale_since.is_some(),
+            presence: (if stale_since.is_some() {
+                "away"
+            } else if hung_since.is_some() {
+                "hung"
+            } else {
+                "live"
+            })
+            .to_owned(),
             hung: hung_since.is_some(),
             stale_since,
             hung_since,

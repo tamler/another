@@ -20,14 +20,20 @@ use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, Json, RoleServer, ServerHandler};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct AnotherMcp {
     store: Store,
     tool_router: ToolRouter<Self>,
     policy: McpPolicy,
-    actor_session: Option<Arc<Session>>,
+    actor_session: Arc<Mutex<ActorBinding>>,
+}
+
+enum ActorBinding {
+    Unjoined,
+    Joined(Arc<Session>),
+    Closed,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,6 +41,7 @@ enum McpPolicy {
     Guarded,
     ReadyWork { scope: Option<String> },
     Joined,
+    Joinable,
     LegacyRepair,
 }
 
@@ -46,7 +53,14 @@ impl McpPolicy {
                 matches!(name, "another_identity" | "another_lease" | "another_ready")
             }
             Self::Joined => matches!(name, "another_identity" | "another_actor_event"),
-            Self::LegacyRepair => !matches!(name, "another_ready" | "another_actor_event"),
+            Self::Joinable => matches!(
+                name,
+                "another_identity" | "another_actor_event" | "another_join" | "another_ping"
+            ),
+            Self::LegacyRepair => !matches!(
+                name,
+                "another_ready" | "another_actor_event" | "another_join" | "another_ping"
+            ),
         }
     }
 }
@@ -56,48 +70,16 @@ type ToolResult<T> = Result<Json<T>, String>;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ActorEventRequest {
-    event: ActorEventArgs,
+    event: Operation,
     /// Reuse for a retry of the same write. The server generates one if omitted.
     request_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum ActorEventArgs {
-    Heartbeat {},
-    Status {
-        status: String,
-    },
-    Work {
-        work: Option<String>,
-    },
-    Progress {},
-    Inbox {
-        limit: Option<u32>,
-        unread_only: Option<bool>,
-    },
-    Send {
-        to: String,
-        subject: String,
-        body: String,
-    },
-    Acknowledge {
-        message_id: String,
-    },
-}
-
-impl From<ActorEventArgs> for Operation {
-    fn from(args: ActorEventArgs) -> Self {
-        match args {
-            ActorEventArgs::Heartbeat {} => Self::Heartbeat {},
-            ActorEventArgs::Status { status } => Self::Status { status },
-            ActorEventArgs::Work { work } => Self::Work { work },
-            ActorEventArgs::Progress {} => Self::Progress {},
-            ActorEventArgs::Inbox { limit, unread_only } => Self::Inbox { limit, unread_only },
-            ActorEventArgs::Send { to, subject, body } => Self::Send { to, subject, body },
-            ActorEventArgs::Acknowledge { message_id } => Self::Acknowledge { message_id },
-        }
-    }
+#[serde(deny_unknown_fields)]
+struct JoinArgs {
+    name: String,
+    away_after: Option<i64>,
 }
 
 enum ToolErr {
@@ -180,8 +162,37 @@ impl AnotherMcp {
 
     pub(crate) fn joined_stdio(store: Store, session: Arc<Session>) -> Self {
         let mut service = Self::with_surface(store, McpPolicy::Joined);
-        service.actor_session = Some(session);
+        service.actor_session = Arc::new(Mutex::new(ActorBinding::Joined(session)));
         service
+    }
+
+    pub(crate) fn joinable_stdio(store: Store) -> Self {
+        Self::with_surface(store, McpPolicy::Joinable)
+    }
+
+    pub(crate) fn close_joined(&self) -> anyhow::Result<()> {
+        let binding = {
+            let mut binding = self
+                .actor_session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("actor session lock failed"))?;
+            std::mem::replace(&mut *binding, ActorBinding::Closed)
+        };
+        if let ActorBinding::Joined(session) = binding {
+            session.close()?;
+        }
+        Ok(())
+    }
+
+    fn current_actor(&self) -> Result<Option<Arc<Session>>, String> {
+        let binding = self
+            .actor_session
+            .lock()
+            .map_err(|_| "actor session lock failed")?;
+        match &*binding {
+            ActorBinding::Joined(session) => Ok(Some(session.clone())),
+            _ => Ok(None),
+        }
     }
 
     fn with_surface(store: Store, policy: McpPolicy) -> Self {
@@ -201,7 +212,7 @@ impl AnotherMcp {
             store,
             tool_router,
             policy,
-            actor_session: None,
+            actor_session: Arc::new(Mutex::new(ActorBinding::Unjoined)),
         }
     }
 
@@ -660,9 +671,60 @@ fn local_project(store: &Store, raw: String, remote: bool) -> String {
 
 #[tool_router(router = tool_router)]
 impl AnotherMcp {
+    #[tool(
+        description = "Join this local stdio connection as one actor and return its private credential path and onboarding instruction."
+    )]
+    async fn another_join(
+        &self,
+        Parameters(args): Parameters<JoinArgs>,
+    ) -> ToolResult<serde_json::Value> {
+        let store = self.store.clone();
+        let binding = self.actor_session.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut binding = binding
+                .lock()
+                .map_err(|_| "actor session lock failed".to_owned())?;
+            match &*binding {
+                ActorBinding::Closed => return Err("this connection has closed".into()),
+                ActorBinding::Joined(session) => {
+                    session.touch().map_err(|e| e.to_string())?;
+                    return Err("this connection already has an actor".into());
+                }
+                ActorBinding::Unjoined => {}
+            }
+            let session =
+                Session::enroll(store, &args.name, args.away_after).map_err(|e| e.to_string())?;
+            let response = session.onboarding().map_err(|e| e.to_string());
+            *binding = ActorBinding::Joined(Arc::new(session));
+            response.map(Json)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tool(description = "Refresh the joined actor's presence clock.")]
+    async fn another_ping(&self) -> ToolResult<serde_json::Value> {
+        let session = self
+            .current_actor()?
+            .ok_or("NO_ACTOR: call another_join first")?;
+        tokio::task::spawn_blocking(move || {
+            session.touch().map_err(|e| e.to_string())?;
+            Ok(Json(serde_json::json!({})))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     #[tool(description = "Show this connection's actor coverage. No name can select an actor.")]
     async fn another_identity(&self) -> ToolResult<serde_json::Value> {
-        if let Some(session) = &self.actor_session {
+        if let Some(session) = self.current_actor()? {
+            let session = tokio::task::spawn_blocking(move || {
+                session.touch()?;
+                Ok::<_, anyhow::Error>(session)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
             return Ok(Json(serde_json::json!({
                 "contract": "another.agent/1",
                 "actor": session.identity(),
@@ -681,7 +743,7 @@ impl AnotherMcp {
         &self,
         Parameters(args): Parameters<ActorEventRequest>,
     ) -> ToolResult<serde_json::Value> {
-        let session = self.actor_session.clone().ok_or_else(|| {
+        let session = self.current_actor()?.ok_or_else(|| {
             tool_error(&ToolErr::Core(another_core::Error::Forbidden(
                 "NO_ACTOR: this MCP connection has no private per-actor binding".into(),
             )))
@@ -698,7 +760,7 @@ impl AnotherMcp {
                 }
                 None => another_core::crypto::request_nonce()?,
             };
-            session.execute(&request_id, args.event.into())
+            session.execute(&request_id, args.event)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -1419,6 +1481,19 @@ impl AnotherMcp {
 
 #[tool_handler(router = self.tool_router, name = "another", instructions = "Default MCP exposes identity and lease diagnostics only. Names are not actor authority. Participating mutations require the private another.agent/1 adapter channel; unsupported carriage refuses NO_ACTOR. Explicit operator repair is outside guarded participation. Reaping is never remote.")]
 impl ServerHandler for AnotherMcp {
+    async fn ping(&self, _context: RequestContext<RoleServer>) -> Result<(), ErrorData> {
+        let session = self
+            .current_actor()
+            .map_err(|error| ErrorData::internal_error(error, None))?;
+        if let Some(session) = session {
+            tokio::task::spawn_blocking(move || session.touch())
+                .await
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        }
+        Ok(())
+    }
+
     async fn call_tool(
         &self,
         mut request: CallToolRequestParams,

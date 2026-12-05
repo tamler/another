@@ -16,7 +16,7 @@ mod joined;
 pub use joined::{
     joined_actor_thresholds, JoinedActorView, DEFAULT_JOIN_HUNG_SECONDS, DEFAULT_JOIN_STALE_SECONDS,
 };
-pub(crate) use joined::{joined_actors_in, JoinedMutation};
+pub(crate) use joined::{joined_actors_in, reserved_presence, JoinedMutation, JOIN_NATIVE_KEY};
 
 /// `now` is the store clock of the calling transaction, never the process clock.
 pub(crate) fn acting_agent(
@@ -1145,39 +1145,91 @@ impl Store {
         self.write(|tx| {
             let actor = check_actor(tx, proof, tx.now, false)?;
             let hash = fingerprint("session.end", &native_event_id)?;
-            if let Some(saved) = replay(tx, &actor, native_event_id, &hash)? { return Ok(saved); }
+            if let Some(saved) = replay(tx, &actor, native_event_id, &hash)? {
+                return Ok(saved);
+            }
             if actor.closed_at.is_some() {
                 let ids: Vec<String> = Vec::new();
                 save(tx, &actor, native_event_id, &hash, &ids)?;
                 return Ok(ids);
             }
-            let mut stmt = tx.prepare("WITH RECURSIVE tree(scope_id, epoch) AS (
-                SELECT scope_id, epoch FROM session_scopes WHERE scope_id = ?1
-                UNION ALL SELECT s.scope_id, s.epoch FROM session_scopes s JOIN tree t
-                  ON s.parent_scope_id = t.scope_id AND s.parent_epoch = t.epoch
-                ) SELECT scope_id, epoch FROM tree")?;
-            let scopes = stmt.query_map([&actor.session_scope_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut ids = Vec::new();
-            for (scope, epoch) in scopes {
-                let mut stmt = tx.prepare("SELECT lease_id FROM right_leases WHERE session_scope_id = ?1 AND session_epoch = ?2 AND released_at IS NULL")?;
-                ids.extend(stmt.query_map(params![scope, epoch], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
-                tx.execute("UPDATE right_leases SET released_at = ?3, release_reason = 'session_end' WHERE session_scope_id = ?1 AND session_epoch = ?2 AND released_at IS NULL", params![scope, epoch, tx.now])?;
-                let mut owners = tx.prepare("SELECT actor_id, name FROM contract_actors WHERE session_scope_id = ?1")?;
-                let owners = owners.query_map([&scope], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                for (owner, name) in owners {
-                    release_compatibility_tx(tx, &owner, &name)?;
-                }
-                tx.execute("UPDATE session_scopes SET closed_at = ?3 WHERE scope_id = ?1 AND epoch = ?2", params![scope, epoch, tx.now])?;
-            }
-            for chunk in ids.chunks(10_000) {
-                tx.emit(&actor.name, "lease.released", json!({"lease_ids": chunk, "reason": "session_end", "session_scope_id": actor.session_scope_id, "session_epoch": actor.session_epoch}))?;
-            }
-            tx.emit(&actor.name, "session.closed", json!({"session_scope_id": actor.session_scope_id, "session_epoch": actor.session_epoch, "native_event_id": native_event_id, "released_count": ids.len()}))?;
+            let ids = close_scope(tx, &actor, native_event_id)?;
             save(tx, &actor, native_event_id, &hash, &ids)?;
             Ok(ids)
         })
     }
 
+    /// Local operator authority. Retire the proof and close all of the actor's rights.
+    pub fn remove_joined_actor(&self, address: &str) -> Result<()> {
+        self.write(|tx| {
+            let id: String = tx.query_row(
+                "SELECT actor_id FROM contract_actors WHERE name = ?1",
+                [address],
+                |row| row.get(0),
+            ).optional()?.ok_or_else(|| Error::NotFound("joined actor address".into()))?;
+            let actor = actor_view(tx, &id, tx.now)?;
+            if !joined::is_joined(&actor) {
+                return Err(Error::NotFound("joined actor address".into()));
+            }
+            if actor.closed_at.is_none() {
+                close_scope(tx, &actor, "owner-remove")?;
+            }
+            let changed = tx.execute(
+                "UPDATE contract_actors SET retired_at = ?2 WHERE actor_id = ?1 AND retired_at IS NULL",
+                params![actor.actor_id, tx.now],
+            )?;
+            if changed != 0 {
+                tx.emit("owner", "actor.removed", json!({"actor_id": actor.actor_id}))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn close_scope(tx: &Tx<'_>, actor: &ActorView, native_event_id: &str) -> Result<Vec<String>> {
+    let mut stmt = tx.prepare(
+        "WITH RECURSIVE tree(scope_id, epoch) AS (
+                SELECT scope_id, epoch FROM session_scopes WHERE scope_id = ?1
+                UNION ALL SELECT s.scope_id, s.epoch FROM session_scopes s JOIN tree t
+                  ON s.parent_scope_id = t.scope_id AND s.parent_epoch = t.epoch
+                ) SELECT scope_id, epoch FROM tree",
+    )?;
+    let scopes = stmt
+        .query_map([&actor.session_scope_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut ids = Vec::new();
+    for (scope, epoch) in scopes {
+        let mut stmt = tx.prepare("SELECT lease_id FROM right_leases WHERE session_scope_id = ?1 AND session_epoch = ?2 AND released_at IS NULL")?;
+        ids.extend(
+            stmt.query_map(params![scope, epoch], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+        tx.execute("UPDATE right_leases SET released_at = ?3, release_reason = 'session_end' WHERE session_scope_id = ?1 AND session_epoch = ?2 AND released_at IS NULL", params![scope, epoch, tx.now])?;
+        let mut owners =
+            tx.prepare("SELECT actor_id, name FROM contract_actors WHERE session_scope_id = ?1")?;
+        let owners = owners
+            .query_map([&scope], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (owner, name) in owners {
+            release_compatibility_tx(tx, &owner, &name)?;
+        }
+        tx.execute(
+            "UPDATE session_scopes SET closed_at = ?3 WHERE scope_id = ?1 AND epoch = ?2",
+            params![scope, epoch, tx.now],
+        )?;
+    }
+    for chunk in ids.chunks(10_000) {
+        tx.emit(&actor.name, "lease.released", json!({"lease_ids": chunk, "reason": "session_end", "session_scope_id": actor.session_scope_id, "session_epoch": actor.session_epoch}))?;
+    }
+    tx.emit(&actor.name, "session.closed", json!({"session_scope_id": actor.session_scope_id, "session_epoch": actor.session_epoch, "native_event_id": native_event_id, "released_count": ids.len()}))?;
+    Ok(ids)
+}
+
+impl Store {
     /// Evaluate the prior idle episode before recording real attributed activity.
     /// Presence is its own subject and cannot renew any file, queue or resource lease.
     pub fn actor_activity(&self, proof: &ActorProof) -> Result<Option<String>> {

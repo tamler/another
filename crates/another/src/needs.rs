@@ -125,7 +125,7 @@ impl Kind {
             Kind::Stuck => format!("{n} stuck"),
             Kind::Unreachable => format!("{n} unreachable"),
             Kind::TransportSilent => format!("{n} transport silent"),
-            Kind::JoinedStale => format!("{n} joined actor{plural} stale"),
+            Kind::JoinedStale => format!("{n} joined actor{plural} away"),
             Kind::JoinedHung => format!("{n} joined actor{plural} hung"),
             Kind::QuietClaim => format!("{n} quiet claim{plural}"),
             Kind::NoTaker => format!("{n} no taker"),
@@ -671,7 +671,7 @@ pub fn report(store: &Store, limit: u32) -> anyhow::Result<Report> {
     for actor in store.joined_actors()? {
         let agent = clean(&actor.name);
         for (kind, reason, onset) in [
-            (Kind::JoinedStale, "stale", actor.stale_since),
+            (Kind::JoinedStale, "away", actor.stale_since),
             (Kind::JoinedHung, "hung", actor.hung_since),
         ] {
             let Some(at) = onset else { continue };
