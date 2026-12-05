@@ -87,14 +87,14 @@ another subscribe add --owner --label health \
 How every detector behaves:
 
 - **One alert per real crossing.** A value must stay at or over its limit for the hold time before `raised` is sent. Nothing is sent again while it stays over.
-- **Hysteresis on clear.** Once raised, the value must fall under a lower clear limit and stay there for a clear hold time before `cleared` is sent. A value that hovers between the two limits stays raised and sends nothing. An agent that ends its session while stale sends `ended`; a process that exits while raised sends `gone`; duplicate runs that all finish send `cleared`.
+- **Hysteresis on clear.** Once raised, the value must fall under a lower clear limit and stay there for a clear hold time before `cleared` is sent. A value that hovers between the two limits stays raised and sends nothing. An announced stale episode sends `ended` if the agent leaves or is removed. A process that exits while raised sends `gone`. Duplicate runs that all finish send `cleared`.
 - **Minimal payload.** The type, the subject (an agent's Another address, `pid N exe`, a job and its directory, or a host measure), one line with the measured value and the limit, and the directory where there is one. Never a command line (it can carry tokens), output or a log.
 - **Alert only.** Detectors read. They never kill, signal or renice anything.
 - **Only when asked.** A detector runs only while an active subscription names its type, and it samples at most every 30 seconds (`sample_every_s`). With no such subscription nothing is read from the host. A subscription added later starts fresh.
 
 | Type | Measures | Raised at | For | Cleared under | For |
 |---|---|---|---|---|---|
-| `agent.stale` | Minutes since the agent was last alive | 30 min | (the silence itself) | 5 min | at once |
+| `agent.stale` | Minutes since the agent was last alive | 15 min | (the silence itself) | 5 min | at once |
 | `process.runaway` | One process's resident memory | 3 GiB | 15 min | 2.5 GiB | 5 min |
 | `process.runaway` | One process's CPU, in percent of one core | 90% | 15 min | 70% | 5 min |
 | `process.duplicate` | Runs of one job command in one directory | 2 runs | 5 min | 1 run | 2 min |
@@ -106,9 +106,9 @@ How every detector behaves:
 
 An agent is alive when Another hears from it: an authenticated heartbeat or activity on its actor (`another adapter event` activity, renewing its presence lease), a legacy `another heartbeat`, or any event it writes to the log (mail, holds, queue actions, status). Its clock starts when it joins and stops when its session ends or it is retired. The detector never reads a terminal pane, a transport session or a lane receipt file, so an agent in cmux, Ghostty, Herdr or any plain terminal is treated the same, with or without hooks. The alert names the agent by its Another address.
 
-Agents that were already silent when the detector was turned on are taken as they are and not reported; an agent that goes quiet after that is.
+An agent that stays silent is away and stays listed until it leaves or is removed. An episode already past the raise threshold when the detector is enabled stays quiet through recovery or departure. A later crossing can raise a new alert. The `stale_minutes` setting in `alerts/detectors.json` overrides the default for all agents on the node.
 
-Stale means silent. Telling a hung agent (alive, but making no progress on declared work) from a stale one needs the progress signal of the universal join row (Q54) and is not in this build.
+Stale means silent. The [dedicated process interface](HARNESS-INTEGRATION.md#try-the-dedicated-process-interface) reports progress on declared work separately.
 
 ### `process.runaway` and `process.duplicate`: processes on this machine
 
@@ -123,7 +123,7 @@ The limits are in an optional `alerts/detectors.json` in the home; a missing fil
 ```json
 {
   "sample_every_s": 30,
-  "stale_minutes":       {"raise_at": 30,  "clear_below": 5,   "raise_after_s": 0,   "clear_after_s": 0},
+  "stale_minutes":       {"raise_at": 15,  "clear_below": 5,   "raise_after_s": 0,   "clear_after_s": 0},
   "process_rss_gib":     {"raise_at": 3.0, "clear_below": 2.5, "raise_after_s": 900, "clear_after_s": 300},
   "process_cpu_percent": {"raise_at": 90,  "clear_below": 70,  "raise_after_s": 900, "clear_after_s": 300},
   "duplicate_runs":      {"raise_at": 2,   "clear_below": 1.5, "raise_after_s": 300, "clear_after_s": 120},
@@ -307,5 +307,5 @@ With alerts pushed, a coordinator stops polling on a timer. A rare safety sweep 
 - **At least once, not exactly once.** A crash between a successful POST and recording it sends that alert again. Subscribers deduplicate on `event_id`.
 - **Delivered and failed rows and log lines are kept 7 days.**
 - **Process and host detectors read Linux `/proc`.** On macOS and Windows `process.runaway`, `process.duplicate` and `host.pressure` send nothing yet; `agent.stale` works everywhere. CPU time is read in Linux's standard 100 ticks per second.
-- **Stale, not hung.** `agent.stale` reports silence. Hung detection (alive, but no progress on declared work) and stale agents in `another needs` belong to the universal join work (Q54) and are not in this build.
+- **Stale alerts report silence.** Q54 joined-actor status also tracks progress on declared work.
 - **Windows** has no file mode bits; the secret file inherits the folder's ACL, as for adapter grants ([AGENT-CONTRACT.md](AGENT-CONTRACT.md)).

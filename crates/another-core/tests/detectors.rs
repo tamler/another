@@ -227,34 +227,36 @@ fn a_rule_raises_once_after_its_hold_and_clears_once_below_the_clear_limit() {
     assert_eq!(rule.step(&mut t, 1.0, 999_000), None);
 }
 
-/// A plain CLI agent: enrolled and registered through the agent contract, no hooks, no
+/// A dedicated joined actor with no hooks, no
 /// Herdr pane, no transport session. It goes stale and recovers on Another's own clock.
 #[test]
 fn a_joined_agent_with_no_pane_or_hooks_goes_stale_and_recovers() {
     let fx = Fx::new();
     fx.subscribe(&["agent.stale"]);
-    let participant = fx.store.enroll_participant().unwrap();
-    let actor = fx
-        .store
-        .register_actor(&participant, "plain-shell", "worker", None)
-        .unwrap();
+    let actor = fx.store.join_actor("worker").unwrap();
     let name = actor.actor.name.clone();
     assert!(fx.store.transport_sessions().unwrap().is_empty());
-    // Activity every 10 minutes keeps it fresh.
+    // Heartbeats every 10 minutes keep it fresh.
     for _ in 0..6 {
         assert!(fx.run(10 * MIN, MIN).is_empty());
-        fx.store.actor_activity(&actor.proof).unwrap();
+        fx.store.actor_heartbeat(&actor.proof).unwrap();
     }
-    // Silent: one alert when the silence passes 30 minutes, then nothing more.
-    let got = fx.run(29 * MIN, MIN);
+    // Silent: one alert at 15 minutes, then nothing more.
+    let got = fx.run(14 * MIN, MIN);
     assert!(got.is_empty(), "{got:?}");
-    let got = fx.run(2 * MIN, MIN);
+    let got = fx.run(MIN, MIN);
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].0, "agent.stale");
     assert_eq!(got[0].1, "raised");
     assert!(got[0].2.contains(&name), "{got:?}");
     assert!(fx.run(60 * MIN, MIN).is_empty());
-    // A heartbeat on Another's clock (attributed activity): one clear.
+    assert!(fx
+        .store
+        .joined_actors_with_thresholds(900, 900)
+        .unwrap()
+        .iter()
+        .any(|joined| joined.name == name && joined.stale));
+    // Attributed activity on Another's clock clears the alert.
     fx.store.actor_activity(&actor.proof).unwrap();
     let got = fx.run(5 * MIN, MIN);
     assert_eq!(got.len(), 1, "{got:?}");
@@ -294,7 +296,7 @@ fn a_stale_alert_body_is_minimal_and_names_the_actor() {
     assert_eq!(b["project"], "shop");
     let summary = b["summary"].as_str().unwrap();
     assert!(
-        summary.contains("31 min") && summary.contains("limit 30"),
+        summary.contains("31 min") && summary.contains("limit 15"),
         "{summary}"
     );
     assert!(b["pane"].is_null(), "no pane is involved");
@@ -312,7 +314,7 @@ fn a_legacy_heartbeat_or_activity_in_the_log_keeps_an_agent_fresh() {
     fx.subscribe(&["agent.stale"]);
     let mut got = Vec::new();
     for _ in 0..4 {
-        got.extend(fx.run(20 * MIN, MIN));
+        got.extend(fx.run(10 * MIN, MIN));
         fx.store.heartbeat(&ann.address, false).unwrap();
         fx.store
             .send_message(SendMessage {
@@ -333,10 +335,25 @@ fn a_legacy_heartbeat_or_activity_in_the_log_keeps_an_agent_fresh() {
 fn turning_the_stale_detector_on_does_not_report_old_silence() {
     let fx = Fx::new();
     let shop = fx.project("shop");
-    fx.legacy_agent("ann", &shop);
+    let ann = fx.legacy_agent("ann", &shop);
+    let departing = fx.store.join_actor("departing").unwrap();
     fx.advance(5 * 24 * 60 * MIN);
     fx.subscribe(&["agent.stale"]);
     assert!(fx.run(120 * MIN, MIN).is_empty());
+
+    fx.store.heartbeat(&ann.address, false).unwrap();
+    fx.store.end_actor_session(&departing.proof, "bye").unwrap();
+    let got = fx.run(MIN, MIN);
+    assert!(got.is_empty(), "{got:?}");
+
+    let got = fx.run(16 * MIN, MIN);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].1, "raised");
+    assert!(got[0].2.starts_with(&ann.address), "{got:?}");
+    fx.store.heartbeat(&ann.address, false).unwrap();
+    let got = fx.run(MIN, MIN);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].1, "cleared");
 }
 
 #[test]

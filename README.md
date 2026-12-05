@@ -137,7 +137,8 @@ cutover (one lease model, owner decision Q1) is the current release candidate
 for the v0.1.0 single-node queue release. The stable release is pending.
 External subagent alerting (subscriptions, signed webhooks, and detectors for
 stale agents, runaway and duplicate processes and host pressure) is in as a public
-beta; native channels and MCP tools for it are next ([docs/ALERTS.md](docs/ALERTS.md)).
+beta. Stale alerts default to 15 minutes of silence on Another's own activity clock.
+Native channels and MCP tools for alerting are next ([docs/ALERTS.md](docs/ALERTS.md)).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 ## Install and inspect

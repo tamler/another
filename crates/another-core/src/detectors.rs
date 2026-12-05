@@ -154,7 +154,7 @@ impl Default for DetectorConfig {
     fn default() -> Self {
         DetectorConfig {
             sample_every_s: 30,
-            stale_minutes: Rule::new(30.0, 5.0, 0, 0),
+            stale_minutes: Rule::new(15.0, 5.0, 0, 0),
             process_rss_gib: Rule::new(3.0, 2.5, 15 * 60, 5 * 60),
             process_cpu_percent: Rule::new(90.0, 70.0, 15 * 60, 5 * 60),
             // Two or more runs raise; back to one run (under 1.5) clears.
@@ -891,6 +891,9 @@ pub(crate) fn sample(
     settle(tx, readings, wanted, now)
 }
 
+// A stale baseline uses the raised state for hysteresis without announcing an episode.
+const UNANNOUNCED_BASELINE: i64 = i64::MIN;
+
 /// Step every reading against its stored state, and close the episodes of subjects that
 /// are gone (an agent that ended, a process that exited, a run that finished).
 fn settle(
@@ -933,7 +936,7 @@ fn settle(
                 track = Track {
                     raised: true,
                     since: None,
-                    raised_at: now,
+                    raised_at: UNANNOUNCED_BASELINE,
                 };
                 None
             } else {
@@ -951,7 +954,7 @@ fn settle(
                     r.agent, r.project, r.path
                 ],
             )?;
-            if let Some(c) = crossing {
+            if let Some(c) = crossing.filter(|_| track.raised_at != UNANNOUNCED_BASELINE) {
                 let (status, summary) = match c {
                     Crossing::Raised => ("raised", &r.raised),
                     Crossing::Cleared => ("cleared", &r.cleared),
@@ -1026,7 +1029,7 @@ fn settle(
         else {
             continue;
         };
-        if !raised || !wanted.contains(ty) {
+        if !raised || raised_at == UNANNOUNCED_BASELINE || !wanted.contains(ty) {
             continue;
         }
         let subject = subject.unwrap_or_default();
