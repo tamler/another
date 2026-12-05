@@ -319,9 +319,10 @@ returns `invalid`.
 An opt-in docs/quickstart clarity eval (a model plays a stranger seeing only the
 public docs) is documented in
 [evals/quickstart_clarity/README.md](evals/quickstart_clarity/README.md). It stays
-out of default CI, defaults to offline fixture mode (zero spend), and requires
-explicit live opt-in, an existing durable spend ledger, per-call/run caps and
-billing-confirmation flags before making paid API calls.
+out of default CI and defaults to offline fixture mode (zero spend). The
+OpenAI player and optional OpenAI judge default to `gpt-5.4-mini`. Paid calls
+require explicit live opt-in, billing confirmation, and an existing durable
+quickstart ledger with a $20 cumulative reservation ceiling.
 
 ## MCP tools
 
