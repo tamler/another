@@ -1,0 +1,53 @@
+name: detectors
+
+# The process and host detectors read the system through a per-OS probe (Linux /proc,
+# macOS libproc and sysctl, Windows process and performance APIs). The Linux probe runs
+# in the main ci workflow; these jobs lint and test the macOS and Windows probes on
+# their own systems.
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  detectors:
+    name: detectors ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-latest
+          - name: windows
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: cargo clippy (another-core)
+        run: cargo clippy -p another-core --all-targets --all-features --locked -- -D warnings
+
+      - name: probe unit tests
+        run: cargo test -p another-core --all-features --locked --lib detectors::
+
+      - name: probe and detector tests
+        run: cargo test -p another-core --all-features --locked --test detector_probe --test detectors

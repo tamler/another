@@ -261,8 +261,9 @@ pub struct ProcSample {
     pub cpu_seconds: f64,
 }
 
-/// Where the detectors read the host from. The system one reads Linux `/proc`; on other
-/// systems it reports nothing, and the process and host detectors stay quiet.
+/// Where the detectors read the host from. The system one reads Linux `/proc`, macOS
+/// libproc and sysctl, or the Windows process and performance APIs; on other systems it
+/// reports nothing, and the process and host detectors stay quiet.
 pub trait HostProbe {
     fn host(&self) -> Option<HostSample>;
     fn processes(&self) -> Vec<ProcSample>;
@@ -273,11 +274,11 @@ pub struct SystemProbe;
 
 impl HostProbe for SystemProbe {
     fn host(&self) -> Option<HostSample> {
-        linux::host()
+        os::host()
     }
 
     fn processes(&self) -> Vec<ProcSample> {
-        linux::processes()
+        os::processes()
     }
 }
 
@@ -423,8 +424,22 @@ mod linux {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-mod linux {
+#[cfg(any(target_os = "macos", windows))]
+mod command;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use linux as os;
+#[cfg(target_os = "macos")]
+use macos as os;
+#[cfg(windows)]
+use windows as os;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+mod os {
     use super::{HostSample, ProcSample};
 
     pub fn host() -> Option<HostSample> {
