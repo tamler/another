@@ -4,7 +4,7 @@
 
 **Several agents, one project, one machine.**
 
-[![ci](https://github.com/tamler/another/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tamler/another/actions/workflows/ci.yml) [![license Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-informational)](Cargo.toml) [macOS, Linux and experimental Windows downloads](https://github.com/tamler/another/releases)
+[![ci](https://github.com/tamler/another/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tamler/another/actions/workflows/ci.yml) [![license Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![MSRV 1.89](https://img.shields.io/badge/MSRV-1.89-informational)](Cargo.toml) [macOS, Linux and experimental Windows downloads](https://github.com/tamler/another/releases)
 
 Another is a background messaging system that helps coding agents work on the same project on the same machine at the same time. It helps reduce editing conflicts, exchange updates and reuse registered resources. Free and open source, always. [Measured resource use](docs/RESOURCE-MEASUREMENTS.md) records a sample on one Mac and its limits.
 
@@ -21,7 +21,7 @@ archive, open `START-HERE.md`. [Downloads](https://github.com/tamler/another/rel
 
 ## Quickstart
 
-Install Git, Rust 1.88 or newer, and your platform's linker and build tools. See the instructions for [macOS](https://toanother.one/docs/install/macos/), [Linux](https://toanother.one/docs/install/linux/), or [experimental native Windows](https://toanother.one/docs/install/windows/). The project currently distributes source through GitHub.
+Install Git, Rust 1.89 or newer, and your platform's linker and build tools. See the instructions for [macOS](https://toanother.one/docs/install/macos/), [Linux](https://toanother.one/docs/install/linux/), or [experimental native Windows](https://toanother.one/docs/install/windows/). The project currently distributes source through GitHub.
 
 After the first release, you can skip the toolchain. On macOS and Linux, download `install.sh` from [GitHub Releases](https://github.com/tamler/another/releases) and run `sh install.sh VERSION`; it verifies the archive's SHA-256 checksum before unpacking. On Windows x86_64, download the release zip and its `.sha256` file and [verify it](docs/VERIFY.md#windows). Until then, install with Cargo:
 
@@ -396,9 +396,22 @@ rm -rf "$ANOTHER_HOME"
 Some process/signal tests deliberately refuse local macOS through
 `hosted_ci::require_hosted_runner`; run them on GitHub-hosted Linux/Windows.
 Do not bypass or weaken that guard. A local pass excludes only those exact
-refusals, never another failure. CI also checks MSRV 1.88 and copy lint.
+refusals, never another failure. CI also checks MSRV 1.89 and copy lint.
 Automated, native runtime/device, independent review and human acceptance are
 separate evidence.
+
+The separate dependency security workflow runs on pull requests, pushes to `main`,
+daily and on manual dispatch. It uses cargo-audit 0.23.0 and cargo-deny 0.22.1;
+database fetch failures fail the job. To run the same checks locally, install those
+versions with `cargo install --locked --version <version> <cargo-audit|cargo-deny>`,
+then run `cargo audit update-db`, `cargo fetch --locked`, and
+`cargo audit --no-fetch --deny warnings` for cargo-audit. For cargo-deny, run
+`cargo deny --locked --all-features fetch db` and
+`cargo deny --locked --all-features check`.
+The policy in [deny.toml](deny.toml) checks advisories, licenses, dependency bans
+and sources. Both scanners reject unsound, unmaintained, and yanked dependencies,
+including transitive ones. Cargo-deny also rejects unknown sources and warns about
+duplicate versions. No advisories are ignored.
 
 For Rust callers, `another_core` exports `now_ms`, `fmt_ts`, `parse_ts`,
 `parse_duration`, and `Since::parse` / `Since::parse_time`. The duration helper

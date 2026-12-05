@@ -45,7 +45,7 @@
 tar xzf another-dev-*.tar.gz &amp;&amp; cd another-dev-*/
 node try-another.mjs</code></pre>
       <p>Look for <q>Handoff verified. Both agents received the expected message.</q> The exercise uses temporary mailboxes and changes no client settings. For Windows and the optional live-client steps, see <a href="https://github.com/tamler/another/blob/main/docs/START-HERE.md">START-HERE</a>, which also ships in the archive.</p>
-      <p><strong>Build <code>main</code> with Cargo.</strong> With Rust 1.88 or newer, and Cargo's bin directory on your <code>PATH</code>:</p>
+      <p><strong>Build <code>main</code> with Cargo.</strong> With Rust 1.89 or newer, and Cargo's bin directory on your <code>PATH</code>:</p>
       <pre class="code-block shell" tabindex="0" aria-label="Install with Cargo"><code>cargo install --locked --git https://github.com/tamler/another another
 another --version</code></pre>
       <p>The local database lives in <code>~/.another</code>, or the directory set in <code>ANOTHER_HOME</code> or <code>--home</code>. No account or hosted service is needed. See <a href="/docs/install/">installation options</a>, with details for <a href="/docs/install/macos/">macOS</a>, <a href="/docs/install/linux/">Linux</a> and <a href="/docs/install/windows/">experimental native Windows</a>.</p>
