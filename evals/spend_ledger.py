@@ -151,11 +151,13 @@ class CallResult:
 BILLING_ERROR_CODES = frozenset(
     {
         "insufficient_quota",
+        "quota_exceeded",
         "billing_hard_limit_reached",
         "billing_not_active",
         "account_deactivated",
         "credit_balance_too_low",
         "insufficient_credits",
+        "insufficient_credit",
         "payment_required",
         "billing_error",
         "billing_disabled",
@@ -166,7 +168,8 @@ BILLING_MESSAGE_MARKERS = (
     "insufficient_quota",
     "exceeded your current quota",
     "credit balance is too low",
-    "insufficient credits",
+    "insufficient credit",
+    "quota exceeded",
     "billing hard limit",
     "billing_hard_limit",
     "billing is not active",
@@ -378,7 +381,9 @@ def load_provider_key(
     raise KeyConfigError(f"Unsupported provider {provider!r}", error_class="unsupported_provider")
 
 
-def estimate_reservation_micros(body_str: str, max_output_tokens: int, spec: ModelSpec) -> int:
+def estimate_reservation_micros(
+    body_str: str, max_output_tokens: int, spec: ModelSpec, *, input_at_output_rate: bool = False
+) -> int:
     body_bytes = len(body_str.encode("utf-8"))
     if body_bytes <= 0 or body_bytes > MAX_REQUEST_BODY_BYTES:
         raise BudgetExceededError(
@@ -391,8 +396,11 @@ def estimate_reservation_micros(body_str: str, max_output_tokens: int, spec: Mod
             error_class="invalid_max_output_tokens",
         )
     # Conservative ceiling: 1 token per UTF-8 byte + framing margin; full max_output_tokens.
+    input_rate = spec.input_per_million
+    if input_at_output_rate:
+        input_rate = max(input_rate, spec.output_per_million)
     micros = math.ceil(
-        (body_bytes + INPUT_FRAMING_MARGIN_TOKENS) * spec.input_per_million
+        (body_bytes + INPUT_FRAMING_MARGIN_TOKENS) * input_rate
         + max_output_tokens * spec.output_per_million
     )
     if micros <= 0:
@@ -401,13 +409,13 @@ def estimate_reservation_micros(body_str: str, max_output_tokens: int, spec: Mod
 
 
 def compute_spent_micros(input_tokens: int, output_tokens: int, spec: ModelSpec) -> int:
-    if not isinstance(input_tokens, int) or input_tokens < 0:
+    if type(input_tokens) is not int or input_tokens <= 0:
         raise ProviderRequestError(
             "Provider returned invalid input_tokens",
             error_class="invalid_usage",
             retryable=False,
         )
-    if not isinstance(output_tokens, int) or output_tokens < 0:
+    if type(output_tokens) is not int or output_tokens <= 0:
         raise ProviderRequestError(
             "Provider returned invalid output_tokens",
             error_class="invalid_usage",
@@ -462,6 +470,8 @@ def classify_http_error(provider: str, status: int, body: str) -> tuple[bool, bo
             return True, False, "billing_credit_or_quota_exhausted"
 
     if status == 429:
+        if any(word in raw_lower for word in ("quota", "billing", "credit", "payment")):
+            return True, False, "billing_credit_or_quota_exhausted"
         # Only retry a 429 when it explicitly identifies a non-billing rate limit.
         has_billing_word = any(
             word in msg_lower or word in raw_lower
@@ -569,6 +579,7 @@ class SpendLedger:
         max_ledger_usd: float | None = None,
         simulated: bool = False,
         require_existing: bool = False,
+        input_at_output_rate: bool = False,
         reserve_lock_wait_s: float = 1.0,
         outcome_lock_wait_s: float = 5.0,
         lock_sleep_fn: Callable[[float], None] = time.sleep,
@@ -592,6 +603,7 @@ class SpendLedger:
         self.eval_name = eval_name
         self.simulated = bool(simulated)
         self.require_existing = bool(require_existing)
+        self.input_at_output_rate = input_at_output_rate
         self.reserve_lock_wait_s = max(0.0, float(reserve_lock_wait_s))
         self.outcome_lock_wait_s = max(0.0, float(outcome_lock_wait_s))
         self._lock_sleep_fn = lock_sleep_fn
@@ -798,7 +810,9 @@ class SpendLedger:
             )
         self._check_hard_stop_sentinel(provider)
 
-        micros = estimate_reservation_micros(body_str, max_output_tokens, spec)
+        micros = estimate_reservation_micros(
+            body_str, max_output_tokens, spec, input_at_output_rate=self.input_at_output_rate
+        )
         if micros > self.max_call_micros:
             raise BudgetExceededError(
                 f"Estimated reservation ${micros / MICROS_PER_USD:.6f} exceeds per-call cap "
@@ -966,9 +980,6 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
-
-
 def default_http_transport(url: str, headers: dict[str, str], body: str, timeout_s: float) -> HttpResponse:
     if not url.startswith(ALLOWED_API_PREFIXES):
         raise ProviderRequestError(
@@ -983,7 +994,10 @@ def default_http_transport(url: str, headers: dict[str, str], body: str, timeout
             headers=headers,
             method="POST",
         )
-        with _NO_REDIRECT_OPENER.open(req, timeout=timeout_s) as resp:
+        # Build the opener only for HTTP dispatch. Proxy discovery reads the
+        # process environment, which fixture runs do not need.
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(req, timeout=timeout_s) as resp:
             resp_body = resp.read().decode("utf-8", errors="replace")
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             return HttpResponse(status=int(resp.status), body=resp_body, headers=resp_headers)
@@ -1122,8 +1136,14 @@ def metered_chat_json(
                     status_code=resp.status,
                 ) from exc
 
-            text, input_tokens, output_tokens = _extract_response(provider, data)
-            spent_micros = compute_spent_micros(input_tokens, output_tokens, spec)
+            try:
+                text, input_tokens, output_tokens = _extract_response(provider, data)
+                spent_micros = compute_spent_micros(input_tokens, output_tokens, spec)
+            except ProviderRequestError as exc:
+                ledger.record_outcome(
+                    reservation, status="failed", spent_micros=None, error_class=exc.error_class
+                )
+                raise
             if spent_micros > reservation.reserved_micros:
                 ledger.record_outcome(
                     reservation,
@@ -1218,9 +1238,9 @@ def _extract_response(provider: str, data: dict[str, Any]) -> tuple[str, int, in
             raise ProviderRequestError("Anthropic response contained no text block", error_class="invalid_response")
         in_tok = usage.get("input_tokens")
         out_tok = usage.get("output_tokens")
-        cache_create = usage.get("cache_creation_input_tokens", 0) or 0
-        cache_read = usage.get("cache_read_input_tokens", 0) or 0
-        if not isinstance(in_tok, int) or not isinstance(out_tok, int):
+        cache_create = usage.get("cache_creation_input_tokens", 0)
+        cache_read = usage.get("cache_read_input_tokens", 0)
+        if any(type(count) is not int or count < 0 for count in (in_tok, out_tok, cache_create, cache_read)):
             raise ProviderRequestError("Anthropic usage missing integer token counts", error_class="invalid_usage")
         return text, in_tok + int(cache_create) + int(cache_read), out_tok
 

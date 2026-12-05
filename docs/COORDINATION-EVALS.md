@@ -28,15 +28,9 @@ cargo test -p another-core --test coordination_scenarios -- --ignored
 Actors within a scenario share one temporary home. The Rust fixtures use the
 explicit repair handle for legacy queue and hold records. The `next` race includes
 separate processes; other races use independent SQLite connections. Scripted
-assertions provide the score. The JSON judge responses are synthetic fixtures,
-not recorded provider calls or evidence of model quality. The default judge
-profile is OpenAI's small-task `gpt-6-luna`; `--second-family` adds the Anthropic
-`claude-haiku-5-5` fixture. No model controls the actors in this version.
-The current profiles follow the public [OpenAI model guide](https://developers.openai.com/api/docs/models/gpt-6-luna)
-and [Claude Haiku 5.5 overview](https://platform.claude.com/docs/en/models/haiku-5-5/overview).
-Rechecked 27 Nov 2026, 5:52 PM Asia/Manila: `gpt-6-luna` and `claude-haiku-5-5` are
-still the public API ids. GPT-5-mini is not used. Recheck both ids before any live
-transport is enabled.
+assertions alone provide the score in both modes. The JSON fixtures are synthetic
+judge responses. The optional live judges receive only the scenario names and
+their summarized outcomes, with local paths and logs omitted.
 
 Each run gets a recorded temporary root through `ANOTHER_EVAL_ROOT`, `ANOTHER_HOME`
 and `TMPDIR`. Successful completed runs remove it. Failed runs retain their logs
@@ -49,45 +43,52 @@ until its processes have exited. No broad process termination or SIGKILL is used
 The wrapper prints only fixed scenario summaries and ledger rows, not raw logs.
 Compilation and assertion logs live in that root until completed-run cleanup.
 
-## Spending controls and live gate
+## Live judge commentary
 
-`--live` unconditionally refuses before opening a ledger or reading credentials.
-There is no HTTP client or credential loader in this PR. Live transport enablement
-is a separate reviewed change, only after these controls are merged and tested.
-This is intentionally an offline harness with tested spend plumbing, not a usable
-paid-provider integration. No API credit was spent building or testing it.
+Fixture runs use a disposable mock SQLite ledger and need no credentials. Live
+runs use the shared JSONL spend ledger under product `another-q43-scenario-evals`.
+Provision a dedicated ledger once at an absolute path on persistent local storage.
+Reuse that file and its sidecar hard-stop files across runs.
 
-The ledger accepts an absolute mode-600 SQLite file created once with
-`Ledger.initialize(path, credit_micro_usd, "prepaid-no-auto-recharge")`. Opening a
-missing file fails; initialization refuses existing files. There is no top-up,
-refund, reset, or automatic recovery command. Every reserve uses `BEGIN IMMEDIATE`,
-checks the persistent hard stop and remaining credit inside the transaction, and
-commits with `synchronous=FULL` before calling the injected fixture transport.
-The call reserves a fixed mock amount within the persisted per-call cap. This
-amount is not a price estimate and must never fund a live call. Concurrent
-reservations cannot exceed the allocated credit. Every error after reservation
-stops later calls, including across process restarts. Unresolved reservations also
-block dispatch when a billing-stop write fails. There are no retries or provider fallbacks.
+```sh
+python3 -c 'import sys; from evals.spend_ledger import init_ledger; init_ledger(sys.argv[1])' \
+  /absolute/persistent/path/q43-spend.jsonl
+```
 
-Only one call may have an outstanding reservation in a ledger. A crash before
-settlement blocks later calls permanently; there is no automatic recovery path.
+After the owner verifies prepaid credit and confirms cash billing and
+auto-recharge are off, change `ANOTHER_EVAL_ALLOW_LIVE` to `1` and add
+`--confirm-credit-only` to this command. It refuses as written.
 
-Crash or uncertain outcomes retain the full reservation. Actual spend remains
-`null`, rather than a fabricated amount. The receipt includes UTC time, product,
-provider, model, reserved micro-USD, spent micro-USD, status and fixed error class.
-Divide micro-USD by 1,000,000 for weekly USD receipts. Fixture receipts are not real
-spend. Normal harness runs use a disposable mock ledger and print its receipts.
+```sh
+ANOTHER_EVAL_ALLOW_LIVE=0 ANOTHER_RUN_COORDINATION_EVALS=1 \
+  python3 scripts/coordination_eval.py --live \
+  --ledger /absolute/persistent/path/q43-spend.jsonl --max-ledger-usd 40
+```
 
-Before a future live run, the owner must allocate only available prepaid credit,
-confirm no auto-recharge or cash billing (Anthropic must have zero cash), and
-verify current model pricing against bounded input and output. A local ledger
-cannot detect other products spending the same account credit; use a dedicated
-product allocation. Never assume an API key itself enforces prepaid-only billing.
-Future credential paths, not read by this implementation:
+OpenAI uses the mode-600 `$HOME/.config/openai/key` and one GPT-5.4 mini call.
+For a second opinion, add `--second-family` and
+`--confirm-anthropic-zero-cash` after confirming Anthropic's cash balance is
+$0 and auto-recharge is off. Set `ANTHROPIC_JUDGE_KEY_FILE` to an absolute
+mode-600 file path. The Anthropic model is the shared catalog's judge-only
+Claude Haiku model.
 
-- OpenAI: `OPENAI_API_KEY` or `$HOME/.config/openai/key`.
-- Anthropic judge only: `ANTHROPIC_JUDGE_KEY_FILE` (mode 600) or
-  `ANTHROPIC_JUDGE_API_KEY`. Never read `ANTHROPIC_API_KEY` in eval or worker code.
+Each request reserves the UTF-8 request bytes, a framing allowance and up to
+512 output tokens at the output-token rate. The per-call reservation cap is
+$0.04 and the per-run cap is $0.08. The dedicated ledger allows at most $40 in
+cumulative reservations. Lower `--max-ledger-usd` to match the owner's
+allocation. The ledger tracks reservations permanently, including after
+verified spend comes in below the reservation. Other products' activity on the
+same provider account is outside this ledger's accounting.
 
-Never put credentials in fixtures, prompts, command arguments or reports. The
-Anthropic judge path is for second-family evaluation only, never build work.
+There are no retries or automatic provider fallbacks. Billing or quota failures
+write a persistent provider hard stop and abort judging for that run. Missing
+or invalid usage retains the reservation and aborts judging. The ledger carries
+UTC time, product, provider, model, reserved and spent USD, status and error class.
+An unknown cost is recorded as `null`. Opening a new ledger to bypass a stop
+would discard the evidence and budget history. Reconcile the existing ledger
+before resuming. The JSON report's `passed` field comes only from the scripted
+assertions. A scenario failure exits 1. A judge failure with passing scenarios
+exits 2 and leaves their score intact.
+
+Request parameters and pricing were checked against the [GPT-5.4 mini model guide](https://developers.openai.com/api/docs/models/gpt-5.4-mini)
+and [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).

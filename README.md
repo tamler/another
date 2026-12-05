@@ -332,6 +332,10 @@ OpenAI player and optional OpenAI judge default to `gpt-5.4-mini`. Paid calls
 require explicit live opt-in, billing confirmation, and an existing durable
 quickstart ledger with a $20 cumulative reservation ceiling.
 
+The [opt-in Q43 coordination eval](docs/COORDINATION-EVALS.md) scores four
+scripted scenarios and supports optional metered judge commentary. Its manual
+GitHub workflow runs fixtures only.
+
 ## MCP tools
 
 | Area | Tools |
