@@ -256,6 +256,215 @@ fn inconsistent_row_is_inert_and_kept() {
 }
 
 #[test]
+fn ending_actor_session_never_releases_a_foreign_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Node::new(dir.path(), "hub");
+    let peer = Node::new(dir.path(), "peer");
+    pair(&hub, &peer);
+    let project = hub.project(dir.path(), "shop");
+    let participant = hub.store.enroll_participant().unwrap();
+    let actor = hub
+        .store
+        .register_actor(&participant, "sess-1", "alice", None)
+        .unwrap();
+    let local_hold = "local-actor-hold";
+    let foreign_hold = "legacy-actor-hold";
+    hub.sql()
+        .execute(
+            "INSERT INTO holds (hold_id, node_id, project_id, agent_id, pattern, exclusive,
+           ttl_seconds, created_at, renewed_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, 'local.rs', 1, 900, ?5, ?5, ?6),
+                (?7, ?8, ?3, ?4, 'foreign.rs', 1, 900, ?5, ?5, ?6)",
+            params![
+                local_hold,
+                hub.store.node_id(),
+                project.project_id,
+                actor.actor.actor_id,
+                T0,
+                T0 + 900_000,
+                foreign_hold,
+                peer.store.node_id()
+            ],
+        )
+        .unwrap();
+
+    hub.store.end_actor_session(&actor.proof, "end-1").unwrap();
+    let local_released: Option<i64> = hub
+        .sql()
+        .query_row(
+            "SELECT released_at FROM holds WHERE hold_id = ?1",
+            [local_hold],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(local_released.is_some());
+    let foreign_released: Option<i64> = hub
+        .sql()
+        .query_row(
+            "SELECT released_at FROM holds WHERE hold_id = ?1",
+            [foreign_hold],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(foreign_released, None);
+    let local_release_events: i64 = hub
+        .sql()
+        .query_row(
+            "SELECT count(*) FROM events WHERE node_id = ?1 AND kind = 'hold.released'
+           AND payload LIKE ?2",
+            params![hub.store.node_id(), format!("%{local_hold}%")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(local_release_events, 1);
+    let foreign_release_events: i64 = hub
+        .sql()
+        .query_row(
+            "SELECT count(*) FROM events WHERE node_id = ?1 AND kind = 'hold.released'
+           AND payload LIKE ?2",
+            params![hub.store.node_id(), format!("%{foreign_hold}%")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(foreign_release_events, 0);
+}
+
+#[test]
+fn inconsistent_legacy_hold_does_not_create_a_foreign_clash() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Node::new(dir.path(), "hub");
+    let alpha = Node::new(dir.path(), "alpha");
+    let peer = Node::new(dir.path(), "peer");
+    pair(&hub, &alpha);
+    pair(&hub, &peer);
+    let project = hub.project(&dir.path().join("hub"), "shop");
+    let alpha_project = alpha.project(&dir.path().join("alpha"), "shop");
+    let alice = hub.agent("alice");
+    hub.agent("bob");
+    alpha.agent("carol");
+    let valid = alpha
+        .store
+        .acquire_holds(AcquireHolds {
+            agent: "carol".into(),
+            project: alpha_project.abs_path.clone(),
+            paths: vec!["file.rs".into()],
+            ttl_seconds: None,
+            exclusive: true,
+            reason: None,
+            repo_wide: false,
+        })
+        .unwrap();
+    alpha.push_to(&hub);
+    hub.sql()
+        .execute(
+            "INSERT INTO holds (hold_id, node_id, project_id, agent_id, pattern, exclusive,
+           ttl_seconds, created_at, renewed_at, expires_at)
+         VALUES ('inconsistent-foreign-proj', ?1, ?2, ?3, 'file.rs', 1, 900, ?4, ?4, ?5)",
+            params![
+                peer.store.node_id(),
+                alpha_project.project_id,
+                alice,
+                T0,
+                T0 + 900_000
+            ],
+        )
+        .unwrap();
+
+    let report = hub
+        .store
+        .acquire_holds(AcquireHolds {
+            agent: "bob".into(),
+            project: project.abs_path,
+            paths: vec!["file.rs".into()],
+            ttl_seconds: None,
+            exclusive: true,
+            reason: None,
+            repo_wide: false,
+        })
+        .unwrap();
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(report.warnings[0].held.hold_id, valid.granted[0].hold_id);
+}
+
+#[test]
+fn foreign_hold_id_does_not_keep_a_wait_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Node::new(dir.path(), "hub");
+    let peer = Node::new(dir.path(), "peer");
+    pair(&hub, &peer);
+    let project = hub.project(dir.path(), "shop");
+    let alice = hub.agent("alice");
+    let bob = hub.agent("bob");
+    let local_hold = hub
+        .store
+        .acquire_holds(AcquireHolds {
+            agent: "alice".into(),
+            project: project.abs_path.clone(),
+            paths: vec!["local-wait.rs".into()],
+            ttl_seconds: Some(900),
+            exclusive: true,
+            reason: None,
+            repo_wide: false,
+        })
+        .unwrap()
+        .granted[0]
+        .hold_id
+        .clone();
+    hub.sql()
+        .execute(
+            "INSERT INTO holds (hold_id, node_id, project_id, agent_id, pattern, exclusive,
+           ttl_seconds, created_at, renewed_at, expires_at)
+         VALUES ('legacy-local-proj', ?1, ?2, ?3, 'wait.rs', 1, 900, ?4, ?4, ?5)",
+            params![
+                peer.store.node_id(),
+                project.project_id,
+                alice,
+                T0,
+                T0 + 900_000
+            ],
+        )
+        .unwrap();
+    for (path, blocker) in [
+        ("wait.rs", "legacy-local-proj"),
+        ("local-wait.rs", local_hold.as_str()),
+    ] {
+        hub.sql().execute(
+            "INSERT INTO hold_waits (agent_id, project_id, path, blockers, holder_id, retry_at, backoff_seconds)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 30)",
+            params![bob, project.project_id, path, json!([blocker]).to_string(), alice, T0 + 30_000],
+        ).unwrap();
+    }
+
+    hub.store.sweep().unwrap();
+    let wait_count: i64 = hub
+        .sql()
+        .query_row(
+            "SELECT count(*) FROM hold_waits WHERE path = 'wait.rs'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let local_wait_count: i64 = hub
+        .sql()
+        .query_row(
+            "SELECT count(*) FROM hold_waits WHERE path = 'local-wait.rs'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(wait_count, 0);
+    assert_eq!(local_wait_count, 1);
+    let inbox = hub.store.inbox("bob", InboxQuery::default()).unwrap();
+    let hold_free: Vec<_> = inbox
+        .messages
+        .iter()
+        .map(|item| item.message.subject.as_str())
+        .filter(|subject| subject.starts_with("Hold free:"))
+        .collect();
+    assert_eq!(hold_free, ["Hold free: wait.rs"]);
+}
+
+#[test]
 fn project_agent_and_hold_collisions_name_the_owner() {
     let dir = tempfile::tempdir().unwrap();
     let hub = Node::new(dir.path(), "hub");
