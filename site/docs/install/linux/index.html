@@ -43,7 +43,7 @@
     </section>
     <section class="guide-section" aria-labelledby="prereq-title">
       <h2 id="prereq-title">1. Install a compiler, and Rust from rustup</h2>
-      <p>The Cargo install and mail walkthrough on this page follow the installable main branch. For the portable handoff candidate, use the <a href="/guides/claude-code-codex/">Claude Code and Codex guide</a> or its <a href="https://github.com/tamler/another/blob/774e77aef7740c8264f6910d6fa58d401230b59e/docs/AGENT-CONTRACT.md">actor integration contract</a>.</p>
+      <p>The Cargo install builds main. The name-based mail walkthrough below is for older builds. For v0.1.0, use <a href="/docs/getting-started/">Getting started</a>. For the recorded live handoff, see the <a href="/guides/claude-code-codex/">Claude Code and Codex guide</a> or its <a href="https://github.com/tamler/another/blob/774e77aef7740c8264f6910d6fa58d401230b59e/docs/AGENT-CONTRACT.md">actor integration contract</a>.</p>
       <p>Another needs Rust 1.89 or newer. Your distribution's package may be older: on Ubuntu 24.04, <code>apt</code> offered <code>rustc</code> 1.75 when we checked. Use rustup unless <code>rustc --version</code> already prints 1.89 or newer.</p>
       <p>You also need a C compiler. Without one, the install stops with <code>linker `cc` not found</code>. On Debian and Ubuntu:</p>
       <pre class="code-block shell" tabindex="0" aria-label="Install prerequisites on Debian or Ubuntu"><code>sudo apt-get update

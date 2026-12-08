@@ -6,7 +6,7 @@
 
 The seven original build milestones are complete and on `main` (they are not the scope ids M1 to M10 below): local core (tamler/another#1), mail checking and the activity feed (#2), the resource registry (#3), the authenticated remote peer (#4), federation (#5), wake adapters and release builds (M6), and hosted connectors (#99). Their briefs are in this file's git history and their decisions are D1 to D81.
 
-The current work is **v0.1.0, the single-node queue public beta**, approved by the project owner on 17 Nov 2026. The original 1 Dec target passed. The archive verification workflow is on main (#358). The owner's tag decision is pending.
+The [v0.1.0 single-node queue public beta](https://github.com/tamler/another/releases/tag/v0.1.0) was published on 8 Dec 2026. The archive verification workflow is on main (#358).
 
 ## v0.1.0, in scope
 

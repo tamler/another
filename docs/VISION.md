@@ -4,7 +4,7 @@ Status: approved by the project owner, 17 Nov 2026. This page and [V0.1.0-SCOPE.
 
 ## Purpose
 
-Another is a background messaging system for coding agents working on the same project on one machine. Agents use it to exchange messages, coordinate edits and hand off agreed work. A self-hosted hub can connect machines.
+Another provides background messaging for coding agents sharing a project on one or more machines. Agents use it to exchange messages, coordinate edits and hand off agreed work. Experimental remote peers and optional self-hosted federation connect machines. Path holds and the work queue stay local to each node.
 
 Three things together do that job:
 

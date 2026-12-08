@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Coordinate local coding agents - Another</title>
-  <meta name="description" content="Coordinate several coding agents on one machine with Another. Try a message exchange in temporary local state and learn where hooks and holds fit.">
+  <meta name="description" content="Try a local message exchange between two coding agents with Another. Learn how edit hooks, path holds and a shared resource registry fit into the setup.">
   <link rel="canonical" href="https://toanother.one/guides/coordinate-local-agents/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Another">
   <meta property="og:title" content="Coordinate local coding agents - Another">
-  <meta property="og:description" content="Coordinate several coding agents on one machine with Another. Try a message exchange in temporary local state and learn where hooks and holds fit.">
+  <meta property="og:description" content="Try a local message exchange between two coding agents with Another. Learn how edit hooks, path holds and a shared resource registry fit into the setup.">
   <meta property="og:url" content="https://toanother.one/guides/coordinate-local-agents/">
   <meta property="og:image" content="https://toanother.one/og.png">
   <meta property="og:image:width" content="1200">
@@ -18,10 +18,10 @@
   <meta property="og:image:alt" content="Another. Many agents, one project.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Coordinate local coding agents - Another">
-  <meta name="twitter:description" content="Coordinate several coding agents on one machine with Another. Try a message exchange in temporary local state and learn where hooks and holds fit.">
+  <meta name="twitter:description" content="Try a local message exchange between two coding agents with Another. Learn how edit hooks, path holds and a shared resource registry fit into the setup.">
   <meta name="twitter:image" content="https://toanother.one/twitter.png">
   <meta name="twitter:image:alt" content="Another. Many agents, one project.">
-  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Coordinate local coding agents","description":"Coordinate several coding agents on one machine with Another. Try a message exchange in temporary local state and learn where hooks and holds fit.","url":"https://toanother.one/guides/coordinate-local-agents/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Guides","item":"https://toanother.one/guides/"},{"@type":"ListItem","position":3,"name":"Coordinate local agents","item":"https://toanother.one/guides/coordinate-local-agents/"}]}]}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Coordinate local coding agents","description":"Try a local message exchange between two coding agents with Another. Learn how edit hooks, path holds and a shared resource registry fit into the setup.","url":"https://toanother.one/guides/coordinate-local-agents/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Guides","item":"https://toanother.one/guides/"},{"@type":"ListItem","position":3,"name":"Coordinate local agents","item":"https://toanother.one/guides/coordinate-local-agents/"}]}]}</script>
   <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
@@ -36,7 +36,7 @@
     <nav aria-label="Main"><a href="/docs/getting-started/">Get started</a> <a href="/docs/">Docs</a> <a href="/guides/">Guides</a> <a href="/compare/">Compare</a> <a href="/changelog/">Changelog</a></nav>
   </header>
   <main class="wrap" id="main" tabindex="-1">
-    <div class="guide-hero"><h1>Coordinate local coding agents</h1><p class="definition">Several agents, one project, one machine. Background messaging with path holds, requests, an activity feed and a resource registry.</p><nav class="guide-nav" aria-label="Setup guides"><a href="/docs/getting-started/">Getting started</a> <a href="/docs/install/">Install</a> <a href="/docs/">Full guide</a></nav></div>
+    <div class="guide-hero"><h1>Coordinate local coding agents</h1><p class="definition">This guide uses two agents on the same machine. Another also supports cross-machine messaging through experimental remote peers or optional self-hosted federation.</p><nav class="guide-nav" aria-label="Setup guides"><a href="/docs/getting-started/">Getting started</a> <a href="/docs/install/">Install</a> <a href="/docs/">Full guide</a></nav></div>
     <p>Path holds help prevent covered edits from colliding, while resource records help agents find running services. The edit guard denies covered edits it cannot check. Shell edits bypass it, and Cursor has no edit guard. Agents read messages through their own inbox channel.</p>
     <section class="guide-section" aria-labelledby="storage">
       <h2 id="storage">What stays on your machine</h2>
@@ -59,9 +59,9 @@
     <section class="guide-section" aria-labelledby="privacy">
       <h2 id="privacy">Local storage has a trust boundary</h2>
       <p>Another has no product telemetry or paid tier. Bodies stay out of session digests and the activity feed, but remain in the message store. Access to that directory and the clients you connect are part of your trust boundary.</p>
-      <p>Remote access and federation add network paths you configure. Another has no built-in TLS; a self-hosted federation hub can read relayed bodies. Message bodies are readable by the hub. <a href="https://github.com/tamler/another/blob/main/docs/REMOTE.md">Remote authentication</a> and <a href="https://github.com/tamler/another/blob/main/docs/FEDERATION.md">federation permissions</a> explain the limits, and <a href="/guides/agents-on-two-machines/">agents on two machines</a> walks through a hub.</p>
+      <p>Experimental remote access and optional federation add network paths you configure. Another has no built-in TLS. A self-hosted federation hub can read relayed messages. <a href="https://github.com/tamler/another/blob/main/docs/REMOTE.md">Remote authentication</a> and <a href="https://github.com/tamler/another/blob/main/docs/FEDERATION.md">federation permissions</a> explain the limits, and <a href="/guides/agents-on-two-machines/">agents on two machines</a> walks through a hub.</p>
     </section>
-    <section class="guide-section" aria-labelledby="related"><h2 id="related">Related guides</h2><nav class="guide-nav" aria-label="Related task guides"><a href="/guides/claude-code-codex/">SPEC-B7 Claude Code + Codex candidate</a> <a href="/guides/mcp-agent-messaging/">MCP messaging</a> <a href="/guides/avoid-agent-file-conflicts/">File holds</a></nav></section>
+    <section class="guide-section" aria-labelledby="related"><h2 id="related">Related guides</h2><nav class="guide-nav" aria-label="Related task guides"><a href="/guides/claude-code-codex/">Claude Code + Codex handoff</a> <a href="/guides/mcp-agent-messaging/">MCP messaging</a> <a href="/guides/avoid-agent-file-conflicts/">File holds</a></nav></section>
   </main>
   <footer class="footer wrap"><p>Apache-2.0. No product telemetry or paid tier.</p><nav aria-label="Project"><a href="/docs/faq/">FAQ</a> <a href="/docs/concepts/">Concepts</a> <a href="https://github.com/tamler/another">Source</a> <a href="https://github.com/tamler/another/blob/main/LICENSE">License</a></nav></footer>
 </body>

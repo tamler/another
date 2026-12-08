@@ -1,36 +1,42 @@
 # Another
 
-![Another: several agents, one project, one machine.](docs/assets/banner.png)
+![Another. Many agents, one project. Coordinate work on one or more machines.](docs/assets/banner.png)
 
-**Several agents, one project, one machine.**
+**Several agents, one project.**
 
 [![ci](https://github.com/tamler/another/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tamler/another/actions/workflows/ci.yml) [![license Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![MSRV 1.89](https://img.shields.io/badge/MSRV-1.89-informational)](Cargo.toml) [macOS, Linux and experimental Windows downloads](https://github.com/tamler/another/releases)
 
-Another is a background messaging system that helps coding agents work on the same project on the same machine at the same time. It helps reduce editing conflicts, exchange updates and reuse registered resources. Free and open source, always. [Measured resource use](docs/RESOURCE-MEASUREMENTS.md) records a sample on one Mac and its limits.
+Another provides background messaging for coding agents sharing a project on one or more machines. It helps reduce editing conflicts, exchange updates and reuse registered resources. Experimental remote peers and optional self-hosted federation connect machines. Path holds and the work queue stay local to each node. Free and open source, always. [Measured resource use](docs/RESOURCE-MEASUREMENTS.md) records a sample on one Mac and its limits.
 
-## Try the candidate
+## Install and try v0.1.0
 
-Each tester archive includes a guided exchange between two local test agents.
+[Another v0.1.0 is available](https://github.com/tamler/another/releases/tag/v0.1.0) for macOS, Linux and experimental Windows x86_64. On macOS and Linux, download [`install.sh`](https://github.com/tamler/another/releases/download/v0.1.0/install.sh) and run `sh install.sh v0.1.0`. It downloads the archive for your machine and checks its SHA-256 before unpacking. For Windows, download the zip and its matching `.sha256` file and [verify it before extracting](docs/VERIFY.md#windows).
+
+Each release archive includes a guided exchange between two local test agents.
 Extract it and run `node try-another.mjs` from the extracted folder (Node.js
 18 or newer). The exercise uses temporary mailboxes and leaves existing
 Claude Code and Codex settings alone. The guide also covers a handoff
 between your own two clients and where to send feedback. In a downloaded
-archive, open `START-HERE.md`. [Downloads](https://github.com/tamler/another/releases) · [Tester instructions](docs/START-HERE.md).
+archive, open `START-HERE.md`. [Getting started from an archive](docs/START-HERE.md).
 
-> `cargo install --locked --git https://github.com/tamler/another another` now installs the SPEC-B7 candidate, the same line of source as the tester archive. The Quickstart, Try the work queue in a test database, Connect real agent sessions, MCP tools, CLI at a glance, Concepts and Safety defaults sections below still describe the older name-based interface and will not match this binary. For the candidate, see [Try the candidate](#try-the-candidate). In a downloaded archive, open `START-HERE.md` in the same folder. The candidate's supported interfaces are documented in [the agent contract](https://github.com/tamler/another/blob/main/docs/AGENT-CONTRACT.md).
+The release uses the authenticated actor lease contract (SPEC-B7). Use the archive walkthrough and the [agent contract](docs/AGENT-CONTRACT.md) for the released interfaces. The name-based commands and interfaces in Quickstart, MCP tools, CLI at a glance, Concepts and Safety defaults describe older builds.
 
-## Quickstart
+## Build from source
 
-Install Git, Rust 1.89 or newer, and your platform's linker and build tools. See the instructions for [macOS](https://toanother.one/docs/install/macos/), [Linux](https://toanother.one/docs/install/linux/), or [experimental native Windows](https://toanother.one/docs/install/windows/). The project currently distributes source through GitHub.
-
-After the first release, you can skip the toolchain. On macOS and Linux, download `install.sh` from [GitHub Releases](https://github.com/tamler/another/releases) and run `sh install.sh VERSION`; it verifies the archive's SHA-256 checksum before unpacking. On Windows x86_64, download the release zip and its `.sha256` file and [verify it](docs/VERIFY.md#windows). Until then, install with Cargo:
+Install Git, Rust 1.89 or newer, and your platform's linker and build tools. See the instructions for [macOS](https://toanother.one/docs/install/macos/), [Linux](https://toanother.one/docs/install/linux/), or [experimental native Windows](https://toanother.one/docs/install/windows/). This command installs from the v0.1.0 tag:
 
 ```sh
-cargo install --locked --git https://github.com/tamler/another another
+cargo install --locked --git https://github.com/tamler/another --tag v0.1.0 another
 another --version
 ```
 
-Make sure Cargo's bin directory is on your `PATH`. In a test repository or a shared checkout where both agents will work, run:
+Make sure Cargo's bin directory is on your `PATH` and follow the [agent contract](docs/AGENT-CONTRACT.md) for setup.
+
+## Quickstart
+
+For v0.1.0, follow the [archive walkthrough](docs/START-HERE.md). The examples below are for older name-based builds.
+
+In a test repository or a shared checkout where both agents will work, run:
 
 ```sh
 another init
@@ -123,7 +129,7 @@ Normal builds expose only signed federation exchange. Library compatibility test
 1. Run `another hook uninstall --client all` to remove Another's hooks. Other hooks and settings are kept. See [hook packs](docs/HOOKS.md).
 2. Remove the Another MCP entry from each client and restart or reconnect that client to stop its server.
 3. If you installed the daemon, run `another daemon uninstall` before removing the binary. For a custom daemon label, pass the same `--label` you installed with. Stop any other Another servers you started.
-4. Remove the binary the way you installed it. For a Cargo install, run `cargo uninstall another`. For `install.sh`, delete `another` from `~/.local/bin`, or from `ANOTHER_INSTALL_DIR` if you set it. For an extracted tester archive, delete the extracted folder. For the candidate trial above, delete the printed trial directory.
+4. Remove the binary the way you installed it. For a Cargo install, run `cargo uninstall another`. For `install.sh`, delete `another` from `~/.local/bin`, or from `ANOTHER_INSTALL_DIR` if you set it. For an extracted archive, delete the extracted folder. For the development build walkthrough below, delete the printed trial directory.
 5. Delete `~/.another` only if you no longer need its local database, messages and history. If you set `ANOTHER_HOME`, remove that directory instead.
 
 ## Status
@@ -139,8 +145,8 @@ The dedicated stdio transports remain available through
 `another adapter stdio --label NAME` and `another serve --stdio --join NAME`.
 
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
-cutover (one lease model, owner decision Q1) is on main. The v0.1.0 public beta is pending the owner's tag decision. The five-platform archive verification workflow is on main (#358).
-The candidate includes [checkout-scoped file leases](docs/HOLDS.md),
+cutover (one lease model, owner decision Q1) is on main. The [v0.1.0 public beta](https://github.com/tamler/another/releases/tag/v0.1.0) was published on 8 December 2026. The five-platform archive verification workflow is on main (#358).
+The release includes [checkout-scoped file leases](docs/HOLDS.md),
 [authenticated mail handoffs](docs/HARNESS-INTEGRATION.md) and a
 [local work queue with owner admission](docs/QUEUE.md). The private adapter
 channel lets an authenticated agent claim ready work and record its result.
@@ -165,19 +171,17 @@ command installs public `main`; follow its [public quickstart](https://toanother
 The [Claude Code and Codex guide source](site/guides/claude-code-codex/index.html)
 and [actor contract](docs/AGENT-CONTRACT.md) describe the guarded setup.
 
-The public quickstart builds from GitHub source. The release workflow
+The release workflow
 builds archives for macOS arm64 and x86_64, Linux x86_64 and arm64, and Windows
 x86_64. Pull requests that change the release workflow or its archive test
 build these archives. Manual runs also build them. A `v*` tag is
-required for the automatic stable-release publication. Tester prereleases
-use the verified archives from a candidate CI run. Fresh native runners verify archive
+required for automatic stable-release publication. Fresh native runners verify archive
 checksums and smoke-test authenticated mail and file edits. Each archive
 contains the executable, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`,
-`try-another.mjs` and `tester-feedback.mjs`. After the first
-release, macOS and Linux users can also download the checksum-verifying
+`try-another.mjs` and `tester-feedback.mjs`. macOS and Linux users can also download the checksum-verifying
 installer. See [verification](docs/VERIFY.md).
 
-To try the candidate on macOS or Linux, run this from the root of this
+To try a development build on macOS or Linux, run this from the root of this
 checkout. Cargo installs the executable alongside a fresh Another home in
 a temporary directory. Keep this terminal open for the handoff.
 
@@ -190,7 +194,7 @@ another_trial=$(mktemp -d /tmp/another-trial.XXXXXXXX) &&
   printf 'Trial directory: %s\n' "$another_trial"
 ```
 
-Before starting an adapter, you can preview what the candidate would
+Before starting an adapter, you can preview what this build would
 change in your Claude and Codex user configuration:
 
 ```sh
@@ -207,7 +211,7 @@ and the [Codex sender instructions](docs/HARNESS-INTEGRATION.md#send-from-a-guar
 for the two directions.
 
 An actual hook install edits user-wide client settings and records paths
-to its wrapper and executable. Use a persistent candidate installation
+to its wrapper and executable. Use a persistent installation
 and a dedicated Another home if you choose to install hooks.
 For Codex, review and trust new or changed hooks in `/hooks`. Configuration
 presence does not prove trust or execution. Another cannot grant trust and does
