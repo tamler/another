@@ -14,8 +14,8 @@ import tempfile
 
 PAGE = Path(__file__).parent / "dist/docs/install/index.html"
 LABEL = "Verify a release archive"
-ARCHIVE = "another-dev-aarch64-apple-darwin.tar.gz"
-OTHER = "another-dev-x86_64-unknown-linux-musl.tar.gz"
+ARCHIVE = "another-0.1.0-aarch64-apple-darwin.tar.gz"
+OTHER = "another-0.1.0-x86_64-unknown-linux-musl.tar.gz"
 TOOLS = ("awk", "cat", "gzip", "printf", "sh", "tar")
 
 

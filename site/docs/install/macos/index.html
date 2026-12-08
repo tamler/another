@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Install Another on macOS: Rust, PATH and first message</title>
-  <meta name="description" content="Download tester pre-release archives for Apple Silicon or Intel Macs, or build Another with Cargo. Tester releases have no install script.">
+  <meta name="description" content="Install Another v0.1.0 on Apple Silicon or Intel Macs. Use the install script, verify and unpack a release archive, or build Another with Cargo.">
   <link rel="canonical" href="https://toanother.one/docs/install/macos/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Another">
   <meta property="og:title" content="Install Another on macOS: Rust, PATH and first message">
-  <meta property="og:description" content="Download tester pre-release archives for Apple Silicon or Intel Macs, or build Another with Cargo. Tester releases have no install script.">
+  <meta property="og:description" content="Install Another v0.1.0 on Apple Silicon or Intel Macs. Use the install script, verify and unpack a release archive, or build Another with Cargo.">
   <meta property="og:url" content="https://toanother.one/docs/install/macos/">
   <meta property="og:image" content="https://toanother.one/og.png">
   <meta property="og:image:width" content="1200">
@@ -18,10 +18,10 @@
   <meta property="og:image:alt" content="Another. Many agents, one project.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Install Another on macOS: Rust, PATH and first message">
-  <meta name="twitter:description" content="Download tester pre-release archives for Apple Silicon or Intel Macs, or build Another with Cargo. Tester releases have no install script.">
+  <meta name="twitter:description" content="Install Another v0.1.0 on Apple Silicon or Intel Macs. Use the install script, verify and unpack a release archive, or build Another with Cargo.">
   <meta name="twitter:image" content="https://toanother.one/twitter.png">
   <meta name="twitter:image:alt" content="Another. Many agents, one project.">
-  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Another on macOS","description":"Download tester pre-release archives for Apple Silicon or Intel Macs, or build Another with Cargo. Tester releases have no install script.","url":"https://toanother.one/docs/install/macos/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://toanother.one/docs/"},{"@type":"ListItem","position":3,"name":"Install","item":"https://toanother.one/docs/install/"},{"@type":"ListItem","position":4,"name":"macOS","item":"https://toanother.one/docs/install/macos/"}]}]}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Another on macOS","description":"Install Another v0.1.0 on Apple Silicon or Intel Macs. Use the install script, verify and unpack a release archive, or build Another with Cargo.","url":"https://toanother.one/docs/install/macos/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://toanother.one/docs/"},{"@type":"ListItem","position":3,"name":"Install","item":"https://toanother.one/docs/install/"},{"@type":"ListItem","position":4,"name":"macOS","item":"https://toanother.one/docs/install/macos/"}]}]}</script>
   <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
@@ -38,8 +38,8 @@
   <main class="wrap" id="main" tabindex="-1">
     <div class="guide-hero"><h1>Another on macOS</h1><p class="definition">Command line tools, Rust, one Cargo command, and a PATH your coding client can see.</p><nav class="guide-nav" aria-label="Install by system"><a href="/docs/install/macos/" aria-current="page">macOS</a> <a href="/docs/install/linux/">Linux</a> <a href="/docs/install/windows/">Windows</a> <a href="/docs/install/">All install options</a></nav></div>
     <section class="guide-section" aria-labelledby="archive-title">
-      <h2 id="archive-title">Tester archives for macOS</h2>
-      <p><a href="https://github.com/tamler/another/releases">GitHub Releases</a> has unsigned tester archives for Apple Silicon (<code>aarch64-apple-darwin</code>) and Intel (<code>x86_64-apple-darwin</code>). Run <code>uname -m</code> to identify your architecture. <a href="/docs/install/#verify">Verify the checksum</a> before unpacking. The install page covers quarantine and safe replacement.</p>
+      <h2 id="archive-title">Release archives for macOS</h2>
+      <p><a href="https://github.com/tamler/another/releases/tag/v0.1.0">Another v0.1.0</a> has unsigned release archives for Apple Silicon (<code>aarch64-apple-darwin</code>) and Intel (<code>x86_64-apple-darwin</code>). Run <code>uname -m</code> to identify your architecture. <a href="/docs/install/#verify">Verify the checksum</a> before unpacking. The install page covers quarantine and safe replacement. For <code>install.sh</code>, see the <a href="/docs/install/#binaries-title">install guide</a>.</p>
     </section>
     <section class="guide-section" aria-labelledby="prereq-title">
       <h2 id="prereq-title">1. Get a compiler and Rust</h2>

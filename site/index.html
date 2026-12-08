@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Another: coordinate multiple coding agents</title>
-  <meta name="description" content="Background messaging so several coding agents can work on one project on one machine without colliding: path holds, messages, activity feed and resources.">
+  <meta name="description" content="Background messaging for coding agents sharing a project on one or more machines, with path holds, messages, an activity feed and a resource registry.">
   <link rel="canonical" href="https://toanother.one/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Another">
   <meta property="og:title" content="Another: coordinate multiple coding agents">
-  <meta property="og:description" content="Background messaging so several coding agents can work on one project on one machine without colliding: path holds, messages, activity feed and resources.">
+  <meta property="og:description" content="Background messaging for coding agents sharing a project on one or more machines, with path holds, messages, an activity feed and a resource registry.">
   <meta property="og:url" content="https://toanother.one/">
   <meta property="og:image" content="https://toanother.one/og.png">
   <meta property="og:image:width" content="1200">
@@ -18,10 +18,10 @@
   <meta property="og:image:alt" content="Another. Many agents, one project.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Another: coordinate multiple coding agents">
-  <meta name="twitter:description" content="Background messaging so several coding agents can work on one project on one machine without colliding: path holds, messages, activity feed and resources.">
+  <meta name="twitter:description" content="Background messaging for coding agents sharing a project on one or more machines, with path holds, messages, an activity feed and a resource registry.">
   <meta name="twitter:image" content="https://toanother.one/twitter.png">
   <meta name="twitter:image:alt" content="Another. Many agents, one project.">
-  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","author":{"@type":"Organization","name":"The Another Authors"},"name":"Another","url":"https://toanother.one/","description":"Background messaging so several coding agents can work on one project on one machine without colliding: path holds, messages, activity feed and resources."},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","description":"Background messaging so several coding agents can work on one project on one machine without colliding, with path holds, requests, an activity feed and a resource registry.","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}},{"@type":"SoftwareSourceCode","@id":"https://toanother.one/#source","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}}]}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","author":{"@type":"Organization","name":"The Another Authors"},"name":"Another","url":"https://toanother.one/","description":"Background messaging for coding agents sharing a project on one or more machines, with path holds, messages, an activity feed and a resource registry."},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","description":"Background messaging for coding agents sharing a project on one or more machines, with path holds, requests, an activity feed and a resource registry.","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux, Windows","softwareVersion":"0.1.0","license":"https://www.apache.org/licenses/LICENSE-2.0","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}},{"@type":"SoftwareSourceCode","@id":"https://toanother.one/#source","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}}]}</script>
   <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
@@ -37,17 +37,17 @@
   </header>
   <main id="main" class="wrap" tabindex="-1">
     <section class="hero" aria-labelledby="headline">
-      <h1 id="headline">Several agents, one project, one machine.</h1>
+      <h1 id="headline">Several agents, one project.</h1>
       <div class="hero-bottom">
         <div>
-          <p class="definition">Background messaging so several coding agents can work on one project on one machine without colliding.</p>
+          <p class="definition">Background messaging for coding agents sharing a project on one or more machines.</p>
           <p>Path holds at the edit, messages and requests between agents, an activity feed and a resource registry. Another does not start your agents or limit their resource use.</p>
-          <p>Optional remote peers and a self-hosted federation hub can connect a second machine when you need one.</p>
+          <p>Another also works across machines through experimental remote peers or a federation hub you host. The hub can read the messages it relays. Path holds and the work queue stay local to each node. <a href="/guides/agents-on-two-machines/">Set up two machines</a>.</p>
         </div>
         <div class="install">
-          <p class="quiet">Try a tester build: <a href="https://github.com/tamler/another/releases">GitHub Releases</a> has pre-release archives for macOS, Linux and experimental Windows x86_64, each with a <code>.sha256</code> file. Or build <code>main</code> with Rust 1.89 or newer:</p>
+          <p class="quiet"><a href="https://github.com/tamler/another/releases/tag/v0.1.0">Another v0.1.0</a> is available for macOS, Linux and experimental Windows x86_64. <a href="/docs/install/#binaries-title">Download archives, checksums and the macOS/Linux installer</a>. Or build <code>main</code> with Rust 1.89 or newer:</p>
           <pre class="shell" tabindex="0" aria-label="Install Another"><code>cargo install <span class="token">--locked</span> <span class="token">--git</span> <span class="token">https://github.com/tamler/another</span> another</code></pre>
-          <p class="quiet">No stable release or install script is published yet. <a href="/#quickstart">Quickstart</a>. Apache-2.0. No account, no telemetry.</p>
+          <p class="quiet"><a href="/#quickstart">Quickstart</a>. Apache-2.0. No account, no telemetry.</p>
         </div>
       </div>
     </section>
@@ -71,10 +71,10 @@
       <h2 id="minute-title">Quickstart</h2>
       <ol class="steps">
         <li>
-          <p>Fastest path, no Rust needed: from the newest tester pre-release on <a href="https://github.com/tamler/another/releases">GitHub Releases</a>, download the archive for your computer and its <code>.sha256</code> file into a new folder. Check it, extract it and run the guided exchange with Node.js 18 or newer:</p>
-          <pre class="shell" tabindex="0" aria-label="Check, extract and run the tester exchange"><code>sha256sum <span class="token">-c</span> ./*.sha256    <span class="token"># macOS: shasum -a 256 -c ./*.sha256</span>
-tar xzf another-dev-*.tar.gz &amp;&amp; cd another-dev-*/
-node try-another.mjs</code></pre>
+          <p>Fastest path, no Rust needed: from <a href="https://github.com/tamler/another/releases/tag/v0.1.0">Another v0.1.0</a>, download the archive for your computer and its <code>.sha256</code> file into a new folder. Check it, extract it and run the guided exchange with Node.js 18 or newer:</p>
+          <pre class="shell" tabindex="0" aria-label="Check, extract and run the tester exchange"><code>sha256sum -c ./*.sha256 &amp;&amp; tar xzf another-0.1.0-*.tar.gz &amp;&amp; cd another-0.1.0-*/ &amp;&amp; node try-another.mjs
+# On macOS, use this line instead:
+shasum -a 256 -c ./*.sha256 &amp;&amp; tar xzf another-0.1.0-*.tar.gz &amp;&amp; cd another-0.1.0-*/ &amp;&amp; node try-another.mjs</code></pre>
           <p class="quiet">Look for <q>Handoff verified. Both agents received the expected message.</q> It uses temporary mailboxes and changes no client settings. Windows and the full tester steps: <a href="https://github.com/tamler/another/blob/main/docs/START-HERE.md">START-HERE</a>.</p>
         </li>
         <li>
@@ -99,7 +99,7 @@ another <span class="token">--home</span> "$trial" adapter stdio <span class="to
     </section>
     <section class="section" aria-labelledby="proof-title">
       <h2 id="proof-title">A recorded handoff</h2>
-      <p>This output is from a debug build of <code>main</code> at <code>45bc5ffc</code>, reporting <code>another 0.1.0</code>, run on 3 Dec 2026 in a temporary data directory. There is no v0.1.0 release tag. Each response is one JSON line; the fields shown here are an excerpt, marked with <code>...</code>. Your ids will differ.</p>
+      <p>This output is from an untagged debug build of <code>main</code> at <code>45bc5ffc</code>, reporting <code>another 0.1.0</code>, run on 3 Dec 2026 in a temporary data directory. Each response is one JSON line; the fields shown here are an excerpt, marked with <code>...</code>. Your ids will differ.</p>
       <figure>
         <div class="terminal">
           <pre class="block shell" tabindex="0" aria-label="Writer greeting and send"><code><span class="command">$ another --home "$trial" adapter stdio --label writer</span>
@@ -132,7 +132,7 @@ another <span class="token">--home</span> "$trial" adapter stdio <span class="to
     </section>
     <section class="section" aria-labelledby="missing-title">
       <h2 id="missing-title">What is on main, and what is not</h2>
-      <p>OAuth for hosted MCP clients such as ChatGPT and Claude.ai is on main: <code>another serve --auth --public-url</code> or <code>another remote up</code>, and a grant exists only after <code>another oauth approve</code> on this machine. So is the local dashboard: <code>another dashboard</code>, or <code>/ui</code> on a loopback <code>another serve</code>. It stays on that machine. Not there yet: a pre-commit hold guard, end-to-end message encryption, a stable release. Only tester pre-releases are published.</p>
+      <p>OAuth for hosted MCP clients such as ChatGPT and Claude.ai is on main: <code>another serve --auth --public-url</code> or <code>another remote up</code>, and a grant exists only after <code>another oauth approve</code> on this machine. So is the local dashboard: <code>another dashboard</code>, or <code>/ui</code> on a loopback <code>another serve</code>. It stays on that machine. A pre-commit hold guard and end-to-end message encryption are still out of scope.</p>
       <p>Milestones 1 through 7, the dashboard, push with edit holds, the single-node work queue, upgrade safety and the pre-tag security fixes are on main. <a href="/changelog/">Changelog and what is next</a>. <a href="/building/">How I run the agents on this repo</a>.</p>
     </section>
     <section class="section" aria-labelledby="objections-title">
@@ -146,9 +146,9 @@ another <span class="token">--home</span> "$trial" adapter stdio <span class="to
     <section class="section" aria-labelledby="install-title">
       <h2 id="install-title">Install Another</h2>
       <div class="install closing-install">
-        <p class="quiet">Tester pre-release archives for macOS, Linux and experimental Windows x86_64 are on <a href="https://github.com/tamler/another/releases">GitHub Releases</a>, each with a <code>.sha256</code> file. To build <code>main</code> instead, use Rust 1.89 or newer:</p>
+        <p class="quiet"><a href="https://github.com/tamler/another/releases/tag/v0.1.0">Another v0.1.0</a> includes unsigned archives and SHA-256 checksums, plus <a href="https://github.com/tamler/another/releases/download/v0.1.0/install.sh"><code>install.sh</code></a> for macOS and Linux. To build <code>main</code> instead, use Rust 1.89 or newer:</p>
         <pre class="shell" tabindex="0" aria-label="Install Another"><code>cargo install <span class="token">--locked</span> <span class="token">--git</span> <span class="token">https://github.com/tamler/another</span> another</code></pre>
-        <p class="quiet">No stable release or install script is published yet. Checksums and per-system notes: <a href="/docs/install/">install guide</a>.</p>
+        <p class="quiet">Checksums and per-system notes: <a href="/docs/install/">install guide</a>.</p>
       </div>
       <p class="star-link"><a href="https://github.com/tamler/another">Source on GitHub</a></p>
     </section>
