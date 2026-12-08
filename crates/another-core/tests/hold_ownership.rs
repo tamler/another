@@ -341,6 +341,19 @@ fn inconsistent_legacy_hold_does_not_create_a_foreign_clash() {
     let alpha_project = alpha.project(&dir.path().join("alpha"), "shop");
     let alice = hub.agent("alice");
     hub.agent("bob");
+    alpha.agent("carol");
+    let valid = alpha
+        .store
+        .acquire_holds(AcquireHolds {
+            agent: "carol".into(),
+            project: alpha_project.abs_path.clone(),
+            paths: vec!["file.rs".into()],
+            ttl_seconds: None,
+            exclusive: true,
+            reason: None,
+            repo_wide: false,
+        })
+        .unwrap();
     alpha.push_to(&hub);
     hub.sql()
         .execute(
@@ -369,7 +382,8 @@ fn inconsistent_legacy_hold_does_not_create_a_foreign_clash() {
             repo_wide: false,
         })
         .unwrap();
-    assert!(report.warnings.is_empty());
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(report.warnings[0].held.hold_id, valid.granted[0].hold_id);
 }
 
 #[test]
@@ -440,6 +454,14 @@ fn foreign_hold_id_does_not_keep_a_wait_blocked() {
         .unwrap();
     assert_eq!(wait_count, 0);
     assert_eq!(local_wait_count, 1);
+    let inbox = hub.store.inbox("bob", InboxQuery::default()).unwrap();
+    let hold_free: Vec<_> = inbox
+        .messages
+        .iter()
+        .map(|item| item.message.subject.as_str())
+        .filter(|subject| subject.starts_with("Hold free:"))
+        .collect();
+    assert_eq!(hold_free, ["Hold free: wait.rs"]);
 }
 
 #[test]
