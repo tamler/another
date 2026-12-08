@@ -32,7 +32,7 @@ HEADLINE = "Many agents"
 DETAIL = "one project."
 # What is on main, in the order the README leads with. Kept short so the
 # banner stays legible at README width.
-LINE = "Coordinate work on one machine."
+LINE = "Coordinate work on one or more machines."
 
 
 def banner(text_width, draw_text) -> brand.Canvas:

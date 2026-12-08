@@ -4,7 +4,7 @@ Updated 8 Dec 2026. [VISION.md](VISION.md) describes the project. [V0.1.0-SCOPE.
 
 ## What Another is
 
-Another coordinates coding agents on a local machine. SPEC-B7 (designed in #296 and merged in #329) puts participating file edits, queue claims and shared resources under the authenticated actor lease contract. The portable handoff and archive work landed in #329. The default guarded MCP catalog covers identity and leases. Local agents can opt into a dedicated joined stdio MCP connection.
+Another provides background messaging for coding agents sharing a project on one or more machines. SPEC-B7 (designed in #296 and merged in #329) puts participating file edits, queue claims and shared resources under the authenticated actor lease contract. The portable handoff and archive work landed in #329. The default guarded MCP catalog covers identity and leases. Local agents can opt into a dedicated joined stdio MCP connection.
 
 It is not an inbox or a mail tool for people. A self-hosted hub can connect a few machines one person owns. What Another will not do is listed under Non-goals in [VISION.md](VISION.md).
 
@@ -54,20 +54,18 @@ The combined packaging and lease check at `e457e442` built five archives and exe
 
 On 1 December, fresh native runners exercised all five archives for each candidate. Coverage included both macOS architectures, both Linux architectures and Windows x86_64. The [combined handoff and packaging run at 5fb47117](https://github.com/tamler/another/actions/runs/46697089737) subsequently exercised all five archives. The 2 December root-session walkthrough used guide build `774e77ae`. [Packaging run at 3347caab](https://github.com/tamler/another/actions/runs/46678052266). [Combined run at 831b60d9](https://github.com/tamler/another/actions/runs/46678091852).
 
-GitHub Releases has tester previews. The v0.1.0 public beta is pending.
+The [v0.1.0 public beta](https://github.com/tamler/another/releases/tag/v0.1.0) was published on 8 December 2026.
 
 ## Public beta features on main
 
 - **Local agent join (M11, Q54 and Q56).** A local agent can join through the CLI or stdio MCP without hooks or a transport. Authenticated calls refresh presence. Away actors stay listed until they leave or the owner removes them. Explicit work and progress signals drive hung detection. #353 delivers joined away and hung transitions through subscriptions. [Joined actor attention](NEEDS.md#joined-actors).
 - **External subagent alerting (M12).** #337 added scoped subscriptions, signed webhooks and a durable outbox. #345 added detectors. #352 extended process and host detection to macOS and Windows alongside Linux. #354 and #355 added native inbox, hook and Herdr wake delivery and scoped joined stdio MCP subscriptions and reads. Lane and pull request facts can be supplied by an authorized emitter. [Alert setup and beta limits](ALERTS.md).
 
-## Remaining release evidence
+## Release evidence
 
-The remaining release step is L4, including the post-publication install check from L2.
-
-- **L2 (M10).** All five builds and native archive-consumption jobs passed in the candidate run at `a4e54fcf`. The verification workflow merged in #358 as `e770839a`. The owner-only L4 tag triggers the archive run on the release commit. L4 also includes an install check from the published archives after publication. [Candidate archive run](https://github.com/tamler/another/actions/runs/47539692945).
+- **L2 (M10).** All five builds and native archive-consumption jobs passed in the candidate run at `a4e54fcf`. The verification workflow merged in #358 as `e770839a`. [Candidate archive run](https://github.com/tamler/another/actions/runs/47539692945).
 - **L3 (M10).** The declared Rust minimum is 1.89, raised in [#292](https://github.com/tamler/another/pull/292). The locked all-target workspace check, build and fresh install passed on `fc5b453a` with Rust 1.89. The locked check also passed on `b8134be7`, the head of [#362](https://github.com/tamler/another/pull/362). The Rust 1.89 workspace run on `230d68e2` passed 1,448 tests and ignored six. Seventeen tests require GitHub-hosted runners. The other failure passed on rerun with a temporary directory outside the home directory.
-- **L4 (M10).** Jacob alone authorizes the public beta tag and publication after reviewing release evidence. The original 1 December target passed.
+- **L4 (M10).** The [v0.1.0 tag run](https://github.com/tamler/another/actions/runs/48031252912) passed at `c5df399b` and published the public beta. [PR #366](https://github.com/tamler/another/pull/366) records checksum verification and a packaged handoff using the published Linux x86_64 archive.
 - **L10 (M1), L12 (M4) and L15 (M6).** The fresh fleet run, two-client guarded edit exercise and release-commit handoff rerun were declined. The earlier evidence above still applies to the builds tested. The scope retains the written acceptance conditions.
 - **L11 (M3).** The read-only Mac receipt found installed Another 0.1.0 from 27 November 2026 with schema v13, matching that binary. This is an installed-build receipt. Main uses schema v20.
 - **L7 (M11 and M12).** The Linux field run at `f158bd62` and the 8 December macOS arm64 walkthrough at `fc5b453a` verified no-hook CLI and stdio MCP join, scope isolation, and signed away and hung alerts with one raise and one clear per episode.
@@ -82,7 +80,7 @@ Merged PRs record the implementation for Q4 (#289), Q6 (#292), Q55 (#346), Q56 (
 
 ## Bigger bets, after the foundation
 
-None of these is started on `main`. Each needs a spec and the owner's admission first. The cross-node queue is v0.2.0 work; its implementation starts only after the v0.1.0 tag, as the scope page already says.
+These features still need a spec and the owner's admission. The cross-node queue is planned for v0.2.0.
 
 - **Cross-node queue and shared holds decided by the hub.** Each item and each held path has a home node. Local work is decided locally and shared work by the hub, so a cut-off spoke keeps working on what it has and never guesses. This replaces D24 and D26 as D85 records. The hub-decided lease timing in closed #70 is design input.
 - **Opt-in Cursor edit guard** (#147, scope N3). Cursor gets the same hold check as Claude Code and Codex, behind a flag, failing open.

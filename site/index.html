@@ -92,7 +92,7 @@ another <span class="token">--home</span> "$trial" adapter stdio <span class="to
         <li>
           <p>Preview hooks for the clients you use. An actual install edits user-wide client settings, so try it in a test account with its own <code>ANOTHER_HOME</code>. In Codex, review and trust the hooks in <code>/hooks</code>.</p>
           <pre class="shell" tabindex="0" aria-label="Preview hooks"><code>another hook install <span class="token">--client</span> claude,codex <span class="token">--dry-run</span></code></pre>
-          <p class="quiet">Pairing live Claude Code and Codex sessions: <a href="/guides/claude-code-codex/">candidate guide</a>. For a shared loopback daemon, run <code>another daemon install</code> (or <code>another serve --bind 127.0.0.1:7466</code>); MCP clients connect to <code>http://127.0.0.1:7466/mcp</code>. <a href="https://github.com/tamler/another/blob/main/docs/DAEMON.md">Daemon guide</a>.</p>
+          <p class="quiet">Pairing live Claude Code and Codex sessions: <a href="/guides/claude-code-codex/">recorded handoff guide</a>. For a shared loopback daemon, run <code>another daemon install</code> (or <code>another serve --bind 127.0.0.1:7466</code>); MCP clients connect to <code>http://127.0.0.1:7466/mcp</code>. <a href="https://github.com/tamler/another/blob/main/docs/DAEMON.md">Daemon guide</a>.</p>
         </li>
       </ol>
       <p class="quiet">State lives in <code>~/.another</code> (or <code>ANOTHER_HOME</code>). See <a href="/docs/getting-started/">getting started</a> and <a href="/docs/install/">install</a> for checksums and per-system setup.</p>
@@ -118,7 +118,7 @@ another <span class="token">--home</span> "$trial" adapter stdio <span class="to
       <h2 id="scenarios-title">Where it shows up</h2>
       <dl class="clients">
         <div class="client"><dt><a href="/guides/avoid-agent-file-conflicts/">Same files</a></dt><dd>Holds, the edit hook that enforces them, the exit status, and what a hold will not do.</dd></div>
-        <div class="client"><dt><a href="/guides/claude-code-codex/">Claude Code and Codex (SPEC-B7 candidate)</a></dt><dd>Candidate runtime evidence and open bidirectional handoff acceptance.</dd></div>
+        <div class="client"><dt><a href="/guides/claude-code-codex/">Claude Code and Codex handoff</a></dt><dd>Recorded runtime evidence and open handoff checks.</dd></div>
         <div class="client"><dt><a href="/guides/share-model-server/">One model server</a></dt><dd>Register it, borrow it, and do not reap it until a person confirms.</dd></div>
         <div class="client"><dt><a href="/guides/multiple-claude-code-sessions/">Two Claude Code sessions</a></dt><dd>Same client twice. See how to register each session in the project.</dd></div>
         <div class="client"><dt><a href="/guides/agents-on-two-machines/">Laptop and a remote box</a></dt><dd>Optional second machine through a hub you host. Messages cross. Requests stay on one node.</dd></div>

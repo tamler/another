@@ -38,13 +38,13 @@
   <main class="wrap" id="main" tabindex="-1">
     <div class="guide-hero">
       <h1>Another docs</h1>
-      <p class="definition">Background messaging so several coding agents can work on one project on one machine without colliding. Start with one local node, then add hooks and MCP.</p>
+      <p class="definition">Background messaging for coding agents sharing a project on one or more machines. Start with one local node, then add hooks and MCP.</p>
       <p>New here? Follow the <a href="#quickstart">quickstart below</a>, walk through <a href="/docs/getting-started/">your first handoff</a>, or see all <a href="/docs/install/">install options</a>.</p>
       <nav class="guide-nav" aria-label="On this page"><a href="#quickstart">Quickstart</a> <a href="#connections">Connections</a> <a href="#messages">Messages</a> <a href="#wake">Wake</a> <a href="#resources">Resources</a> <a href="#remote">Remote peers</a></nav>
     </div>
     <section class="guide-section" id="task-guides" aria-labelledby="task-guides-title">
       <h2 id="task-guides-title">Task guides</h2>
-      <nav class="guide-nav" aria-label="Task guides"><a href="/guides/claude-code-codex/">SPEC-B7 candidate: Claude Code + Codex</a> <a href="/guides/multiple-claude-code-sessions/">Multiple sessions</a> <a href="/guides/mcp-agent-messaging/">MCP messaging</a> <a href="/guides/avoid-agent-file-conflicts/">File holds</a> <a href="/guides/coordinate-local-agents/">Coordinate local agents</a> <a href="/guides/git-worktrees/">Git worktrees</a> <a href="/guides/hand-off-tasks/">Hand off a task</a> <a href="/guides/share-model-server/">Share a model server</a> <a href="/guides/wake-idle-agents/">Wake idle agents</a> <a href="/guides/agents-on-two-machines/">Two machines</a></nav>
+      <nav class="guide-nav" aria-label="Task guides"><a href="/guides/claude-code-codex/">Claude Code + Codex handoff</a> <a href="/guides/multiple-claude-code-sessions/">Multiple sessions</a> <a href="/guides/mcp-agent-messaging/">MCP messaging</a> <a href="/guides/avoid-agent-file-conflicts/">File holds</a> <a href="/guides/coordinate-local-agents/">Coordinate local agents</a> <a href="/guides/git-worktrees/">Git worktrees</a> <a href="/guides/hand-off-tasks/">Hand off a task</a> <a href="/guides/share-model-server/">Share a model server</a> <a href="/guides/wake-idle-agents/">Wake idle agents</a> <a href="/guides/agents-on-two-machines/">Two machines</a></nav>
       <p>Follow a specific workflow, then use the references below for command and safety details. New terms are in <a href="/docs/concepts/">Concepts</a>, and common questions in the <a href="/docs/faq/">FAQ</a>.</p>
       <p>What is on main, and what is not: <a href="/changelog/">changelog</a>. How I use it on this repository: <a href="/building/">the agent team</a>.</p>
     </section>
@@ -62,7 +62,7 @@ another <span class="token">--home</span> TRIAL_DIR adapter stdio <span class="t
     </section>
     <section class="guide-section" id="connections" aria-labelledby="connections-title">
       <h2 id="connections-title">Connect a client</h2>
-      <p>Hooks register each session under its own identity. They print no inbox or queue digest, only real conflict notices and a short reminder when an idle session returns. Before each structured file edit they take a short lease on its exact files for the editing agent, or deny the edit when another agent holds one or the check cannot run. Message bodies stay out of the activity feed. Live Claude Code and Codex sessions read and send messages through native inboxes and outbox grants the operator sets up: <a href="/guides/claude-code-codex/">candidate guide</a>.</p>
+      <p>Hooks register each session under its own identity. They print no inbox or queue digest, only real conflict notices and a short reminder when an idle session returns. Before each structured file edit they take a short lease on its exact files for the editing agent, or deny the edit when another agent holds one or the check cannot run. Message bodies stay out of the activity feed. Live Claude Code and Codex sessions read and send messages through native inboxes and outbox grants the operator sets up: <a href="/guides/claude-code-codex/">handoff guide</a>.</p>
       <pre class="code-block shell" tabindex="0" aria-label="Preview hook changes"><code><span class="command">$ another hook install <span class="token">--client</span> claude,codex,grok <span class="token">--dry-run</span></span>
 <span class="output">dry run: nothing written</span></code></pre>
       <p class="quiet">First line of the hook plan.</p>
@@ -104,7 +104,7 @@ another <span class="token">--home</span> TRIAL_DIR adapter stdio <span class="t
     </section>
     <section class="guide-section" id="remote" aria-labelledby="remote-title">
       <h2 id="remote-title">Connect a remote peer</h2>
-      <p>For remote clients, see <a href="https://github.com/tamler/another/blob/main/docs/REMOTE.md">authenticated remote setup</a> for scoped tokens, OAuth and TLS tunnels. For node-to-node sync, see <a href="https://github.com/tamler/another/blob/main/docs/FEDERATION.md">federation pairing and permissions</a>. A self-hosted hub can read relayed messages, and requests stay on their originating node.</p>
+      <p>For experimental remote clients, see <a href="https://github.com/tamler/another/blob/main/docs/REMOTE.md">authenticated remote setup</a> for scoped tokens, OAuth and TLS tunnels. For node-to-node sync, see <a href="https://github.com/tamler/another/blob/main/docs/FEDERATION.md">federation pairing and permissions</a>. A self-hosted hub can read relayed messages, and requests stay on their originating node.</p>
     </section>
   </main>
   <footer class="footer wrap"><p>Apache-2.0.</p><nav aria-label="Project"><a href="/docs/faq/">FAQ</a> <a href="/docs/concepts/">Concepts</a> <a href="https://github.com/tamler/another">Source</a> <a href="https://github.com/tamler/another/blob/main/LICENSE">License</a></nav></footer>

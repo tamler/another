@@ -12,7 +12,7 @@ One post per item. Plain text, under 280 characters, so it fits in a single X po
 
 ### 1. Launch
 
-Several agents, one project, one machine. Another is a background messaging system for coding agents: messages, edit holds and shared resource records. It also works across machines. Apache-2.0. https://toanother.one
+Several agents, one project. Another provides background messaging for coding agents sharing a project on one or more machines. Apache-2.0. https://toanother.one
 
 ### 2. Holds do not lock
 
@@ -75,7 +75,7 @@ Show HN: Another, coordinate coding agents on one project
 Skeleton for the first comment, to rewrite by hand:
 
 ```
-Several coding agents can work on one project on one machine with Another, a background messaging system for agents you run. It also works across machines through federation or remote peers. It uses messages, requests, path holds, an activity feed and a registry for shared resources. Apache-2.0. Rust 1.89. cargo install --locked --git https://github.com/tamler/another another
+Another provides background messaging for coding agents sharing a project on one or more machines. Experimental remote peers and optional self-hosted federation connect machines. Path holds and the work queue stay local to each node. Apache-2.0. https://github.com/tamler/another/releases/tag/v0.1.0
 
 Holds are not disk locks: the edit hook stops covered client edits, but shell edits bypass it and the hook can fail open. another hold check exits 3 on overlap. Reaping needs --confirm on that machine and cannot be done remotely. A federation hub can read relayed mail. No telemetry. Check release status before posting. OAuth for hosted clients is on main; the dashboard is loopback only.
 
@@ -102,7 +102,7 @@ Coordinate coding agents on one project
 First comment draft (edit it; do not leave it sounding like a brochure):
 
 ```
-Several agents, one project, one machine. Another is a background messaging system for coding agents you already run. Messages, requests, expiring path holds and a resource registry help them share work and reuse a running server. It also works across machines through federation or remote peers.
+Several agents, one project. Another provides background messaging for coding agents sharing a project on one or more machines. Messages, requests, expiring path holds and a resource registry help them share work and reuse a running server. Experimental remote peers and optional self-hosted federation connect machines. Path holds and the work queue stay local to each node.
 
 Install is cargo from the git repo. Rust 1.89. No account. Holds do not lock files; shell edits bypass the edit hook and it can fail open. The dashboard is loopback only (`another dashboard`). Hosted clients like ChatGPT can connect through OAuth. A federation hub can read relayed mail, and remote peers cannot reap. https://toanother.one
 ```
@@ -152,7 +152,7 @@ Smithery: the same secondary writeup said the hosted proxy was shutting down aro
 
 Code of conduct, last updated 31 July 2023: <https://dev.to/code-of-conduct>. It says to follow their AI guidelines and to disclose AI assistance if it was used to create the post. This file was drafted with an agent. If you post any of it, say so, or rewrite it first. Set the canonical URL to the page on toanother.one you are mirroring, if you are mirroring one. One post. Tags that fit: `rust`, `opensource`, `mcp`. Do not serialize the X queue as ten short DEV posts.
 
-Draft title: `Several agents, one project, one machine`
+Draft title: `Several agents, one project`
 
 Draft opener:
 
