@@ -1463,7 +1463,7 @@ pub(crate) fn foreign_clashes(
              JOIN agents a ON a.agent_id = h.agent_id
              JOIN nodes n ON n.node_id = p.node_id
              WHERE h.released_at IS NULL AND h.expires_at > ?1 AND p.node_id != ?2
-               AND p.slug = ?3",
+               AND p.slug = ?3 AND h.node_id = p.node_id AND h.node_id = a.node_id",
         )?;
         let mut rows = stmt.query(params![now, local, slug])?;
         while let Some(row) = rows.next()? {
@@ -1493,8 +1493,10 @@ pub(crate) fn foreign_clashes(
     let mut stmt = conn.prepare(
         "SELECT n.display_name, count(*) FROM holds h
          JOIN projects p ON p.project_id = h.project_id
+         JOIN agents a ON a.agent_id = h.agent_id
          JOIN nodes n ON n.node_id = p.node_id
          WHERE h.released_at IS NULL AND h.expires_at > ?1 AND p.node_id != ?2 AND p.slug = ?3
+           AND h.node_id = p.node_id AND h.node_id = a.node_id
          GROUP BY n.node_id ORDER BY n.display_name",
     )?;
     let totals = stmt
@@ -1794,11 +1796,11 @@ fn waits_to_recheck_tx(tx: &Tx<'_>) -> Result<Vec<WaitRow>> {
                       OR EXISTS (SELECT 1 FROM json_each(w.blockers) b
                                  WHERE NOT EXISTS (SELECT 1 FROM holds h
                                    WHERE h.hold_id = b.value AND h.released_at IS NULL
-                                     AND h.expires_at > ?1))
+                                     AND h.expires_at > ?1 AND h.node_id = ?2))
                     ELSE 1 END",
     )?;
     let waits = stmt
-        .query_map([tx.now], |r| {
+        .query_map(params![tx.now, tx.node_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,

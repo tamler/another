@@ -299,9 +299,12 @@ database opens tighten those existing files too. Federation hub calls refuse
 redirects, and unknown pairing invites are refused before taking the write
 transaction.
 
-Federated path hold authority follows the hold's node. Foreign ownership rows
-are inert on this node, and ownership collisions appear in audit and sync output
-(D111, tamler/another#313; see [federation](docs/FEDERATION.md#model)).
+Federated path hold authority follows the hold's node. Actor session end
+releases only local holds, and local hold waits count only local blockers.
+Cross-node clash warnings require the hold, project, and agent to belong to
+the same node. Doctor reports inconsistent rows and keeps them for inspection.
+Ownership collisions appear in audit and sync output (D111, tamler/another#313;
+see [federation](docs/FEDERATION.md#model)).
 
 Hub backups are secret material: they contain the node's private signing key,
 mail and authentication records. Keep them owner-only and protect every copy.
