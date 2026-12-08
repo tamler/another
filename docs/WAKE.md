@@ -10,7 +10,18 @@ On 30 November 2026, an untagged macOS build reporting `another 0.1.0` exercised
 
 With unread mail and the unique Herdr agent name as the wake target, Another woke a disposable Codex CLI 0.172.0 agent in Herdr 0.9.5. It reported `outcome: started`, `delivered: yes` and `started: yes`. Herdr later reported `done`. That session looked for the message in its global Another home. In a separate session that inherited the sender's test `ANOTHER_HOME`, Codex read and acknowledged the exact message. The inbox then showed zero unread messages and the event log recorded `delivery.acked`.
 
-Herdr reported a separate Claude Code session as `blocked` while it waited at its first-run workspace trust prompt. With one unread message for that agent, the installed build returned `refused_blocked`, `delivered: no` and `started: no`. The prompt remained open and the message stayed unread and unacknowledged. A conversational question that returned the agent to its prompt appeared as `done` in Herdr. A delivered wake that fails to start work remains unverified in a stock Herdr agent session.
+Herdr reported a separate Claude Code session as `blocked` while it waited at its first-run workspace trust prompt. With one unread message for that agent, the installed build returned `refused_blocked`, `delivered: no` and `started: no`. The prompt remained open and the message stayed unread and unacknowledged. A conversational question that returned the agent to its prompt appeared as `done` in Herdr.
+
+### Stock Herdr field check
+
+On 8 December 2026, candidate `fc5b453a` exercised manual wakes on Linux with stock Codex CLI 0.174.0 and Herdr 0.9.5.
+
+| Observation | Wake outcome | Target listed as stuck in `another needs` |
+|---|---|---|
+| Codex handled `/status` and stayed idle. Another recorded `delivered: yes` and `started: no`. | `not_started` | Yes |
+| A control in a fresh pane started work and returned the requested reply. | `started` | No |
+
+`another transport status` showed the idle session as `stuck`.
 
 ### tmux command transport field check
 

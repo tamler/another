@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated 5 Dec 2026. [VISION.md](VISION.md) describes the project. [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md) records the approved release scope and acceptance conditions. [DECISIONS.md](DECISIONS.md) records the decisions behind it.
+Updated 8 Dec 2026. [VISION.md](VISION.md) describes the project. [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md) records the approved release scope and acceptance conditions. [DECISIONS.md](DECISIONS.md) records the decisions behind it.
 
 ## What Another is
 
@@ -15,7 +15,7 @@ The inventory below describes main. The field trials name the builds tested.
 - **Queue with admission and atomic `next`** (M1, M2). Admission records who approved an item and when. `next` hands one ready item to one agent and enforces the owner's claim limit. Participating claims end on authenticated session close or lease expiry. Results and handoffs remain in the event log. [Queue guide](QUEUE.md).
 - **Upgrade safety** (M3, #260 and #261). A checked backup before any migration, unknown schemas refused, development builds kept to their own homes, and `another doctor` reports a build and database mismatch.
 - **Path holds scoped to a checkout** (M4, D92). Supported native hooks admit exact edit targets with private actor proof and deny conflicts or unavailable state. Q57 preserves literal bracketed directories in nested checkouts (#356). #351 stabilizes the separate slow-glob sync regression test. [Hold guide](HOLDS.md).
-- **Herdr transport adapter and command transports** (M5, D90, D93, D95). The installed build observed Codex start after a Herdr wake and refused a wake while Claude Code waited for workspace trust. On macOS and Linux, an installed command transport delivered a line through tmux to a controlled receiver. When the receiver stayed idle, Another recorded a failed wake and showed the stuck session. A delivered wake that leaves a stock Herdr agent idle remains unverified. The confirmed-gone signal ships switched off. [Field checks](WAKE.md#installed-build-field-check).
+- **Herdr transport adapter and command transports** (M5, D90, D93, D95). The installed build observed Codex start after a Herdr wake and refused a wake while Claude Code waited for workspace trust. On macOS and Linux, an installed command transport delivered a line through tmux to a controlled receiver. When the receiver stayed idle, Another recorded a failed wake and showed the stuck session. The 8 December field check recorded a delivered wake to stock Codex in Herdr as `not_started` and showed the idle session as `stuck`. A fresh control started. The confirmed-gone signal ships switched off. [Field checks](WAKE.md#installed-build-field-check).
 - **Native hooks and harness handoff** (M6, #329). Guarded Claude Code and Codex hooks bind private actors, enforce edits and can show subscribed alert lines. The harness guide covers bidirectional mail, ready-work discovery and no-hook options. [Harness integration](HARNESS-INTEGRATION.md).
 - **`another needs`** (M7, D94). One read-only list of what waits on the owner, and the read-only scan in `another doctor` for lapsed resources and unregistered listeners.
 - **Daemon on macOS and Linux** (M8, D71). Wake and expiry run in the background.
@@ -63,15 +63,18 @@ GitHub Releases has tester previews. The v0.1.0 public beta is pending.
 
 ## Remaining release evidence
 
+The remaining release step is L4, including the post-publication install check from L2.
+
 - **L2 (M10).** All five builds and native archive-consumption jobs passed in the candidate run at `a4e54fcf`. The verification workflow merged in #358 as `e770839a`. The owner-only L4 tag triggers the archive run on the release commit. L4 also includes an install check from the published archives after publication. [Candidate archive run](https://github.com/tamler/another/actions/runs/47539692945).
-- **L3 (M10).** Verify the advertised Rust minimum on the release commit separately from stable CI.
+- **L3 (M10).** The declared Rust minimum is 1.89, raised in [#292](https://github.com/tamler/another/pull/292). The locked all-target workspace check, build and fresh install passed on `fc5b453a` with Rust 1.89. The locked check also passed on `b8134be7`, the head of [#362](https://github.com/tamler/another/pull/362). The Rust 1.89 workspace run on `230d68e2` passed 1,448 tests and ignored six. Seventeen tests require GitHub-hosted runners. The other failure passed on rerun with a temporary directory outside the home directory.
 - **L4 (M10).** Jacob alone authorizes the public beta tag and publication after reviewing release evidence. The original 1 December target passed.
 - **L10 (M1), L12 (M4) and L15 (M6).** The fresh fleet run, two-client guarded edit exercise and release-commit handoff rerun were declined. The earlier evidence above still applies to the builds tested. The scope retains the written acceptance conditions.
 - **L11 (M3).** The read-only Mac receipt found installed Another 0.1.0 from 27 November 2026 with schema v13, matching that binary. This is an installed-build receipt. Main uses schema v20.
-- **L7 (M11 and M12).** The Linux field run at `f158bd62` verified no-hook CLI and stdio MCP join, scope isolation, and signed away and hung alerts with one raise and one clear per episode. The Mac walkthrough remains open.
-- **L17 (M8 and M9).** The VPS and Mac receipts cover isolated daemon install, restart, status and cleanup. Read-only receipts record recent sync from both sides. The runs used installed or development builds. Release-to-release upgrade still needs evidence.
-- **M5.** The recorded wake trials leave the delivered-but-idle stock Herdr case open. [Wake field checks](WAKE.md#installed-build-field-check).
-- **M4 and M9.** Federated hold ownership and collision reporting remains open in [issue #134](https://github.com/tamler/another/issues/134).
+- **L7 (M11 and M12).** The Linux field run at `f158bd62` and the 8 December macOS arm64 walkthrough at `fc5b453a` verified no-hook CLI and stdio MCP join, scope isolation, and signed away and hung alerts with one raise and one clear per episode.
+- **L17 (M8 and M9).** The Linux and macOS upgrade rehearsals moved from the published [tester-20261203-2](https://github.com/tamler/another/releases/tag/tester-20261203-2) (`35e35cfb`) to `fc5b453a`. Both migrated schema v19 to v20, preserved state and holds, and confirmed that the tester refused the upgraded database. Read-only receipts record recent sync from both sides.
+- **M5.** On `fc5b453a`, a wake reached stock Codex in Herdr and the session stayed idle. Another recorded `not_started` and showed the session as `stuck`. A fresh control started. [Wake field checks](WAKE.md#stock-herdr-field-check).
+- **M4 and M9.** [#313](https://github.com/tamler/another/pull/313) and D111 covered the main cases. [#363](https://github.com/tamler/another/pull/363) closed the remaining ownership gaps and merged to main as `70071824`. [Issue #134](https://github.com/tamler/another/issues/134) is closed.
+- **Dependency security.** [#362](https://github.com/tamler/another/pull/362) updated `serde_json` for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 and merged to main as `4d10dd83`. The [dependency security check](https://github.com/tamler/another/actions/runs/47983146201) passed on main.
 
 ## Queue receipt pointers
 
