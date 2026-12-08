@@ -104,7 +104,7 @@ The client must find the installed binary on `PATH` and inherit `ANOTHER_HOME` i
 
 To run a background server for your usual home, use `another daemon install`. This keeps `another serve` running under your platform's service manager; [daemon setup](docs/DAEMON.md) covers status, logs and upgrades.
 
-Path holds help Claude Code, Codex and Grok CLI avoid conflicting edits when the edit hook runs. Shell writes bypass the hook, Cursor has no edit guard, and separate checkouts have separate holds. The [daemon](docs/DAEMON.md) can expire holds and wake idle Herdr sessions. The experimental [resource registry](docs/RESOURCES.md) helps agents reuse model servers and ports.
+Path holds help Claude Code, Codex and Grok CLI avoid conflicting edits when the edit hook runs. Guarded hooks refuse matched shell calls that lack an authenticated exact-target declaration. Writes outside the hooks can bypass holds. Cursor has no edit guard, and separate checkouts have separate holds. The [daemon](docs/DAEMON.md) can expire holds and wake idle Herdr sessions. The experimental [resource registry](docs/RESOURCES.md) helps agents reuse model servers and ports.
 
 On macOS, `another daemon status` checks the loaded label's recorded `ANOTHER_HOME`; on Linux it reads the installed systemd unit's `ANOTHER_HOME`. If it belongs to a different home or cannot be verified, status says so and does not report that daemon's PID or health as this home's.
 
@@ -140,6 +140,10 @@ The dedicated stdio transports remain available through
 
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is on main. The v0.1.0 public beta is pending the owner's tag decision. The five-platform archive verification workflow is on main (#358).
+The candidate includes [checkout-scoped file leases](docs/HOLDS.md),
+[authenticated mail handoffs](docs/HARNESS-INTEGRATION.md) and a
+[local work queue with owner admission](docs/QUEUE.md). The private adapter
+channel lets an authenticated agent claim ready work and record its result.
 External subagent alerting (subscriptions, signed webhooks, and detectors for
 stale agents, hung joined work, runaway and duplicate processes and host pressure)
 is on main for the public beta, with process and host detectors on Linux, macOS and Windows. A dedicated joined actor's away
@@ -169,7 +173,7 @@ required for the automatic stable-release publication. Tester prereleases
 use the verified archives from a candidate CI run. Fresh native runners verify archive
 checksums and smoke-test authenticated mail and file edits. Each archive
 contains the executable, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`
-and `try-another.mjs`. After the first
+`try-another.mjs` and `tester-feedback.mjs`. After the first
 release, macOS and Linux users can also download the checksum-verifying
 installer. See [verification](docs/VERIFY.md).
 

@@ -227,13 +227,16 @@ it; no internal error selects it automatically.
 
 ### Waiting for a held file
 
-The legacy edit guard records a wait when a hold blocks an edit. Repeat attempts
-against the same blockers use a backoff from 30 to 300 seconds. Release of the
-blocking hold or an expiry sweep rechecks the checkout, including replacement
+Installed hooks deny conflicting edits without recording a wait. The three-second
+database lock budget is separate from hold conflicts. An explicit
+`--unguarded-repair` pre-edit run can deny the edit and record a legacy wait.
+Repeat attempts against the same blockers use a backoff from 30 to 300 seconds.
+Release of the blocking hold or an expiry sweep rechecks the checkout, including replacement
 holds. Once every blocker clears, the waiter receives one `Hold free` inbox
 message and the wait is cleared. The notice leaves the file free for another
 agent to claim. If Another cannot record the wait, the denial says that no ping
-will follow.
+will follow. If delivery fails, Another records `hold.notify_failed` and clears
+the wait.
 
 A legacy session end cancels the waiter's waits before it sweeps expired holds
 or releases the waiter's own holds. A remote end cancels waits only within the
