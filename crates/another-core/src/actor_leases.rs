@@ -1369,10 +1369,12 @@ fn begin_actor_edit_tx(
 }
 
 fn release_compatibility_tx(tx: &Tx<'_>, owner: &str, name: &str) -> Result<()> {
-    let mut stmt =
-        tx.prepare("SELECT hold_id FROM holds WHERE agent_id = ?1 AND released_at IS NULL")?;
+    let mut stmt = tx.prepare(
+        "SELECT hold_id FROM holds
+         WHERE agent_id = ?1 AND node_id = ?2 AND released_at IS NULL",
+    )?;
     let holds = stmt
-        .query_map([owner], |r| r.get::<_, String>(0))?
+        .query_map(params![owner, tx.node_id], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     crate::holds::release_tx(tx, name, &holds, "session_end")?;
     let agent = crate::identity::AgentRef {
