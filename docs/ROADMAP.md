@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated 5 Dec 2026. [VISION.md](VISION.md) describes the project. [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md) records the approved release scope and acceptance conditions. [DECISIONS.md](DECISIONS.md) records the decisions behind it.
+Updated 8 Dec 2026. [VISION.md](VISION.md) describes the project. [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md) records the approved release scope and acceptance conditions. [DECISIONS.md](DECISIONS.md) records the decisions behind it.
 
 ## What Another is
 
@@ -66,14 +66,14 @@ GitHub Releases has tester previews. The v0.1.0 public beta is pending.
 The remaining release step is L4, including the post-publication install check from L2.
 
 - **L2 (M10).** All five builds and native archive-consumption jobs passed in the candidate run at `a4e54fcf`. The verification workflow merged in #358 as `e770839a`. The owner-only L4 tag triggers the archive run on the release commit. L4 also includes an install check from the published archives after publication. [Candidate archive run](https://github.com/tamler/another/actions/runs/47539692945).
-- **L3 (M10).** The declared Rust minimum is 1.89, raised in [#292](https://github.com/tamler/another/pull/292). The locked all-target workspace check, build and fresh install passed on `fc5b453a` with Rust 1.89. The locked check also passed on `b8134be7`, the head of [#362](https://github.com/tamler/another/pull/362). The Rust 1.89 workspace test run on `b8134be7` passed 1,403 tests. All 17 failures came from tests that require GitHub-hosted runners and run on hosted CI.
+- **L3 (M10).** The declared Rust minimum is 1.89, raised in [#292](https://github.com/tamler/another/pull/292). The locked all-target workspace check, build and fresh install passed on `fc5b453a` with Rust 1.89. The locked check also passed on `b8134be7`, the head of [#362](https://github.com/tamler/another/pull/362). The Rust 1.89 workspace run on `230d68e2` passed 1,448 tests and ignored six. Seventeen tests require GitHub-hosted runners. The other failure passed on rerun with a temporary directory outside the home directory.
 - **L4 (M10).** Jacob alone authorizes the public beta tag and publication after reviewing release evidence. The original 1 December target passed.
 - **L10 (M1), L12 (M4) and L15 (M6).** The fresh fleet run, two-client guarded edit exercise and release-commit handoff rerun were declined. The earlier evidence above still applies to the builds tested. The scope retains the written acceptance conditions.
 - **L11 (M3).** The read-only Mac receipt found installed Another 0.1.0 from 27 November 2026 with schema v13, matching that binary. This is an installed-build receipt. Main uses schema v20.
 - **L7 (M11 and M12).** The Linux field run at `f158bd62` and the 8 December macOS arm64 walkthrough at `fc5b453a` verified no-hook CLI and stdio MCP join, scope isolation, and signed away and hung alerts with one raise and one clear per episode.
 - **L17 (M8 and M9).** The Linux and macOS upgrade rehearsals moved from the published [tester-20261203-2](https://github.com/tamler/another/releases/tag/tester-20261203-2) (`35e35cfb`) to `fc5b453a`. Both migrated schema v19 to v20, preserved state and holds, and confirmed that the tester refused the upgraded database. Read-only receipts record recent sync from both sides.
 - **M5.** On `fc5b453a`, a wake reached stock Codex in Herdr and the session stayed idle. Another recorded `not_started` and showed the session as `stuck`. A fresh control started. [Wake field checks](WAKE.md#stock-herdr-field-check).
-- **M4 and M9.** [#313](https://github.com/tamler/another/pull/313) and D111 covered the main cases in [issue #134](https://github.com/tamler/another/issues/134). Review found three remaining local paths. [#363](https://github.com/tamler/another/pull/363) closes the remaining ownership gaps.
+- **M4 and M9.** [#313](https://github.com/tamler/another/pull/313) and D111 covered the main cases. [#363](https://github.com/tamler/another/pull/363) closed the remaining ownership gaps and merged to main as `70071824`. [Issue #134](https://github.com/tamler/another/issues/134) is closed.
 - **Dependency security.** [#362](https://github.com/tamler/another/pull/362) updated `serde_json` for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 and merged to main as `4d10dd83`. The [dependency security check](https://github.com/tamler/another/actions/runs/47983146201) passed on main.
 
 ## Queue receipt pointers
