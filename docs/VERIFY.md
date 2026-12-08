@@ -12,7 +12,7 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 
 | File | Written by |
 |---|---|
-| `another-VERSION-TARGET.tar.gz` | `tar -czf` of a folder named `another-VERSION-TARGET` holding `another`, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md` and `try-another.mjs` |
+| `another-VERSION-TARGET.tar.gz` | `tar -czf` of a folder named `another-VERSION-TARGET` holding `another`, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`, `try-another.mjs` and `tester-feedback.mjs` |
 | `another-VERSION-TARGET.tar.gz.sha256` | `shasum -a 256 another-VERSION-TARGET.tar.gz` |
 | `another-VERSION-x86_64-pc-windows-msvc.zip` | PowerShell `Compress-Archive` of the same files with `another.exe` for Windows |
 | `another-VERSION-x86_64-pc-windows-msvc.zip.sha256` | PowerShell `Get-FileHash -Algorithm SHA256`, written in the same format |

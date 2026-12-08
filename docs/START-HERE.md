@@ -4,7 +4,7 @@ Can two independently running agents deliver a review request and its reply? Thi
 
 ## Pick your download
 
-On the [GitHub releases page](https://github.com/tamler/another/releases), choose a tester preview and download the archive for your computer and its matching `.sha256` file into a new folder. The automatically generated “Source code” downloads contain source files. The v0.1.0 public beta is pending. L2 added checksum and clean-install checks for all five archives (#358). The release workflow verifies the archives it builds for the tag.
+On the [GitHub releases page](https://github.com/tamler/another/releases), pick a release and download the archive for your computer and its matching `.sha256` file into a new folder. The automatically generated “Source code” downloads contain source files. The v0.1.0 public beta is pending. L2 added checksum and clean-install checks for all five archives (#358). The release workflow verifies the archives it builds for the tag.
 
 | Computer | Filename ends with |
 | --- | --- |
@@ -29,6 +29,9 @@ Look for **Handoff verified. Both agents received the expected message.** The ex
 If `node` is missing, you can still check the binary with `./another --version` on macOS or Linux, or `.\another.exe --version` in PowerShell. If macOS or Windows blocks the executable, record the exact warning and stop there. That result is useful feedback.
 
 ## Tell us what happened
+
+Run `node tester-feedback.mjs` from the extracted folder to prepare a report
+you can review before posting it.
 
 Which archive did you choose? Did you see the verified reply? Which two harnesses would you want to use together, and what would you hand off? If you got stuck, include your OS, the step and the first error, with personal paths removed. Keep transcripts, mailbox contents, credentials and private project files off the public issue. [Report tester feedback on GitHub](https://github.com/tamler/another/issues/new?title=Tester%20feedback).
 
