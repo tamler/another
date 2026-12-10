@@ -1,4 +1,4 @@
-//! Wake by headless resume, with a notification fallback (docs/WAKE.md, "Resume transport").
+//! Wake by headless resume, with a notification fallback (docs/WAKE.md, "Resume wake and notification fallback").
 //!
 //! The harness and the notifier are fake scripts in a temp directory that record their
 //! arguments and working directory. No shell is involved in the code under test, so an
@@ -155,10 +155,7 @@ fn ended_session_is_resumed_in_its_directory_without_a_shell() {
     let seen = fx.recorded("harness.out").expect("harness ran");
     assert_eq!(seen[0], fx.root.join("work").display().to_string());
     assert_eq!(&seen[1..4], ["--resume", "sess-1", "-p"], "{seen:?}");
-    assert!(
-        seen[4].contains("`rm -rf /`") || seen[4].contains("unread"),
-        "{seen:?}"
-    );
+    assert!(seen[4].starts_with("Another:"), "{seen:?}");
     assert_eq!(seen.len(), 5, "the line is one argument: {seen:?}");
     assert!(fx.recorded("notify.out").is_none());
 }
@@ -261,4 +258,56 @@ fn session_end_keeps_the_row_as_ended_and_a_new_run_replaces_it() {
         "pids:4242"
     );
     assert!(!fx.store.end_resume_session("worker", "other").unwrap());
+}
+
+#[test]
+fn shell_syntax_in_the_line_arrives_literally_and_runs_nothing() {
+    let fx = Fx::new("exit 0");
+    let marker = fx.root.join("pwned");
+    let line = format!(
+        "hi `touch {0}` $(touch {0}); touch {0}\nsecond",
+        marker.display()
+    );
+    let mut rt = ResumeTransport::new(
+        "claude",
+        "sess-9",
+        &fx.root.join("work").display().to_string(),
+    );
+    rt.program = Some(fx.root.join("harness"));
+    rt.window = Duration::from_millis(300);
+    let _ = rt.wake("ended", &line, None);
+    let seen = fx.recorded("harness.out").expect("harness ran");
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert!(
+        seen[4].contains("`touch") && seen[4].contains("$(touch"),
+        "{seen:?}"
+    );
+    assert!(!seen[4].contains('\n'), "{seen:?}");
+    assert!(!marker.exists());
+    assert_eq!(
+        rt.wake_argv("ended", &line)[0][0],
+        fx.root.join("harness").display().to_string()
+    );
+}
+
+#[test]
+fn a_fast_clean_exit_is_unconfirmed() {
+    let fx = Fx::new("exit 0");
+    let mut rt = ResumeTransport::new("claude", "s", &fx.root.join("work").display().to_string());
+    rt.program = Some(fx.root.join("harness"));
+    rt.window = Duration::from_secs(2);
+    assert_eq!(
+        rt.wake("ended", "Another: x", None).outcome,
+        WakeOutcome::Unconfirmed
+    );
+}
+
+#[test]
+fn a_corrupt_pid_record_is_refused() {
+    let fx = Fx::new("exit 0");
+    let rt = ResumeTransport::new("claude", "s", &fx.root.join("work").display().to_string());
+    assert_eq!(
+        rt.wake("pids:bad,99999999", "Another: x", None).outcome,
+        WakeOutcome::RefusedBlocked
+    );
 }

@@ -166,11 +166,13 @@ pub fn status_report(store: &Store, attention_only: bool) -> Result<StatusReport
     let now = store.now();
     let config = config_for(store);
     let rows = store.transport_sessions()?;
+    // Resume rows are never listed by the daemon's sweep (their evidence is a process id),
+    // so they neither need an observation nor make the daemon look absent.
     let observed_lately = rows
         .iter()
         .any(|r| r.observed_at.is_some_and(|at| now - at <= STALE_AFTER_MS));
     let targets = store.wake_targets()?;
-    let anything = !rows.is_empty() || !targets.is_empty();
+    let anything = rows.iter().any(|r| r.transport != resume::NAME) || !targets.is_empty();
     let origin = |r: &another_core::TransportSession| {
         let stored = targets
             .iter()
@@ -201,7 +203,9 @@ pub fn status_report(store: &Store, attention_only: bool) -> Result<StatusReport
                 hook_made: r.hook_made(),
                 transport_configured: config.provides(&r.transport) || r.transport == resume::NAME,
                 origin: origin(&r),
-                stale: r.hook_made() && r.observed_at.is_none_or(|at| now - at > STALE_AFTER_MS),
+                stale: r.hook_made()
+                    && r.transport != resume::NAME
+                    && r.observed_at.is_none_or(|at| now - at > STALE_AFTER_MS),
                 for_ms: r.state_since.map(|at| now - at),
                 wake_ago_ms: r.last_wake_at.map(|at| now - at),
                 stop_holds: r.stopped(),

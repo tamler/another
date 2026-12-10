@@ -24,6 +24,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{bare, ListResult, Observation, State, Transport, WakeOutcome, WakeResult};
+use crate::wake::Bounded;
+
+/// Longest wake line, in characters.
+const MAX_LINE_CHARS: usize = 1000;
+/// How long one notifier command may run.
+const NOTIFY_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The transport name of a session that is outside every pane.
 pub const NAME: &str = "resume";
@@ -98,14 +104,15 @@ fn ancestors() -> Vec<u32> {
 }
 
 #[cfg(unix)]
-fn alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+fn alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only checks that the process exists. `pid` is positive, so this
+    // never reaches a process group.
+    let rc = unsafe { libc::kill(pid, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(not(unix))]
-fn alive(_pid: u32) -> bool {
+fn alive(_pid: i32) -> bool {
     true
 }
 
@@ -118,9 +125,18 @@ pub fn process_gone(target: &str) -> Result<(), String> {
     let Some(list) = target.strip_prefix("pids:") else {
         return Err("no record of the session's process".into());
     };
-    let pids: Vec<u32> = list.split(',').filter_map(|p| p.parse().ok()).collect();
-    if pids.is_empty() {
-        return Err("no record of the session's process".into());
+    // Every entry must be a positive process id; one bad entry means the record cannot be
+    // trusted, so the session counts as possibly live.
+    let mut pids: Vec<i32> = Vec::new();
+    for token in list.split(',') {
+        match token.parse::<i32>() {
+            Ok(pid) if pid > 0 => pids.push(pid),
+            _ => {
+                return Err(format!(
+                    "the session's process record is malformed ({token:?})"
+                ))
+            }
+        }
     }
     match pids.iter().find(|p| alive(**p)) {
         Some(p) => Err(format!("process {p} of the session's terminal is alive")),
@@ -150,6 +166,11 @@ impl ResumeTransport {
         }
     }
 
+    /// The wake line as one short line without control characters.
+    fn clean(line: &str) -> String {
+        another_core::single_line(line, MAX_LINE_CHARS)
+    }
+
     fn unsafe_input(&self, line: &str) -> Option<String> {
         if self.session_id.is_empty() || self.session_id.starts_with('-') {
             Some("the session id is empty or reads as an option".into())
@@ -172,6 +193,7 @@ impl Transport for ResumeTransport {
     }
 
     fn wake(&self, target: &str, line: &str, cancel: Option<&AtomicBool>) -> WakeResult {
+        let line = &Self::clean(line);
         if let Err(why) = process_gone(target) {
             return WakeResult::new(WakeOutcome::RefusedBlocked, format!("not resumed: {why}"));
         }
@@ -221,7 +243,20 @@ impl Transport for ResumeTransport {
                 Ok(None) => {}
                 Err(e) => return WakeResult::new(WakeOutcome::Unknown, e.to_string()),
             }
-            if began.elapsed() >= self.window || cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                // Not watched for the whole window: the start is not confirmed.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return WakeResult::new(
+                    WakeOutcome::Unconfirmed,
+                    format!(
+                        "{} was started, then the daemon stopped watching",
+                        self.client
+                    ),
+                );
+            }
+            if began.elapsed() >= self.window {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -250,7 +285,13 @@ impl Transport for ResumeTransport {
     }
 
     fn wake_argv(&self, _target: &str, line: &str) -> Vec<Vec<String>> {
-        resume_argv(&self.client, &self.session_id, line)
+        resume_argv(&self.client, &self.session_id, &Self::clean(line))
+            .map(|mut argv| {
+                if let Some(program) = &self.program {
+                    argv[0] = program.display().to_string();
+                }
+                argv
+            })
             .into_iter()
             .collect()
     }
@@ -276,6 +317,7 @@ impl Notifier {
                 s("display notification (item 1 of argv) with title (item 2 of argv)"),
                 s("-e"),
                 s("end run"),
+                s("--"),
                 s(text),
                 s(title),
             ]
@@ -297,24 +339,50 @@ impl Notifier {
         Some(argv)
     }
 
-    /// Whether a notifier ran and succeeded.
-    pub fn send(&self, title: &str, text: &str) -> bool {
-        let Some(argv) = self.argv(title, text) else {
+    /// Whether a notifier ran and succeeded. Bounded in time and stopped by `cancel`.
+    pub fn send(&self, title: &str, text: &str, cancel: Option<&AtomicBool>) -> bool {
+        let title = another_core::single_line(title, 200);
+        let text = another_core::single_line(text, MAX_LINE_CHARS);
+        let Some(argv) = self.argv(&title, &text) else {
             tracing::info!(%title, %text, "no desktop notifier on this platform");
             return false;
         };
-        let ran = Command::new(&argv[0])
-            .args(&argv[1..])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        match ran {
-            Ok(status) if status.success() => true,
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        match crate::wake::run_bounded(&mut cmd, NOTIFY_DEADLINE, cancel) {
+            Ok(Bounded::Done(ran)) if ran.status.success() => true,
             other => {
-                tracing::info!(%title, %text, result = ?other.map(|s| s.to_string()), "notification not shown");
+                tracing::info!(%title, %text, result = ?other.map(|_| "failed"), "notification not shown");
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notifier_argv_ends_options_before_the_text() {
+        let argv = Notifier::default().argv("T", "-e evil").unwrap();
+        let at = argv.iter().position(|a| a == "--").expect("a -- guard");
+        assert_eq!(
+            &argv[at + 1..],
+            if cfg!(target_os = "macos") {
+                ["-e evil", "T"]
+            } else {
+                ["T", "-e evil"]
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_or_huge_pid_lists_are_not_gone() {
+        assert!(process_gone("pids:bad,99999999").is_err());
+        assert!(process_gone("pids:4294967295").is_err());
+        assert!(process_gone("pids:0").is_err());
+        assert!(process_gone("pids:").is_err());
+        assert!(process_gone("ended").is_ok());
     }
 }

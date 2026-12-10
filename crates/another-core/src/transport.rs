@@ -796,6 +796,26 @@ impl Store {
         })
     }
 
+    /// A native actor's session ended outside any pane: keep its resume row, marked ended.
+    pub fn end_actor_resume_session(
+        &self,
+        proof: &crate::ActorProof,
+        session_id: &str,
+    ) -> Result<bool> {
+        if session_id.is_empty() {
+            return Ok(false);
+        }
+        self.write(|tx| {
+            let actor = crate::actor_leases::actor_for_read(tx, proof, tx.now)?;
+            let n = tx.execute(
+                "UPDATE transport_sessions SET target = 'ended'
+                 WHERE agent_id = ?1 AND session_id = ?2 AND transport = 'resume'",
+                params![actor.actor_id, session_id],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
     /// `another wake clear`: delete every session row of the agent.
     pub fn clear_transport_sessions(&self, agent: &str) -> Result<usize> {
         self.write(|tx| {
@@ -1052,10 +1072,13 @@ impl Store {
             if wake.kind == WakeKind::Mail && outcome.releases_claim() {
                 crate::stats::release_announcement_tx(tx, &me.id, &wake.message_ids)?;
             }
+            // Ended resume sessions of one agent share the target `ended`: the session id
+            // keeps one session's wake from being written to its siblings.
+            let only = wake.session_id.as_deref().filter(|id| !id.is_empty());
             let mut rows = load(
                 tx,
-                "s.agent_id = ?1 AND s.transport = ?2 AND s.target = ?3",
-                &[&me.id, &wake.transport, &wake.target],
+                "s.agent_id = ?1 AND s.transport = ?2 AND s.target = ?3 AND (?4 IS NULL OR s.session_id = ?4)",
+                &[&me.id, &wake.transport, &wake.target, &only],
             )?;
             if rows.is_empty() && wake.kind == WakeKind::Mail {
                 let bare = load(tx, "s.agent_id = ?1 AND s.session_id = ''", &[&me.id])?;
@@ -1078,8 +1101,8 @@ impl Store {
                 }
                 rows = load(
                     tx,
-                    "s.agent_id = ?1 AND s.transport = ?2 AND s.target = ?3",
-                    &[&me.id, &wake.transport, &wake.target],
+                    "s.agent_id = ?1 AND s.transport = ?2 AND s.target = ?3 AND (?4 IS NULL OR s.session_id = ?4)",
+                    &[&me.id, &wake.transport, &wake.target, &only],
                 )?;
             }
             for row in rows.iter_mut() {

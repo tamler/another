@@ -368,34 +368,85 @@ fn refusal(row: &TransportSession, reason: &str) -> String {
 }
 
 /// Deliver a native alert through the same idle-session and identity checks as mail.
+/// A Herdr row is woken through Herdr. A session outside any pane (a `resume` row) is
+/// resumed headless when its process is gone, else the owner gets one notification.
 pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
-    let Ok(rows) = store.transport_sessions() else {
+    let Ok(all) = store.transport_sessions() else {
         return Tri::No;
     };
-    let Ok(row) = pick_row(
+    let mut rows = all.clone();
+    rows.retain(|r| r.transport != resume::NAME);
+    if let Ok(row) = pick_row(
         &rows,
         agent,
         None,
         HERDR_WAKES_WEAK_MATCH,
         store.now(),
         |_| None,
+    ) {
+        return match wake_row(
+            store,
+            &HerdrTransport::from_env(),
+            row,
+            &rows,
+            line,
+            None,
+            HERDR_WAKES_WEAK_MATCH,
+            "alert",
+            None,
+        ) {
+            Ok(Step::Woke { result, .. }) => result.delivered(),
+            _ => Tri::No,
+        };
+    }
+    let Ok(row) = pick_row(
+        &all,
+        agent,
+        Some(resume::NAME),
+        HERDR_WAKES_WEAK_MATCH,
+        store.now(),
+        |_| None,
     ) else {
         return Tri::No;
     };
-    match wake_row(
-        store,
-        &HerdrTransport::from_env(),
-        row,
-        &rows,
-        line,
-        None,
-        HERDR_WAKES_WEAK_MATCH,
-        "alert",
-        None,
-    ) {
-        Ok(Step::Woke { result, .. }) => result.delivered(),
-        _ => Tri::No,
+    let client = row.hook_client.clone().unwrap_or_default();
+    if resume::can_resume(&client) && resume::process_gone(&row.target).is_ok() {
+        let rt = ResumeTransport::new(
+            &client,
+            &row.session_id,
+            row.hook_cwd.as_deref().unwrap_or(""),
+        );
+        return match wake_row(
+            store,
+            &rt,
+            row,
+            &all,
+            line,
+            None,
+            HERDR_WAKES_WEAK_MATCH,
+            "alert",
+            None,
+        ) {
+            Ok(Step::Woke { result, .. }) => result.delivered(),
+            _ => Tri::No,
+        };
     }
+    // A session that may be open: one notification per agent in a while, never a resume.
+    static LAST: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
+    let now = store.now();
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last
+            .iter()
+            .any(|(a, at)| a == agent && now - at < NOTIFY_GAP_MS)
+        {
+            return Tri::No;
+        }
+        last.retain(|(a, _)| a != agent);
+        last.push((agent.to_string(), now));
+    }
+    Notifier::default().send(&format!("Another: alert for {agent}"), line, None);
+    Tri::No
 }
 
 fn record(
@@ -819,7 +870,9 @@ fn wake_one_of_all(
     };
     let line = another_core::single_line(&line, MAX_WAKE_CHARS);
     plan.message = Some(line.clone());
-    let rows = store.transport_sessions()?;
+    // Resume rows belong to the daemon's pass; a manual wake is a Herdr or command wake.
+    let mut rows = store.transport_sessions()?;
+    rows.retain(|r| r.transport != resume::NAME);
     let wake_weak = opts.wake_weak.unwrap_or(HERDR_WAKES_WEAK_MATCH);
     let via = opts.via.as_ref().map(WakeVia::as_str);
     let row = match pick_row(&rows, agent, via, wake_weak, store.now(), |_| None) {
@@ -1387,9 +1440,11 @@ impl Waker {
                 return Ok(("skipped".into(), target, format!("already notified; {why}")));
             }
             self.notified.insert(agent.to_string(), (newest, now));
-            let shown = self
-                .notifier
-                .send(&format!("Another: mail for {agent}"), &line);
+            let shown = self.notifier.send(
+                &format!("Another: mail for {agent}"),
+                &line,
+                Some(&self.cancel),
+            );
             let detail = format!(
                 "{why}; {}",
                 if shown {

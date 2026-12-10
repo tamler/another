@@ -33,7 +33,7 @@ pub const CONFIG_FILE: &str = "transports.json";
 pub const COMMAND_CONFIRMS_GONE: bool = false;
 
 /// Names a command transport may not take: transports of their own.
-pub const RESERVED_NAMES: [&str; 2] = ["herdr", "rex"];
+pub const RESERVED_NAMES: [&str; 3] = ["herdr", "rex", "resume"];
 /// Deadline for each `wake` command.
 pub const WAKE_DEADLINE: Duration = Duration::from_secs(10);
 /// Deadline for `status` and `list`.
@@ -84,7 +84,7 @@ impl Config {
 
     /// Whether this build and this config provide a transport of that name.
     pub fn provides(&self, name: &str) -> bool {
-        name == "herdr" || self.get(name).is_some()
+        name == "herdr" || name == "resume" || self.get(name).is_some()
     }
 
     fn shown_path(&self) -> String {
@@ -103,6 +103,10 @@ impl Config {
 
     /// Why `name` cannot be used, in words that say what to set.
     pub fn why_missing(&self, name: &str) -> String {
+        if name == "resume" {
+            return "the resume transport is built in and needs no entry in transports.json"
+                .to_string();
+        }
         if name == "rex" {
             return "the rex transport is not in this build".to_string();
         }
