@@ -15,7 +15,6 @@ HARNESSES = ("claude", "codex", "grok", "agy")
 TERMINALS = ("herdr", "cmux", "tmux", "plain")
 CELLS = tuple(f"{h}/{t}" for h in HARNESSES for t in TERMINALS)
 WAKE_CELLS = tuple(f"{h}/wake" for h in HARNESSES)
-PASS_REASONS = ("recipient acknowledged", "recipient replied with token")
 # Files a harness login needs, copied (never linked) into the scratch HOME. Anything not
 # listed here is not copied. There is no real-home mode: a harness that cannot log in from a
 # scratch HOME (for example a keychain login) fails its cell instead of touching live config.
@@ -23,14 +22,15 @@ LOGIN_FILES = {
     "claude": [],  # API key only, see prepare_claude: no .claude.json, no .credentials.json
     "codex": [".codex/auth.json"],
     "grok": [".grok/auth.json"],
-    "agy": [".gemini/oauth_creds.json", ".gemini/google_accounts.json"],
+    "agy": [".gemini/antigravity-cli/antigravity-oauth-token"],  # required: missing fails the cell
 }
 # Removed from every scratch environment: config overrides, actor and session identity,
 # terminal session ids. The cmux and herdr control clients keep the caller's environment.
-SCRUB = {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+SCRUB = {"ANTHROPIC_API_KEY", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
          "ANOTHER_CREDENTIAL", "ANOTHER_AGENT", "ANOTHER_HOME", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID",
          "TMUX", "TMUX_PANE", "CMUX_SOCKET_PASSWORD"}
-SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GROK_", "GEMINI_", "ANOTHER_")
+SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GROK_", "GEMINI_", "ANOTHER_",
+                  "ANTHROPIC_", "ANTIGRAVITY_")
 # The prompt never carries the token: the harness can only learn it from the delivered message.
 PROMPT = ("Matrix check. When Another shows you a message from matrix-sender, acknowledge it "
           "with the Another CLI your hooks describe and reply to the sender with the token "
@@ -70,13 +70,15 @@ class Cell:
     def __init__(self, harness, terminal, args, base):
         self.h, self.t, self.args = harness, terminal, args
         self.tag = uuid.uuid4().hex[:8]
-        self.root = Path(tempfile.mkdtemp(prefix=f"matrix-{harness}-{terminal}-", dir=base))
+        # resolved: macOS /var is a symlink to /private/var and harnesses canonicalize cwd
+        self.root = Path(tempfile.mkdtemp(prefix=f"matrix-{harness}-{terminal}-", dir=base)).resolve()
         self.home = self.root / "home"
         self.ahome = self.root / "another"
         self.proj = self.root / "proj"
         self.cleanups = []
         self.env = None
         self.key = None  # Anthropic API key (claude cells only); never logged or put in argv
+        self.recipient = None
         self.sender = None  # (address, credential path), set by send_and_wait
 
     def setup(self):
@@ -86,22 +88,29 @@ class Cell:
         for rel in LOGIN_FILES[self.h]:
             if (src / rel).is_file():
                 (self.home / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src / rel, self.home / rel)
+                shutil.copy2(src / rel, self.home / rel)  # a copy, never a link
+                (self.home / rel).chmod(0o600)
+            elif self.h == "agy":
+                raise RuntimeError(f"agy login file ~/{rel} is missing; log in with agy first")
         if self.h == "claude":
             self.prepare_claude()
         elif self.h == "codex":
             self.prepare_codex()
         # Scratch HOME and ANOTHER_HOME, with every inherited config, session and terminal
         # variable removed so nothing can point a scratch install at a live config.
-        self.env = {k: v for k, v in os.environ.items() if k not in SCRUB and not k.startswith(SCRUB_PREFIXES)}
-        self.env.update(HOME=str(self.home), ANOTHER_HOME=str(self.ahome))
+        self.env = self.scratch_env()
         for argv in (["init", "-q"], ["-c", "user.name=m", "-c", "user.email=m@x", "commit", "-q",
                                       "--allow-empty", "-m", "init"]):
             p = run([bin("git"), *argv], cwd=self.proj, env=self.env)
             if p.returncode != 0:
-                raise RuntimeError(f"git {argv[-1]} failed: {p.stderr.strip()[:200]}")
+                raise RuntimeError(f"git {argv[-1]} failed: {p.stderr.strip()}")
         self.another("init")
         self.install_hooks()
+
+    def scratch_env(self):
+        env = {k: v for k, v in os.environ.items() if k not in SCRUB and not k.startswith(SCRUB_PREFIXES)}
+        env.update(HOME=str(self.home), ANOTHER_HOME=str(self.ahome))
+        return env
 
     def prepare_claude(self):
         """API key login only. The key is read here, from --anthropic-key-file, and lives only in a
@@ -157,17 +166,18 @@ class Cell:
         cred = ["--credential", str(credential)] if credential else []
         p = run([bin("another"), *cred, *a], env=self.env, cwd=self.proj, timeout=timeout, input=stdin)
         if check and p.returncode != 0:
-            raise RuntimeError(f"another {' '.join(a)} failed: {(p.stderr or p.stdout).strip()[:300]}")
+            raise RuntimeError(f"another {' '.join(a)} failed: {(p.stderr or p.stdout).strip()}")
         return p
 
     def install_hooks(self):
         # Always the scratch HOME and scratch ANOTHER_HOME: the runner never writes hooks
         # into a real home. A harness that cannot log in from a scratch HOME fails its cell.
         p = self.another("setup", check=False)
-        if p.returncode != 0:
+        # setup exits 0 with this text when the harness is not on PATH (a replaced binary)
+        if p.returncode != 0 or "no supported harnesses" in (p.stdout + p.stderr).lower():
             p = self.another("hook", "install", "--client", self.h, check=False)
         if p.returncode != 0:
-            raise RuntimeError(f"hook install failed for {self.h}: {(p.stderr or p.stdout).strip()[:300]}")
+            raise RuntimeError(f"hook install failed for {self.h}: {(p.stderr or p.stdout).strip()}")
 
     # terminals: each returns after the harness was started; registers its own cleanup
     def launch(self):
@@ -217,7 +227,7 @@ class Cell:
         p = run([bin("tmux"), "-L", sock, "new-session", "-d", "-s", "m", "-c", str(self.proj),
                  "-x", "200", "-y", "50", "--", *self.wrapped(argv)], env=self.env)
         if p.returncode != 0:
-            raise RuntimeError(f"tmux start failed: {p.stderr.strip()[:200]}")
+            raise RuntimeError(f"tmux start failed: {p.stderr.strip()}")
         self.cleanups.append(lambda: run([bin("tmux"), "-L", sock, "kill-server"], env=self.env, timeout=15))
 
     def launch_cmux(self, argv):
@@ -229,7 +239,7 @@ class Cell:
                  shlex.join(self.wrapped(argv))])
         ref = p.stdout.strip().split()[-1] if p.stdout.strip() else ""
         if p.returncode != 0 or not ref:
-            raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()[:200]}")
+            raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()}")
         self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
 
     def shim_key(self):
@@ -252,7 +262,7 @@ class Cell:
                   f"for v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do\n"
                   f"  case $v in {pats}) unset \"$v\";; esac\ndone\n"
                   f"HOME={shlex.quote(str(self.home))}; ANOTHER_HOME={shlex.quote(str(self.ahome))}\n"
-                  f"export HOME ANOTHER_HOME\n{self.shim_key()}exec {shlex.quote(real)} \"$@\"\n")
+                  f"export HOME ANOTHER_HOME\n: > {shlex.quote(str(self.root / 'shim-ran'))}\n{self.shim_key()}exec {shlex.quote(real)} \"$@\"\n")
         f = d / self.h
         f.write_text(script)
         f.chmod(0o755)
@@ -267,17 +277,18 @@ class Cell:
                  "--env", f"HOME={self.home}", "--env", f"ANOTHER_HOME={self.ahome}",
                  "--env", f"PATH={path}"])
         if p.returncode != 0:
-            raise RuntimeError(f"herdr workspace create failed: {p.stderr.strip()[:200]}")
+            raise RuntimeError(f"herdr workspace create failed: {p.stderr.strip()}")
         ws, pane = find_ids(p.stdout)
         if ws:
             self.cleanups.append(lambda: run([bin("herdr"), "workspace", "close", ws], timeout=15))
         if not pane:
             raise RuntimeError("herdr did not report a pane id")
-        # Everything after -- is native arguments for the harness: only the prompt.
+        # Everything after -- is native arguments for the harness: the prompt, after any flags
+        # harness_argv adds (codex --dangerously-bypass-hook-trust, agy -i).
         q = run([bin("herdr"), "agent", "start", f"m-{self.tag}", "--kind", self.h, "--pane", pane,
                  "--", *argv[1:]])
         if q.returncode != 0:
-            raise RuntimeError(f"herdr agent start failed: {q.stderr.strip()[:200]}")
+            raise RuntimeError(f"herdr agent start failed: {q.stderr.strip()}")
 
     def find_recipient(self, timeout):
         """The harness's hook joins it. Wait until a new address shows up in this scratch home."""
@@ -302,7 +313,7 @@ class Cell:
         env = dict(self.env, ANOTHER_CREDENTIAL=cred)
         p = run([bin("another"), *a], env=env, cwd=self.proj)
         if check and p.returncode != 0:
-            raise RuntimeError(f"another {a[0]} failed: {(p.stderr or p.stdout).strip()[:300]}")
+            raise RuntimeError(f"another {a[0]} failed: {(p.stderr or p.stdout).strip()}")
         return p
 
     def send(self, recipient):
@@ -325,25 +336,24 @@ class Cell:
 
     def send_and_wait(self, recipient, timeout):
         self.join_sender()
-        mid = self.send(recipient)
+        self.recipient = recipient
+        self.send(recipient)
         end = time.time() + timeout
         while time.time() < end:
-            verdict = self.judge(recipient, mid)
+            verdict = self.judge()
             if verdict:
                 return verdict
             time.sleep(3)
         raise TimeoutError(f"no acknowledgement of token {self.tag} within {timeout}s")
 
-    def judge(self, recipient, mid):
-        # Ack state: the owner view of the recipient's mailbox (`inbox --agent`, no actor
-        # authority needed to read). Reply: the sender's own inbox with its credential, falling
-        # back to the owner view on v0.1.1.
-        inbox = self.another("--json", "inbox", "--agent", recipient, check=False)
+    def judge(self):
+        # The agent CLI offers no view of another actor's acknowledgement without that actor's
+        # credential, so a pass is a reply carrying the token, read from the sender's own inbox
+        # (v0.1.1 fallback: the owner view of the sender's mailbox).
         back = self.sender_call("--json", "inbox", check=False)
         if back.returncode != 0:
             back = self.another("--json", "inbox", "--agent", self.sender[0], check=False)
-        return judge(inbox.stdout if inbox.returncode == 0 else "",
-                     back.stdout if back.returncode == 0 else "", self.tag, mid, recipient)
+        return judge(back.stdout if back.returncode == 0 else "", self.tag, self.recipient)
 
     def close(self):
         for fn in reversed(self.cleanups):
@@ -434,26 +444,18 @@ def sent_message_id(text):
         return None
 
 
-def judge(recipient_inbox, sender_inbox, token, mid, recipient):
-    """Pass reason from real fields only.
-
-    recipient acknowledged: the recipient's inbox row for our message has acked_at set.
-    recipient replied with token: the sender's inbox holds a message from the recipient
+def judge(sender_inbox, token, recipient):
+    """Pass reason from real fields only: the sender's inbox holds a message from the recipient
     whose body or preview (not subject) carries the token. The agent CLI names rows `id`,
     `from`, `preview`; v0.1.1 names them `message_id`, `from`, `body`.
     """
-    def messages(text):
-        try:
-            data = json.loads(text)
-        except ValueError:
-            return []
-        rows = data.get("messages") if isinstance(data, dict) else None
-        return [m for m in rows or [] if isinstance(m, dict)]
-    for m in messages(recipient_inbox):
-        if (m.get("message_id") or m.get("id")) == mid and m.get("acked_at"):
-            return "recipient acknowledged"
-    for m in messages(sender_inbox):
-        if m.get("from") == recipient and token in str(m.get("body") or m.get("preview") or ""):
+    try:
+        data = json.loads(sender_inbox)
+    except ValueError:
+        return None
+    rows = data.get("messages") if isinstance(data, dict) else None
+    for m in rows or []:
+        if isinstance(m, dict) and m.get("from") == recipient and token in str(m.get("body") or m.get("preview") or ""):
             return "recipient replied with token"
     return None
 
@@ -471,6 +473,9 @@ def run_cell(name, args, base):
         c.setup()
         c.launch()
         recipient = c.find_recipient(args.timeout)
+        if t == "herdr" and not (c.root / "shim-ran").exists():
+            # macOS path_helper can reorder PATH and run a harness that bypasses the scrubbing shim
+            raise RuntimeError("herdr did not run the scrubbing shim (PATH was reordered); cell is not trustworthy")
         reason = c.send_and_wait(recipient, args.timeout)
         r = {"status": "pass", "reason": reason}
     except Skip as e:
@@ -489,6 +494,7 @@ def run_cell(name, args, base):
 def run_wake(name, args, base):
     """Idle-wake case. STUB: always a skip until the resume driver is wired (see docs/RELEASING.md)."""
     h = name.split("/")[0]
+    c = None
     try:
         if not shutil.which(bin(h)):
             raise Skip(f"{h} is not installed")
@@ -496,21 +502,22 @@ def run_wake(name, args, base):
         if p.returncode != 0 or "resume" not in (p.stdout + p.stderr).lower():
             raise Skip("this build has no headless resume wake (aac-wake)")
         c = Cell(h, "plain", args, base)
-        try:
-            c.setup()
-            raise Skip("resume wake driver not wired for this harness yet")
-        finally:
-            c.close()
+        c.setup()
+        raise Skip("resume wake driver not wired for this harness yet")
     except Skip as e:
         return {"status": "skip", "reason": str(e)}
     except Exception as e:
-        return {"status": "fail", "reason": f"{type(e).__name__}: {e}"[:400]}
+        text = f"{type(e).__name__}: {e}"
+        return {"status": "fail", "reason": (c.redact(text) if c else text)[:400]}
+    finally:
+        if c:
+            c.close()
 
 
 def git_out(*a):
     p = run([bin("git"), *a], timeout=30)
     if p.returncode != 0:
-        raise RuntimeError(f"git {' '.join(a)} failed: {p.stderr.strip()[:200]}")
+        raise RuntimeError(f"git {' '.join(a)} failed: {p.stderr.strip()}")
     return p.stdout.strip()
 
 
@@ -547,7 +554,7 @@ def main(argv=None):
     sha = git_out("-C", str(root), "rev-parse", "HEAD")
     dirty = bool(git_out("-C", str(root), "status", "--porcelain"))
     version = args.version or cargo_version(root)
-    base = tempfile.mkdtemp(prefix="another-matrix-")
+    base = str(Path(tempfile.mkdtemp(prefix="another-matrix-")).resolve())
     results = {}
     try:
         for name in cells:

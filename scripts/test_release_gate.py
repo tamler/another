@@ -110,6 +110,10 @@ if cmd == "--version":
 elif cmd == "setup":
     if os.environ.get("FAKE_NO_SETUP"):
         sys.exit(2)
+    if os.environ.get("FAKE_SETUP_NONE"):
+        print("No supported harnesses found on PATH.")
+elif cmd == "hook":
+    open(os.environ["MATRIX_LOG"], "a").write("HOOKINSTALL " + " ".join(a) + "\n")
 elif cmd == "join":
     addr = opt("--name") + "@ROOT"
     path = os.path.join(home, "joined-" + opt("--name") + ".json")
@@ -153,10 +157,12 @@ elif cmd in ("inbox", "threads"):
         print(json.dumps({"messages": rows})); sys.exit(0)
     if not who:
         print("error: --agent required", file=sys.stderr); sys.exit(2)
+    if not os.environ.get("FAKE_V011"):
+        fail("forbidden", "NO_ACTOR: start a session with Another hooks or set ANOTHER_CREDENTIAL")
     msgs = [dict(m) for m in db["mail"] if who in m["to"]]
     if who == SESSION:
         for m in msgs:
-            m["acked_at"] = "2026-01-01T00:00:00Z" if os.environ.get("FAKE_ACK") == "1" else None
+            m["acked_at"] = None
     elif os.environ.get("FAKE_REPLY") == "1" and db["mail"]:
         m = db["mail"][0]
         msgs.append({"message_id": "R1", "from": SESSION, "to": [m["from"]], "subject": "matrix " + "x",
@@ -189,9 +195,14 @@ class Runner(unittest.TestCase):
                         "echo \"HOME=$HOME $*\" >> \"$MATRIX_LOG\"\n"
                         # herdr: args after -- are native harness args, never a wrapper command
                         "case \"$*\" in *\" -- env \"*) echo 'native args must not be a wrapper' >&2; exit 1;; esac\n"
+                        "case \"$*\" in *\"agent start\"*) k=$(echo \"$*\" | sed -n 's/.*--kind \\([a-z]*\\).*/\\1/p'); "
+                        "p=$(grep -o ' PATH=[^ ]*' \"$MATRIX_LOG\" | tail -1 | sed 's/^ //'); env \"$p\" \"$k\" --version >/dev/null 2>&1;; esac\n"
                         "echo '{\"workspace_id\":\"w1\",\"pane_id\":\"p1\"}'\n")
         term.chmod(term.stat().st_mode | stat.S_IEXEC)
         self.env["MATRIX_LOG"] = str(self.log)
+        login = b / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        login.parent.mkdir(parents=True)
+        login.write_text("AGYTOKEN"); login.chmod(0o600)
         hv = b / "fakeharness"
         hv.write_text("#!/bin/sh\n[ \"$1\" = --version ] && { echo harness 1; exit 0; }\nsleep 30\n")
         hv.chmod(0o755)
@@ -228,9 +239,9 @@ class Runner(unittest.TestCase):
         self.assertEqual((code, rec), (2, None))
 
     def test_pass_and_fallback(self):
-        code, rec = self.go("--cell", "claude/plain", FAKE_ACK="1", FAKE_NO_SETUP="1")
+        code, rec = self.go("--cell", "claude/plain", FAKE_REPLY="1", FAKE_NO_SETUP="1")
         self.assertEqual(code, 0)
-        self.assertEqual(rec["cells"]["claude/plain"], {"status": "pass", "reason": "recipient acknowledged", "auth": "api-key"})
+        self.assertEqual(rec["cells"]["claude/plain"], {"status": "pass", "reason": "recipient replied with token", "auth": "api-key"})
 
     def test_fail_on_no_ack(self):
         code, rec = self.go("--cell", "claude/plain", "--timeout", "4")
@@ -238,33 +249,116 @@ class Runner(unittest.TestCase):
         self.assertEqual(rec["cells"]["claude/plain"]["status"], "fail")
 
     def test_skip_fails_unless_allowed(self):
-        code, rec = self.go("--cell", "codex/plain", "--cell", "claude/cmux", FAKE_ACK="1")
+        code, rec = self.go("--cell", "codex/plain", "--cell", "claude/cmux", FAKE_REPLY="1")
         self.assertEqual(rec["cells"]["codex/plain"]["status"], "skip")
         self.assertEqual(code, 1)
         code, _ = self.go("--cell", "codex/plain", "--cell", "claude/cmux", "--allow-skip", "codex/plain",
-                          "--allow-skip", "claude/cmux", FAKE_ACK="1")
+                          "--allow-skip", "claude/cmux", FAKE_REPLY="1")
         self.assertEqual(code, 0)
 
     def test_cmux_skip_reason_outside_cmux(self):
         for k in ("CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID"):
             self.env.pop(k, None)
 
-        _, rec = self.go("--cell", "claude/cmux", FAKE_ACK="1")
+        _, rec = self.go("--cell", "claude/cmux", FAKE_REPLY="1")
         self.assertIn("not inside cmux", rec["cells"]["claude/cmux"]["reason"])
 
     def test_tmux_with_fake(self):
-        code, rec = self.go("--cell", "claude/tmux", FAKE_ACK="1")
+        code, rec = self.go("--cell", "claude/tmux", FAKE_REPLY="1")
         self.assertEqual((code, rec["cells"]["claude/tmux"]["status"]), (0, "pass"))
 
     def test_reply_pass(self):
         code, rec = self.go("--cell", "claude/plain", FAKE_REPLY="1")
         self.assertEqual(rec["cells"]["claude/plain"], {"status": "pass", "reason": "recipient replied with token", "auth": "api-key"})
 
-    def test_judge_ignores_subject_and_unacked(self):
-        inbox = json.dumps({"messages": [{"message_id": "M1", "acked_at": None}]})
+    def test_judge_ignores_subject(self):
         back = json.dumps({"messages": [{"from": "r@x", "subject": "Re: tok", "body": "no"}]})
-        self.assertIsNone(matrix.judge(inbox, back, "tok", "M1", "r@x"))
-        self.assertIsNone(matrix.judge("", "", "tok", "M1", "r@x"))
+        self.assertIsNone(matrix.judge(back, "tok", "r@x"))
+        self.assertIsNone(matrix.judge("", "tok", "r@x"))
+
+    def test_owner_inbox_view_is_refused_like_the_real_cli(self):
+        p = subprocess.run([self.env["ANOTHER_MATRIX_BIN_ANOTHER"], "--json", "inbox", "--agent", "x@ROOT"],
+                           env=dict(self.env, ANOTHER_HOME=self.tmp.name), capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("NO_ACTOR", p.stdout)
+
+    def test_setup_none_found_falls_back_to_hook_install(self):
+        code, rec = self.go("--cell", "claude/plain", FAKE_REPLY="1", FAKE_SETUP_NONE="1")
+        self.assertEqual(rec["cells"]["claude/plain"]["status"], "pass", rec)
+        self.assertIn("HOOKINSTALL hook install --client claude", self.log.read_text())
+
+    def test_agy_login_copied_not_linked_and_missing_fails(self):
+        rel = ".gemini/antigravity-cli/antigravity-oauth-token"
+        code, rec = self.go("--cell", "agy/plain", FAKE_REPLY="1")
+        self.assertEqual(rec["cells"]["agy/plain"]["status"], "pass", rec)
+        self.assertNotIn("AGYTOKEN", self.output.getvalue())
+        c = matrix.Cell("agy", "plain", None, self.tmp.name)
+        old = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            c.setup()
+        except RuntimeError:
+            pass  # the fake another may not matter here; the copy happens first
+        finally:
+            os.environ.clear(); os.environ.update(old)
+        f = c.home / rel
+        self.assertTrue(f.is_file() and not f.is_symlink())
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(f.read_text(), "AGYTOKEN")
+        c.close()
+        (Path(self.tmp.name) / rel).unlink()
+        code, rec = self.go("--cell", "agy/plain", FAKE_REPLY="1")
+        self.assertEqual(rec["cells"]["agy/plain"]["status"], "fail")
+        self.assertIn("antigravity-oauth-token is missing", rec["cells"]["agy/plain"]["reason"])
+
+    def test_scratch_env_scrubs_caller_keys_and_launchers_run(self):
+        leak = dict(ANTHROPIC_API_KEY="CALLERKEY", ANTIGRAVITY_CONVERSATION_ID="conv", ANTHROPIC_BASE_URL="u")
+        dump = Path(self.tmp.name) / "dump"
+        h = Path(self.tmp.name) / "dumper"
+        h.write_text(f'#!/bin/sh\n[ "$1" = --version ] && exit 0\n{{ echo "K=$ANTHROPIC_API_KEY"; echo "C=$ANTIGRAVITY_CONVERSATION_ID"; '
+                     f'echo "B=$ANTHROPIC_BASE_URL"; echo "H=$HOME"; }} > {dump}\n')
+        h.chmod(0o755)
+        old = dict(os.environ)
+        os.environ.update(self.env); os.environ.update(leak)
+        os.environ["ANOTHER_MATRIX_BIN_CLAUDE"] = str(h)
+        try:
+            for key, expect in ((None, "K=\n"), (DUMMY_KEY, f"K={DUMMY_KEY}\n")):
+                c = matrix.Cell("claude", "plain", None, self.tmp.name)
+                c.key = key
+                try:
+                    for d in (c.home, c.ahome, c.proj):
+                        d.mkdir(parents=True)
+                    if key:
+                        (c.root / "anthropic-key").write_text(key)
+                    self.assertFalse(any(k in c.scratch_env() for k in leak))
+                    for argv in (c.wrapped([str(h)]), [str(c.shim() / "claude")]):
+                        dump.unlink(missing_ok=True)
+                        subprocess.run(argv, env=dict(os.environ), check=True)
+                        out = dump.read_text()
+                        self.assertIn(expect, out)
+                        self.assertIn("C=\n", out)
+                        self.assertIn("B=\n", out)
+                        self.assertIn(f"H={c.home}", out)
+                finally:
+                    c.close()
+        finally:
+            os.environ.clear(); os.environ.update(old)
+
+    def test_paths_are_resolved(self):
+        real = Path(self.tmp.name) / "real"
+        real.mkdir()
+        link = Path(self.tmp.name) / "link"
+        link.symlink_to(real)
+        c = matrix.Cell("claude", "plain", None, str(link))
+        self.assertEqual(c.proj, c.proj.resolve())
+        c.close()
+
+    def test_failure_text_is_redacted_before_cut(self):
+        c = matrix.Cell("claude", "plain", None, self.tmp.name)
+        c.key = DUMMY_KEY
+        long = "x" * 290 + DUMMY_KEY
+        self.assertNotIn(DUMMY_KEY[:10], c.redact(long)[:400])
+        c.close()
 
     def test_fake_refuses_bare_send(self):
         p = subprocess.run([self.env["ANOTHER_MATRIX_BIN_ANOTHER"], "--json", "send", "--from", "x"],
@@ -273,7 +367,7 @@ class Runner(unittest.TestCase):
         self.assertIn("NO_ACTOR", p.stdout)
 
     def test_herdr_keeps_client_home_and_scratch_env(self):
-        code, rec = self.go("--cell", "claude/herdr", FAKE_ACK="1")
+        code, rec = self.go("--cell", "claude/herdr", FAKE_REPLY="1")
         self.assertEqual(rec["cells"]["claude/herdr"]["status"], "pass", rec)
         lines = self.log.read_text().splitlines()
         self.assertTrue(all(l.startswith(f"HOME={self.tmp.name} ") for l in lines), lines)
@@ -302,7 +396,7 @@ class Runner(unittest.TestCase):
         seen = self.recorder("claude")
         for term in ("plain",):
             seen.unlink(missing_ok=True)
-            code, rec = self.go("--cell", f"claude/{term}", FAKE_ACK="1", FAKE_LIST_DELAY="1")
+            code, rec = self.go("--cell", f"claude/{term}", FAKE_REPLY="1", FAKE_LIST_DELAY="1")
             cell = rec["cells"][f"claude/{term}"]
             self.assertEqual(cell["status"], "pass", rec)
             self.assertEqual(cell["auth"], "api-key")
@@ -331,13 +425,13 @@ class Runner(unittest.TestCase):
         c.close()
 
     def test_herdr_claude_key_not_in_argv(self):
-        code, rec = self.go("--cell", "claude/herdr", FAKE_ACK="1")
+        code, rec = self.go("--cell", "claude/herdr", FAKE_REPLY="1")
         self.assertEqual(rec["cells"]["claude/herdr"]["status"], "pass", rec)
         self.assertNotIn(DUMMY_KEY, self.log.read_text())
 
     def test_codex_scratch_trust(self):
         seen = self.recorder("codex")
-        code, rec = self.go("--cell", "codex/plain", FAKE_ACK="1", FAKE_LIST_DELAY="1")
+        code, rec = self.go("--cell", "codex/plain", FAKE_REPLY="1", FAKE_LIST_DELAY="1")
         cell = rec["cells"]["codex/plain"]
         self.assertEqual(cell["status"], "pass", rec)
         self.assertIn("--dangerously-bypass-hook-trust", cell["notes"])
@@ -350,7 +444,7 @@ class Runner(unittest.TestCase):
         self.assertFalse((Path(self.tmp.name) / ".codex").exists())
 
     def test_cmux_inside_cmux_scrubs_and_closes(self):
-        code, rec = self.go("--cell", "claude/cmux", FAKE_ACK="1", CMUX_SURFACE_ID="s1", CODEX_HOME="/live")
+        code, rec = self.go("--cell", "claude/cmux", FAKE_REPLY="1", CMUX_SURFACE_ID="s1", CODEX_HOME="/live")
         self.assertEqual(rec["cells"]["claude/cmux"]["status"], "pass", rec)
         text = self.log.read_text()
         self.assertIn("new-workspace", text)
@@ -365,7 +459,7 @@ class Runner(unittest.TestCase):
         c.close()
 
     def test_v011_fallback_pass(self):
-        code, rec = self.go("--cell", "claude/plain", FAKE_ACK="1", FAKE_V011="1")
+        code, rec = self.go("--cell", "claude/plain", FAKE_REPLY="1", FAKE_V011="1")
         self.assertEqual(rec["cells"]["claude/plain"]["status"], "pass", rec)
 
     def test_agent_cli_send_needs_credential(self):
@@ -381,15 +475,15 @@ class Runner(unittest.TestCase):
         c.close()
 
     def test_tool_versions_and_roundtrip(self):
+        old = dict(os.environ)
         os.environ.update(self.env)
         try:
             self.assertEqual(matrix.version_of("tmux"), "tmux 3.4")
         finally:
-            for k in self.env:
-                os.environ.pop(k, None)
+            os.environ.clear(); os.environ.update(old)
         for n in ("CODEX",):
             self.env[f"ANOTHER_MATRIX_BIN_{n}"] = self.hv
-        code, rec = self.go(FAKE_ACK="1", CMUX_SURFACE_ID="s1")
+        code, rec = self.go(FAKE_REPLY="1", CMUX_SURFACE_ID="s1")
         self.assertEqual(code, 0, rec)
         self.assertEqual(rec["tools"]["tmux"], "tmux 3.4")
         rec["dirty_tree"] = False
