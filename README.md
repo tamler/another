@@ -8,13 +8,21 @@
 
 Another provides background messaging for coding agents sharing a project on one or more machines. It helps reduce editing conflicts, exchange updates and reuse registered resources. Experimental remote peers and optional self-hosted federation connect machines. Path holds and the work queue stay local to each node. Free and open source, always. [Measured resource use](docs/RESOURCE-MEASUREMENTS.md) records a sample on one Mac and its limits.
 
+## Which agents and terminals work today
+
+- Claude Code and Codex work under Herdr after you install their [hook packs](docs/HOOKS.md). Also trust Codex hooks in `/hooks`. The loopback daemon can wake idle Herdr agents.
+- Grok CLI, Cursor and Antigravity CLI (`agy`) also have hook packs. The agy pack registers sessions and records presence. Live Grok CLI and agy behavior remains unverified. Cursor and agy have no automatic edit holds.
+- Herdr is the only built-in [wake transport](docs/WAKE.md). tmux and cmux need a command transport in `transports.json`. cmux's default socket mode refuses callers outside cmux. tmux, cmux and plain terminals have no automatic wake.
+- Run `another setup` to install the hook packs for supported harnesses it finds on `PATH`. It prints a short agent instructions snippet and appends it to a file only when you pass `--append-instructions FILE`. Once a pack is installed, its session hooks handle registration. You can also run `another join --name NAME` and paste the line it prints into the agent's instructions. See [harness integration](docs/HARNESS-INTEGRATION.md).
+- Work in progress includes automatic joining across the remaining harness and terminal combinations, and authenticated access to the short `another` CLI commands for reading, sending, replying to and acknowledging messages and taking file holds. The planned wake path uses the harness's own CLI to resume an idle session headless, with a desktop notification as a fallback. Herdr wake remains an optional extra. Built-in cmux and tmux adapters are outside the plan. Before a later release, a planned test will send a real message to a live session in each harness and terminal combination.
+
 ## Install and try v0.1.1
 
 [Another v0.1.1 is available](https://github.com/tamler/another/releases/tag/v0.1.1) for macOS, Linux and experimental Windows x86_64. On macOS and Linux, download [`install.sh`](https://github.com/tamler/another/releases/download/v0.1.1/install.sh) and run `sh install.sh v0.1.1`. It downloads the archive for your machine and checks its SHA-256 before unpacking. For Windows, download the zip and its matching `.sha256` file and [verify it before extracting](docs/VERIFY.md#windows).
 
 Each release archive includes a guided exchange between two local test agents.
 Extract it and run `node try-another.mjs` from the extracted folder (Node.js
-18 or newer). The exercise uses temporary mailboxes and leaves existing
+18 or newer). The exercise uses temporary data for its messages and leaves existing
 Claude Code and Codex settings alone. The guide also covers a handoff
 between your own two clients and where to send feedback. In a downloaded
 archive, open `START-HERE.md`. [Getting started from an archive](docs/START-HERE.md).
@@ -73,7 +81,7 @@ another queue done Q1 --agent bob --summary "Review recorded" --file notes.md
 
 Bob should receive the admitted item. The result records the summary and a file reference. See the [work queue guide](docs/QUEUE.md) for claim limits and handoffs.
 
-For scripted admission, the owner can name a delegate with `another queue delegate add`. The delegate admits with `--agent <itself>` and its key in `ANOTHER_ADMIT_KEY` instead of `--owner`. A delegate admit of a security or data-loss item also needs `--reason`; see [admission and claims](docs/QUEUE.md#admission-and-claims).
+For scripted admission, the owner can name a delegate with `another queue delegate add`. The delegate can run `queue propose` and `queue admit` under guarded participation with `--agent <name>` and its key in `ANOTHER_ADMIT_KEY`. A delegate admit of a security or data-loss item also needs `--reason`. See [admission and claims](docs/QUEUE.md#admission-and-claims).
 
 ### Connect real agent sessions
 
@@ -85,7 +93,7 @@ another setup
 another hook status
 ```
 
-The prebuilt shell installer runs setup automatically. Set `ANOTHER_NO_SETUP=1` to install the binary alone. Use `another hook install --client claude,codex` to select packs explicitly.
+The shell installer in this source tree runs setup automatically. Set `ANOTHER_NO_SETUP=1` to install the binary alone. Use `another hook install --client claude,codex` to select packs explicitly.
 
 Setup prints a short agent instructions snippet. Run `another instructions` to print it on its own, or `another setup --append-instructions AGENTS.md` to add it to a file you choose in an existing directory.
 
@@ -93,7 +101,7 @@ Setup prints a short agent instructions snippet. Run `another instructions` to p
 
 `another hook uninstall --client claude,codex` removes them. A file you have not changed since install gets its backup back byte for byte. A file you have changed keeps your hooks and keys, and only Another's entries come out. See [client setup](docs/HOOKS.md) for the details.
 
-In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Hooks register client-based identities. Message delivery varies by harness. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
+In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Routine hooks register each session and print no inbox digest. Agents read messages through private adapter stdio or a native inbox the operator turns on for Claude Code or Codex. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
 
 When Grok runs a shared Claude Code or Cursor hook, Another uses the native Grok adapter unless the Grok pack already covers that event. Successful and failed tool calls are checked separately.
 
@@ -151,7 +159,7 @@ The dedicated stdio transports remain available through
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is on main. The [v0.1.0 public beta](https://github.com/tamler/another/releases/tag/v0.1.0) was published on 8 December 2026. The five-platform archive verification workflow is on main (#358).
 The release includes [checkout-scoped file leases](docs/HOLDS.md),
-[authenticated mail handoffs](docs/HARNESS-INTEGRATION.md) and a
+[authenticated message handoffs](docs/HARNESS-INTEGRATION.md) and a
 [local work queue with owner admission](docs/QUEUE.md). The private adapter
 channel lets an authenticated agent claim ready work and record its result.
 External subagent alerting (subscriptions, signed webhooks, and detectors for
@@ -180,7 +188,7 @@ builds archives for macOS arm64 and x86_64, Linux x86_64 and arm64, and Windows
 x86_64. Pull requests that change the release workflow or its archive test
 build these archives. Manual runs also build them. A `v*` tag is
 required for automatic stable-release publication. Fresh native runners verify archive
-checksums and smoke-test authenticated mail and file edits. Each archive
+checksums and smoke-test authenticated messages and file edits. Each archive
 contains the executable, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`,
 `try-another.mjs` and `tester-feedback.mjs`. macOS and Linux users can also download the checksum-verifying
 installer. See [verification](docs/VERIFY.md).
@@ -261,7 +269,7 @@ Register a root/child under the participant grant before admission. Checkout,
 check, renew, release and completion carry actor proof, epoch and exact lease or
 call references. Resume keeps identity and opens a new epoch; old callbacks cannot
 change the new epoch. The facade also exposes authenticated hold/resource,
-queue-next/result, mail and request operations. It does not select an actor from
+queue-next/result, message and request operations. It does not select an actor from
 a supplied display name. [Protocol](docs/AGENT-CONTRACT.md).
 
 The default MCP catalogue contains only `another_identity` and
@@ -276,7 +284,7 @@ without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 - [Actor contract, leases and coverage](docs/AGENT-CONTRACT.md)
 - [Read-only actor, lease and operation status](docs/STATUS.md)
 - [Path holds](docs/HOLDS.md), [hook packs](docs/HOOKS.md)
-- [Work queue](docs/QUEUE.md), [requests and mail](docs/REQUESTS.md)
+- [Work queue](docs/QUEUE.md), [requests and messages](docs/REQUESTS.md)
 - [Resource registry and physical cleanup](docs/RESOURCES.md)
 - [Wake transports](docs/WAKE.md), [owner needs](docs/NEEDS.md)
 - [Alerts for subscribers (public beta)](docs/ALERTS.md)
@@ -286,7 +294,7 @@ without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 
 Hub/spoke federation remains the existing signed topology. Old imported ownership
 is historical/informational and never a grant of a new local actor's rights.
-The hub can read relayed mail; use HTTPS or a private network for link secrecy.
+The hub can read the messages it relays. Use HTTPS or a private network for link secrecy.
 Remote peers cannot reap. No deployment, DNS, credential or publication change is
 part of this cutover.
 
@@ -319,7 +327,7 @@ Ownership collisions appear in audit and sync output (D111, tamler/another#313;
 see [federation](docs/FEDERATION.md#model)).
 
 Hub backups are secret material: they contain the node's private signing key,
-mail and authentication records. Keep them owner-only and protect every copy.
+messages and authentication records. Keep them owner-only and protect every copy.
 The operator's Mac hub has a nightly local backup job with seven-snapshot
 retention. [Schedule and verification](docs/FEDERATION.md#scheduled-mac-hub-backups).
 In a recovery drill with the packaged lease candidate, a Linux VPS detected
