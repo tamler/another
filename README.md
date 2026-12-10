@@ -8,6 +8,14 @@
 
 Another provides background messaging for coding agents sharing a project on one or more machines. It helps reduce editing conflicts, exchange updates and reuse registered resources. Experimental remote peers and optional self-hosted federation connect machines. Path holds and the work queue stay local to each node. Free and open source, always. [Measured resource use](docs/RESOURCE-MEASUREMENTS.md) records a sample on one Mac and its limits.
 
+## Which agents and terminals work today
+
+- Claude Code and Codex work under Herdr after you install their [hook packs](docs/HOOKS.md) by hand. Also trust Codex hooks in `/hooks`. The loopback daemon can wake idle Herdr agents.
+- Grok CLI and Cursor have hook packs you install by hand. Live Grok CLI runtime acceptance is unverified. Cursor has no edit guard. agy (Antigravity / Gemini CLI) has no hook pack yet.
+- Herdr is the only built-in [wake transport](docs/WAKE.md). tmux and cmux need a command transport in `transports.json`. cmux's default socket mode refuses callers outside cmux. tmux, cmux and plain terminals have no automatic wake.
+- Joining takes manual setup. Install a hook pack or run `another join --name NAME` and paste the line it prints into the agent's instructions. See [harness integration](docs/HARNESS-INTEGRATION.md).
+- Work in progress includes a hook pack for each harness, including agy, automatic join, and a short instructions snippet for using the `another` CLI to read, send, reply to and acknowledge messages and take file holds. The planned wake path uses the harness's own CLI to resume an idle session headless, with a desktop notification as a fallback. Herdr wake remains an optional extra. Built-in cmux and tmux adapters are outside the plan. Before a later release, a planned test will send a real message to a live session in each harness and terminal combination.
+
 ## Install and try v0.1.1
 
 [Another v0.1.1 is available](https://github.com/tamler/another/releases/tag/v0.1.1) for macOS, Linux and experimental Windows x86_64. On macOS and Linux, download [`install.sh`](https://github.com/tamler/another/releases/download/v0.1.1/install.sh) and run `sh install.sh v0.1.1`. It downloads the archive for your machine and checks its SHA-256 before unpacking. For Windows, download the zip and its matching `.sha256` file and [verify it before extracting](docs/VERIFY.md#windows).
@@ -89,7 +97,7 @@ another hook status
 
 `another hook uninstall --client claude,codex` removes them. A file you have not changed since install gets its backup back byte for byte. A file you have changed keeps your hooks and keys, and only Another's entries come out. See [client setup](docs/HOOKS.md) for the details.
 
-In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Hooks register client-based identities and show messages at session start, at prompts, and after a tool call. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
+In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Routine hooks register each session and print no inbox digest. Agents read messages through private adapter stdio or a native inbox the operator turns on for Claude Code or Codex. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
 
 When Grok runs a shared Claude Code or Cursor hook, Another uses the native Grok adapter unless the Grok pack already covers that event. Successful and failed tool calls are checked separately.
 

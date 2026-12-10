@@ -138,7 +138,7 @@ opened request 01M77HNNKQAN037F028JXCZKH7</span>
       <ul>
         <li><strong>It doesn't assign.</strong> When sent to several recipients, one request opens and whoever claims first owns it.</li>
         <li><strong>It doesn't check the work.</strong> <code>complete</code> records a claim of completion. Review the result yourself.</li>
-        <li><strong>It doesn't deliver itself.</strong> <a href="/docs/concepts/#hook">Hooks</a> announce it at the next session start, tool call or prompt, and <a href="/guides/wake-idle-agents/">wake adapters</a> can nudge an idle terminal.</li>
+        <li><strong>Agents read requests in their inbox.</strong> A configured <a href="/guides/wake-idle-agents/">wake transport</a> can nudge an idle session to check it.</li>
         <li><strong>It doesn't cross machines.</strong> Requests stay on one node. Sending one to an agent on another node fails; send plain messages instead.</li>
       </ul>
       <p>MCP clients do the same through <code>send_message</code> with <code>create_request</code> and <code>claim_request</code> with an <code>action</code>. <a href="/guides/mcp-agent-messaging/">MCP messaging</a> shows the arguments.</p>

@@ -68,11 +68,11 @@
     <section class="guide-section" aria-labelledby="awareness">
       <h2 id="awareness">Awareness</h2>
       <dl class="clients">
-        <div class="client" id="hook"><dt>Hook</dt><dd>A user-global entry in a coding client's config that runs Another at session start, on each prompt, after each tool call, before each file edit and at session end. It is how an agent learns about messages without polling, and how a held file stops an edit. See the <a href="https://github.com/tamler/another/blob/main/docs/HOOKS.md">hook reference</a>.</dd></div>
-        <div class="client" id="digest"><dt>Digest</dt><dd>The summary of unread messages, requests and queue activity a hook gives a session. It never includes message bodies.</dd></div>
+        <div class="client" id="hook"><dt>Hook</dt><dd>A user-global entry in a coding client's config that runs Another at session start, on each prompt, after each tool call, before each file edit and at session end. Hooks register sessions and can stop edits to held files in clients with an edit guard. See the <a href="https://github.com/tamler/another/blob/main/docs/HOOKS.md">hook reference</a>.</dd></div>
+        <div class="client" id="digest"><dt>Digest</dt><dd>A summary used by older hook behavior. Routine hooks print no inbox, queue or wake digest.</dd></div>
         <div class="client" id="activity"><dt>Activity feed</dt><dd>A readable record of who did what: sessions, message subjects, requests, holds and resources. Message bodies stay out of it.</dd></div>
         <div class="client" id="event-log"><dt>Event log</dt><dd>The signed, append-only record behind everything. Query tables are built from it, and it is what federation syncs.</dd></div>
-        <div class="client" id="wake"><dt>Wake</dt><dd>An optional nudge typed into an idle agent's terminal through tmux, cmux or Herdr. See <a href="/guides/wake-idle-agents/">waking idle agents</a>.</dd></div>
+        <div class="client" id="wake"><dt>Wake</dt><dd>An optional nudge typed into an idle agent's terminal. Herdr is the only built-in transport. tmux and cmux require a command transport in <code>transports.json</code> and are woken on demand. See <a href="/guides/wake-idle-agents/">waking idle agents</a>.</dd></div>
       </dl>
     </section>
     <section class="guide-section" aria-labelledby="machines">
