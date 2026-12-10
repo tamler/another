@@ -11,6 +11,7 @@ HARNESSES = ("claude", "codex", "grok", "agy")
 TERMINALS = ("herdr", "cmux", "tmux", "plain")
 CELLS = tuple(f"{h}/{t}" for h in HARNESSES for t in TERMINALS)
 WAKE_CELLS = tuple(f"{h}/wake" for h in HARNESSES)
+PASS_REASONS = ("recipient acknowledged", "recipient replied with token")
 
 
 def git(*args):
@@ -24,7 +25,7 @@ def record_path(version, sha):
 
 
 def validate(record, version, sha):
-    if (record["schema"] != 1 or record["kind"] != "live"
+    if (type(record["schema"]) is not int or record["schema"] != 1 or record["kind"] != "live"
             or record["commit"] != sha or record["version"] != version):
         raise ValueError("record schema, kind, commit or version does not match")
     if record["host"]["system"] != "Darwin" or not record["host"]["machine"]:
@@ -33,6 +34,8 @@ def validate(record, version, sha):
     for tool in ("another", "git", *HARNESSES, "herdr", "cmux", "tmux"):
         if not isinstance(versions[tool], str) or not versions[tool].strip():
             raise ValueError(f"missing tool version for {tool}")
+    if version not in versions["another"].split():
+        raise ValueError("record was made with a different another version than the tag")
     if record.get("dirty_tree") is not False:
         raise ValueError("record was made from a dirty tree")
     cells = record["cells"]
@@ -41,13 +44,15 @@ def validate(record, version, sha):
     if set(cells) - set(CELLS) - set(WAKE_CELLS):
         raise ValueError("record has unknown cells")
     for cell in WAKE_CELLS:
-        if cell in cells and cells[cell]["status"] == "fail":
-            raise ValueError(f"{cell} failed")
+        if cell in cells:
+            result = cells[cell]
+            if result["status"] not in ("pass", "skip"):
+                raise ValueError(f"{cell} did not pass or skip")
+            if result["status"] == "pass" and result["reason"] not in PASS_REASONS:
+                raise ValueError(f"{cell} has no valid pass reason")
     for cell in CELLS:
         result = cells[cell]
-        if result["status"] != "pass" or result["reason"] not in (
-            "recipient acknowledged", "recipient replied with token"
-        ):
+        if result["status"] != "pass" or result["reason"] not in PASS_REASONS:
             raise ValueError(f"{cell} has no passing receipt")
 
 
@@ -55,6 +60,7 @@ def check_tag(tag):
     if not tag.startswith("v"):
         raise ValueError("expected a version tag")
     version = tag[1:]
+    record_path(version, "0" * 12)
     tagged = git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
     revisions = git("rev-list", "--parents", "-n", "1", tagged).split()
     if len(revisions) != 2:
@@ -71,7 +77,7 @@ def check_tag(tag):
 
 def check_override(tag, text):
     """An owner override names the tag and a person: `vX.Y.Z by NAME: reason`."""
-    m = re.fullmatch(re.escape(tag) + r" by ([A-Za-z0-9_.-]+): (.{8,})", (text or "").strip())
+    m = re.fullmatch(re.escape(tag) + r" by ([A-Za-z0-9_.-]+): ([^\x00-\x1f\x7f]{8,})", (text or "").strip())
     if not m:
         raise ValueError("override must read: <tag> by <owner>: <reason of 8 or more characters>")
     return m.group(1), m.group(2)

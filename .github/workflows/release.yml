@@ -13,9 +13,6 @@ on:
       - "scripts/e2e-release-archive.py"
       - "scripts/try-another.mjs"
       - "scripts/tester-feedback.mjs"
-      - "scripts/release_gate.py"
-      - "scripts/e2e-harness-matrix.py"
-      - "scripts/test_release_gate.py"
       - "docs/START-HERE.md"
   workflow_dispatch:
 
@@ -226,7 +223,7 @@ jobs:
       - name: Check the committed live matrix record
         env:
           OVERRIDE: ${{ vars.RELEASE_GATE_OVERRIDE }}
-        run: python3 scripts/release_gate.py "$GITHUB_REF_NAME" --override "$OVERRIDE"
+        run: python3 scripts/release_gate.py "$GITHUB_REF_NAME" --override="$OVERRIDE"
 
   publish:
     name: publish GitHub Release

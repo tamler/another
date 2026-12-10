@@ -21,7 +21,7 @@ SHA = "a" * 40
 def record(**over):
     r = {"schema": 1, "kind": "live", "commit": SHA, "version": "1.2.3", "dirty_tree": False,
          "host": {"system": "Darwin", "machine": "arm64"},
-         "tools": {t: "1" for t in ("another", "git", *gate.HARNESSES, "herdr", "cmux", "tmux")},
+         "tools": {t: "1" for t in ("git", *gate.HARNESSES, "herdr", "cmux", "tmux")} | {"another": "another 1.2.3"},
          "cells": {c: {"status": "pass", "reason": "recipient acknowledged"} for c in gate.CELLS}}
     r.update(over)
     return r
@@ -74,20 +74,73 @@ class Checker(unittest.TestCase):
 
 
 FAKE_ANOTHER = r'''#!/usr/bin/env python3
+# Enforces actor authority like the real binary: bare send is NO_ACTOR, threads and inbox need
+# --agent, only a joined actor's credential can send, and the reply shapes match v0.1.1.
 import json, os, sys
-a = [x for x in sys.argv[1:] if x != "--json"]
-st = os.path.join(os.environ["ANOTHER_HOME"], "tok")
-if a[0] == "agent" and a[1] == "list":
-    print(json.dumps({"agents": [{"name": "matrix-sender"}, {"name": "fake-session"}]}))
-elif a[0] == "send":
-    open(st, "w").write(a[a.index("--subject") + 1].split()[-1]); print("{}")
-elif a[0] == "threads":
-    tok = open(st).read() if os.path.exists(st) else "none"
-    print(json.dumps([{"subject": "matrix " + tok, "acked": os.environ.get("FAKE_ACK") == "1"}]))
-elif a[0] == "setup" and os.environ.get("FAKE_NO_SETUP"):
-    sys.exit(2)
-elif a[0] == "--version":
+argv = sys.argv[1:]
+cred = None
+if "--credential" in argv:
+    i = argv.index("--credential"); cred = argv[i + 1]; del argv[i:i + 2]
+a = [x for x in argv if x != "--json"]
+home = os.environ["ANOTHER_HOME"]
+st = os.path.join(home, "state.json")
+db = json.load(open(st)) if os.path.exists(st) else {"actors": {}, "mail": []}
+SESSION = "fake-session@ROOT"
+
+
+def save():
+    json.dump(db, open(st, "w"))
+
+
+def opt(name):
+    return a[a.index(name) + 1] if name in a else None
+
+
+def fail(code, msg):
+    print(json.dumps({"error": {"code": code, "message": msg}})); sys.exit(1)
+
+
+cmd = a[0] if a else ""
+if cmd == "--version":
     print("another 0.0.0")
+elif cmd == "setup":
+    if os.environ.get("FAKE_NO_SETUP"):
+        sys.exit(2)
+elif cmd == "join":
+    addr = opt("--name") + "@ROOT"
+    path = os.path.join(home, "joined-" + opt("--name") + ".json")
+    open(path, "w").write(json.dumps({"actor": addr}))
+    db["actors"][path] = addr; save()
+    print(json.dumps({"actor": {"id": "ID", "name": addr}, "credential_path": path}))
+elif cmd == "agent" and a[1] == "list":
+    rows = [{"name": "ULID" + str(i), "address": x} for i, x in enumerate([SESSION, *db["actors"].values()])]
+    print(json.dumps(rows))
+elif cmd == "send":
+    fail("NO_ACTOR", "names and --agent are not authority")
+elif cmd == "adapter" and a[1] == "call":
+    if not cred or cred not in db["actors"]:
+        fail("error", "credential missing or unknown")
+    op = json.loads(sys.stdin.read())["operation"]
+    if op.get("op") != "send":
+        print("another: invalid adapter request"); sys.exit(1)
+    mid = "M%d" % (len(db["mail"]) + 1)
+    db["mail"].append({"message_id": mid, "from": db["actors"][cred], "to": [op["to"]],
+                       "subject": op["subject"], "body": op["body"], "acked_at": None})
+    save()
+    print(json.dumps({"result": {"projection": {"message_id": mid}}}))
+elif cmd in ("inbox", "threads"):
+    who = opt("--agent")
+    if not who:
+        print("error: --agent required", file=sys.stderr); sys.exit(2)
+    msgs = [dict(m) for m in db["mail"] if who in m["to"]]
+    if who == SESSION:
+        for m in msgs:
+            m["acked_at"] = "2026-01-01T00:00:00Z" if os.environ.get("FAKE_ACK") == "1" else None
+    elif os.environ.get("FAKE_REPLY") == "1" and db["mail"]:
+        m = db["mail"][0]
+        msgs.append({"message_id": "R1", "from": SESSION, "to": [m["from"]], "subject": "matrix " + "x",
+                     "body": m["body"].split()[2].rstrip(":")})
+    print(json.dumps({"agent": who, "messages": msgs}))
 '''
 
 
@@ -101,8 +154,17 @@ class Runner(unittest.TestCase):
             p = b / name; p.write_text(body); p.chmod(p.stat().st_mode | stat.S_IEXEC)
             self.env[f"ANOTHER_MATRIX_BIN_{name.upper()}"] = str(p)
         self.env["ANOTHER_MATRIX_BIN_CODEX"] = str(b / "no-such-codex")
-        for n in ("GROK", "AGY", "HERDR", "CMUX"):
+        self.log = b / "term.log"
+        term = b / "faketerm"
+        term.write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo fake && exit 0\n"
+                        "echo \"HOME=$HOME $*\" >> \"$MATRIX_LOG\"\n"
+                        "echo '{\"workspace_id\":\"w1\",\"pane_id\":\"p1\"}'\n")
+        term.chmod(term.stat().st_mode | stat.S_IEXEC)
+        self.env["MATRIX_LOG"] = str(self.log)
+        for n in ("GROK", "AGY"):
             self.env[f"ANOTHER_MATRIX_BIN_{n}"] = self.env["ANOTHER_MATRIX_BIN_TMUX"]
+        for n in ("HERDR", "CMUX"):
+            self.env[f"ANOTHER_MATRIX_BIN_{n}"] = str(term)
         self.out = str(b / "out")
 
     def tearDown(self):
@@ -146,13 +208,110 @@ class Runner(unittest.TestCase):
     def test_cmux_skip_reason_outside_cmux(self):
         for k in ("CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID"):
             self.env.pop(k, None)
-        
+
         _, rec = self.go("--cell", "claude/cmux", FAKE_ACK="1")
         self.assertIn("not inside cmux", rec["cells"]["claude/cmux"]["reason"])
 
     def test_tmux_with_fake(self):
         code, rec = self.go("--cell", "claude/tmux", FAKE_ACK="1")
         self.assertEqual((code, rec["cells"]["claude/tmux"]["status"]), (0, "pass"))
+
+    def test_reply_pass(self):
+        code, rec = self.go("--cell", "claude/plain", FAKE_REPLY="1")
+        self.assertEqual(rec["cells"]["claude/plain"], {"status": "pass", "reason": "recipient replied with token"})
+
+    def test_judge_ignores_subject_and_unacked(self):
+        inbox = json.dumps({"messages": [{"message_id": "M1", "acked_at": None}]})
+        back = json.dumps({"messages": [{"from": "r@x", "subject": "Re: tok", "body": "no"}]})
+        self.assertIsNone(matrix.judge(inbox, back, "tok", "M1", "r@x"))
+        self.assertIsNone(matrix.judge("", "", "tok", "M1", "r@x"))
+
+    def test_fake_refuses_bare_send(self):
+        p = subprocess.run([self.env["ANOTHER_MATRIX_BIN_ANOTHER"], "--json", "send", "--from", "x"],
+                           env=dict(self.env, ANOTHER_HOME=self.tmp.name), capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("NO_ACTOR", p.stdout)
+
+    def test_herdr_keeps_client_home_and_scratch_env(self):
+        code, rec = self.go("--cell", "claude/herdr", FAKE_ACK="1")
+        self.assertEqual(rec["cells"]["claude/herdr"]["status"], "pass", rec)
+        lines = self.log.read_text().splitlines()
+        self.assertTrue(all(l.startswith(f"HOME={self.tmp.name} ") for l in lines), lines)
+        self.assertTrue(any("workspace create" in l and "--env HOME=" in l and "/home" in l for l in lines))
+        self.assertTrue(any("agent start" in l and "HOME=" in l and "--kind claude" in l for l in lines))
+        self.assertTrue(any("workspace close w1" in l for l in lines))
+
+    def test_cmux_inside_cmux_scrubs_and_closes(self):
+        code, rec = self.go("--cell", "claude/cmux", FAKE_ACK="1", CMUX_SURFACE_ID="s1", CODEX_HOME="/live")
+        self.assertEqual(rec["cells"]["claude/cmux"]["status"], "pass", rec)
+        text = self.log.read_text()
+        self.assertIn("new-workspace", text)
+        self.assertIn("-u CODEX_HOME", text)
+        self.assertIn("-u CMUX_SURFACE_ID", text)
+        self.assertIn("close-workspace --workspace", text)
+
+    def test_wake_skip_does_not_fail_run(self):
+        code, rec = self.go("--cell", "claude/wake")
+        self.assertEqual((code, rec["cells"]["claude/wake"]["status"]), (0, "skip"))
+
+    def test_no_real_home_mode(self):
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                matrix.main(["--real-home", "claude"])
+
+
+class GateCli(unittest.TestCase):
+    def test_validate_hardening(self):
+        cases = []
+        r = record(schema=True); cases.append(r)
+        r = record(); r["tools"]["another"] = "another 0.0.1"; cases.append(r)
+        r = record(); r["cells"]["claude/wake"] = {"status": "timeout", "reason": "x"}; cases.append(r)
+        for c in cases:
+            with self.assertRaises(ValueError):
+                gate.validate(c, "1.2.3", SHA)
+
+    def test_override_rejects_control_chars(self):
+        with self.assertRaises(ValueError):
+            gate.check_override("v1.2.3", "v1.2.3 by jacob: hotfix\rfor data loss")
+
+    def test_cli_override_and_rejection(self):
+        script = str(HERE / "release_gate.py")
+        ok = subprocess.run([sys.executable, script, "v1.2.3", "--override=v1.2.3 by jacob: hotfix for loss"],
+                            capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0)
+        self.assertIn("::warning::", ok.stdout)
+        bad = subprocess.run([sys.executable, script, "v1.2.3", "--override=-bad"], capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Release gate rejected", bad.stderr)
+        bad = subprocess.run([sys.executable, script, "v../x"], capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_tag_rejections(self):
+        with tempfile.TemporaryDirectory() as d:
+            def g(*a):
+                return subprocess.check_output(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@x", *a],
+                                               text=True).strip()
+            g("init", "-q"); g("commit", "-q", "--allow-empty", "-m", "tested")
+            tested = g("rev-parse", "HEAD")
+            path = Path(d) / gate.record_path("1.2.3", tested)
+            path.parent.mkdir()
+            (Path(d) / "rec.json").write_text(json.dumps(record(commit=tested)))
+            os.symlink("../rec.json", path)
+            g("add", "."); g("commit", "-q", "-m", "receipt"); g("tag", "v1.2.3")
+            (Path(d) / "extra").write_text("x")
+            g("checkout", "-q", "-b", "other", tested)
+            path.unlink() if path.exists() else None
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps(record(commit=tested)))
+            (Path(d) / "extra").write_text("x")
+            g("add", "."); g("commit", "-q", "-m", "receipt+extra"); g("tag", "v1.2.3-x")
+            cwd = os.getcwd(); os.chdir(d)
+            try:
+                for tag in ("v1.2.3", "v1.2.3-x"):
+                    with self.assertRaises(ValueError):
+                        gate.check_tag(tag)
+            finally:
+                os.chdir(cwd)
 
 
 if __name__ == "__main__":

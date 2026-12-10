@@ -24,9 +24,9 @@ For each of 16 cells (claude, codex, grok, agy, each in herdr, cmux, tmux and pl
 - plain: a pty.
 - cmux: only when the runner itself runs inside cmux. The cmux socket is cmuxOnly and the runner never changes that setting. Outside cmux the cell is a skip with that reason.
 
-One idle-wake case per harness (`<harness>/wake`) runs when the build has the headless resume wake. Until then it is a skip, and a skip in a wake cell does not block a release; a failure does.
+One idle-wake case per harness (`<harness>/wake`) runs when the build has the headless resume wake. Until then it is a skip, and a skip in a wake cell does not fail the run or block a release; a failure does.
 
-Results are `pass`, `fail` or `skip` with a reason. The exit code is non-zero on any fail, and on any skip unless you name it with `--allow-skip harness/terminal`. A record that allows skips cannot gate a release: `release_gate.py` needs all 16 cells to pass.
+Results are `pass`, `fail` or `skip` with a reason. The exit code is non-zero on any fail, and on any skip outside the wake cells unless you name it with `--allow-skip harness/terminal`. A record that allows skips cannot gate a release: `release_gate.py` needs all 16 cells to pass.
 
 ## Scratch homes and logins
 
@@ -39,7 +39,9 @@ The runner never edits live harness config. Per cell it copies only these login 
 | grok | `.grok/auth.json` |
 | agy | `.gemini/oauth_creds.json`, `.gemini/google_accounts.json` |
 
-A harness that cannot log in from a scratch home (for example one that keeps its login in the macOS keychain) can be run in the real home with `--real-home <harness>`. The runner then refuses to install hooks into the real home unless you also pass `--real-home-install`, and the record lists the harness under `real_home`. Codex still needs its hooks trusted by hand; do that once before the run.
+There is no real-home mode, because it would mean writing hooks into live config. A harness that cannot log in from a scratch home (for example one that keeps its login in the macOS keychain) fails its cell; log it in with a file-based credential for the run instead. The runner removes inherited config and session variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `ANOTHER_*`, `HERDR_*`, `CMUX_*`, `TMUX`) from every scratch environment. The herdr and cmux control commands keep your own environment so they find their config and socket; the harness command itself always runs with the scratch `HOME` and `ANOTHER_HOME`. Codex still needs its hooks trusted by hand; do that once before the run.
+
+The sender is a second joined actor (`another join --name matrix-sender`) that sends with its own credential through `another adapter call`. The runner reads real fields only: the recipient's `acked_at`, or a message from the recipient to the sender whose body carries the token.
 
 ## Record schema (version 1)
 
@@ -49,7 +51,7 @@ A harness that cannot log in from a scratch home (for example one that keeps its
   "commit": "<full sha tested>", "version": "0.1.2", "dirty_tree": false,
   "host": {"system": "Darwin", "machine": "arm64", "release": "..."},
   "tools": {"another": "...", "git": "...", "claude": "...", "codex": "...", "grok": "...", "agy": "...", "herdr": "...", "cmux": "...", "tmux": "..."},
-  "real_home": [], "allowed_skips": [], "finished": "2026-12-11T12:00:00+0800",
+  "allowed_skips": [], "finished": "2026-12-11T12:00:00+0800",
   "cells": {"claude/tmux": {"status": "pass", "reason": "recipient acknowledged"}}
 }
 ```

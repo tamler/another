@@ -8,7 +8,7 @@ Binaries can be replaced for the CI self-test with ANOTHER_MATRIX_BIN_<NAME> (NA
 ANOTHER, CLAUDE, CODEX, GROK, AGY, HERDR, TMUX, CMUX, GIT), see bin().
 """
 import argparse, json, os, platform, pty, re, shlex, shutil, signal, subprocess
-import sys, tempfile, time, uuid
+import select, sys, tempfile, threading, time, uuid
 from pathlib import Path
 
 HARNESSES = ("claude", "codex", "grok", "agy")
@@ -17,16 +17,23 @@ CELLS = tuple(f"{h}/{t}" for h in HARNESSES for t in TERMINALS)
 WAKE_CELLS = tuple(f"{h}/wake" for h in HARNESSES)
 PASS_REASONS = ("recipient acknowledged", "recipient replied with token")
 # Files a harness login needs, copied (never linked) into the scratch HOME. Anything not
-# listed here is not copied. A harness that cannot log in from a scratch HOME needs
-# --real-home <harness>, which runs it in the real home and says so in the record.
+# listed here is not copied. There is no real-home mode: a harness that cannot log in from a
+# scratch HOME (for example a keychain login) fails its cell instead of touching live config.
 LOGIN_FILES = {
     "claude": [".claude.json", ".claude/.credentials.json"],
     "codex": [".codex/auth.json"],
     "grok": [".grok/auth.json"],
     "agy": [".gemini/oauth_creds.json", ".gemini/google_accounts.json"],
 }
+# Removed from every scratch environment: config overrides, actor and session identity,
+# terminal session ids. The cmux and herdr control clients keep the caller's environment.
+SCRUB = {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+         "ANOTHER_CREDENTIAL", "ANOTHER_AGENT", "ANOTHER_HOME", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID",
+         "TMUX", "TMUX_PANE", "CMUX_SOCKET_PASSWORD"}
+SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GROK_", "GEMINI_", "ANOTHER_")
 PROMPT = ("Matrix check. When Another shows you a message that contains the token {token}, "
-          "run `another ack` on it and reply with the token. Then stay idle.")
+          "acknowledge it with the Another tool your hooks describe and reply to the sender "
+          "with the token in the body. Then stay idle.")
 
 
 def bin(name):
@@ -65,39 +72,38 @@ class Cell:
         self.proj = self.root / "proj"
         self.cleanups = []
         self.env = None
+        self.sender = None  # (address, credential path), set by send_and_wait
 
     def setup(self):
         for d in (self.home, self.ahome, self.proj):
             d.mkdir(parents=True)
-        real = self.h in self.args.real_home
-        if real:
-            home = Path(os.path.expanduser("~"))
-        else:
-            home = self.home
-            src = Path(os.path.expanduser("~"))
-            for rel in LOGIN_FILES[self.h]:
-                if (src / rel).is_file():
-                    (home / rel).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src / rel, home / rel)
-        self.env = dict(os.environ, HOME=str(home), ANOTHER_HOME=str(self.ahome))
-        if self.t != "cmux":
-            self.env.pop("CMUX_SOCKET_PASSWORD", None)
-        run([bin("git"), "init", "-q"], cwd=self.proj)
-        run([bin("git"), "-c", "user.name=m", "-c", "user.email=m@x", "commit", "-q",
-             "--allow-empty", "-m", "init"], cwd=self.proj)
+        src = Path(os.path.expanduser("~"))
+        for rel in LOGIN_FILES[self.h]:
+            if (src / rel).is_file():
+                (self.home / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src / rel, self.home / rel)
+        # Scratch HOME and ANOTHER_HOME, with every inherited config, session and terminal
+        # variable removed so nothing can point a scratch install at a live config.
+        self.env = {k: v for k, v in os.environ.items() if k not in SCRUB and not k.startswith(SCRUB_PREFIXES)}
+        self.env.update(HOME=str(self.home), ANOTHER_HOME=str(self.ahome))
+        for argv in (["init", "-q"], ["-c", "user.name=m", "-c", "user.email=m@x", "commit", "-q",
+                                      "--allow-empty", "-m", "init"]):
+            p = run([bin("git"), *argv], cwd=self.proj, env=self.env)
+            if p.returncode != 0:
+                raise RuntimeError(f"git {argv[-1]} failed: {p.stderr.strip()[:200]}")
         self.another("init")
-        self.install_hooks(real)
+        self.install_hooks()
 
-    def another(self, *a, check=True, timeout=60):
-        p = run([bin("another"), *a], env=self.env, cwd=self.proj, timeout=timeout)
+    def another(self, *a, check=True, timeout=60, stdin=None, credential=None):
+        cred = ["--credential", str(credential)] if credential else []
+        p = run([bin("another"), *cred, *a], env=self.env, cwd=self.proj, timeout=timeout, input=stdin)
         if check and p.returncode != 0:
             raise RuntimeError(f"another {' '.join(a)} failed: {(p.stderr or p.stdout).strip()[:300]}")
         return p
 
-    def install_hooks(self, real):
-        if real and not self.args.real_home_install:
-            raise Skip(f"{self.h} runs in the real home; hooks must already be installed "
-                       "(pass --real-home-install to let the runner install them)")
+    def install_hooks(self):
+        # Always the scratch HOME and scratch ANOTHER_HOME: the runner never writes hooks
+        # into a real home. A harness that cannot log in from a scratch HOME fails its cell.
         p = self.another("setup", check=False)
         if p.returncode != 0:
             p = self.another("hook", "install", "--client", self.h, check=False)
@@ -106,43 +112,66 @@ class Cell:
 
     # terminals: each returns after the harness was started; registers its own cleanup
     def launch(self):
-        argv = self.harness_argv()
-        getattr(self, f"launch_{self.t}")(argv)
+        getattr(self, f"launch_{self.t}")(self.harness_argv())
 
     def harness_argv(self):
-        return [bin(self.h), PROMPT.format(token=self.tag)]
+        prompt = PROMPT.format(token=self.tag)
+        if self.h == "agy":
+            return [bin("agy"), "-i", prompt]
+        return [bin(self.h), prompt]
+
+    def wrapped(self, argv):
+        """Run argv in the scratch environment even when a terminal daemon spawns it."""
+        unset = [x for k in sorted(os.environ) if k in SCRUB or k.startswith(SCRUB_PREFIXES) for x in ("-u", k)]
+        return ["env", *unset, f"HOME={self.home}", f"ANOTHER_HOME={self.ahome}", *argv]
 
     def launch_plain(self, argv):
         pid, fd = pty.fork()
         if pid == 0:
-            os.chdir(self.proj)
-            os.execvpe(argv[0], argv, self.env)
-        self.cleanups.append(lambda: (_kill(pid), _close(fd)))
-        self.drain_fd = fd
+            try:
+                os.chdir(self.proj)
+                os.execvpe(argv[0], argv, self.env)
+            finally:
+                os._exit(127)
+        stop = threading.Event()
+
+        def drain():
+            while not stop.is_set():
+                try:
+                    if not select.select([fd], [], [], 0.5)[0]:
+                        continue
+                    if not os.read(fd, 65536):
+                        return
+                except OSError:
+                    return
+        t = threading.Thread(target=drain, daemon=True)
+        t.start()
+        self.cleanups.append(lambda: (stop.set(), _kill(pid), t.join(2), _close(fd)))
 
     def launch_tmux(self, argv):
         sock = f"matrix-{self.tag}"
-        cmd = shlex.join(argv)
         p = run([bin("tmux"), "-L", sock, "new-session", "-d", "-s", "m", "-c", str(self.proj),
-                 "-x", "200", "-y", "50", *[f"-e{k}={self.env[k]}" for k in ("HOME", "ANOTHER_HOME")], cmd],
-                env=self.env)
+                 "-x", "200", "-y", "50", "--", *self.wrapped(argv)], env=self.env)
         if p.returncode != 0:
             raise RuntimeError(f"tmux start failed: {p.stderr.strip()[:200]}")
         self.cleanups.append(lambda: run([bin("tmux"), "-L", sock, "kill-server"], timeout=15))
 
     def launch_cmux(self, argv):
-        if not os.environ.get("CMUX_SURFACE_ID") and not os.environ.get("CMUX_WORKSPACE_ID"):
+        # The cmux client keeps the caller's environment (socket and config discovery);
+        # only the workspace command gets the scratch HOME and ANOTHER_HOME.
+        if not in_cmux():
             raise Skip("runner is not inside cmux; the cmux socket is cmuxOnly and is not changed")
-        p = run([bin("cmux"), "new-workspace", "--cwd", str(self.proj), "--command", shlex.join(argv)],
-                env=self.env)
-        if p.returncode != 0:
-            raise RuntimeError(f"cmux new-workspace failed: {p.stderr.strip()[:200]}")
+        p = run([bin("cmux"), "new-workspace", "--cwd", str(self.proj), "--command",
+                 shlex.join(self.wrapped(argv))])
         ref = p.stdout.strip().split()[-1] if p.stdout.strip() else ""
+        if p.returncode != 0 or not ref:
+            raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()[:200]}")
         self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
 
     def launch_herdr(self, argv):
+        # The herdr client keeps the caller's HOME so it finds its own config.
         p = run([bin("herdr"), "workspace", "create", "--cwd", str(self.proj), "--no-focus",
-                 "--env", f"HOME={self.env['HOME']}", "--env", f"ANOTHER_HOME={self.ahome}"], env=self.env)
+                 "--env", f"HOME={self.home}", "--env", f"ANOTHER_HOME={self.ahome}"])
         if p.returncode != 0:
             raise RuntimeError(f"herdr workspace create failed: {p.stderr.strip()[:200]}")
         ws, pane = find_ids(p.stdout)
@@ -151,35 +180,50 @@ class Cell:
         if not pane:
             raise RuntimeError("herdr did not report a pane id")
         q = run([bin("herdr"), "agent", "start", f"m-{self.tag}", "--kind", self.h, "--pane", pane,
-                 "--", argv[1]], env=self.env)
+                 "--", *self.wrapped(argv)])
         if q.returncode != 0:
             raise RuntimeError(f"herdr agent start failed: {q.stderr.strip()[:200]}")
 
     def find_recipient(self, timeout):
-        """The harness's hook joins it. Wait until a new agent shows up in this scratch home."""
+        """The harness's hook joins it. Wait until a new address shows up in this scratch home."""
         end = time.time() + timeout
         while time.time() < end:
             p = self.another("--json", "agent", "list", check=False)
             if p.returncode == 0:
-                for name in agent_names(p.stdout):
-                    if not name.startswith("matrix-sender"):
-                        return name
+                for addr in agent_addresses(p.stdout):
+                    if not addr.startswith("matrix-sender@"):
+                        return addr
             time.sleep(2)
         raise TimeoutError("harness did not join within the timeout")
 
+    def join_sender(self):
+        """The sender is a joined actor; only its credential may send."""
+        out = json.loads(self.another("--json", "join", "--name", "matrix-sender").stdout)
+        self.sender = (out["actor"]["name"], out["credential_path"])
+
     def send_and_wait(self, recipient, timeout):
-        self.another("agent", "register", "matrix-sender", "--program", "other", "--project", str(self.proj))
-        body = f"matrix token {self.tag}: acknowledge and reply with the token"
-        p = self.another("--json", "send", "--from", "matrix-sender", "--to", recipient,
-                         "--subject", f"matrix {self.tag}", "--body", body, "--ack")
+        self.join_sender()
+        addr, cred = self.sender
+        body = f"matrix token {self.tag}: acknowledge this message and reply with the token"
+        req = {"major": 1, "minor": 0, "request_id": f"matrix-{self.tag}",
+               "operation": {"op": "send", "to": recipient, "subject": f"matrix {self.tag}", "body": body}}
+        p = self.another("adapter", "call", stdin=json.dumps(req), credential=cred)
+        mid = sent_message_id(p.stdout)
+        if not mid:
+            raise RuntimeError("send reply carried no message id")
         end = time.time() + timeout
         while time.time() < end:
-            q = self.another("--json", "threads", check=False)
-            verdict = judge(q.stdout, self.tag, p.stdout) if q.returncode == 0 else None
+            verdict = self.judge(recipient, mid)
             if verdict:
                 return verdict
             time.sleep(3)
         raise TimeoutError(f"no acknowledgement of token {self.tag} within {timeout}s")
+
+    def judge(self, recipient, mid):
+        inbox = self.another("--json", "inbox", "--agent", recipient, check=False)
+        back = self.another("--json", "inbox", "--agent", self.sender[0], check=False)
+        return judge(inbox.stdout if inbox.returncode == 0 else "",
+                     back.stdout if back.returncode == 0 else "", self.tag, mid, recipient)
 
     def close(self):
         for fn in reversed(self.cleanups):
@@ -190,14 +234,25 @@ class Cell:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
+def in_cmux():
+    return bool(os.environ.get("CMUX_SURFACE_ID") or os.environ.get("CMUX_WORKSPACE_ID"))
+
+
 def _kill(pid):
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
-            os.kill(pid, sig)
-            time.sleep(0.5)
-            os.waitpid(pid, os.WNOHANG)
+            os.killpg(pid, sig)
         except OSError:
-            return
+            pass
+        end = time.time() + 2
+        while time.time() < end:
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+            except OSError:
+                return
+            if done:
+                return
+            time.sleep(0.1)
 
 
 def _close(fd):
@@ -228,38 +283,51 @@ def find_ids(text):
     return found.get("workspace_id"), found.get("pane_id")
 
 
-def agent_names(text):
+def agent_addresses(text):
+    """Contract actors have a ULID in `name` and `<label>@<root>` in `address`."""
     try:
-        data = json.loads(text)
+        rows = json.loads(text)
     except ValueError:
         return []
-    rows = data.get("agents", data) if isinstance(data, dict) else data
-    return [r["name"] for r in rows if isinstance(r, dict) and isinstance(r.get("name"), str)]
+    if isinstance(rows, dict):
+        rows = rows.get("agents", [])
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, dict):
+            a = r.get("address") or r.get("name")
+            if isinstance(a, str):
+                out.append(a)
+    return out
 
 
-def judge(threads_json, token, sent_json):
-    """Pass reason when a recipient message carries the token, or the send is acknowledged."""
+def sent_message_id(text):
     try:
-        data = json.loads(threads_json)
-    except ValueError:
+        return json.loads(text)["result"]["projection"]["message_id"]
+    except (ValueError, KeyError, TypeError):
         return None
-    hit = []
 
-    def walk(o):
-        if isinstance(o, dict):
-            if token in json.dumps(o) and str(o.get("from", "")).split("@")[0] not in ("", "matrix-sender") \
-                    and any(token in str(v) for v in o.values()):
-                hit.append("recipient replied with token")
-            if token in json.dumps(o) and (o.get("acked") is True or o.get("acknowledged") is True
-                                           or o.get("ack_state") in ("acked", "acknowledged")):
-                hit.append("recipient acknowledged")
-            for v in o.values():
-                walk(v)
-        elif isinstance(o, list):
-            for v in o:
-                walk(v)
-    walk(data)
-    return hit[0] if hit else None
+
+def judge(recipient_inbox, sender_inbox, token, mid, recipient):
+    """Pass reason from real fields only.
+
+    recipient acknowledged: the recipient's inbox row for our message has acked_at set.
+    recipient replied with token: the sender's inbox holds a message from the recipient
+    whose body (not subject) carries the token.
+    """
+    def messages(text):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return []
+        rows = data.get("messages") if isinstance(data, dict) else None
+        return [m for m in rows or [] if isinstance(m, dict)]
+    for m in messages(recipient_inbox):
+        if m.get("message_id") == mid and m.get("acked_at"):
+            return "recipient acknowledged"
+    for m in messages(sender_inbox):
+        if m.get("from") == recipient and token in str(m.get("body", "")):
+            return "recipient replied with token"
+    return None
 
 
 def run_cell(name, args, base):
@@ -270,9 +338,9 @@ def run_cell(name, args, base):
             raise Skip(f"{h} is not installed")
         if t != "plain" and not shutil.which(bin(t)):
             raise Skip(f"{t} is not installed")
-        c.setup()
-        if t == "cmux" and not (os.environ.get("CMUX_SURFACE_ID") or os.environ.get("CMUX_WORKSPACE_ID")):
+        if t == "cmux" and not in_cmux():
             raise Skip("runner is not inside cmux; the cmux socket is cmuxOnly and is not changed")
+        c.setup()
         c.launch()
         recipient = c.find_recipient(args.timeout)
         reason = c.send_and_wait(recipient, args.timeout)
@@ -307,7 +375,10 @@ def run_wake(name, args, base):
 
 
 def git_out(*a):
-    return run([bin("git"), *a], timeout=30).stdout.strip()
+    p = run([bin("git"), *a], timeout=30)
+    if p.returncode != 0:
+        raise RuntimeError(f"git {' '.join(a)} failed: {p.stderr.strip()[:200]}")
+    return p.stdout.strip()
 
 
 def cargo_version(root):
@@ -320,10 +391,6 @@ def main(argv=None):
     ap.add_argument("--cell", action="append", help="run only this cell (repeatable), e.g. claude/tmux")
     ap.add_argument("--allow-skip", action="append", default=[], metavar="CELL",
                     help="a skip in this cell does not fail the run (repeatable; 'harness/terminal')")
-    ap.add_argument("--real-home", action="append", default=[], choices=HARNESSES,
-                    help="run this harness in the real HOME because it cannot log in from a scratch one")
-    ap.add_argument("--real-home-install", action="store_true",
-                    help="with --real-home, let the runner install hooks in the real home")
     ap.add_argument("--timeout", type=int, default=240, help="seconds to join and to be acknowledged")
     ap.add_argument("--out-dir", default="release-gate")
     ap.add_argument("--version")
@@ -349,7 +416,8 @@ def main(argv=None):
     results = {}
     try:
         for name in cells:
-            results[name] = run_cell(name, args, base)
+            runner = run_wake if name.endswith("/wake") else run_cell
+            results[name] = runner(name, args, base)
             print(f"{name}: {results[name]['status']} ({results[name]['reason']})", flush=True)
         for name in wakes:
             results[name] = run_wake(name, args, base)
@@ -360,7 +428,7 @@ def main(argv=None):
     record = {
         "schema": 1, "kind": "live", "commit": sha, "version": version, "dirty_tree": dirty,
         "host": {"system": platform.system(), "machine": platform.machine(), "release": platform.release()},
-        "tools": tools, "real_home": sorted(args.real_home),
+        "tools": tools,
         "allowed_skips": sorted(args.allow_skip),
         "finished": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "cells": results,
     }
@@ -370,7 +438,8 @@ def main(argv=None):
     path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     print(f"record: {path}")
     bad = [n for n, r in results.items()
-           if r["status"] == "fail" or (r["status"] == "skip" and n not in args.allow_skip)]
+           if r["status"] == "fail"
+           or (r["status"] == "skip" and n not in args.allow_skip and not n.endswith("/wake"))]
     if bad:
         print("not passing: " + ", ".join(bad), file=sys.stderr)
     return 1 if bad else 0
