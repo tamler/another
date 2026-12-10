@@ -44,18 +44,18 @@
     </section>
     <section class="guide-section" aria-labelledby="target">
       <h2 id="target">Point an agent at its pane</h2>
-      <p>This assumes the agent runs in tmux and you've added the <a href="https://github.com/tamler/another/blob/main/docs/WAKE.md#command-transports">tmux command transport</a> to <code>$ANOTHER_HOME/transports.json</code>. Inside that pane, tmux sets <code>TMUX_PANE</code>; from elsewhere, <code>tmux list-panes -a</code> shows pane IDs. The agent <code>codex@shop</code> and the pane <code>%3</code> are examples, so use your own.</p>
-      <pre class="code-block shell" tabindex="0" aria-label="Store a wake target"><code>another wake set --agent codex@shop --via tmux --target %3
+      <p>This assumes the agent runs in tmux and you've added the <a href="https://github.com/tamler/another/blob/main/docs/WAKE.md#command-transports">tmux command transport</a> to <code>$ANOTHER_HOME/transports.json</code>. Inside that pane, tmux sets <code>TMUX_PANE</code>; from elsewhere, <code>tmux list-panes -a</code> shows pane IDs. These commands use the legacy operator wake path. Replace <code>codex@shop</code> with your legacy agent's address and <code>%3</code> with its pane ID.</p>
+      <pre class="code-block shell" tabindex="0" aria-label="Store a wake target"><code>another --unguarded-repair wake set --agent codex@shop --via tmux --target %3
 another wake list</code></pre>
-      <p>Session hooks inside tmux or cmux record the pane only after you configure that command transport in <code>transports.json</code>. A target you set by hand takes precedence. If you've <a href="/docs/getting-started/">installed hooks</a> and started the session in tmux, check <code>another wake list</code> first; it may already be there.</p>
+      <p>Set the target with <code>wake set</code> as shown above. Installed hooks do not capture tmux or cmux panes.</p>
     </section>
     <section class="guide-section" aria-labelledby="send">
       <h2 id="send">Preview, then send</h2>
-      <pre class="code-block shell" tabindex="0" aria-label="Preview and send a wake"><code>another wake --agent codex@shop --dry-run
-another wake --agent codex@shop</code></pre>
+      <pre class="code-block shell" tabindex="0" aria-label="Preview and send a wake"><code>another --unguarded-repair wake --agent codex@shop --dry-run
+another --unguarded-repair wake --agent codex@shop</code></pre>
       <p><code>--dry-run</code> prints the exact tmux commands. The real command types a one-line summary into the pane and presses Enter: counts, up to three subjects and the commands to read them. It never includes message bodies. An agent with nothing unread and no requests waiting on it is skipped unless you pass <code>--force</code>. Waiting requests include open and stale ones addressed to it, and ones it has claimed.</p>
-      <pre class="code-block shell" tabindex="0" aria-label="Wake every agent with waiting messages"><code>another wake --all</code></pre>
-      <p><code>--all</code> wakes each agent that has a stored target and something waiting. That is what you would put in a cron job, since Another has no scheduler of its own.</p>
+      <pre class="code-block shell" tabindex="0" aria-label="Run one Herdr wake pass"><code>another --unguarded-repair wake --all</code></pre>
+      <p><code>--all</code> runs one wake pass for eligible idle Herdr sessions recorded by hooks that have unannounced mail. It skips hand-set targets and command transports such as tmux and cmux. You can schedule this Herdr wake pass with cron if the daemon is absent.</p>
     </section>
     <section class="guide-section" aria-labelledby="limits">
       <h2 id="limits">Limits to plan around</h2>

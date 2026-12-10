@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Run multiple Claude Code sessions in one repo - Another</title>
-  <meta name="description" content="Two Claude Code sessions in one repository share one Another identity by default. Ending either releases both sessions' holds. Give each its own name.">
+  <meta name="description" content="Native hooks give each Claude Code root session its own identity. The guide also records how project-based identities worked in older builds.">
   <link rel="canonical" href="https://toanother.one/guides/multiple-claude-code-sessions/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Another">
   <meta property="og:title" content="Run multiple Claude Code sessions in one repo - Another">
-  <meta property="og:description" content="Two Claude Code sessions in one repository share one Another identity by default. Ending either releases both sessions' holds. Give each its own name.">
+  <meta property="og:description" content="Native hooks give each Claude Code root session its own identity. The guide also records how project-based identities worked in older builds.">
   <meta property="og:url" content="https://toanother.one/guides/multiple-claude-code-sessions/">
   <meta property="og:image" content="https://toanother.one/og.png">
   <meta property="og:image:width" content="1200">
@@ -18,10 +18,10 @@
   <meta property="og:image:alt" content="Another. Many agents, one project.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Run multiple Claude Code sessions in one repo - Another">
-  <meta name="twitter:description" content="Two Claude Code sessions in one repository share one Another identity by default. Ending either releases both sessions' holds. Give each its own name.">
+  <meta name="twitter:description" content="Native hooks give each Claude Code root session its own identity. The guide also records how project-based identities worked in older builds.">
   <meta name="twitter:image" content="https://toanother.one/twitter.png">
   <meta name="twitter:image:alt" content="Another. Many agents, one project.">
-  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Multiple Claude Code sessions, one repository","description":"Two Claude Code sessions in one repository share one Another identity by default. Ending either releases both sessions' holds. Give each its own name.","url":"https://toanother.one/guides/multiple-claude-code-sessions/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Guides","item":"https://toanother.one/guides/"},{"@type":"ListItem","position":3,"name":"Multiple Claude Code sessions","item":"https://toanother.one/guides/multiple-claude-code-sessions/"}]}]}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Multiple Claude Code sessions, one repository","description":"Native hooks give each Claude Code root session its own identity. The guide also records how project-based identities worked in older builds.","url":"https://toanother.one/guides/multiple-claude-code-sessions/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Guides","item":"https://toanother.one/guides/"},{"@type":"ListItem","position":3,"name":"Multiple Claude Code sessions","item":"https://toanother.one/guides/multiple-claude-code-sessions/"}]}]}</script>
   <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
@@ -36,11 +36,11 @@
     <nav aria-label="Main"><a href="/docs/getting-started/">Get started</a> <a href="/docs/">Docs</a> <a href="/guides/">Guides</a> <a href="/compare/">Compare</a> <a href="/changelog/">Changelog</a></nav>
   </header>
   <main class="wrap" id="main" tabindex="-1">
-    <div class="guide-hero"><h1>Multiple Claude Code sessions, one repository</h1><p class="definition">Running the same client in parallel takes one extra step: by default, Another can't tell the sessions apart.</p><nav class="guide-nav" aria-label="Setup guides"><a href="/docs/getting-started/">Getting started</a> <a href="/docs/install/">Install</a> <a href="/docs/concepts/#agent">What is an agent?</a></nav></div>
+    <div class="guide-hero"><h1>Multiple Claude Code sessions, one repository</h1><p class="definition">Native hooks give each Claude Code root session its own identity, even in the same checkout.</p><nav class="guide-nav" aria-label="Setup guides"><a href="/docs/getting-started/">Getting started</a> <a href="/docs/install/">Install</a> <a href="/docs/concepts/#agent">What is an agent?</a></nav></div>
     <section class="guide-section" aria-labelledby="catch">
       <h2 id="catch">How older clients shared an identity</h2>
       <p>The name-based walkthrough below records an older build. For current setup, use the <a href="/guides/claude-code-codex/">native inbox guide</a> to pair each root session separately. Routine hooks print no inbox digest.</p>
-      <p>A session hook acts as the client name within its project, so two Claude Code sessions started in the same checkout are both <code>claude@shop</code>. The same rule applies to Codex, Grok CLI and Cursor. Sharing an identity has three effects:</p>
+      <p>In the recorded build, hooks used the client name within its project, so two Claude Code sessions in the same checkout were both <code>claude@shop</code>. That setup had three effects:</p>
       <ul>
         <li><strong>Holds don't separate them.</strong> A hold conflicts with other agents, so one session's check passes against the other's hold, overlapping acquires both succeed, and the edit hook lets each session edit the files the other is in.</li>
         <li><strong>The first session to end ends the agent.</strong> Its session-end hook releases every hold, including any the other session took, and marks <code>claude@shop</code> offline until the other session's next prompt.</li>
@@ -48,16 +48,16 @@
       </ul>
     </section>
     <section class="guide-section" aria-labelledby="names">
-      <h2 id="names">Give each session its own name</h2>
-      <p>Register one identity per session, from the root of the repository. The names here are examples; pick ones that describe the work. Each line prints the agent's full address, such as <code>parser@shop</code> in a project with the slug <code>shop</code>, and the rest of this page uses those addresses.</p>
+      <h2 id="names">How older builds used registered names</h2>
+      <p>The older setup registered one identity per session from the root of the repository. The names here are examples; pick ones that describe the work. Each line prints the agent's full address, such as <code>parser@shop</code> in a project with the slug <code>shop</code>, and the rest of this page uses those addresses.</p>
       <pre class="code-block shell" tabindex="0" aria-label="Register two identities for one client"><code>another init
 another agent register parser --program claude --project .
 another agent register ui --program claude --project .</code></pre>
-      <p>Then start each session with its name in the environment. Run these in separate terminals:</p>
+      <p>The older setup then passed each name in the session environment:</p>
       <pre class="code-block shell" tabindex="0" aria-label="Start two sessions with distinct identities"><code>ANOTHER_AGENT=parser@shop claude
 ANOTHER_AGENT=ui@shop claude</code></pre>
-      <p>Hooks use that name in place of the default. The agent has to be registered first. A bare name such as <code>parser</code> stops resolving once another project registers the same name. In the older build, an unknown or ambiguous name prevented the hook from resolving the agent. In the recorded build, the first line of the session-start digest named the identity, such as <code>parser@shop</code>.</p>
-      <p>MCP tools take the identity as an argument, so a session passes its own name, such as <code>{"agent": "parser@shop"}</code> to <code>fetch_inbox</code>. <a href="/guides/mcp-agent-messaging/">MCP messaging</a> lists the arguments.</p>
+      <p>In this walkthrough, hooks used the registered name in place of the default. A bare name such as <code>parser</code> stops resolving once another project registers the same name. In the older build, an unknown or ambiguous name prevented the hook from resolving the agent. In the recorded build, the first line of the session-start digest named the identity, such as <code>parser@shop</code>.</p>
+      <p>The older MCP tools took the identity as an argument, so a session passed its own name, such as <code>{"agent": "parser@shop"}</code> to <code>fetch_inbox</code>. <a href="/guides/mcp-agent-messaging/">MCP messaging</a> lists the arguments.</p>
     </section>
     <section class="guide-section" aria-labelledby="coordinate">
       <h2 id="coordinate">Messages and holds between the two</h2>
@@ -70,7 +70,7 @@ another hold check --agent ui@shop --project . 'src/parser/lex.rs'</code></pre>
     </section>
     <section class="guide-section" aria-labelledby="worktrees">
       <h2 id="worktrees">Or use a worktree per session</h2>
-      <p>Sessions in separate <a href="/guides/git-worktrees/">git worktrees</a> get separate names without <code>ANOTHER_AGENT</code>, such as <code>claude@shop</code> and <code>claude@shop-ui</code>, because each worktree is its own project. They also get separate files, and holds do not block across worktrees: each worktree is its own checkout. Use this when you want isolation. <code>another holds</code> still lists holds from other worktrees and marks them as <q>other checkout</q>.</p>
+      <p>Native hooks mint separate root-session addresses in the same checkout or in different <a href="/guides/git-worktrees/">git worktrees</a>. They also get separate files, and holds do not block across worktrees: each worktree is its own checkout. Use this when you want isolation. <code>another holds</code> still lists holds from other worktrees and marks them as <q>other checkout</q>.</p>
     </section>
     <section class="guide-section" aria-labelledby="ambiguous">
       <h2 id="ambiguous">When a bare name stops resolving</h2>
@@ -91,7 +91,7 @@ codex@shop               codex     active   last seen 2026-11-12T09:39:52.222Z</
    new  2026-11-12T09:39:52.261Z  claude@shop      Review the invoice parser  [01M77J1FT561NTTVYQPS8FBM9S]</span>
 <span class="command">$ another inbox --agent codex@shop</span>
 <span class="output">codex@shop: 0 unread (0 urgent), 0 awaiting ack, 0 request(s)</span></code></pre>
-      <p>Set <code>ANOTHER_AGENT</code> to the full address and the flags can stay off. The installed hooks already act as <code>client@project</code>, so two sessions in two repositories never collide on their own; the bare name is what a person or a script types. <code>name@project</code> names a project on this node. An agent on a paired node needs <code>name@project@node</code>; the project part alone does not pick between two nodes that both have a <code>codex@shop</code>.</p>
+      <p>The recorded commands accepted the full address through <code>ANOTHER_AGENT</code>. Current native hooks mint addresses such as <code>claude@&lt;generated-id&gt;</code> for each root session. <code>name@project</code> names a project on this node. An agent on a paired node needs <code>name@project@node</code>; the project part alone does not pick between two nodes that both have a <code>codex@shop</code>.</p>
     </section>
     <section class="guide-section" aria-labelledby="tested">
       <h2 id="tested">What this page rests on</h2>

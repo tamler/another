@@ -135,7 +135,7 @@ Agents read messages through their own inbox channels. Routine hooks print no in
 5. Only after Herdr has answered, and in one transaction, it reads the session's row again, reserves it for this wake and claims the message. If another delivery path already claimed the message, no prompt is sent. A stop or a wake that another pass recorded meanwhile is seen, so two passes that overlap (two daemons on one home, or `another wake --all` beside the daemon) do not both type into one pane.
 6. It runs `herdr agent prompt` and records the outcome as a `transport.wake` event and on the session row, in one transaction with the claim.
 
-A wake has seven possible outcomes ([WAKE.md](WAKE.md#what-a-wake-can-end-as)). `started` and `unconfirmed` keep the claim. Every other outcome gives the claim back, and the message stays available in the inbox. A wake that was delivered but did not start work (`not_started`), or whose answer could not be read (`unknown`), is a recorded failure and **stops** that session: a line that was or may have been typed is never typed again by the daemon. A session that could not be reached at all (`undelivered`) is tried once a minute, and after three in a row once per 10 minutes.
+A wake has seven possible outcomes ([WAKE.md](WAKE.md#what-a-wake-can-end-as)). `started` and `unconfirmed` keep the claim. Every other outcome releases the announcement claim, making the unread message eligible for another announcement or wake. Keeping or releasing the claim leaves inbox access unchanged. A wake that was delivered but did not start work (`not_started`), or whose answer could not be read (`unknown`), is a recorded failure and **stops** that session: a line that was or may have been typed is never typed again by the daemon. A session that could not be reached at all (`undelivered`) is tried once a minute, and after three in a row once per 10 minutes.
 
 The gap after a wake is 60 seconds per session, not per agent name: after a claim was given back, another idle session of the same agent may be woken for the same message inside that minute, so one message is typed at most once per session.
 
@@ -161,7 +161,7 @@ Like the sweep and the wake, alerts run only on a loopback server without `--aut
 
 ## Session rows and wake targets
 
-A hook that runs inside Herdr (`$HERDR_PANE_ID`), or inside a command transport (the variable its `capture_env` names, such as `$TMUX_PANE`), gives its session a row; the session-end hook deletes it. When multiplexers are nested, the transport whose name is `$TERM_PROGRAM` wins, else Herdr, else the first in the order `transports.json` lists them. A hook no longer stores a pane as the agent's wake target. To drop what sessions that never ended cleanly left behind:
+In explicit legacy repair, a hook that runs inside Herdr (`$HERDR_PANE_ID`), or inside a command transport (the variable its `capture_env` names, such as `$TMUX_PANE`), gives its session a row; the session-end hook deletes it. When multiplexers are nested, the transport whose name is `$TERM_PROGRAM` wins, else Herdr, else the first in the order `transports.json` lists them. A hook no longer stores a pane as the agent's wake target. To drop what sessions that never ended cleanly left behind:
 
 ```bash
 another wake prune --dry-run
@@ -191,7 +191,7 @@ An event id that is not in this node's log is refused with `unknown event id "<i
 |---|---|
 | Edits stopped by a hold, and distinct collisions (agent, holder, path) | `hold.blocked` events, written by the edit guard with both identities, the paths and the projects |
 | Holds taken by the edit hook | `hold.acquired` events marked `auto` |
-| Mid-task notices, notices at a prompt | `push.notified` events, with the message ids announced |
+| Legacy repair notices after a tool call or at a prompt | `push.notified` events, with the message ids announced |
 | Herdr wakes sent and failed | `transport.wake` events written by the daemon, with the agent, session, pane, outcome and message ids. Outcome `started` counts as sent; `not_started`, `undelivered` and `unknown` count as failed; the other outcomes count as neither. Wakes by hand and by `another wake --all` are not counted. `push.woke` events from earlier builds still count. |
 | Messages pushed, and how many were then read, acknowledged or answered | Pushed message ids, checked against later reads, acknowledgements and replies by the same agent |
 | Requests created, claimed and completed | `request.*` events |

@@ -30,9 +30,9 @@ Handoff I actually use: `another send --from alice --to bob --subject "Review th
 
 Both agents were about to start a model server on the same port. One runs `another resource register`. The other borrows it. `another reap` does nothing until I pass `--confirm`, and a remote peer cannot reap.
 
-### 6. The hook I forgot
+### 6. Install and trust the hooks
 
-Unread messages sat there until the hook existed. `another hook install --client all` backs up the client config and leaves other hooks alone. In Codex you still open `/hooks` and trust them. I forgot that once.
+Install the hook pack before relying on the edit guard. `another hook install --client all` backs up the client config and leaves other hooks alone. In Codex you still open `/hooks` and trust them.
 
 ### 7. Hosted clients
 
