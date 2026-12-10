@@ -81,7 +81,10 @@ argv = sys.argv[1:]
 cred = None
 if "--credential" in argv:
     i = argv.index("--credential"); cred = argv[i + 1]; del argv[i:i + 2]
+envcred = os.environ.get("ANOTHER_CREDENTIAL")
 a = [x for x in argv if x != "--json"]
+if sys.argv[1:] == ["--version"]:
+    print("another 0.0.0"); sys.exit(0)
 home = os.environ["ANOTHER_HOME"]
 st = os.path.join(home, "state.json")
 db = json.load(open(st)) if os.path.exists(st) else {"actors": {}, "mail": []}
@@ -116,7 +119,17 @@ elif cmd == "agent" and a[1] == "list":
     rows = [{"name": "ULID" + str(i), "address": x} for i, x in enumerate([SESSION, *db["actors"].values()])]
     print(json.dumps(rows))
 elif cmd == "send":
-    fail("NO_ACTOR", "names and --agent are not authority")
+    # agent CLI: authority is ANOTHER_CREDENTIAL only; v0.1.1 has no such command
+    if os.environ.get("FAKE_V011"):
+        print("error: unrecognized subcommand 'send'", file=sys.stderr); sys.exit(2)
+    if not envcred or envcred not in db["actors"]:
+        fail("NO_ACTOR", "names and --agent are not authority")
+    to, subject, body = a[1:4]
+    mid = "M%d" % (len(db["mail"]) + 1)
+    db["mail"].append({"message_id": mid, "from": db["actors"][envcred], "to": [to],
+                       "subject": subject, "body": body, "acked_at": None})
+    save()
+    print(json.dumps({"message_id": mid}))
 elif cmd == "adapter" and a[1] == "call":
     if not cred or cred not in db["actors"]:
         fail("error", "credential missing or unknown")
@@ -130,6 +143,12 @@ elif cmd == "adapter" and a[1] == "call":
     print(json.dumps({"result": {"projection": {"message_id": mid}}}))
 elif cmd in ("inbox", "threads"):
     who = opt("--agent")
+    if not who and cmd == "inbox" and envcred in db["actors"] and not os.environ.get("FAKE_V011"):
+        # agent CLI inbox of the credential's own actor: id/from/subject/preview rows
+        me = db["actors"][envcred]
+        rows = [{"id": "R1", "from": SESSION, "subject": "Re", "preview": m["body"].split()[2].rstrip(":"),
+                 "age_seconds": 1} for m in db["mail"] if m["from"] == me and os.environ.get("FAKE_REPLY") == "1"]
+        print(json.dumps({"messages": rows})); sys.exit(0)
     if not who:
         print("error: --agent required", file=sys.stderr); sys.exit(2)
     msgs = [dict(m) for m in db["mail"] if who in m["to"]]
@@ -144,13 +163,21 @@ elif cmd in ("inbox", "threads"):
 '''
 
 
+# Strict like the real tmux: -V is the version flag, --version is a usage error.
+FAKE_TMUX = """#!/bin/sh
+[ "$1" = --version ] && { echo "usage: tmux [-2CDlNuVv]" >&2; exit 1; }
+[ "$1" = -V ] && { echo "tmux 3.4"; exit 0; }
+exit 0
+"""
+
+
 class Runner(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         b = Path(self.tmp.name)
         self.env = dict(os.environ, ANOTHER_MATRIX_LIVE="1", HOME=str(b))
-        for name, body in (("another", FAKE_ANOTHER), ("claude", "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nsleep 30\n"),
-                           ("tmux", "#!/bin/sh\nexit 0\n")):
+        for name, body in (("another", FAKE_ANOTHER), ("claude", "#!/bin/sh\n[ \"$1\" = --version ] && { echo claude 1; exit 0; }\nsleep 30\n"),
+                           ("tmux", FAKE_TMUX)):
             p = b / name; p.write_text(body); p.chmod(p.stat().st_mode | stat.S_IEXEC)
             self.env[f"ANOTHER_MATRIX_BIN_{name.upper()}"] = str(p)
         self.env["ANOTHER_MATRIX_BIN_CODEX"] = str(b / "no-such-codex")
@@ -158,11 +185,17 @@ class Runner(unittest.TestCase):
         term = b / "faketerm"
         term.write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo fake && exit 0\n"
                         "echo \"HOME=$HOME $*\" >> \"$MATRIX_LOG\"\n"
+                        # herdr: args after -- are native harness args, never a wrapper command
+                        "case \"$*\" in *\" -- env \"*) echo 'native args must not be a wrapper' >&2; exit 1;; esac\n"
                         "echo '{\"workspace_id\":\"w1\",\"pane_id\":\"p1\"}'\n")
         term.chmod(term.stat().st_mode | stat.S_IEXEC)
         self.env["MATRIX_LOG"] = str(self.log)
+        hv = b / "fakeharness"
+        hv.write_text("#!/bin/sh\n[ \"$1\" = --version ] && { echo harness 1; exit 0; }\nsleep 30\n")
+        hv.chmod(0o755)
+        self.hv = str(hv)
         for n in ("GROK", "AGY"):
-            self.env[f"ANOTHER_MATRIX_BIN_{n}"] = self.env["ANOTHER_MATRIX_BIN_TMUX"]
+            self.env[f"ANOTHER_MATRIX_BIN_{n}"] = self.hv
         for n in ("HERDR", "CMUX"):
             self.env[f"ANOTHER_MATRIX_BIN_{n}"] = str(term)
         self.out = str(b / "out")
@@ -238,7 +271,9 @@ class Runner(unittest.TestCase):
         lines = self.log.read_text().splitlines()
         self.assertTrue(all(l.startswith(f"HOME={self.tmp.name} ") for l in lines), lines)
         self.assertTrue(any("workspace create" in l and "--env HOME=" in l and "/home" in l for l in lines))
-        self.assertTrue(any("agent start" in l and "HOME=" in l and "--kind claude" in l for l in lines))
+        self.assertTrue(any("agent start" in l and "--kind claude" in l and " -- Matrix check" in l for l in lines), lines)
+        self.assertFalse(any("agent start" in l and " env " in l for l in lines))
+        self.assertTrue(any("workspace create" in l and "--env PATH=" in l and "/shim:" in l for l in lines))
         self.assertTrue(any("workspace close w1" in l for l in lines))
 
     def test_cmux_inside_cmux_scrubs_and_closes(self):
@@ -249,6 +284,44 @@ class Runner(unittest.TestCase):
         self.assertIn("-u CODEX_HOME", text)
         self.assertIn("-u CMUX_SURFACE_ID", text)
         self.assertIn("close-workspace --workspace", text)
+
+    def test_prompt_has_no_token(self):
+        self.assertNotIn("{token}", matrix.PROMPT)
+        c = matrix.Cell("claude", "plain", None, self.tmp.name)
+        self.assertNotIn(c.tag, " ".join(c.harness_argv()))
+        c.close()
+
+    def test_v011_fallback_pass(self):
+        code, rec = self.go("--cell", "claude/plain", FAKE_ACK="1", FAKE_V011="1")
+        self.assertEqual(rec["cells"]["claude/plain"]["status"], "pass", rec)
+
+    def test_agent_cli_send_needs_credential(self):
+        p = subprocess.run([self.env["ANOTHER_MATRIX_BIN_ANOTHER"], "--json", "send", "x@ROOT", "s", "b"],
+                           env=dict(self.env, ANOTHER_HOME=self.tmp.name), capture_output=True, text=True)
+        self.assertIn("NO_ACTOR", p.stdout)
+
+    def test_wrapped_unsets_static_names(self):
+        c = matrix.Cell("claude", "plain", None, self.tmp.name)
+        w = c.wrapped(["x"])
+        for k in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "TMUX", "CMUX_SURFACE_ID", "CMUX_SOCKET_PATH"):
+            self.assertIn(k, w)
+        c.close()
+
+    def test_tool_versions_and_roundtrip(self):
+        os.environ.update(self.env)
+        try:
+            self.assertEqual(matrix.version_of("tmux"), "tmux 3.4")
+        finally:
+            for k in self.env:
+                os.environ.pop(k, None)
+        for n in ("CODEX",):
+            self.env[f"ANOTHER_MATRIX_BIN_{n}"] = self.hv
+        code, rec = self.go(FAKE_ACK="1", CMUX_SURFACE_ID="s1")
+        self.assertEqual(code, 0, rec)
+        self.assertEqual(rec["tools"]["tmux"], "tmux 3.4")
+        rec["dirty_tree"] = False
+        rec["host"]["system"] = "Darwin"  # the runner here is Linux; the checker wants macOS
+        gate.validate(rec, "0.0.0", rec["commit"])
 
     def test_wake_skip_does_not_fail_run(self):
         code, rec = self.go("--cell", "claude/wake")

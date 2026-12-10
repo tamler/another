@@ -19,12 +19,12 @@ A release is a tag `vX.Y.Z`. Before you tag, the live harness matrix must pass o
 
 For each of 16 cells (claude, codex, grok, agy, each in herdr, cmux, tmux and plain) it makes a scratch git project, a scratch `ANOTHER_HOME` and a scratch `HOME`, installs hooks with `another setup` (falling back to `another hook install --client <name>`), starts the harness interactively in that terminal, waits for the session to join, sends one message with a unique token from a second joined actor, and passes only if the session acknowledges or replies with the token before `--timeout` (default 240 seconds). Then it closes every session, socket and temp dir.
 
-- herdr: `herdr workspace create` then `herdr agent start`.
+- herdr: `herdr workspace create` (scratch `HOME`, `ANOTHER_HOME` and a PATH shim) then `herdr agent start --kind <harness> -- <prompt>`. Herdr forwards what follows `--` to the harness as native arguments, so a small shim named like the harness sits first on PATH, clears inherited config and session variables, sets the scratch homes and runs the real harness.
 - tmux: a private `-L` socket, killed at the end.
 - plain: a pty.
 - cmux: only when the runner itself runs inside cmux. The cmux socket is cmuxOnly and the runner never changes that setting. Outside cmux the cell is a skip with that reason.
 
-One idle-wake case per harness (`<harness>/wake`) runs when the build has the headless resume wake. Until then it is a skip, and a skip in a wake cell does not fail the run or block a release; a failure does.
+The idle-wake cases (`<harness>/wake`) are a stub today: the runner always records a skip for them, whether or not the build has the headless resume wake, because the driver is not wired yet. A skip in a wake cell does not fail the run or block a release. Do not read a wake skip as a pass.
 
 Results are `pass`, `fail` or `skip` with a reason. The exit code is non-zero on any fail, and on any skip outside the wake cells unless you name it with `--allow-skip harness/terminal`. A record that allows skips cannot gate a release: `release_gate.py` needs all 16 cells to pass.
 
@@ -39,9 +39,9 @@ The runner never edits live harness config. Per cell it copies only these login 
 | grok | `.grok/auth.json` |
 | agy | `.gemini/oauth_creds.json`, `.gemini/google_accounts.json` |
 
-There is no real-home mode, because it would mean writing hooks into live config. A harness that cannot log in from a scratch home (for example one that keeps its login in the macOS keychain) fails its cell; log it in with a file-based credential for the run instead. The runner removes inherited config and session variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `ANOTHER_*`, `HERDR_*`, `CMUX_*`, `TMUX`) from every scratch environment. The herdr and cmux control commands keep your own environment so they find their config and socket; the harness command itself always runs with the scratch `HOME` and `ANOTHER_HOME`. Codex still needs its hooks trusted by hand; do that once before the run.
+There is no real-home mode, because it would mean writing hooks into live config. A harness that cannot log in from a scratch home (for example one that keeps its login in the macOS keychain) fails its cell; log it in with a file-based credential for the run instead. The runner removes inherited config and session variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `ANOTHER_*`, `HERDR_*`, `CMUX_*`, `TMUX`) from every scratch environment. The herdr and cmux control commands keep your own environment so they find their config and socket; the harness command itself always runs with the scratch `HOME` and `ANOTHER_HOME`. Codex hook trust is not carried into a scratch home: every codex cell has a fresh `HOME` and a random wrapper path, so trusting hooks in your live `~/.codex` does not cover it. If Codex asks to trust the generated hooks in a cell, the cell times out and fails; use a Codex build or setting that trusts hooks without a prompt for the run, and say which in the record notes.
 
-The sender is a second joined actor (`another join --name matrix-sender`) that sends with its own credential through `another adapter call`. The runner reads real fields only: the recipient's `acked_at`, or a message from the recipient to the sender whose body carries the token.
+The sender is a second joined actor (`another join --name matrix-sender`) that sends with `ANOTHER_CREDENTIAL=<path> another send`. Builds without the agent CLI (v0.1.1) fall back to `another --credential <path> adapter call`; that fallback is marked in the script and goes away once the agent CLI is in the minimum release. The ack check reads the recipient's mailbox with the owner view (`inbox --agent`). The runner reads real fields only: the recipient's `acked_at`, or a message from the recipient to the sender whose body carries the token.
 
 ## Record schema (version 1)
 

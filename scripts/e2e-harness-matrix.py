@@ -31,9 +31,11 @@ SCRUB = {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", 
          "ANOTHER_CREDENTIAL", "ANOTHER_AGENT", "ANOTHER_HOME", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID",
          "TMUX", "TMUX_PANE", "CMUX_SOCKET_PASSWORD"}
 SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GROK_", "GEMINI_", "ANOTHER_")
-PROMPT = ("Matrix check. When Another shows you a message that contains the token {token}, "
-          "acknowledge it with the Another tool your hooks describe and reply to the sender "
-          "with the token in the body. Then stay idle.")
+# The prompt never carries the token: the harness can only learn it from the delivered message.
+PROMPT = ("Matrix check. When Another shows you a message from matrix-sender, acknowledge it "
+          "with the Another CLI your hooks describe and reply to the sender with the token "
+          "from that message in the body. Then stay idle.")
+VERSION_FLAG = {"tmux": "-V"}  # tmux rejects --version
 
 
 def bin(name):
@@ -49,7 +51,7 @@ def run(argv, **kw):
 
 def version_of(name):
     try:
-        p = run([bin(name), "--version"], timeout=15)
+        p = run([bin(name), VERSION_FLAG.get(name, "--version")], timeout=15)
         out = (p.stdout or p.stderr).strip().splitlines()
         return out[0] if p.returncode == 0 and out else None
     except (OSError, subprocess.SubprocessError):
@@ -115,14 +117,17 @@ class Cell:
         getattr(self, f"launch_{self.t}")(self.harness_argv())
 
     def harness_argv(self):
-        prompt = PROMPT.format(token=self.tag)
+        prompt = PROMPT
         if self.h == "agy":
             return [bin("agy"), "-i", prompt]
         return [bin(self.h), prompt]
 
     def wrapped(self, argv):
         """Run argv in the scratch environment even when a terminal daemon spawns it."""
-        unset = [x for k in sorted(os.environ) if k in SCRUB or k.startswith(SCRUB_PREFIXES) for x in ("-u", k)]
+        # Always the static names too: a terminal daemon may inject them although the runner has none.
+        names = SCRUB | {k for k in os.environ if k.startswith(SCRUB_PREFIXES)} | {
+            "CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID", "CMUX_TAB_ID", "CMUX_SOCKET_PATH"}
+        unset = [x for k in sorted(names) for x in ("-u", k)]
         return ["env", *unset, f"HOME={self.home}", f"ANOTHER_HOME={self.ahome}", *argv]
 
     def launch_plain(self, argv):
@@ -154,7 +159,7 @@ class Cell:
                  "-x", "200", "-y", "50", "--", *self.wrapped(argv)], env=self.env)
         if p.returncode != 0:
             raise RuntimeError(f"tmux start failed: {p.stderr.strip()[:200]}")
-        self.cleanups.append(lambda: run([bin("tmux"), "-L", sock, "kill-server"], timeout=15))
+        self.cleanups.append(lambda: run([bin("tmux"), "-L", sock, "kill-server"], env=self.env, timeout=15))
 
     def launch_cmux(self, argv):
         # The cmux client keeps the caller's environment (socket and config discovery);
@@ -168,10 +173,34 @@ class Cell:
             raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()[:200]}")
         self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
 
+    def shim(self):
+        """A PATH shim named like the harness. `herdr agent start --kind X -- ARGS` forwards ARGS
+        to the X executable as native arguments, so scrubbing has to happen in the executable
+        itself: the shim unsets inherited config, session and terminal variables, sets the
+        scratch HOME and ANOTHER_HOME, then runs the real harness."""
+        d = self.root / "shim"
+        d.mkdir(exist_ok=True)
+        real = shutil.which(bin(self.h)) or bin(self.h)
+        static = " ".join(sorted(SCRUB | {"CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID", "CMUX_TAB_ID", "CMUX_SOCKET_PATH"}))
+        pats = "|".join(p + "*" for p in SCRUB_PREFIXES)
+        script = (f"#!/bin/sh\nunset {static}\n"
+                  f"for v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do\n"
+                  f"  case $v in {pats}) unset \"$v\";; esac\ndone\n"
+                  f"HOME={shlex.quote(str(self.home))}; ANOTHER_HOME={shlex.quote(str(self.ahome))}\n"
+                  f"export HOME ANOTHER_HOME\nexec {shlex.quote(real)} \"$@\"\n")
+        f = d / self.h
+        f.write_text(script)
+        f.chmod(0o755)
+        return d
+
     def launch_herdr(self, argv):
-        # The herdr client keeps the caller's HOME so it finds its own config.
+        # The herdr client keeps the caller's HOME so it finds its own config. The workspace
+        # shell gets the scratch HOME and a PATH whose first entry is the scrubbing shim.
+        shim = self.shim()
+        path = f"{shim}{os.pathsep}{os.environ.get('PATH', '')}"
         p = run([bin("herdr"), "workspace", "create", "--cwd", str(self.proj), "--no-focus",
-                 "--env", f"HOME={self.home}", "--env", f"ANOTHER_HOME={self.ahome}"])
+                 "--env", f"HOME={self.home}", "--env", f"ANOTHER_HOME={self.ahome}",
+                 "--env", f"PATH={path}"])
         if p.returncode != 0:
             raise RuntimeError(f"herdr workspace create failed: {p.stderr.strip()[:200]}")
         ws, pane = find_ids(p.stdout)
@@ -179,8 +208,9 @@ class Cell:
             self.cleanups.append(lambda: run([bin("herdr"), "workspace", "close", ws], timeout=15))
         if not pane:
             raise RuntimeError("herdr did not report a pane id")
+        # Everything after -- is native arguments for the harness: only the prompt.
         q = run([bin("herdr"), "agent", "start", f"m-{self.tag}", "--kind", self.h, "--pane", pane,
-                 "--", *self.wrapped(argv)])
+                 "--", *argv[1:]])
         if q.returncode != 0:
             raise RuntimeError(f"herdr agent start failed: {q.stderr.strip()[:200]}")
 
@@ -201,16 +231,36 @@ class Cell:
         out = json.loads(self.another("--json", "join", "--name", "matrix-sender").stdout)
         self.sender = (out["actor"]["name"], out["credential_path"])
 
-    def send_and_wait(self, recipient, timeout):
-        self.join_sender()
-        addr, cred = self.sender
+    def sender_call(self, *a, check=True):
+        """Run the Another CLI as the joined sender: ANOTHER_CREDENTIAL=<path> another ..."""
+        cred = self.sender[1]
+        env = dict(self.env, ANOTHER_CREDENTIAL=cred)
+        p = run([bin("another"), *a], env=env, cwd=self.proj)
+        if check and p.returncode != 0:
+            raise RuntimeError(f"another {a[0]} failed: {(p.stderr or p.stdout).strip()[:300]}")
+        return p
+
+    def send(self, recipient):
+        # The token comes first so it survives the 120 character inbox preview.
         body = f"matrix token {self.tag}: acknowledge this message and reply with the token"
+        subject = f"matrix {self.tag}"
+        p = self.sender_call("--json", "send", recipient, subject, body, check=False)
+        mid = message_id(p.stdout) if p.returncode == 0 else None
+        if mid:
+            return mid
+        # FALLBACK for v0.1.1 (no agent CLI surface yet): the adapter call with --credential.
+        # Remove once the agent CLI (`another send`) is in the minimum supported release.
         req = {"major": 1, "minor": 0, "request_id": f"matrix-{self.tag}",
-               "operation": {"op": "send", "to": recipient, "subject": f"matrix {self.tag}", "body": body}}
-        p = self.another("adapter", "call", stdin=json.dumps(req), credential=cred)
-        mid = sent_message_id(p.stdout)
+               "operation": {"op": "send", "to": recipient, "subject": subject, "body": body}}
+        q = self.another("adapter", "call", stdin=json.dumps(req), credential=self.sender[1])
+        mid = sent_message_id(q.stdout)
         if not mid:
             raise RuntimeError("send reply carried no message id")
+        return mid
+
+    def send_and_wait(self, recipient, timeout):
+        self.join_sender()
+        mid = self.send(recipient)
         end = time.time() + timeout
         while time.time() < end:
             verdict = self.judge(recipient, mid)
@@ -220,8 +270,13 @@ class Cell:
         raise TimeoutError(f"no acknowledgement of token {self.tag} within {timeout}s")
 
     def judge(self, recipient, mid):
+        # Ack state: the owner view of the recipient's mailbox (`inbox --agent`, no actor
+        # authority needed to read). Reply: the sender's own inbox with its credential, falling
+        # back to the owner view on v0.1.1.
         inbox = self.another("--json", "inbox", "--agent", recipient, check=False)
-        back = self.another("--json", "inbox", "--agent", self.sender[0], check=False)
+        back = self.sender_call("--json", "inbox", check=False)
+        if back.returncode != 0:
+            back = self.another("--json", "inbox", "--agent", self.sender[0], check=False)
         return judge(inbox.stdout if inbox.returncode == 0 else "",
                      back.stdout if back.returncode == 0 else "", self.tag, mid, recipient)
 
@@ -300,6 +355,13 @@ def agent_addresses(text):
     return out
 
 
+def message_id(text):
+    try:
+        return json.loads(text)["message_id"]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def sent_message_id(text):
     try:
         return json.loads(text)["result"]["projection"]["message_id"]
@@ -312,7 +374,8 @@ def judge(recipient_inbox, sender_inbox, token, mid, recipient):
 
     recipient acknowledged: the recipient's inbox row for our message has acked_at set.
     recipient replied with token: the sender's inbox holds a message from the recipient
-    whose body (not subject) carries the token.
+    whose body or preview (not subject) carries the token. The agent CLI names rows `id`,
+    `from`, `preview`; v0.1.1 names them `message_id`, `from`, `body`.
     """
     def messages(text):
         try:
@@ -322,10 +385,10 @@ def judge(recipient_inbox, sender_inbox, token, mid, recipient):
         rows = data.get("messages") if isinstance(data, dict) else None
         return [m for m in rows or [] if isinstance(m, dict)]
     for m in messages(recipient_inbox):
-        if m.get("message_id") == mid and m.get("acked_at"):
+        if (m.get("message_id") or m.get("id")) == mid and m.get("acked_at"):
             return "recipient acknowledged"
     for m in messages(sender_inbox):
-        if m.get("from") == recipient and token in str(m.get("body", "")):
+        if m.get("from") == recipient and token in str(m.get("body") or m.get("preview") or ""):
             return "recipient replied with token"
     return None
 
@@ -354,7 +417,7 @@ def run_cell(name, args, base):
 
 
 def run_wake(name, args, base):
-    """Idle-wake case: needs aac-wake's headless resume path. Skips until that exists."""
+    """Idle-wake case. STUB: always a skip until the resume driver is wired (see docs/RELEASING.md)."""
     h = name.split("/")[0]
     try:
         if not shutil.which(bin(h)):
@@ -392,7 +455,7 @@ def main(argv=None):
     ap.add_argument("--allow-skip", action="append", default=[], metavar="CELL",
                     help="a skip in this cell does not fail the run (repeatable; 'harness/terminal')")
     ap.add_argument("--timeout", type=int, default=240, help="seconds to join and to be acknowledged")
-    ap.add_argument("--out-dir", default="release-gate")
+    ap.add_argument("--out-dir", help="default: <repo>/release-gate")
     ap.add_argument("--version")
     ap.add_argument("--no-wake", action="store_true", help="leave out the idle-wake cases")
     ap.add_argument("--dry-run", action="store_true", help="list cells and exit")
@@ -432,7 +495,7 @@ def main(argv=None):
         "allowed_skips": sorted(args.allow_skip),
         "finished": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "cells": results,
     }
-    out = Path(args.out_dir)
+    out = Path(args.out_dir) if args.out_dir else root / "release-gate"
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"{version}-{sha[:12]}.json"
     path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
