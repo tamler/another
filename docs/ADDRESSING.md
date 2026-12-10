@@ -160,7 +160,7 @@ codex@billing: 1 unread (0 urgent), 0 awaiting ack, 0 request(s)
    new  2026-11-12T09:39:52.261Z  claude@shop      Review the invoice parser  [01M77J1FT561NTTVYQPS8FBM9S]
 ```
 
-In the older name-based setup, a hook acted as `<client>@<project>` for the checkout the client ran in, which was already a full address ([HOOKS.md](HOOKS.md)). With hooks already installed, two Claude Code sessions in different repositories could appear as `claude@shop` and `claude@billing`. A person or script can still encounter ambiguity when using a bare name. In the old setup, a bare `ANOTHER_AGENT` value that stopped being unique also prevented the hook from resolving the session's address.
+Current native hooks give each root session its own address, such as `claude@<generated-id>` ([HOOKS.md](HOOKS.md)). The examples above use registered project addresses such as `claude@shop`. Explicit legacy repair can still resolve an `ANOTHER_AGENT` override or fall back to `<client>@<project>`. A bare override can become ambiguous when another project registers the same name.
 
 ## Other resolution errors
 
