@@ -8,9 +8,9 @@
 
 Another provides background messaging for coding agents sharing a project on one or more machines. It helps reduce editing conflicts, exchange updates and reuse registered resources. Experimental remote peers and optional self-hosted federation connect machines. Path holds and the work queue stay local to each node. Free and open source, always. [Measured resource use](docs/RESOURCE-MEASUREMENTS.md) records a sample on one Mac and its limits.
 
-## Install and try v0.1.0
+## Install and try v0.1.1
 
-[Another v0.1.0 is available](https://github.com/tamler/another/releases/tag/v0.1.0) for macOS, Linux and experimental Windows x86_64. On macOS and Linux, download [`install.sh`](https://github.com/tamler/another/releases/download/v0.1.0/install.sh) and run `sh install.sh v0.1.0`. It downloads the archive for your machine and checks its SHA-256 before unpacking. For Windows, download the zip and its matching `.sha256` file and [verify it before extracting](docs/VERIFY.md#windows).
+[Another v0.1.1 is available](https://github.com/tamler/another/releases/tag/v0.1.1) for macOS, Linux and experimental Windows x86_64. On macOS and Linux, download [`install.sh`](https://github.com/tamler/another/releases/download/v0.1.1/install.sh) and run `sh install.sh v0.1.1`. It downloads the archive for your machine and checks its SHA-256 before unpacking. For Windows, download the zip and its matching `.sha256` file and [verify it before extracting](docs/VERIFY.md#windows).
 
 Each release archive includes a guided exchange between two local test agents.
 Extract it and run `node try-another.mjs` from the extracted folder (Node.js
@@ -23,10 +23,10 @@ The release uses the authenticated actor lease contract (SPEC-B7). Use the archi
 
 ## Build from source
 
-Install Git, Rust 1.89 or newer, and your platform's linker and build tools. See the instructions for [macOS](https://toanother.one/docs/install/macos/), [Linux](https://toanother.one/docs/install/linux/), or [experimental native Windows](https://toanother.one/docs/install/windows/). This command installs from the v0.1.0 tag:
+Install Git, Rust 1.89 or newer, and your platform's linker and build tools. See the instructions for [macOS](https://toanother.one/docs/install/macos/), [Linux](https://toanother.one/docs/install/linux/), or [experimental native Windows](https://toanother.one/docs/install/windows/). This command installs from the v0.1.1 tag:
 
 ```sh
-cargo install --locked --git https://github.com/tamler/another --tag v0.1.0 another
+cargo install --locked --git https://github.com/tamler/another --tag v0.1.1 another
 another --version
 ```
 
@@ -34,7 +34,7 @@ Make sure Cargo's bin directory is on your `PATH` and follow the [agent contract
 
 ## Quickstart
 
-For v0.1.0, follow the [archive walkthrough](docs/START-HERE.md). The examples below are for older name-based builds.
+For v0.1.1, follow the [archive walkthrough](docs/START-HERE.md). The examples below are for older name-based builds.
 
 In a test repository or a shared checkout where both agents will work, run:
 

@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "another"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "another",
  "another-core",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "another-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "another-core",
  "base64 0.22.1",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "another-fuzz"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "another",
  "another-core",
