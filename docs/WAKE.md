@@ -116,13 +116,15 @@ Herdr is never called bare and never to focus a pane. Its answers are read as He
 | any other error, exit 1 with no JSON, or Another's 12 second deadline | `unknown` |
 | exit 2, or the program could not be started | `undelivered` |
 
-Two things follow from how Herdr works. After `not_started` the line may still sit in the agent's input box, in front of whatever is typed next, so Another does not type into that session again by itself and tells you to clear it. And Herdr's wait tracks the agent's state, not a turn: if the agent was already working when the line landed, the answer is `started`. That is accepted, since a working agent gets its mail from its post-tool hook.
+Two things follow from how Herdr works. After `not_started` the line may still sit in the agent's input box, in front of whatever is typed next, so Another does not type into that session again by itself and tells you to clear it. And Herdr's wait tracks the agent's state, not a turn: if the agent was already working when the line landed, the answer is `started`. That is accepted as a started wake. The agent reads its mail through its inbox channel.
 
 ## Sessions
 
 Another keeps one row per agent **session**, not per agent name: two sessions under one name are two rows, each with its own state, its own wakes and its own stop.
 
-- A local hook that runs inside Herdr (`$HERDR_PANE_ID` is set) or inside a command transport (the variable named by its `capture_env` is set) makes sure the session's row exists, with the client's session id from the hook input and that pane as the place to look first. When several of those variables are set, because one multiplexer runs inside another, the transport whose name equals `$TERM_PROGRAM` wins, else Herdr, else the first one in the order the config lists them. Session start and every prompt stamp the row; tool hooks stamp it at most once a minute per session.
+For participating actors in Herdr, installed native hooks bind a root-session row only when that actor has an active [`wake` alert subscription](ALERTS.md#local-delivery).
+
+- In explicit legacy repair, a hook that runs inside Herdr (`$HERDR_PANE_ID` is set) or inside a command transport (the variable named by its `capture_env` is set) makes sure the session's row exists, with the client's session id from the hook input and that pane as the place to look first. When several of those variables are set, because one multiplexer runs inside another, the transport whose name equals `$TERM_PROGRAM` wins, else Herdr, else the first one in the order the config lists them. Session start and every prompt stamp the row; tool hooks stamp it at most once a minute per session.
 - The session-end hook deletes that session's row, and only that one.
 - From then on the session is found in Herdr by its **session id**, never by its pane alone. Herdr reports a session id for Claude Code agents, and it is the same id the hook saw. When the pane moves, the row follows it.
 - Herdr reports no session id for Codex agents today. Such a session gets a **weak match**: the same pane, the same client kind, and the same directory as its own hook saw, and no newer session of that client kind captured in that pane. A weak match is enough to wake the agent. It is never taken as proof that the session is alive, and it cannot be followed when the pane moves.
@@ -138,22 +140,22 @@ A weak match also compares the session's stored working directory with what the 
 
 ## When the daemon wakes an agent
 
-The daemon ([DAEMON.md](DAEMON.md)) asks each transport in use what it can see every 30 seconds and records it per session. Every 2 seconds it looks for agents with mail that no hook has announced yet, and for each one:
+The daemon ([DAEMON.md](DAEMON.md)) asks each transport in use what it can see every 30 seconds and records it per session. Every 2 seconds it looks for agents with mail that no channel has announced yet, and for each one:
 
-1. picks the agent's `idle` session whose hooks ran last, even while a sibling session is working. If every session is working, the mail is left to a post-tool hook;
+1. picks the agent's `idle` session whose hooks ran last, even while a sibling session is working. If every session is working, the mail stays available in the inbox;
 2. asks `status` for that pane, and goes on only if the answer is `idle` and identifies the session (by its session id, or by the weak match);
-3. reserves the session and claims the mail in one step that reads the session's row again, so a hook that announced the mail meanwhile wins and nothing is typed, and two passes that overlap (two daemons on one home, or `another wake --all` beside the daemon) cannot both type into one pane;
+3. reserves the session and claims the mail in one step that reads the session's row again, so an announcement claimed meanwhile prevents a duplicate, and two passes that overlap (two daemons on one home, or `another wake --all` beside the daemon) cannot both type into one pane;
 4. calls `wake`, and records the outcome.
 
 | Outcome | The mail | The session |
 |---|---|---|
 | `started` | announced | ready for the next wake after 60 seconds |
 | `unconfirmed` | announced | no change |
-| `not_started`, `unknown` | given back to the hooks | **stopped**: not typed into again |
-| `refused_blocked`, `gone` | given back to the hooks | no change |
-| `undelivered` | given back to the hooks | tried again after 60 seconds; after three in a row, once per 10 minutes |
+| `not_started`, `unknown` | released | **stopped**: not typed into again |
+| `refused_blocked`, `gone` | released | no change |
+| `undelivered` | released | tried again after 60 seconds; after three in a row, once per 10 minutes |
 
-**A line that was or may have been typed is never typed again by itself.** Typing blind into a menu can choose an option, and the input box may hold the earlier line. The stop on a session ends only when the transport sees it `working` or `blocked`, when a hook of that session runs, when you wake it by hand and it starts, or when you run `another wake clear`. Giving the mail back means the hooks announce it at the agent's next turn, so a failed wake never hides mail.
+**A line that was or may have been typed is never typed again by itself.** Typing blind into a menu can choose an option, and the input box may hold the earlier line. The stop on a session ends only when the transport sees it `working` or `blocked`, when a hook of that session runs, when you wake it by hand and it starts, or when you run `another wake clear`. The mail stays available in the inbox whether the wake keeps or releases the announcement claim. Releasing it makes unread mail eligible for another announcement or wake, subject to the session's stop and retry rules.
 
 The daemon wakes only sessions it can identify. A target set by hand, a bare Herdr agent name, and a session in a command transport are never woken automatically. A `blocked` agent is never prompted, and neither is one in any state other than `idle`.
 
@@ -225,12 +227,12 @@ another wake --agent codex@shop --dry-run
 
 - **`--agent`** is a direct action by you. The target is, in order: `--target`; a target you set with `another wake set`; the agent's session whose hooks ran last; a pane that a hook of an earlier build captured from tmux or cmux; and with `--via herdr`, the agent's bare name. When the target comes from a Herdr session, Another first asks `status` and types nothing unless the pane still shows that session. A command transport cannot say which session is in a pane, so a session there is typed into as recorded, unless something Another knows says the pane may not hold that agent now; then the wake is refused until you name the pane yourself with `--target` or `another wake set` (see [What a command transport cannot do](#what-a-command-transport-cannot-do)). It does not require `idle` (Herdr itself refuses a blocked agent; a command transport refuses one where its `status` can say `blocked`), and it ignores a stop and the 60 second gap. The outcome is recorded.
 - `--via` takes `herdr` or the name of a configured command transport. Any other name is refused with what to set; `--via rex` answers "the rex transport is not in this build".
-- **`--all`** is one wake pass of the daemon, run from the command line, which makes it suitable for a cron job or a Herdr action when no daemon runs: the same choice of session, the same check, the same claim on the mail, the same stop and gap. It wakes for mail that no hook has announced yet, so after a hook has shown the mail it wakes nobody. It no longer wakes targets set by hand or bare Herdr names, and it never wakes a session in a command transport. It prints why it skipped each agent.
+- **`--all`** is one wake pass of the daemon, run from the command line, which makes it suitable for a cron job or a Herdr action when no daemon runs: the same choice of session, the same check, the same claim on the mail, the same stop and gap. It wakes for mail that no channel has announced yet, and skips mail another channel has already announced. It no longer wakes targets set by hand or bare Herdr names, and it never wakes a session in a command transport. It prints why it skipped each agent.
 - The default line is a one-line inbox summary: unread count, urgent count, open requests and up to three subjects. Message bodies are never included. With nothing unread and no open requests, `--agent` skips the agent unless you pass `--force`. That is all `--force` does: it does not override a refused wake. `--message` replaces the text, and `--agent` with `--message` wakes whether or not anything is unread.
 - `--dry-run` prints the transport's commands and runs nothing. A wake to a command transport that would be refused because the pane may not hold the agent is reported as refused, with no command printed and a non-zero exit, as the wake itself would end. A refusal that needs an answer from the transport (Herdr's check of who is in the pane, a `status` that says `blocked` or `gone`) is not foreseen by a dry run.
 - The command exits non-zero when a wake failed (see the table of outcomes) or could not be attempted. For each wake it prints what happened in the words of that table, and what the transport answered.
 
-**Nothing a sender chose is typed as a key press.** Before a line reaches any transport, control characters in it (line breaks, tabs, escape) become spaces, each subject is cut to 80 characters and the line to 1,000. Default wake subjects also use the hook quoting and invisible-character cleaning rules, preceded by the sentence identifying text written by other agents ([HOOKS.md](HOOKS.md#the-digest)). `send` refuses a subject with control characters, and subjects arriving from another node are stored without them (D75). `--message` text is cleaned the same way.
+**Nothing a sender chose is typed as a key press.** Before a line reaches any transport, control characters in it (line breaks, tabs, escape) become spaces, each subject is cut to 80 characters and the line to 1,000. Default wake subjects also use the hook quoting and invisible-character cleaning rules, preceded by the sentence identifying text written by other agents. `send` refuses a subject with control characters, and subjects arriving from another node are stored without them (D75). `--message` text is cleaned the same way.
 
 Agents take custom text literally, so name commands that exist. There is no `another mail` command. For example:
 
@@ -296,7 +298,7 @@ This example gives you tmux and cmux as the built-in adapters of earlier builds 
 | `wake` | Required. A list of commands, each a list of strings (the program, then its arguments), run in order. |
 | `status` | Optional. `argv` and `exit_codes`, both required: `exit_codes` maps an exit code to one of the [states](#states). |
 | `list` | Optional. `argv`. |
-| `capture_env` | Optional. The name of an environment variable. When a hook runs with it set, its value is recorded as that session's target on this transport. |
+| `capture_env` | Optional. The name of an environment variable. When a hook runs in explicit legacy repair with it set, its value is recorded as that session's target on this transport. |
 | `backslash_to_slash` | Optional, default false. Replace `\` with `/` in the message, for a tool that unescapes backslash sequences. cmux does: with this on, the only escape left is the `\n` of the example, which submits the line. |
 | `confirm_secs` | Optional, default 8, from 0 to 30. How long to keep asking `status` after a wake. |
 
@@ -377,7 +379,7 @@ Nothing is filled in with a guess.
 Earlier builds had tmux and cmux built in. They are gone. After the upgrade:
 
 - A stored tmux or cmux target stays stored. Until `transports.json` defines a transport of that name, `another wake --agent` refuses it, types nothing, and says what to set; `another wake list` and `another doctor` mark it, and `another transport status` marks the row an earlier wake to it left. Copy the example above into `~/.another/transports.json` and the same commands run as before. Another writes no config for you.
-- A hook inside tmux or cmux records nothing until the transport is configured. Once it is, the session gets a session row, as a Herdr session does, and no longer a stored wake target.
+- With a configured transport, an explicit legacy repair hook inside tmux or cmux records a session row. Installed native hooks do not capture those panes. To store a wake target, use `another wake set` in legacy repair mode.
 - A pane that an earlier build captured for an agent is forgotten when that agent's session ends, also while the transport is not configured. Until then it is used by `another wake --agent` once the transport is configured, unless the agent has left (see the limits above). A target you set by hand is kept.
 - The cmux target `notify` used to mean `cmux notify`. It has no meaning now and a wake to it is refused. Use the `cmux-notify` transport of the example, and set the target again: `another wake set --agent <agent> --via cmux-notify --target notify` (that transport ignores the target, which still has to be given).
 

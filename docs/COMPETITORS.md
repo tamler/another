@@ -52,7 +52,7 @@ Another's column describes `main` today. Where a capability is in the v0.1.0 sco
 | File conflict prevention | Yes: holds at the edit, within a checkout | M4 | No | No | By isolation: worktree per ticket |
 | Serialized merge into a shared branch | No | not in scope | No | No | Yes |
 | Limit on work in progress | No | not in scope | No | Not stated | Yes: column capacity |
-| Wake an idle agent | Herdr, tmux, cmux; delivery only | M5: confirmed start | Claude and Grok background pickup | Yes: hook wait, no multiplexer | It launches the agent itself |
+| Wake an idle agent | Built-in Herdr; configured tmux or cmux on demand | M5: confirmed start | Claude and Grok background pickup | Yes: hook wait, no multiplexer | It launches the agent itself |
 | Know an agent is blocked or stuck | No | M5, M7 | Not stated | Not stated | Yes: live run view, Blocked column |
 | One list of what needs the owner | No | M7 | Yes: inbox | Partly: approvals | Yes: board and badges |
 | Shared ports, servers, GPUs | Yes: registry and leases | frozen, as is | No | No | No |
@@ -71,7 +71,7 @@ This section records the review baseline. For current implementation and remaini
 
 1. **No queue.** The core of the vision is not on `main`. Polyroom has cards and KittyClaw has tickets today. Until M1 ships, Another's answer is a request addressed to one agent, or a markdown file.
 2. **Wake is not confirmed.** Another records that a wake was sent, not that the agent started. Panes sat at a limit menu overnight while Another counted them as woken. KittyClaw sees its runs because it owns them; M5 has to get the same knowledge through a transport.
-3. **Wake depends on a multiplexer.** An idle Claude Code session with no Herdr, tmux or cmux is not woken at all. Polyroom wakes one with a hook alone.
+3. **Wake depends on a multiplexer.** Another automatically wakes idle sessions through Herdr. tmux and cmux need a command transport and a manual wake. Polyroom wakes one with a hook alone.
 4. **No record of results.** Claims are events, but results live in lane files outside Another (M2).
 5. **Upgrade safety failed in practice.** On 17 Nov 2026 a development build migrated the live database and broke holds (M3). None of the three publishes a comparable failure, which proves nothing about them, but we cannot claim safety until M3 is done.
 6. **Nothing limits work in progress or orders merges.** Another's own development produced about 100 open pull requests. KittyClaw has column limits and a serialized integration queue.

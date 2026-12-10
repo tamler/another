@@ -56,7 +56,7 @@
     </section>
     <section class="guide-section" aria-labelledby="messages">
       <h2 id="messages">Talk across worktrees</h2>
-      <p>Run from the root of each worktree. <code>--project .</code> scopes the name to that worktree. A session's hook does the same thing automatically, naming it after the client and the nearest directory containing <code>.git</code>, such as <code>codex@shop-ui</code>.</p>
+      <p>Run from the root of each worktree. <code>--project .</code> scopes the name to that worktree. These examples use legacy project addresses. Current native hooks mint a distinct address for each root session, such as <code>codex@&lt;generated-id&gt;</code>.</p>
       <pre class="code-block shell" tabindex="0" aria-label="Register agents in two worktrees and send messages"><code>another init
 cd ../shop-parser
 another agent register parser --program claude --project .
@@ -64,7 +64,7 @@ cd ../shop-ui
 another agent register ui --program codex --project .
 another send --from ui --to parser --subject "API change" --body "Renamed fetch_user on my branch."
 another inbox --agent parser</code></pre>
-      <p>Bare names work while they are unique across the node. Once you run <code>claude</code> in two worktrees, <code>claude</code> alone is ambiguous and the command tells you the choices. Use the full form, like <code>claude@shop-parser</code>. Folders with the same name, such as <code>a/shop</code> and <code>b/shop</code>, get slugs like <code>shop</code> and <code>shop-2</code>; <code>another project list</code> shows them.</p>
+      <p>Bare names work while they are unique across the node. If you register the same legacy name in two worktrees, the bare name is ambiguous and the command tells you the choices. Use the full form, like <code>claude@shop-parser</code>. Folders with the same name, such as <code>a/shop</code> and <code>b/shop</code>, get slugs like <code>shop</code> and <code>shop-2</code>; <code>another project list</code> shows them.</p>
       <p>This is a good use of agent messages: tell the other worktree when you change something it depends on, before the merge finds it.</p>
     </section>
     <section class="guide-section" aria-labelledby="shared">

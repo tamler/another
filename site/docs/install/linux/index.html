@@ -67,7 +67,7 @@ command -v another</code></pre>
     <section class="guide-section" aria-labelledby="scan-title">
       <h2 id="scan-title">Linux details worth knowing</h2>
       <p><strong>Orphan scanning needs <code>lsof</code> or <code>ss</code>.</strong> <code>another orphans</code> uses them to find listening processes that nothing registered. Minimal images and containers may have neither. It then prints <code>scan unavailable</code> along with any lapsed registered resources, and a line saying no orphans were found does not mean the machine is clean. Install <code>lsof</code> or <code>iproute2</code> if you want the scan.</p>
-      <p><strong>Wake is optional.</strong> <a href="/guides/wake-idle-agents/">Waking an idle agent</a> needs tmux, cmux or Herdr; nothing else in Another uses them.</p>
+      <p><strong>Wake is optional.</strong> <a href="/guides/wake-idle-agents/">Waking an idle agent</a> uses Herdr, the only built-in transport. For on-demand wakes in tmux or cmux, configure a command transport in <code>transports.json</code>.</p>
       <p><strong>Containers keep their own state.</strong> Each container has its own <code>~/.another</code> unless you mount one. To coordinate agents in different containers or machines, see <a href="/guides/agents-on-two-machines/">agents on two machines</a>.</p>
     </section>
     <section class="guide-section" aria-labelledby="tested-title">
