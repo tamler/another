@@ -512,3 +512,99 @@ fn resume_is_not_a_manual_wake_target_and_the_switch_is_the_owners() {
     );
     assert!(!home.join("resume-wake.json").exists());
 }
+
+fn joined_ended(store: &Store, dir: &Path, name: &str) -> (RegisteredActor, TransportSession) {
+    let actor = store.join_actor(name).unwrap();
+    let cwd = dir.to_string_lossy().into_owned();
+    store
+        .stamp_actor_transport_session(
+            &actor.proof,
+            "s-1",
+            "resume",
+            "pids:99999999",
+            "claude",
+            &cwd,
+        )
+        .unwrap();
+    assert!(store.end_actor_resume_session(&actor.proof, "s-1").unwrap());
+    store.end_actor_session(&actor.proof, "end-1").unwrap();
+    let row = store.transport_sessions().unwrap().remove(0);
+    (actor, row)
+}
+
+#[test]
+fn a_revoked_joined_actor_keeps_no_resume_row_and_is_never_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("home")).unwrap();
+    let (actor, row) = joined_ended(&store, dir.path(), "revoked-actor");
+    store.remove_joined_actor(&actor.actor.name).unwrap();
+    assert!(store.transport_sessions().unwrap().is_empty());
+    let r = store
+        .reserve_alert_wake(&row, true, (60_000, 600_000))
+        .unwrap();
+    assert!(
+        !matches!(r, Reservation::Reserved(_)),
+        "revoked actor reserved"
+    );
+}
+
+#[test]
+fn a_resume_from_a_dead_pid_row_records_the_child_and_the_next_alert_still_reserves() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("home")).unwrap();
+    let (_actor, row) = joined_ended(&store, dir.path(), "again-actor");
+    // First resume from "ended".
+    assert!(store
+        .mark_resume_child(&row.agent_id, "s-1", "ended", 4242)
+        .unwrap());
+    let moved = store.transport_sessions().unwrap().remove(0);
+    assert_eq!(moved.target, "pids:4242");
+    // The scope is still closed; the second alert reserves from the dead child's row.
+    let r = store.reserve_alert_wake(&moved, true, (0, 0)).unwrap();
+    assert!(
+        matches!(r, Reservation::Reserved(_)),
+        "second alert refused"
+    );
+    // A dead pids row is recorded too, not only an ended one.
+    assert!(store
+        .mark_resume_child(&row.agent_id, "s-1", "pids:4242", 4343)
+        .unwrap());
+    assert_eq!(store.transport_sessions().unwrap()[0].target, "pids:4343");
+    assert!(!store
+        .mark_resume_child(&row.agent_id, "s-1", "pids:4242", 1)
+        .unwrap());
+}
+
+#[test]
+fn a_busy_pane_row_is_not_replaced_by_an_old_resume_row_in_the_pass() {
+    let mut fx = Fx::new("exit 0");
+    fx.stamp("claude", "ended");
+    fx.store
+        .stamp_transport_session("worker", "sess-2", "herdr", "p-1", "claude", "/")
+        .unwrap();
+    fx.mail("one");
+    let events = fx.tick();
+    assert!(
+        events.iter().all(|e| e.0 != "started" && e.0 != "notified"),
+        "{events:?}"
+    );
+    assert!(fx.recorded("harness.out").is_none());
+    assert!(fx.recorded("notify.out").is_none());
+}
+
+#[test]
+fn the_opt_in_file_is_kept_on_corrupt_input_and_the_name_is_checked() {
+    let fx = Fx::new("exit 0");
+    let file = fx.root.join("home").join("resume-wake.json");
+    std::fs::write(&file, "{not json").unwrap();
+    assert!(another::wake::set_resume_enabled(&fx.store, "other", true).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
+    std::fs::remove_file(&file).unwrap();
+    assert!(another::wake::set_resume_enabled(&fx.store, "", true).is_err());
+    assert!(another::wake::set_resume_enabled(&fx.store, "a\nb", true).is_err());
+    another::wake::set_resume_enabled(&fx.store, "worker", true).unwrap();
+    another::wake::set_resume_enabled(&fx.store, "other", true).unwrap();
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(another::wake::resume_enabled(&fx.store, "worker"));
+}

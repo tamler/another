@@ -825,15 +825,21 @@ impl Store {
 
     /// A headless resume of an ended session is running as process `pid`: record it as the
     /// row's liveness evidence, so no second resume starts beside it and a session that
-    /// never runs a hook is resumable again once the process is gone. Only an `ended` row
-    /// changes: a hook of the resumed session may already have stamped its own evidence.
-    pub fn mark_resume_child(&self, agent_id: &str, session_id: &str, pid: u32) -> Result<bool> {
+    /// never runs a hook is resumable again once the process is gone. Only a row still at the
+    /// target the wake observed changes: a hook of the resumed session may already have stamped its own evidence.
+    pub fn mark_resume_child(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        prior_target: &str,
+        pid: u32,
+    ) -> Result<bool> {
         self.write(|tx| {
             let n = tx.execute(
                 "UPDATE transport_sessions SET target = ?3
                  WHERE agent_id = ?1 AND session_id = ?2 AND transport = 'resume'
-                   AND target = 'ended'",
-                params![agent_id, session_id, format!("pids:{pid}")],
+                   AND target = ?4",
+                params![agent_id, session_id, format!("pids:{pid}"), prior_target],
             )?;
             Ok(n > 0)
         })
@@ -1034,10 +1040,11 @@ impl Store {
                 }
                 // An ended `resume` row exists because its session closed: that is the
                 // state it is woken from, so only a still-open session is checked then.
-                let ended_resume = row.transport == "resume" && row.target == "ended";
+                // After its first resume the target is the child's pid, still closed.
+                let ended_resume = row.transport == "resume";
                 let actor_live: Option<bool> = tx
                     .query_row(
-                        "SELECT (?3 OR (a.retired_at IS NULL AND s.closed_at IS NULL))
+                        "SELECT a.retired_at IS NULL AND (?3 OR s.closed_at IS NULL)
                             AND a.parent_actor_id IS NULL AND s.opened_at <= ?2
                      FROM contract_actors a JOIN session_scopes s ON s.scope_id = a.session_scope_id
                      WHERE a.actor_id = ?1",

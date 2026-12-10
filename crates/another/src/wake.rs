@@ -358,7 +358,7 @@ fn wake_row(
     if result.outcome == WakeOutcome::Started {
         if let Some(pid) = transport.started_pid() {
             // The run is the session's process now: no second resume beside it.
-            let _ = store.mark_resume_child(&row.agent_id, &row.session_id, pid);
+            let _ = store.mark_resume_child(&row.agent_id, &row.session_id, &row.target, pid);
         }
     }
     let recorded = record(store, row, &result, claimed, trigger);
@@ -390,10 +390,24 @@ fn resume_opt_in_path(store: &Store) -> Option<std::path::PathBuf> {
 }
 
 fn resume_agents(store: &Store) -> Vec<String> {
-    resume_opt_in_path(store)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    resume_agents_checked(store).unwrap_or_default()
+}
+
+/// The opted-in agents; a missing file is empty, an unreadable or corrupt one an error.
+fn resume_agents_checked(store: &Store) -> Result<Vec<String>> {
+    let Some(path) = resume_opt_in_path(store) else {
+        return Ok(Vec::new());
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(t) => serde_json::from_str(&t).map_err(|e| {
+            anyhow::anyhow!(
+                "{} is not valid ({e}); fix or remove it first",
+                path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(anyhow::anyhow!("cannot read {}: {e}", path.display())),
+    }
 }
 
 /// Whether the owner allowed headless resume for this agent. Off unless switched on.
@@ -405,18 +419,33 @@ pub fn resume_enabled(store: &Store, agent: &str) -> bool {
 pub fn set_resume_enabled(store: &Store, agent: &str, on: bool) -> Result<()> {
     let path = resume_opt_in_path(store)
         .ok_or_else(|| anyhow::anyhow!("this store has no home to keep the setting in"))?;
-    let mut agents = resume_agents(store);
+    let agent = agent.trim();
+    if agent.is_empty() || agent.chars().any(char::is_control) {
+        anyhow::bail!("the agent name is empty or has control characters");
+    }
+    let mut agents = resume_agents_checked(store)?;
     agents.retain(|a| a != agent);
     if on {
         agents.push(agent.to_string());
     }
     agents.sort();
-    std::fs::write(&path, serde_json::to_string_pretty(&agents)?)?;
-    #[cfg(unix)]
+    // Write a private temp file, then rename: no window with loose permissions and no
+    // half-written list.
+    let tmp = path.with_extension("json.tmp");
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(serde_json::to_string_pretty(&agents)?.as_bytes())?;
+        f.sync_all()?;
     }
+    std::fs::rename(&tmp, &path)?;
     Ok(())
 }
 
@@ -1644,6 +1673,17 @@ impl Waker {
         };
         let target = row.target.clone();
         if row.transport == resume::NAME {
+            // A pane row that is busy or not idle is not replaced by an old resume row.
+            if rows
+                .iter()
+                .any(|r| r.agent == agent && r.transport != resume::NAME && r.hook_made())
+            {
+                return Ok((
+                    "skipped".into(),
+                    target,
+                    "a live pane session of this agent is not idle".into(),
+                ));
+            }
             return self.pass_resume(store, agent, waiting, row, &rows);
         }
         let Some(transport) = self.transport(&row.transport) else {

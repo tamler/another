@@ -99,11 +99,11 @@ A session that runs outside every pane (no Herdr, no configured transport) is st
 
 Headless resume is off by default and opt-in per agent. A resumed turn runs with the harness's own default permissions and spends model quota with nobody watching, so the owner turns it on, per agent, with `another wake resume --agent NAME` (owner only: it needs a terminal and a typed yes, and `--off` turns it back off; the choice is kept in `resume-wake.json` in the home). Until then such a session only gets the desktop notification. Three more rules apply to every headless resume:
 
-- Local only. Mail starts a resume only when the message and its sender belong to this node; a message that came from a joined or federated peer never does (it gets the notification at most). Alert wakes come from this node's own events.
+- Local only. Messages starts a resume only when the message and its sender belong to this node; a message that came from a joined or federated peer never does (it gets the notification at most). Alert wakes come from this node's own events.
 - Rate limit. At most one headless resume per agent every 10 minutes, whatever arrives; the rest get the notification.
 - Hands off a session the owner may be resuming. An `ended` row is resumed only 2 minutes after it ended, and once a resume runs, its process is the row's liveness evidence (a hook of the resumed session replaces it), so a second resume never starts beside a running one. The resumed process sees `ANOTHER_RESUME_PARENT` (the daemon's pid), and its hooks leave the daemon out of the process chain they record.
 
-When the daemon finds unannounced mail for such a session, it decides from that evidence only:
+When the daemon finds unannounced messages for such a session, it decides from that evidence only:
 
 | Evidence | What happens |
 |---|---|
@@ -123,13 +123,15 @@ Commands:
 
 Resuming a conversation headless while its TUI is open can write to the same transcript from two processes. This build has not run that experiment (no model calls were spent), so it never does it: a live or unknown process only gets a notification. The check is conservative on purpose. A terminal multiplexer or login shell that outlives the harness keeps the row "live" until its session-end hook runs. PID reuse also reads as alive. Both fail toward a notification, never toward a second writer.
 
-The resume goes through the same identity check, row reservation, announcement claim and outcome record as a pane wake. Outcomes: `started` (the process was still running after 3 seconds), `unconfirmed` (it exited 0 at once), `refused_blocked` (a process turned out to be alive), `undelivered` (it could not start, exited non-zero, the directory is gone, or the id or line reads like an option). A resumed run is headless and asks no one: tools it needs must already be allowed in the harness's own settings, and the wake line summarizes the mail that triggered it (that mail is already marked announced); hooks of the resumed session deliver any mail that arrives later.
+The resume goes through the same identity check, row reservation, announcement claim and outcome record as a pane wake. Outcomes: `started` (the process was still running after 3 seconds), `unconfirmed` (it exited 0 at once), `refused_blocked` (a process turned out to be alive), `undelivered` (it could not start, exited non-zero, the directory is gone, or the id or line reads like an option). A resumed run is headless and asks no one: tools it needs must already be allowed in the harness's own settings, and the wake line summarizes the messages that triggered it (that messages is already marked announced); hooks of the resumed session deliver any messages that arrives later.
 
-Notifications use `osascript` on macOS and `notify-send` on Linux, with the text as an argument. Elsewhere, or if the program is missing, the daemon logs it. There is one per message batch, and at most one per agent every 5 minutes. A notification claims nothing: the next hook still delivers the mail.
+Notifications use `osascript` on macOS and `notify-send` on Linux, with the text as an argument. Elsewhere, or if the program is missing, the daemon logs it. There is one per message batch, and at most one per agent every 5 minutes. A notification claims nothing: the next hook still delivers the messages.
 
 The resume wake is the daemon's; `another wake` and `wake --all` ignore `resume` rows.
 
-Participating actors (sessions joined through native hooks, the normal case) get the same row when they subscribe to the `wake` alert channel and run outside Herdr: the native hook records it at session start, and the session-end hook marks it `ended`. Their route is the alert path, not mail wake, which still refuses participating actors by design. An alert for such an actor resumes the session headless when its process is gone, else sends one desktop notification (at most one per agent every 5 minutes); an alert never goes to a session that may be open. Without a `wake` subscription the actor gets no row and no notification: hooks deliver in-session as before. `another transport status` shows resume rows as never observed on purpose, and does not call a home with only resume rows a stopped daemon.
+Participating actors (sessions joined through native hooks, the normal case) get the same row when they subscribe to the `wake` alert channel and run outside Herdr: the native hook records it at session start, and the session-end hook marks it `ended`. Their route is the alert path, not message wake, which still refuses participating actors by design. An alert for such an actor resumes the session headless when its process is gone, else sends one desktop notification (at most one per agent every 5 minutes); an alert never goes to a session that may be open. Without a `wake` subscription the actor gets no row and no notification: hooks deliver in-session as before. `another transport status` shows resume rows as never observed on purpose, and does not call a home with only resume rows a stopped daemon.
+
+Revoking a joined actor (`another remove-joined`) deletes all its wake rows, ended resume rows included, and a retired actor is never resumed. After a headless resume the row holds the child's process id, so a later alert can resume the session again once that process is gone and the rate limit allows. `another wake resume` refuses an empty or control-character name and a corrupt `resume-wake.json`, and writes the file privately.
 
 ## The Herdr transport
 
