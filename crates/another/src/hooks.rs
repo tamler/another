@@ -1,7 +1,8 @@
 //! Native hook installation and fail-closed participating edit admission.
 //! Private adapter grants bind native sessions to contract-minted actors.
 //! Presence never renews files. Only exact admitted edit operations do so.
-//! Routine events are quiet except conflicts and one idle reminder.
+//! Routine events are quiet except conflicts and new mail, which session start, prompt,
+//! post-tool and stop hooks show once, short.
 //! Legacy digest helpers are available only through explicit operator repair.
 
 use std::io::{IsTerminal, Read};
@@ -1483,7 +1484,7 @@ fn quoted(text: &str) -> String {
 /// written the row. When every character is one of `[A-Za-z0-9._@-]` it is printed bare,
 /// cut at `max` characters. Otherwise it is printed as [`quoted_to`] prints a subject,
 /// with the same bound, so it cannot end its item or stand as a line of Another's.
-fn shown_value(value: &str, max: usize) -> String {
+pub(crate) fn shown_value(value: &str, max: usize) -> String {
     match plain_address(value) {
         Some(plain) => another_core::display_line(plain, max),
         None => quoted_to(value, max),

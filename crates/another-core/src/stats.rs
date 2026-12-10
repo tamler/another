@@ -124,8 +124,8 @@ impl Store {
     /// marked announced; those ids are returned, in the order given. Concurrent hooks and the
     /// daemon therefore never announce the same message twice: whoever claims it shows it.
     ///
-    /// `channel` is `post_tool`, `prompt`, `wake` or `session_start`. For `post_tool` and
-    /// `prompt` a `push.notified` event with every claimed id is written in the same
+    /// `channel` is `post_tool`, `prompt`, `stop`, `wake` or `session_start`. For `post_tool`,
+    /// `prompt` and `stop` a `push.notified` event with every claimed id is written in the same
     /// transaction (the evidence `another stats` counts); a wake records its own event once
     /// it knows the outcome, and the session-start digest is not a push.
     pub fn claim_announcement(

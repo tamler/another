@@ -367,6 +367,7 @@ pub fn event(
         _ => None,
     };
     let mut mail_context = None;
+    let mut structured_reply = false;
     if event == HookEvent::PostTool {
         if let Some(call_id) = input.call_id.as_deref() {
             // Finish an admitted edit even if the operator revoked its policy or the
@@ -444,6 +445,7 @@ pub fn event(
                 };
             }
         }
+        structured_reply = mail_context.is_some();
         // Ended epochs may record late outcomes, never activity/presence.
         if registered.actor.closed_at.is_some() {
             return Ok(String::new());
@@ -522,8 +524,16 @@ pub fn event(
         HookEvent::PostTool => Some(crate::mail_delivery::Moment::PostTool),
         _ => None,
     };
+    // A failed tool call's reply cannot carry the mail with a matching event name, so it
+    // claims none: the mail goes out on the next hook. A structured inbox or outbox reply
+    // stays as it is.
+    let failed =
+        input.raw.get("hook_event_name").and_then(Value::as_str) == Some("PostToolUseFailure");
     if let Some(moment) = moment.filter(|_| {
-        registered.actor.parent_actor_id.is_none() && registered.actor.closed_at.is_none()
+        registered.actor.parent_actor_id.is_none()
+            && registered.actor.closed_at.is_none()
+            && !failed
+            && !structured_reply
     }) {
         if let Some(mail) = crate::mail_delivery::take(store, proof, moment, client.as_str()) {
             mail_context = Some(match mail_context {

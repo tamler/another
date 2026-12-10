@@ -3092,7 +3092,10 @@ fn hook_command(
             // database costs milliseconds. pre-edit then waits longer if the database is
             // locked, and denies when that bound expires.
             let store = match &home {
-                Some(h) if event.is_tool_event() && *event != HookEvent::PreEdit => {
+                Some(h)
+                    if (event.is_tool_event() || *event == HookEvent::Idle)
+                        && *event != HookEvent::PreEdit =>
+                {
                     let deadline = std::time::Instant::now() + event.busy_timeout();
                     Store::open_quick(h, event.busy_timeout())
                         .map(|store| store.with_io_deadline(deadline))

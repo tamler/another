@@ -92,7 +92,7 @@ independent lifetime.
 | Event | Effect |
 |---|---|
 | Session/child start | Register or resolve under private adapter authority; record attributed presence |
-| Prompt/read/search | Presence only; never renew or release files |
+| Prompt/read/search | Presence; never renew or release files. Session start, prompt and post-tool (not post-tool failure) also show new mail once, short |
 | Structured edit Pre | Atomically check out exact targets and store call references. A conflict in this checkout or an unknown identity denies the edit. After admission, matching live exclusive holds in sibling checkouts of the same repository can add a warning. |
 | Repeat Pre | Reuse the live lease without moving its deadline; completed/expired calls are not execution authority |
 | Successful Post | Complete the correlated call and renew only its exact, still-live generations |

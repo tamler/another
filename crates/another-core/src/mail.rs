@@ -754,6 +754,23 @@ impl Store {
         client: Option<&str>,
         limit: u32,
     ) -> Result<ActorNewMail> {
+        // No unread unannounced mail is the common case: do not take the write lock for it.
+        let any = self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM deliveries d
+                 WHERE d.agent_id = ?1 AND d.read_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM announcements a
+                                   WHERE a.agent_id = d.agent_id AND a.message_id = d.message_id))",
+                [&proof.actor_id],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })?;
+        if !any {
+            return Ok(ActorNewMail {
+                items: Vec::new(),
+                more: 0,
+            });
+        }
         self.write(|tx| {
             let actor = crate::actor_leases::actor_for_read(tx, proof, tx.now)?;
             let empty = ActorNewMail {
@@ -777,19 +794,27 @@ impl Store {
             if candidates.is_empty() {
                 return Ok(empty);
             }
-            let take = (limit as usize).min(candidates.len());
             let me = AgentRef {
                 id: actor.actor_id.clone(),
                 address: actor.name.clone(),
                 node_id: tx.node_id.to_string(),
             };
-            let claimed = crate::stats::claim_announcement_tx(
-                tx,
-                &me,
-                &candidates[..take],
-                channel,
-                client,
-            )?;
+            // Suppressed rows (closed holds, repeats) must not use up the slice: go on
+            // until `limit` are claimed or the candidates run out.
+            let limit = limit as usize;
+            let mut claimed: Vec<String> = Vec::new();
+            let mut at = 0;
+            while claimed.len() < limit && at < candidates.len() {
+                let end = (at + (limit - claimed.len())).min(candidates.len());
+                claimed.extend(crate::stats::claim_announcement_tx(
+                    tx,
+                    &me,
+                    &candidates[at..end],
+                    channel,
+                    client,
+                )?);
+                at = end;
+            }
             let mut items = Vec::new();
             for id in &claimed {
                 let message = load_message(tx, id)?;
@@ -802,7 +827,14 @@ impl Store {
             }
             Ok(ActorNewMail {
                 items,
-                more: (candidates.len() - take) as u32,
+                more: tx.query_row(
+                    "SELECT COUNT(*) FROM deliveries d
+                     WHERE d.agent_id = ?1 AND d.read_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM announcements a
+                                       WHERE a.agent_id = d.agent_id AND a.message_id = d.message_id)",
+                    [&actor.actor_id],
+                    |r| r.get::<_, u32>(0),
+                )?,
             })
         })
     }
