@@ -40,10 +40,10 @@
     <section class="guide-section" aria-labelledby="install-title">
       <h2 id="install-title">1. Install</h2>
       <p>For the macOS/Linux installer, see the <a href="/docs/install/#binaries-title">install guide</a>. To try the guided exchange, use an archive or build from source.</p>
-      <p><strong>Release archive, no Rust needed.</strong> From <a href="https://github.com/tamler/another/releases/tag/v0.1.0">Another v0.1.0</a>, download the archive for your computer and its <code>.sha256</code> file into a new folder: macOS arm64 or Intel, Linux musl x86_64 or arm64, or experimental Windows x86_64. On macOS or Linux, check it, extract it and run the guided exchange with Node.js 18 or newer:</p>
-      <pre class="code-block shell" tabindex="0" aria-label="Check, extract and run the tester exchange"><code>sha256sum -c ./*.sha256 &amp;&amp; tar xzf another-0.1.0-*.tar.gz &amp;&amp; cd another-0.1.0-*/ &amp;&amp; node try-another.mjs
+      <p><strong>Release archive, no Rust needed.</strong> From <a href="https://github.com/tamler/another/releases/tag/v0.1.1">Another v0.1.1</a>, download the archive for your computer and its <code>.sha256</code> file into a new folder: macOS arm64 or Intel, Linux musl x86_64 or arm64, or experimental Windows x86_64. On macOS or Linux, check it, extract it and run the guided exchange with Node.js 18 or newer:</p>
+      <pre class="code-block shell" tabindex="0" aria-label="Check, extract and run the tester exchange"><code>sha256sum -c ./*.sha256 &amp;&amp; tar xzf another-0.1.1-*.tar.gz &amp;&amp; cd another-0.1.1-*/ &amp;&amp; node try-another.mjs
 # On macOS, use this line instead:
-shasum -a 256 -c ./*.sha256 &amp;&amp; tar xzf another-0.1.0-*.tar.gz &amp;&amp; cd another-0.1.0-*/ &amp;&amp; node try-another.mjs</code></pre>
+shasum -a 256 -c ./*.sha256 &amp;&amp; tar xzf another-0.1.1-*.tar.gz &amp;&amp; cd another-0.1.1-*/ &amp;&amp; node try-another.mjs</code></pre>
       <p>Look for <q>Handoff verified. Both agents received the expected message.</q> The exercise uses temporary mailboxes and changes no client settings. For Windows and the optional live-client steps, see <a href="https://github.com/tamler/another/blob/main/docs/START-HERE.md">START-HERE</a>.</p>
       <p><strong>Build <code>main</code> with Cargo.</strong> With Rust 1.89 or newer, and Cargo's bin directory on your <code>PATH</code>:</p>
       <pre class="code-block shell" tabindex="0" aria-label="Install with Cargo"><code>cargo install --locked --git https://github.com/tamler/another another
