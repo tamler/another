@@ -64,6 +64,10 @@ pub trait Transport: Send + Sync {
     fn list(&self, cancel: Option<&AtomicBool>) -> ListResult;
     /// The commands `wake` would run, for `--dry-run`. Runs nothing.
     fn wake_argv(&self, target: &str, line: &str) -> Vec<Vec<String>>;
+    /// The process the last `wake` left running, if it started one (headless resume).
+    fn started_pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// The transport of that name: `herdr`, or a command transport of `config`. `rex` is

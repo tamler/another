@@ -119,7 +119,7 @@ Use the printed `ANOTHER_HOME` and `ANOTHER_CREDENTIAL` values when invoking
 `another heartbeat`, `another adapter call`, or `another leave`. The adapter
 call accepts a single request on stdin in the JSON format below and prints
 the result. For example, send `{"major":1,"minor":0,"request_id":"check-1","operation":{"op":"inbox"}}`
-to fetch the actor's inbox. The same interface supports mail, status, holds
+to fetch the actor's inbox. The same interface supports messages, status, holds
 and queue operations. `another leave` closes the actor and removes its
 credential. The local operator can revoke an actor with
 `another remove-joined <exact-address> --owner` and confirm at the terminal.
@@ -355,7 +355,7 @@ existing files and refuses an invalid marker.
 
 The result includes the caller's public address, unread count and up to
 five newest unread messages. A size-limited entry includes its message
-ID and an omission notice. Reading again leaves mail unread. Native paging,
+ID and an omission notice. Reading again leaves messages unread. Native paging,
 retrieval of oversized bodies and acknowledgement are still open. A separate
 stdio actor has its own mailbox. The hook and store share the operator's
 local account. Claude may retain the result in a transcript or share it
@@ -541,14 +541,14 @@ a full database backup also restores the setting in that backup.
 
 With the candidate hooks enabled, a Codex session or child receives its
 own Another address, request path and current request line in hook
-context. To read the inbox, ask that agent to check its mail. Its native
+context. To read the inbox, ask that agent to check its messages. Its native
 `apply_patch` tool must replace the whole line at that path with
 `{"op":"inbox","attempt":"read1"}` using a fresh attempt ID each time.
 The sandbox must allow writes to the request directory. For example,
 with the default home, launch `codex --add-dir "$HOME/.another/native-codex-inbox"`
 to include the request directories for future children. This grants filesystem
 write access to the request tree. Another's guarded hooks check each caller's
-own path before returning mail. Keep the database and adapter credentials
+own path before returning messages. Keep the database and adapter credentials
 outside the sandbox's writable roots. The request file contains only the
 operation and attempt ID.
 
@@ -869,7 +869,7 @@ messages, acknowledge a delivery and discover admitted work without a hook
 pack. Reading a message leaves it unread until the recipient acknowledges it.
 A host that launches several agents can also use the private event interface
 to read each registered child's inbox on demand. The host retains each child's
-proof and routes the newest unread message to that child. Older mail becomes
+proof and routes the newest unread message to that child. Older messages become
 visible as newer messages are acknowledged.
 [Integrate a host with its own backend](#private-integration-contract).
 Real Claude Code and Codex sessions exchanged messages in both directions
@@ -982,7 +982,7 @@ claims of full native runtime or human acceptance.
 On 30 Nov 2026, Claude Code 2.1.332 completed a read/write smoke in a temporary
 Git project: a model copied a random marker, and hook records showed actor
 registration, checkout, renewal, edit completion, release and session close.
-This verifies that specific Claude runtime path. Mail, requests and ready-work
+This verifies that specific Claude runtime path. Messages, requests and ready-work
 discovery were not part of the smoke, and it does not establish Codex, Grok or
 Cursor runtime coverage.
 

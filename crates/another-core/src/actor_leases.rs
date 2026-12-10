@@ -1217,7 +1217,8 @@ fn close_scope(tx: &Tx<'_>, actor: &ActorView, native_event_id: &str) -> Result<
         for (owner, name) in owners {
             release_compatibility_tx(tx, &owner, &name)?;
             tx.execute(
-                "DELETE FROM transport_sessions WHERE agent_id = ?1",
+                "DELETE FROM transport_sessions WHERE agent_id = ?1
+                 AND NOT (transport = 'resume' AND target = 'ended')",
                 [&owner],
             )?;
         }
@@ -1390,7 +1391,8 @@ fn release_compatibility_tx(tx: &Tx<'_>, owner: &str, name: &str) -> Result<()> 
         [owner],
     )?;
     tx.execute(
-        "DELETE FROM transport_sessions WHERE agent_id = ?1",
+        "DELETE FROM transport_sessions WHERE agent_id = ?1
+                 AND NOT (transport = 'resume' AND target = 'ended')",
         [owner],
     )?;
     tx.execute(

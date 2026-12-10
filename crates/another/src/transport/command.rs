@@ -104,7 +104,8 @@ impl Config {
     /// Why `name` cannot be used, in words that say what to set.
     pub fn why_missing(&self, name: &str) -> String {
         if name == "resume" {
-            return "the resume transport is built in and needs no entry in transports.json"
+            return "the resume transport is built in and belongs to the daemon: it cannot be set as a wake \
+                 target or listed in transports.json (`another wake resume` switches it on per agent)"
                 .to_string();
         }
         if name == "rex" {

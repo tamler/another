@@ -110,7 +110,7 @@ The client must find the installed binary on `PATH` and inherit `ANOTHER_HOME` i
 
 To run a background server for your usual home, use `another daemon install`. This keeps `another serve` running under your platform's service manager; [daemon setup](docs/DAEMON.md) covers status, logs and upgrades.
 
-Path holds help Claude Code and Codex avoid conflicting edits when the edit hook runs. Grok CLI has a guard through native `PreToolUse` with a registered root session. Live Grok CLI runtime acceptance on this candidate remains unverified. Guarded hooks refuse matched shell calls because the native shell hook has no way to carry exact file targets. Writes outside the hooks can bypass holds. Cursor has no edit guard, and separate checkouts have separate holds. The [daemon](docs/DAEMON.md) can expire holds and wake idle Herdr sessions. The experimental [resource registry](docs/RESOURCES.md) helps agents reuse model servers and ports.
+Path holds help Claude Code and Codex avoid conflicting edits when the edit hook runs. Grok CLI has a guard through native `PreToolUse` with a registered root session. Live Grok CLI runtime acceptance on this candidate remains unverified. Guarded hooks refuse matched shell calls because the native shell hook has no way to carry exact file targets. Writes outside the hooks can bypass holds. Cursor has no edit guard, and separate checkouts have separate holds. The [daemon](docs/DAEMON.md) can expire holds and wake idle Herdr sessions, or resume idle sessions headless (opt-in, with a desktop notification as the fallback). The experimental [resource registry](docs/RESOURCES.md) helps agents reuse model servers and ports.
 
 On macOS, `another daemon status` checks the loaded label's recorded `ANOTHER_HOME`; on Linux it reads the installed systemd unit's `ANOTHER_HOME`. If it belongs to a different home or cannot be verified, status says so and does not report that daemon's PID or health as this home's.
 
@@ -147,7 +147,7 @@ The dedicated stdio transports remain available through
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is on main. The [v0.1.0 public beta](https://github.com/tamler/another/releases/tag/v0.1.0) was published on 8 December 2026. The five-platform archive verification workflow is on main (#358).
 The release includes [checkout-scoped file leases](docs/HOLDS.md),
-[authenticated mail handoffs](docs/HARNESS-INTEGRATION.md) and a
+[authenticated message handoffs](docs/HARNESS-INTEGRATION.md) and a
 [local work queue with owner admission](docs/QUEUE.md). The private adapter
 channel lets an authenticated agent claim ready work and record its result.
 External subagent alerting (subscriptions, signed webhooks, and detectors for
@@ -156,7 +156,7 @@ is on main for the public beta, with process and host detectors on Linux, macOS 
 webhook uses that actor's own threshold, the same one `another needs` uses (15
 minutes unless the actor set one). Hung declared work is delivered as `agent.hung`.
 Local agents can subscribe through joined stdio MCP and receive inbox messages,
-hook lines, Herdr wakes or MCP alerts. See [alert configuration](docs/ALERTS.md).
+hook lines, Herdr wakes, headless-resume wakes (opt-in) or MCP alerts. See [alert configuration](docs/ALERTS.md).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 An [opt-in coordination scenario harness](docs/COORDINATION-EVALS.md) (Q43, M10)
@@ -176,7 +176,7 @@ builds archives for macOS arm64 and x86_64, Linux x86_64 and arm64, and Windows
 x86_64. Pull requests that change the release workflow or its archive test
 build these archives. Manual runs also build them. A `v*` tag is
 required for automatic stable-release publication. Fresh native runners verify archive
-checksums and smoke-test authenticated mail and file edits. Each archive
+checksums and smoke-test authenticated messages and file edits. Each archive
 contains the executable, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`,
 `try-another.mjs` and `tester-feedback.mjs`. macOS and Linux users can also download the checksum-verifying
 installer. See [verification](docs/VERIFY.md).
@@ -257,7 +257,7 @@ Register a root/child under the participant grant before admission. Checkout,
 check, renew, release and completion carry actor proof, epoch and exact lease or
 call references. Resume keeps identity and opens a new epoch; old callbacks cannot
 change the new epoch. The facade also exposes authenticated hold/resource,
-queue-next/result, mail and request operations. It does not select an actor from
+queue-next/result, messages and request operations. It does not select an actor from
 a supplied display name. [Protocol](docs/AGENT-CONTRACT.md).
 
 The default MCP catalogue contains only `another_identity` and
@@ -272,7 +272,7 @@ without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 - [Actor contract, leases and coverage](docs/AGENT-CONTRACT.md)
 - [Read-only actor, lease and operation status](docs/STATUS.md)
 - [Path holds](docs/HOLDS.md), [hook packs](docs/HOOKS.md)
-- [Work queue](docs/QUEUE.md), [requests and mail](docs/REQUESTS.md)
+- [Work queue](docs/QUEUE.md), [requests and messages](docs/REQUESTS.md)
 - [Resource registry and physical cleanup](docs/RESOURCES.md)
 - [Wake transports](docs/WAKE.md), [owner needs](docs/NEEDS.md)
 - [Alerts for subscribers (public beta)](docs/ALERTS.md)
@@ -282,7 +282,7 @@ without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 
 Hub/spoke federation remains the existing signed topology. Old imported ownership
 is historical/informational and never a grant of a new local actor's rights.
-The hub can read relayed mail; use HTTPS or a private network for link secrecy.
+The hub can read relayed messages; use HTTPS or a private network for link secrecy.
 Remote peers cannot reap. No deployment, DNS, credential or publication change is
 part of this cutover.
 
@@ -315,7 +315,7 @@ Ownership collisions appear in audit and sync output (D111, tamler/another#313;
 see [federation](docs/FEDERATION.md#model)).
 
 Hub backups are secret material: they contain the node's private signing key,
-mail and authentication records. Keep them owner-only and protect every copy.
+messages and authentication records. Keep them owner-only and protect every copy.
 The operator's Mac hub has a nightly local backup job with seven-snapshot
 retention. [Schedule and verification](docs/FEDERATION.md#scheduled-mac-hub-backups).
 In a recovery drill with the packaged lease candidate, a Linux VPS detected

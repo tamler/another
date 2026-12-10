@@ -445,8 +445,8 @@ pub fn event(
             // In a Herdr pane the row is the pane; anywhere else it is a resume row with
             // the evidence of the session's process (headless resume or one notification).
             let place = match std::env::var("HERDR_PANE_ID") {
-                Ok(pane) => ("herdr", pane),
-                Err(_) => (
+                Ok(pane) if !pane.trim().is_empty() => ("herdr", pane),
+                _ => (
                     crate::transport::resume::NAME,
                     crate::transport::resume::live_target(),
                 ),

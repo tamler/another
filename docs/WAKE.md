@@ -97,6 +97,12 @@ A wake that was delivered but did not start work is a recorded failure, and it i
 
 A session that runs outside every pane (no Herdr, no configured transport) is still reachable. Its hook records a `resume` row: the session id, the harness, the directory, and as the target the liveness evidence of its interactive process. While it runs the target is `pids:<a>,<b>,...`, the hook's ancestor processes. The session-end hook keeps the row and sets the target to `ended`. This transport is part of the build and needs no `transports.json` entry. The name `resume` is reserved: a `transports.json` entry with that name is refused.
 
+Headless resume is off by default and opt-in per agent. A resumed turn runs with the harness's own default permissions and spends model quota with nobody watching, so the owner turns it on, per agent, with `another wake resume --agent NAME` (owner only: it needs a terminal and a typed yes, and `--off` turns it back off; the choice is kept in `resume-wake.json` in the home). Until then such a session only gets the desktop notification. Three more rules apply to every headless resume:
+
+- Local only. Mail starts a resume only when the message and its sender belong to this node; a message that came from a joined or federated peer never does (it gets the notification at most). Alert wakes come from this node's own events.
+- Rate limit. At most one headless resume per agent every 10 minutes, whatever arrives; the rest get the notification.
+- Hands off a session the owner may be resuming. An `ended` row is resumed only 2 minutes after it ended, and once a resume runs, its process is the row's liveness evidence (a hook of the resumed session replaces it), so a second resume never starts beside a running one. The resumed process sees `ANOTHER_RESUME_PARENT` (the daemon's pid), and its hooks leave the daemon out of the process chain they record.
+
 When the daemon finds unannounced mail for such a session, it decides from that evidence only:
 
 | Evidence | What happens |
@@ -104,7 +110,9 @@ When the daemon finds unannounced mail for such a session, it decides from that 
 | `ended`, or every recorded ancestor process is dead | The conversation is resumed headless through the harness's own CLI, in the session's directory, with the one safe wake line as a single argument. No shell, no terminal. |
 | Any ancestor alive, no evidence, or a harness with no resume flag (Cursor) | No resume. One desktop notification instead. |
 
-Resume commands, from each tool's `--help`:
+Resume commands, from each tool's `--help` output. The Claude Code and Codex flags are in their public docs as well. The Grok CLI and agy flags come from `--help` only and have not been run live against a real session: treat them as unverified until a live run confirms them.
+
+Commands:
 
 | Harness | Command |
 |---|---|

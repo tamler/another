@@ -355,6 +355,12 @@ fn wake_row(
         Reservation::Refused(why) => return Ok(Step::Refused(format!("{} {why}", row.target))),
     };
     let result = transport.wake(&row.target, line, cancel);
+    if result.outcome == WakeOutcome::Started {
+        if let Some(pid) = transport.started_pid() {
+            // The run is the session's process now: no second resume beside it.
+            let _ = store.mark_resume_child(&row.agent_id, &row.session_id, pid);
+        }
+    }
     let recorded = record(store, row, &result, claimed, trigger);
     Ok(Step::Woke { result, recorded })
 }
@@ -367,6 +373,105 @@ fn refusal(row: &TransportSession, reason: &str) -> String {
     }
 }
 
+/// An ended session is not resumed before this long after it ended: the owner may be
+/// resuming it by hand in a new terminal, and that terminal's first hook (which records the
+/// live process) may not have run yet.
+pub const RESUME_ENDED_GRACE_MS: i64 = 120_000;
+/// At most one headless resume per agent in this long, whatever the mail or alerts.
+pub const RESUME_MIN_GAP_MS: i64 = 10 * 60_000;
+/// The file in the home that lists the agents whose sessions may be resumed headless.
+const RESUME_OPT_IN: &str = "resume-wake.json";
+
+fn resume_opt_in_path(store: &Store) -> Option<std::path::PathBuf> {
+    store
+        .db_path()
+        .and_then(|db| db.parent())
+        .map(|home| home.join(RESUME_OPT_IN))
+}
+
+fn resume_agents(store: &Store) -> Vec<String> {
+    resume_opt_in_path(store)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Whether the owner allowed headless resume for this agent. Off unless switched on.
+pub fn resume_enabled(store: &Store, agent: &str) -> bool {
+    resume_agents(store).iter().any(|a| a == agent)
+}
+
+/// Switch headless resume on or off for one agent (`another wake resume`).
+pub fn set_resume_enabled(store: &Store, agent: &str, on: bool) -> Result<()> {
+    let path = resume_opt_in_path(store)
+        .ok_or_else(|| anyhow::anyhow!("this store has no home to keep the setting in"))?;
+    let mut agents = resume_agents(store);
+    agents.retain(|a| a != agent);
+    if on {
+        agents.push(agent.to_string());
+    }
+    agents.sort();
+    std::fs::write(&path, serde_json::to_string_pretty(&agents)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// What may be done for a resume row now.
+pub(crate) enum ResumeGate {
+    /// Resume it headless.
+    Go,
+    /// Nothing now, and no notification (it may be resumed by hand).
+    Wait(String),
+    /// Never resume it for this reason; the owner gets one notification instead.
+    Notify(String),
+}
+
+/// Every condition for a headless resume: the harness has one, the owner opted this agent
+/// in, the session's process is gone for good, and the agent is inside its rate limit.
+/// (Who sent the mail is checked by the caller: only this node's own senders count.)
+pub(crate) fn resume_gate(
+    store: &Store,
+    agent: &str,
+    row: &TransportSession,
+    all: &[TransportSession],
+) -> ResumeGate {
+    let client = row.hook_client.as_deref().unwrap_or_default();
+    if !resume::can_resume(client) {
+        return ResumeGate::Notify(format!("{client} has no headless resume"));
+    }
+    if !resume_enabled(store, agent) {
+        return ResumeGate::Notify(
+            "headless resume is off for this agent (another wake resume)".into(),
+        );
+    }
+    if let Err(why) = resume::process_gone(&row.target) {
+        return ResumeGate::Notify(why);
+    }
+    let now = store.now();
+    if row.target == resume::ENDED
+        && row
+            .hook_seen_at
+            .is_some_and(|at| now - at < RESUME_ENDED_GRACE_MS)
+    {
+        return ResumeGate::Wait(
+            "the session ended a moment ago; it may be resumed by hand".into(),
+        );
+    }
+    let last = all
+        .iter()
+        .filter(|r| r.agent == agent && r.transport == resume::NAME)
+        .filter_map(|r| r.last_wake_at)
+        .max();
+    if last.is_some_and(|at| now - at < RESUME_MIN_GAP_MS) {
+        return ResumeGate::Notify("this agent was resumed a moment ago (rate limit)".into());
+    }
+    ResumeGate::Go
+}
+
 /// Deliver a native alert through the same idle-session and identity checks as mail.
 /// A Herdr row is woken through Herdr. A session outside any pane (a `resume` row) is
 /// resumed headless when its process is gone, else the owner gets one notification.
@@ -376,6 +481,7 @@ pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
     };
     let mut rows = all.clone();
     rows.retain(|r| r.transport != resume::NAME);
+    let has_pane_row = rows.iter().any(|r| r.agent == agent && r.hook_made());
     if let Ok(row) = pick_row(
         &rows,
         agent,
@@ -399,6 +505,11 @@ pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
             _ => Tri::No,
         };
     }
+    // A session in a pane that is busy or not seen idle is not replaced by an old
+    // resume row of the same agent.
+    if has_pane_row {
+        return Tri::No;
+    }
     let Ok(row) = pick_row(
         &all,
         agent,
@@ -409,41 +520,54 @@ pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
     ) else {
         return Tri::No;
     };
-    let client = row.hook_client.clone().unwrap_or_default();
-    if resume::can_resume(&client) && resume::process_gone(&row.target).is_ok() {
-        let rt = ResumeTransport::new(
-            &client,
-            &row.session_id,
-            row.hook_cwd.as_deref().unwrap_or(""),
-        );
-        return match wake_row(
-            store,
-            &rt,
-            row,
-            &all,
-            line,
-            None,
-            HERDR_WAKES_WEAK_MATCH,
-            "alert",
-            None,
-        ) {
-            Ok(Step::Woke { result, .. }) => result.delivered(),
-            _ => Tri::No,
-        };
-    }
-    // A session that may be open: one notification per agent in a while, never a resume.
+    // Alerts are built from this node's own events only, so they are local by construction.
+    let why = match resume_gate(store, agent, row, &all) {
+        ResumeGate::Go => {
+            let rt = ResumeTransport::new(
+                row.hook_client.as_deref().unwrap_or_default(),
+                &row.session_id,
+                row.hook_cwd.as_deref().unwrap_or(""),
+            );
+            return match wake_row(
+                store,
+                &rt,
+                row,
+                &all,
+                line,
+                None,
+                HERDR_WAKES_WEAK_MATCH,
+                "alert",
+                None,
+            ) {
+                Ok(Step::Woke { result, .. }) => result.delivered(),
+                _ => Tri::No,
+            };
+        }
+        ResumeGate::Wait(_) => return Tri::No,
+        ResumeGate::Notify(why) => why,
+    };
+    tracing::info!(%agent, %why, "alert not resumed; notifying");
+    // A session that may be open, or one not allowed to resume: one notification per agent
+    // (per home) in a while, never a resume.
     static LAST: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
     let now = store.now();
+    let slot = format!(
+        "{}\0{agent}",
+        store
+            .db_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    );
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if last
             .iter()
-            .any(|(a, at)| a == agent && now - at < NOTIFY_GAP_MS)
+            .any(|(a, at)| *a == slot && now - at < NOTIFY_GAP_MS)
         {
             return Tri::No;
         }
-        last.retain(|(a, _)| a != agent);
-        last.push((agent.to_string(), now));
+        last.retain(|(a, _)| *a != slot);
+        last.push((slot, now));
     }
     Notifier::default().send(&format!("Another: alert for {agent}"), line, None);
     Tri::No
@@ -1425,10 +1549,13 @@ impl Waker {
         if let Some(window) = self.resume_window {
             rt.window = window;
         }
-        let why_not = if !resume::can_resume(&client) {
-            Some(format!("{client} has no headless resume"))
-        } else {
-            resume::process_gone(&row.target).err()
+        let why_not = match resume_gate(store, agent, row, rows) {
+            ResumeGate::Go => match store.messages_all_local(&waiting.message_ids) {
+                Ok(true) => None,
+                _ => Some("mail from another node never starts a headless turn".to_string()),
+            },
+            ResumeGate::Wait(why) => return Ok(("skipped".into(), target, why)),
+            ResumeGate::Notify(why) => Some(why),
         };
         if let Some(why) = why_not {
             let newest = waiting.message_ids[0].clone();

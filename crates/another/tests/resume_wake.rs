@@ -65,6 +65,7 @@ impl Fx {
                 })
                 .unwrap();
         }
+        another::wake::set_resume_enabled(&store, "worker", true).unwrap();
         let mut waker = Waker::with_transports(Vec::new());
         waker.settle = Duration::ZERO;
         waker.resume_program = Some(root.join("harness"));
@@ -80,6 +81,13 @@ impl Fx {
     }
 
     fn stamp(&self, client: &str, target: &str) {
+        self.stamp_now(client, target);
+        if target == "ended" {
+            self.clock.fetch_add(3 * 60_000, Ordering::SeqCst);
+        }
+    }
+
+    fn stamp_now(&self, client: &str, target: &str) {
         let cwd = self.root.join("work");
         self.store
             .stamp_transport_session(
@@ -310,4 +318,197 @@ fn a_corrupt_pid_record_is_refused() {
         rt.wake("pids:bad,99999999", "Another: x", None).outcome,
         WakeOutcome::RefusedBlocked
     );
+}
+
+fn only_target(fx: &Fx) -> String {
+    fx.store.transport_sessions().unwrap()[0].target.clone()
+}
+
+#[test]
+fn headless_resume_is_off_unless_the_owner_switched_it_on() {
+    let mut fx = Fx::new("exit 0");
+    another::wake::set_resume_enabled(&fx.store, "worker", false).unwrap();
+    fx.stamp("claude", "ended");
+    fx.mail("hello");
+    let events = fx.tick();
+    assert_eq!(events[0].0, "notified", "{events:?}");
+    assert!(events[0].1.contains("off for this agent"));
+    assert!(fx.recorded("harness.out").is_none(), "no resume while off");
+}
+
+#[test]
+fn mail_from_another_node_never_starts_a_headless_turn() {
+    let mut fx = Fx::new("exit 0");
+    fx.stamp("claude", "ended");
+    fx.mail("from afar");
+    let db = rusqlite::Connection::open(fx.store.db_path().unwrap()).unwrap();
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    db.execute(
+        "UPDATE agents SET node_id = 'peer-node' WHERE name = 'sender'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let events = fx.tick();
+    assert_eq!(events[0].0, "notified", "{events:?}");
+    assert!(events[0].1.contains("another node"), "{events:?}");
+    assert!(fx.recorded("harness.out").is_none());
+}
+
+#[test]
+fn resumes_are_rate_limited_per_agent() {
+    let mut fx = Fx::new("exit 0");
+    fx.stamp("claude", "ended");
+    fx.mail("one");
+    assert_eq!(fx.tick()[0].0, "unconfirmed");
+    std::fs::remove_file(fx.root.join("harness.out")).unwrap();
+    // Past the row gap, inside the agent's rate limit: a notification, no second run.
+    fx.mail("two");
+    fx.clock.fetch_add(2 * 60_000, Ordering::SeqCst);
+    let events = fx.tick();
+    assert_eq!(events[0].0, "notified", "{events:?}");
+    assert!(events[0].1.contains("rate limit"), "{events:?}");
+    assert!(fx.recorded("harness.out").is_none());
+    fx.clock.fetch_add(11 * 60_000, Ordering::SeqCst);
+    assert_eq!(fx.tick()[0].0, "unconfirmed");
+    assert!(fx.recorded("harness.out").is_some());
+}
+
+#[test]
+fn a_session_that_ended_a_moment_ago_may_be_resumed_by_hand_and_waits() {
+    let mut fx = Fx::new("exit 0");
+    fx.stamp_now("claude", "ended");
+    fx.mail("hello");
+    let events = fx.tick();
+    assert_eq!(events[0].0, "skipped", "{events:?}");
+    assert!(events[0].1.contains("by hand"), "{events:?}");
+    assert!(fx.recorded("harness.out").is_none());
+    assert!(
+        fx.recorded("notify.out").is_none(),
+        "no notification either"
+    );
+    fx.clock.fetch_add(3 * 60_000, Ordering::SeqCst);
+    assert_eq!(fx.tick()[0].0, "unconfirmed");
+}
+
+#[test]
+fn a_running_resume_is_the_sessions_process_and_blocks_a_second_one() {
+    let mut fx = Fx::new("exec sleep 5");
+    fx.stamp("claude", "ended");
+    fx.mail("one");
+    assert_eq!(fx.tick()[0].0, "started");
+    let target = only_target(&fx);
+    assert!(target.starts_with("pids:"), "{target}");
+    std::fs::remove_file(fx.root.join("harness.out")).unwrap();
+    fx.mail("two");
+    fx.clock.fetch_add(15 * 60_000, Ordering::SeqCst);
+    let events = fx.tick();
+    assert_eq!(events[0].0, "notified", "{events:?}");
+    assert!(fx.recorded("harness.out").is_none(), "no second writer");
+}
+
+#[test]
+fn a_wake_is_recorded_on_its_session_even_when_a_hook_moved_the_target() {
+    let fx = Fx::new("exit 0");
+    fx.stamp("claude", "ended");
+    // The resumed session's own hook ran during the watch window.
+    fx.stamp_now("claude", "pids:4242");
+    fx.store
+        .record_transport_wake(&TransportWake {
+            agent: "worker".into(),
+            session_id: Some("sess-1".into()),
+            transport: "resume".into(),
+            target: "ended".into(),
+            outcome: WakeOutcome::Started,
+            detail: "x".into(),
+            kind: WakeKind::Mail,
+            message_ids: Vec::new(),
+            trigger: "daemon".into(),
+        })
+        .unwrap();
+    let rows = fx.store.transport_sessions().unwrap();
+    assert_eq!(rows.len(), 1, "no phantom row: {rows:?}");
+    assert_eq!(rows[0].last_wake_outcome.as_deref(), Some("started"));
+}
+
+#[test]
+fn a_resume_row_moves_to_a_transport_even_when_the_target_text_matches() {
+    let fx = Fx::new("exit 0");
+    fx.stamp_now("claude", "unknown");
+    fx.store
+        .stamp_transport_session("worker", "sess-1", "herdr", "unknown", "claude", "/")
+        .unwrap();
+    assert_eq!(fx.store.transport_sessions().unwrap()[0].transport, "herdr");
+}
+
+#[test]
+fn a_joined_actors_ended_resume_row_survives_session_end_and_can_be_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("home")).unwrap();
+    let actor = store.join_actor("res-actor").unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    store
+        .stamp_actor_transport_session(
+            &actor.proof,
+            "s-1",
+            "resume",
+            "pids:99999999",
+            "claude",
+            &cwd,
+        )
+        .unwrap();
+    assert!(store.end_actor_resume_session(&actor.proof, "s-1").unwrap());
+    store.end_actor_session(&actor.proof, "end-1").unwrap();
+    let rows = store.transport_sessions().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].transport.as_str(), rows[0].target.as_str()),
+        ("resume", "ended")
+    );
+    let reserved = store
+        .reserve_alert_wake(&rows[0], true, (60_000, 600_000))
+        .unwrap();
+    assert!(
+        matches!(reserved, Reservation::Reserved(_)),
+        "closed scope must not block"
+    );
+}
+
+fn cli(home: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_another"))
+        .arg("--home")
+        .arg(home)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn resume_is_not_a_manual_wake_target_and_the_switch_is_the_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    Store::open(&home).unwrap();
+    let out = cli(
+        &home,
+        &[
+            "--unguarded-repair",
+            "wake",
+            "set",
+            "--agent",
+            "worker",
+            "--via",
+            "resume",
+            "--target",
+            "x",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("belongs to the daemon"));
+    let out = cli(&home, &["wake", "resume", "--agent", "worker"]);
+    assert!(
+        !out.status.success(),
+        "no terminal, no typed yes, no switch"
+    );
+    assert!(!home.join("resume-wake.json").exists());
 }

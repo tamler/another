@@ -20,7 +20,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{bare, ListResult, Observation, State, Transport, WakeOutcome, WakeResult};
@@ -56,6 +56,11 @@ pub fn can_resume(client: &str) -> bool {
     resume_argv(client, "x", "x").is_some()
 }
 
+/// Set in the environment of every headless resume: the daemon's process id. The hooks of
+/// the resumed session stop their ancestor chain before it, so the daemon that started the
+/// turn never counts as the session's terminal.
+pub const PARENT_ENV: &str = "ANOTHER_RESUME_PARENT";
+
 /// The row target for a session running now: the hook's ancestor processes.
 pub fn live_target() -> String {
     let chain = ancestors();
@@ -88,7 +93,8 @@ fn ancestors() -> Vec<u32> {
     let mut chain = Vec::new();
     // SAFETY: getppid has no preconditions.
     let mut pid = unsafe { libc::getppid() } as u32;
-    while pid > 1 && chain.len() < 8 && !chain.contains(&pid) {
+    let stop: Option<u32> = std::env::var(PARENT_ENV).ok().and_then(|v| v.parse().ok());
+    while pid > 1 && chain.len() < 8 && !chain.contains(&pid) && Some(pid) != stop {
         chain.push(pid);
         match parent_of(pid) {
             Some(next) => pid = next,
@@ -153,6 +159,8 @@ pub struct ResumeTransport {
     pub program: Option<PathBuf>,
     /// How long to watch the started process for an early failure.
     pub window: Duration,
+    /// The process id of the run left going by the last `wake` (0: none).
+    child: AtomicU32,
 }
 
 impl ResumeTransport {
@@ -163,6 +171,7 @@ impl ResumeTransport {
             cwd: PathBuf::from(cwd),
             program: None,
             window: Duration::from_secs(3),
+            child: AtomicU32::new(0),
         }
     }
 
@@ -212,6 +221,7 @@ impl Transport for ResumeTransport {
         let spawned = Command::new(&argv[0])
             .args(&argv[1..])
             .current_dir(&self.cwd)
+            .env(PARENT_ENV, std::process::id().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -262,6 +272,7 @@ impl Transport for ResumeTransport {
             std::thread::sleep(Duration::from_millis(25));
         }
         // Still running: the turn is under way. Reap it on the side.
+        self.child.store(child.id(), Ordering::SeqCst);
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -269,6 +280,10 @@ impl Transport for ResumeTransport {
             WakeOutcome::Started,
             format!("{} is running the resumed session", self.client),
         )
+    }
+
+    fn started_pid(&self) -> Option<u32> {
+        Some(self.child.load(Ordering::SeqCst)).filter(|p| *p != 0)
     }
 
     fn status(&self, target: &str, _cancel: Option<&AtomicBool>) -> Observation {
@@ -365,7 +380,10 @@ mod tests {
 
     #[test]
     fn notifier_argv_ends_options_before_the_text() {
-        let argv = Notifier::default().argv("T", "-e evil").unwrap();
+        // No notifier argv exists on other platforms (Windows): nothing to check there.
+        let Some(argv) = Notifier::default().argv("T", "-e evil") else {
+            return;
+        };
         let at = argv.iter().position(|a| a == "--").expect("a -- guard");
         assert_eq!(
             &argv[at + 1..],

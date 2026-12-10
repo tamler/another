@@ -133,7 +133,7 @@ On 30 Nov 2026, a Claude Code 2.1.332 session completed a read/write smoke in a
 temporary Git project. The model copied a random marker through an edit, and
 the hook records showed actor registration, checkout, renewal, edit completion,
 release and session close. This is evidence for that specific Claude runtime
-path only. It did not exercise mail, requests, ready-work discovery, the default
+path only. It did not exercise messages, requests, ready-work discovery, the default
 MCP catalogue, Codex, Grok or Cursor; it is not evidence for those paths.
 
 The one default TTL is **120 seconds**, with requested checkout durations clamped
