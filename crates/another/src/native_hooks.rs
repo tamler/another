@@ -528,6 +528,8 @@ pub fn event(
             HookEvent::Prompt => Some(Moment::Prompt),
             HookEvent::Idle
                 if input.raw["hookEventName"] == "Stop"
+                    && input.raw["terminationReason"] == "NO_TOOL_CALL"
+                    && (input.raw["error"].is_null() || input.raw["error"] == "")
                     && input.raw["continuationActive"].as_bool() == Some(false) =>
             {
                 Some(Moment::Stop)

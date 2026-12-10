@@ -49,6 +49,25 @@ impl Fixture {
         self.store.contract_actors().unwrap().remove(0).name
     }
 
+    fn agy_hook(&self, event: &str, native: &str, extra: Value) -> Value {
+        let input = with(
+            json!({"conversationId":"agy-session", "cwd":self.dir.path(), "hookEventName":native}),
+            extra,
+        );
+        let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
+            .args(["hook", "run", event, "--client", "agy"])
+            .env("HOME", &self.env.home)
+            .env("ANOTHER_HOME", &self.env.another_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(child.stdin.take().unwrap(), "{input}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
     fn send(&self, to: &str, subject: &str) {
         let repair = self.store.clone().unguarded_repair();
         let _ = repair.register_agent(RegisterAgent {
@@ -103,24 +122,7 @@ fn with(mut base: Value, extra: Value) -> Value {
 #[test]
 fn agy_delivers_pending_messages_through_native_envelopes() {
     let f = Fixture::new();
-    let hook = |event: &str, native: &str, extra: Value| -> Value {
-        let input = with(
-            json!({"conversationId":"agy-session", "cwd":f.dir.path(), "hookEventName":native}),
-            extra,
-        );
-        let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
-            .args(["hook", "run", event, "--client", "agy"])
-            .env("HOME", &f.env.home)
-            .env("ANOTHER_HOME", &f.env.another_home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        write!(child.stdin.take().unwrap(), "{input}").unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        serde_json::from_slice(&out.stdout).unwrap()
-    };
+    let hook = |event, native, extra| f.agy_hook(event, native, extra);
     let start = || hook("session-start", "SessionStart", json!({}));
     let prompt = || hook("prompt", "PreInvocation", json!({"invocationNum":1}));
     let stop = |active| {
@@ -179,8 +181,73 @@ fn agy_delivers_pending_messages_through_native_envelopes() {
     f.send(&who, "past the continuation cap");
     assert_eq!(stop(false), stopped);
     assert!(envelope(&prompt()).contains("past the continuation cap"));
-    assert_eq!(hook("session-end", "SessionEnd", json!({})), json!({}));
-    assert_eq!(stop(false), stopped);
+}
+
+#[test]
+fn agy_stop_leaves_messages_unannounced_unless_the_turn_completed_normally() {
+    let f = Fixture::new();
+    f.agy_hook("session-start", "SessionStart", json!({}));
+    let who = f.recipient();
+    f.send(&who, "waiting through abnormal stops");
+    for reason in [
+        "USER_CANCELED",
+        "ERROR",
+        "MAX_INVOCATIONS",
+        "MAX_FORCED_INVOCATIONS",
+        "MAX_TOKEN_BUDGET_EXCEEDED",
+        "TERMINAL_STEP_TYPE",
+        "TERMINAL_CUSTOM_HOOK",
+        "INJECTED_RESPONSE",
+        "FUTURE_REASON",
+    ] {
+        assert_eq!(
+            f.agy_hook(
+                "idle",
+                "Stop",
+                json!({"terminationReason":reason,"continuationActive":false})
+            ),
+            json!({"decision":"stop"}),
+            "{reason}"
+        );
+    }
+    for incomplete in [
+        json!({"continuationActive":false}),
+        json!({"terminationReason":"NO_TOOL_CALL"}),
+        json!({"terminationReason":"NO_TOOL_CALL","continuationActive":false,"error":"model error"}),
+    ] {
+        assert_eq!(
+            f.agy_hook("idle", "Stop", incomplete.clone()),
+            json!({"decision":"stop"}),
+            "{incomplete}"
+        );
+    }
+    let next = f.agy_hook("prompt", "PreInvocation", json!({}));
+    assert!(next["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .contains("waiting through abnormal stops"));
+}
+
+#[test]
+fn closed_agy_session_leaves_waiting_messages_unannounced() {
+    let f = Fixture::new();
+    f.agy_hook("session-start", "SessionStart", json!({}));
+    let who = f.recipient();
+    f.send(&who, "waiting when the session ends");
+    assert_eq!(
+        f.agy_hook("session-end", "SessionEnd", json!({})),
+        json!({})
+    );
+    assert_eq!(f.agy_hook("prompt", "PreInvocation", json!({})), json!({}));
+    assert_eq!(
+        f.agy_hook(
+            "idle",
+            "Stop",
+            json!({"terminationReason":"NO_TOOL_CALL","continuationActive":false})
+        ),
+        json!({"decision":"stop"})
+    );
+    assert_eq!(f.store.unannounced(&who, "", 5).unwrap().items.len(), 1);
 }
 
 #[test]
@@ -631,25 +698,45 @@ fn a_broken_home_never_blocks_the_agent() {
     // One home is absent, one is a plain file where the directory should be.
     let file = dir.path().join("not-a-dir");
     std::fs::write(&file, "x").unwrap();
-    for home in [dir.path().join("absent"), file] {
-        for event in ["idle", "post-tool", "prompt", "session-start"] {
-            let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
-                .args(["hook", "run", event, "--client", "claude"])
-                .env("ANOTHER_HOME", &home)
-                .env("HOME", dir.path())
-                .env_remove("GROK_HOOK_EVENT")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            {
-                use std::io::Write;
-                let mut stdin = child.stdin.take().unwrap();
-                let _ = stdin.write_all(br#"{"session_id":"b1","cwd":"/tmp"}"#);
+    for (client, session_key) in [("claude", "session_id"), ("agy", "conversationId")] {
+        for home in [dir.path().join("absent"), file.clone()] {
+            for (event, native) in [
+                ("idle", "Stop"),
+                ("post-tool", "PostToolUse"),
+                ("prompt", "PreInvocation"),
+                ("session-start", "SessionStart"),
+                ("session-end", "SessionEnd"),
+            ] {
+                let input = json!({
+                    session_key:"b1",
+                    "cwd":dir.path(),
+                    "hookEventName":native,
+                    "terminationReason":"NO_TOOL_CALL",
+                    "continuationActive":false,
+                });
+                let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
+                    .args(["hook", "run", event, "--client", client])
+                    .env("ANOTHER_HOME", &home)
+                    .env("HOME", dir.path())
+                    .env_remove("GROK_HOOK_EVENT")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                write!(child.stdin.take().unwrap(), "{input}").unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success(), "{client} {event}");
+                let expected = match (client, event) {
+                    ("agy", "idle") => r#"{"decision":"stop"}"#,
+                    ("agy", _) => "{}",
+                    _ => "",
+                };
+                assert_eq!(
+                    String::from_utf8(out.stdout).unwrap().trim(),
+                    expected,
+                    "{client} {event}"
+                );
             }
-            let out = child.wait_with_output().unwrap();
-            assert!(out.status.success(), "{event}");
-            assert!(out.stdout.is_empty(), "{event}: {:?}", out.stdout);
         }
     }
 }

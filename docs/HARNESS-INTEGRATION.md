@@ -25,10 +25,10 @@ Run `another setup --dry-run` to preview the packs for harnesses on PATH, then
 in Codex `/hooks`. Antigravity CLI (`agy`) uses Another's own group in
 `~/.gemini/config/hooks.json` for registration, presence and new message
 summaries. The pack injects summaries at session start and before model calls,
-including calls after tools. Stop can continue with new messages up to three
-times per session. The pack has no automatic edit holds. Like the other
-native packs, it records the Herdr pane for a root actor with an active wake
-subscription.
+including calls after tools. After a normal turn completion, Stop can continue
+with new messages up to three times per session. The pack has no automatic
+edit holds. Like the other native packs, it records the Herdr pane for a root
+actor with an active wake subscription.
 With agy 1.5.28 in Herdr, a live session acknowledged a message delivered
 through `PreInvocation` and repeated a separate message after Stop continued.
 

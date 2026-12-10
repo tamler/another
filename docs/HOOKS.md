@@ -85,9 +85,9 @@ hook input. It registers on `SessionStart`, records presence on
 `PreInvocation` and `Stop`, and closes the actor when it receives
 `SessionEnd`.
 It injects summaries of new messages as system messages at `SessionStart`
-and `PreInvocation`, including the next model call after a tool. The
-`PostToolUse` reply contract only accepts an empty object, so the pack leaves
-delivery after tools to `PreInvocation`.
+and `PreInvocation`, including the next model call after a tool.
+`PostToolUse` has no context injection field. The pack leaves delivery after
+tools to `PreInvocation`.
 `SessionEnd` and `turn-completion` are included for compatibility with the
 observed CLI configuration. The agy 1.5.27 plugin validator reports both as
 unknown events. Immediate actor close depends on the harness emitting
@@ -235,12 +235,14 @@ wrap it in the harness's own reply format.
 | Codex | SessionStart, UserPromptSubmit, PostToolUse, Stop | `hookSpecificOutput.additionalContext`; `decision: block` at Stop | yes, `stop_hook_active` guard | the field names are in the Codex 0.175 binary; needs `/hooks` trust; not run live here |
 | Grok CLI | SessionStart, UserPromptSubmit, PostToolUse, Stop | as Claude Code | yes, `stop_hook_active` (its docs say Claude's `decision` and `reason` work unchanged) | from Grok 1.0.104's own hook reference; not run live here |
 | Cursor | sessionStart, postToolUse | `additional_context` | no Stop in the pack | prompt hook claims nothing; not run live here |
-| agy | SessionStart, PreInvocation, Stop | `injectSteps` system messages at start and before model calls, `reason` at Stop | yes, requires `continuationActive: false` | agy 1.5.28 in Herdr acknowledged a PreInvocation message and repeated a Stop message on continuation |
+| agy | SessionStart, PreInvocation, Stop | `injectSteps` system messages at start and before model calls, `reason` at Stop | yes, on normal turn completion with `continuationActive: false` | agy 1.5.28 in Herdr acknowledged a PreInvocation message and repeated a Stop message on continuation |
 
 The agy pack returns `{}` at SessionStart and PreInvocation when no new
-summary is available. Stop returns `{"decision":"stop"}` when it has nothing
-to inject, the callback omits an explicit `continuationActive: false`, or
-the session has reached its cap.
+summary is available. Stop can continue only with new messages, an explicit
+`terminationReason: "NO_TOOL_CALL"`, no reported error, and
+`continuationActive: false`. After three continuations in a session or when
+any condition fails, it returns `{"decision":"stop"}`. Messages waiting at
+a canceled, failed, or otherwise abnormal Stop remain available to later hooks.
 The compatibility `turn-completion` callback also returns `{"decision":"stop"}`.
 
 The automated tests drive synthetic hook input. The matrix release gate
