@@ -36,6 +36,7 @@ pub(crate) fn event(
                 Client::Codex => Program::Codex,
                 Client::Grok => Program::Grok,
                 Client::Cursor => Program::Cursor,
+                Client::Agy => Program::Other,
             },
             project: Some(project.abs_path),
             model: None,

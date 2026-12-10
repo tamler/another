@@ -19,6 +19,7 @@ fn profile(client: Client) -> NativeProfile {
         Client::Codex => NativeProfile::Codex0171,
         Client::Grok => NativeProfile::Grok1092,
         Client::Cursor => NativeProfile::Cursor20261122,
+        Client::Agy => NativeProfile::Agy,
     }
 }
 
@@ -192,11 +193,19 @@ fn actor(
     }
     let grant_path = instance.join("participant.json");
     // Late/unknown Post or End must not enroll a new participant/root.
-    if matches!(event, HookEvent::PostTool | HookEvent::SessionEnd) && !grant_path.is_file() {
+    let agy_existing =
+        client == Client::Agy && matches!(event, HookEvent::Idle | HookEvent::SessionEnd);
+    if (agy_existing || matches!(event, HookEvent::PostTool | HookEvent::SessionEnd))
+        && !grant_path.is_file()
+    {
         bail!("NO_ACTOR: native event has no private adapter registration");
     }
     let participant = participant(store, &grant_path)?;
     let root_key = binding_key(client, &binding.root_session, None);
+    if agy_existing {
+        let registered = store.resolve_registered_actor(&participant, &root_key)?;
+        return Ok((retain_actor(&instance, &root_key, registered)?, None));
+    }
     if (matches!(event, HookEvent::PostTool | HookEvent::SessionEnd)
         || (client == Client::Grok && event == HookEvent::PreEdit))
         && !store.has_native_actor(&participant, &root_key)?
@@ -305,6 +314,14 @@ pub fn event(
     client: Client,
     input: &HookInput,
 ) -> Result<String> {
+    if client == Client::Agy
+        && !matches!(
+            event,
+            HookEvent::SessionStart | HookEvent::Prompt | HookEvent::Idle | HookEvent::SessionEnd
+        )
+    {
+        bail!("agy only supports lifecycle hooks");
+    }
     let (registered, native_outcome) = actor(store, env, client, event, input)?;
     let proof = &registered.proof;
     if event == HookEvent::SessionEnd {
@@ -314,7 +331,11 @@ pub fn event(
             .and_then(Value::as_str)
             .unwrap_or("native-session-end");
         store.end_actor_session(proof, id)?;
-        return Ok(String::new());
+        return Ok(if client == Client::Agy {
+            "{}".into()
+        } else {
+            String::new()
+        });
     }
     let patch = crate::native_patch::CodexPatch::parse(client, input);
     let inbox = crate::codex_inbox::ReadCall::recognize(
@@ -424,31 +445,45 @@ pub fn event(
         mail_context = crate::codex_inbox::setup(store, &env.another_home, &registered)
             .unwrap_or_else(|_| Some("Another inbox unavailable. Ask the operator to check the private request directory.".into()));
     }
-    if matches!(event, HookEvent::SessionStart | HookEvent::Prompt)
-        && !(client == Client::Cursor && event == HookEvent::Prompt)
-    {
-        if registered.actor.parent_actor_id.is_none()
-            && std::env::var_os("HERDR_PANE_ID").is_some()
-            && another_core::alerts::load_subscriptions(&env.another_home).is_ok_and(|subs| {
-                subs.iter().any(|sub| {
-                    !sub.paused
-                        && sub.subscriber == registered.actor.name
-                        && sub
-                            .channels
-                            .contains(&another_core::alerts::AlertChannel::Wake)
-                })
-            })
-        {
-            if let (Some(session), Some(cwd), Ok(target)) = (
-                input.session_id.as_deref(),
-                input.cwd.as_deref(),
-                std::env::var("HERDR_PANE_ID"),
-            ) {
+    let session_callback = matches!(event, HookEvent::SessionStart | HookEvent::Prompt)
+        && !(client == Client::Cursor && event == HookEvent::Prompt);
+    if session_callback {
+        let capture = client == Client::Agy
+            || (std::env::var_os("HERDR_PANE_ID").is_some()
+                && another_core::alerts::load_subscriptions(&env.another_home).is_ok_and(|subs| {
+                    subs.iter().any(|sub| {
+                        !sub.paused
+                            && sub.subscriber == registered.actor.name
+                            && sub
+                                .channels
+                                .contains(&another_core::alerts::AlertChannel::Wake)
+                    })
+                }));
+        if registered.actor.parent_actor_id.is_none() && capture {
+            let target = std::env::var("HERDR_PANE_ID")
+                .ok()
+                .filter(|id| !id.is_empty())
+                .map(|id| ("herdr", id))
+                .or_else(|| {
+                    (client == Client::Agy)
+                        .then(|| std::env::var("CMUX_SURFACE_ID").ok())
+                        .flatten()
+                        .filter(|id| !id.is_empty())
+                        .map(|id| ("cmux", id))
+                });
+            let session = if client == Client::Agy {
+                input.raw["conversationId"].as_str()
+            } else {
+                input.session_id.as_deref()
+            };
+            if let (Some(session), Some(cwd), Some((transport, target))) =
+                (session, input.cwd.as_deref(), target)
+            {
                 let cwd = another_core::resolve_dir(cwd);
                 if let Err(error) = store.stamp_actor_transport_session(
                     proof,
                     session,
-                    "herdr",
+                    transport,
                     &target,
                     client.as_str(),
                     &cwd,
@@ -457,6 +492,15 @@ pub fn event(
                 }
             }
         }
+    }
+    if client == Client::Agy {
+        return Ok(if event == HookEvent::Idle {
+            json!({"decision":"stop"}).to_string()
+        } else {
+            "{}".into()
+        });
+    }
+    if session_callback {
         match store.take_actor_alerts(
             &env.another_home,
             proof,

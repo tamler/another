@@ -18,6 +18,20 @@ implemented here. [MCP architecture](https://modelcontextprotocol.io/docs/learn/
 [ACP overview](https://agentclientprotocol.com/get-started/introduction),
 [A2A overview](https://a2a-protocol.org/latest/topics/what-is-a2a/).
 
+## Install stock hook packs
+
+Run `another setup --dry-run` to preview the packs for harnesses on PATH, then
+`another setup` to install them. Codex users must review and trust the hooks
+in Codex `/hooks`. Antigravity CLI (`agy`) uses Another's own group in
+`~/.gemini/config/hooks.json` for registration and presence. Its
+pack has no automatic edit holds. If it starts inside Herdr or cmux, the hook
+records the terminal metadata with the session.
+
+Setup prints the same agent instructions as `another instructions`. To add
+them to an instructions file, pass its path explicitly with
+`another setup --append-instructions AGENTS.md`. You can use another file
+such as `CLAUDE.md` or `GEMINI.md`. MCP is optional.
+
 ## Try the dedicated process interface
 
 On macOS or Linux, first [build the candidate in a disposable directory](../README.md#install-and-inspect).
