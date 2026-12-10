@@ -34,12 +34,15 @@ The runner never edits live harness config. Per cell it copies only these login 
 
 | Harness | Copied |
 |---|---|
-| claude | `.claude.json`, `.claude/.credentials.json` |
+| claude | nothing: claude cells use an Anthropic API key, see below |
 | codex | `.codex/auth.json` |
 | grok | `.grok/auth.json` |
 | agy | `.gemini/oauth_creds.json`, `.gemini/google_accounts.json` |
 
-There is no real-home mode, because it would mean writing hooks into live config. A harness that cannot log in from a scratch home (for example one that keeps its login in the macOS keychain) fails its cell; log it in with a file-based credential for the run instead. The runner removes inherited config and session variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `ANOTHER_*`, `HERDR_*`, `CMUX_*`, `TMUX`) from every scratch environment. The herdr and cmux control commands keep your own environment so they find their config and socket; the harness command itself always runs with the scratch `HOME` and `ANOTHER_HOME`. Codex hook trust is not carried into a scratch home: every codex cell has a fresh `HOME` and a random wrapper path, so trusting hooks in your live `~/.codex` does not cover it. If Codex asks to trust the generated hooks in a cell, the cell times out and fails; use a Codex build or setting that trusts hooks without a prompt for the run, and say which in the record notes.
+There is no real-home mode, because it would mean writing hooks into live config. A harness that cannot log in from a scratch home (for example one that keeps its login in the macOS keychain) fails its cell; log it in with a file-based credential for the run instead. The runner removes inherited config and session variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `ANOTHER_*`, `HERDR_*`, `CMUX_*`, `TMUX`) from every scratch environment. The herdr and cmux control commands keep your own environment so they find their config and socket; the harness command itself always runs with the scratch `HOME` and `ANOTHER_HOME`.
+**Claude cells use an API key, never the subscription login.** The runner copies neither `.claude.json` nor `.claude/.credentials.json`. It reads the key from `--anthropic-key-file PATH` (default `~/.config/anthropic/key`) and puts `ANTHROPIC_API_KEY` only into that cell's scratch environment (through a 0700 launcher script in the scratch dir, so the key is in no command line). It pre-writes the scratch `~/.claude.json` with `hasCompletedOnboarding`, the project trust flag and `customApiKeyResponses.approved` holding the last 20 characters of the key, so Claude Code starts with that key without an approval prompt or onboarding. The key is never printed or logged, is redacted from captured failure output, and is not in the record; the record only says `"auth": "api-key"` on claude cells. If the key file is missing or empty, claude cells fail with that reason.
+
+**Codex hook trust.** Codex does not trust hooks from a fresh home. The runner pre-writes the scratch `HOME/.codex/config.toml` (enables hooks, trusts the scratch project) and starts codex with `--dangerously-bypass-hook-trust`, which applies to that one invocation, whose home holds only the hooks generated for the run. The real `~/.codex` is never read or written. Each codex cell carries this in its record `notes`.
 
 The sender is a second joined actor (`another join --name matrix-sender`) that sends with `ANOTHER_CREDENTIAL=<path> another send`. Builds without the agent CLI (v0.1.1) fall back to `another --credential <path> adapter call`; that fallback is marked in the script and goes away once the agent CLI is in the minimum release. The ack check reads the recipient's mailbox with the owner view (`inbox --agent`). The runner reads real fields only: the recipient's `acked_at`, or a message from the recipient to the sender whose body carries the token.
 
@@ -52,7 +55,7 @@ The sender is a second joined actor (`another join --name matrix-sender`) that s
   "host": {"system": "Darwin", "machine": "arm64", "release": "..."},
   "tools": {"another": "...", "git": "...", "claude": "...", "codex": "...", "grok": "...", "agy": "...", "herdr": "...", "cmux": "...", "tmux": "..."},
   "allowed_skips": [], "finished": "2026-12-11T12:00:00+0800",
-  "cells": {"claude/tmux": {"status": "pass", "reason": "recipient acknowledged"}}
+  "cells": {"claude/tmux": {"status": "pass", "reason": "recipient acknowledged"}, "claude/plain": {"status": "pass", "reason": "recipient acknowledged", "auth": "api-key"}}
 }
 ```
 

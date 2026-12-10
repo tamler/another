@@ -20,7 +20,7 @@ PASS_REASONS = ("recipient acknowledged", "recipient replied with token")
 # listed here is not copied. There is no real-home mode: a harness that cannot log in from a
 # scratch HOME (for example a keychain login) fails its cell instead of touching live config.
 LOGIN_FILES = {
-    "claude": [".claude.json", ".claude/.credentials.json"],
+    "claude": [],  # API key only, see prepare_claude: no .claude.json, no .credentials.json
     "codex": [".codex/auth.json"],
     "grok": [".grok/auth.json"],
     "agy": [".gemini/oauth_creds.json", ".gemini/google_accounts.json"],
@@ -35,6 +35,8 @@ SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GR
 PROMPT = ("Matrix check. When Another shows you a message from matrix-sender, acknowledge it "
           "with the Another CLI your hooks describe and reply to the sender with the token "
           "from that message in the body. Then stay idle.")
+CODEX_NOTE = ("scratch HOME/.codex only: config.toml enables hooks and trusts the scratch project; hooks "
+              "generated for this run trusted with --dangerously-bypass-hook-trust")
 VERSION_FLAG = {"tmux": "-V"}  # tmux rejects --version
 
 
@@ -74,6 +76,7 @@ class Cell:
         self.proj = self.root / "proj"
         self.cleanups = []
         self.env = None
+        self.key = None  # Anthropic API key (claude cells only); never logged or put in argv
         self.sender = None  # (address, credential path), set by send_and_wait
 
     def setup(self):
@@ -84,6 +87,10 @@ class Cell:
             if (src / rel).is_file():
                 (self.home / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src / rel, self.home / rel)
+        if self.h == "claude":
+            self.prepare_claude()
+        elif self.h == "codex":
+            self.prepare_codex()
         # Scratch HOME and ANOTHER_HOME, with every inherited config, session and terminal
         # variable removed so nothing can point a scratch install at a live config.
         self.env = {k: v for k, v in os.environ.items() if k not in SCRUB and not k.startswith(SCRUB_PREFIXES)}
@@ -95,6 +102,56 @@ class Cell:
                 raise RuntimeError(f"git {argv[-1]} failed: {p.stderr.strip()[:200]}")
         self.another("init")
         self.install_hooks()
+
+    def prepare_claude(self):
+        """API key login only. The key is read here, from --anthropic-key-file, and lives only in a
+        0600 file in this cell's scratch dir plus the scratch environment of the claude process.
+        The scratch ~/.claude.json pre-approves that key (last 20 characters, the form Claude Code
+        stores in customApiKeyResponses.approved), skips onboarding and trusts the scratch project,
+        so no interactive prompt appears."""
+        kf = Path(os.path.expanduser(self.args.anthropic_key_file))
+        try:
+            key = kf.read_text().strip()
+        except OSError:
+            raise RuntimeError(f"Anthropic API key file {self.args.anthropic_key_file} is missing or unreadable")
+        if not key:
+            raise RuntimeError(f"Anthropic API key file {self.args.anthropic_key_file} is empty")
+        self.key = key
+        secret = self.root / "anthropic-key"
+        fd = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(key)
+        (self.home / ".claude").mkdir(parents=True, exist_ok=True)
+        (self.home / ".claude.json").write_text(json.dumps({
+            "hasCompletedOnboarding": True,
+            "customApiKeyResponses": {"approved": [key[-20:]], "rejected": []},
+            "projects": {str(self.proj): {"hasTrustDialogAccepted": True}},
+        }))
+
+    def prepare_codex(self):
+        """Scratch CODEX home (HOME/.codex) only; the real ~/.codex is never read or written.
+        config.toml enables hooks and trusts the scratch project. The hooks generated for this run
+        are trusted by launching with --dangerously-bypass-hook-trust, which codex scopes to that one
+        invocation and, here, to hooks that exist only in this scratch home."""
+        d = self.home / ".codex"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "config.toml").write_text(
+            "[features]\nhooks = true\n\n"
+            f"[projects.{json.dumps(str(self.proj))}]\ntrust_level = \"trusted\"\n")
+
+    def redact(self, text):
+        return text.replace(self.key, "[redacted]") if self.key and text else text
+
+    def key_launcher(self, argv):
+        """argv prefixed with a 0700 scratch script that exports the key, so the key is in no
+        argv, tmux server or terminal daemon environment."""
+        if not self.key:
+            return argv
+        f = self.root / "run-claude.sh"
+        f.write_text(f"#!/bin/sh\nANTHROPIC_API_KEY=$(cat {shlex.quote(str(self.root / 'anthropic-key'))})\n"
+                     'export ANTHROPIC_API_KEY\nexec "$@"\n')
+        f.chmod(0o700)
+        return [str(f), *argv]
 
     def another(self, *a, check=True, timeout=60, stdin=None, credential=None):
         cred = ["--credential", str(credential)] if credential else []
@@ -120,6 +177,8 @@ class Cell:
         prompt = PROMPT
         if self.h == "agy":
             return [bin("agy"), "-i", prompt]
+        if self.h == "codex":
+            return [bin("codex"), "--dangerously-bypass-hook-trust", prompt]
         return [bin(self.h), prompt]
 
     def wrapped(self, argv):
@@ -128,14 +187,14 @@ class Cell:
         names = SCRUB | {k for k in os.environ if k.startswith(SCRUB_PREFIXES)} | {
             "CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID", "CMUX_TAB_ID", "CMUX_SOCKET_PATH"}
         unset = [x for k in sorted(names) for x in ("-u", k)]
-        return ["env", *unset, f"HOME={self.home}", f"ANOTHER_HOME={self.ahome}", *argv]
+        return ["env", *unset, f"HOME={self.home}", f"ANOTHER_HOME={self.ahome}", *self.key_launcher(argv)]
 
     def launch_plain(self, argv):
         pid, fd = pty.fork()
         if pid == 0:
             try:
                 os.chdir(self.proj)
-                os.execvpe(argv[0], argv, self.env)
+                os.execvpe(argv[0], argv, {**self.env, **({"ANTHROPIC_API_KEY": self.key} if self.key else {})})
             finally:
                 os._exit(127)
         stop = threading.Event()
@@ -173,6 +232,12 @@ class Cell:
             raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()[:200]}")
         self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
 
+    def shim_key(self):
+        if not self.key:
+            return ""
+        return (f"ANTHROPIC_API_KEY=$(cat {shlex.quote(str(self.root / 'anthropic-key'))})\n"
+                "export ANTHROPIC_API_KEY\n")
+
     def shim(self):
         """A PATH shim named like the harness. `herdr agent start --kind X -- ARGS` forwards ARGS
         to the X executable as native arguments, so scrubbing has to happen in the executable
@@ -187,7 +252,7 @@ class Cell:
                   f"for v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do\n"
                   f"  case $v in {pats}) unset \"$v\";; esac\ndone\n"
                   f"HOME={shlex.quote(str(self.home))}; ANOTHER_HOME={shlex.quote(str(self.ahome))}\n"
-                  f"export HOME ANOTHER_HOME\nexec {shlex.quote(real)} \"$@\"\n")
+                  f"export HOME ANOTHER_HOME\n{self.shim_key()}exec {shlex.quote(real)} \"$@\"\n")
         f = d / self.h
         f.write_text(script)
         f.chmod(0o755)
@@ -407,13 +472,18 @@ def run_cell(name, args, base):
         c.launch()
         recipient = c.find_recipient(args.timeout)
         reason = c.send_and_wait(recipient, args.timeout)
-        return {"status": "pass", "reason": reason}
+        r = {"status": "pass", "reason": reason}
     except Skip as e:
-        return {"status": "skip", "reason": str(e)}
+        r = {"status": "skip", "reason": str(e)}
     except Exception as e:
-        return {"status": "fail", "reason": f"{type(e).__name__}: {e}"[:400]}
+        r = {"status": "fail", "reason": c.redact(f"{type(e).__name__}: {e}")[:400]}
     finally:
         c.close()
+    if h == "claude" and r["status"] != "skip":
+        r["auth"] = "api-key"
+    if h == "codex" and r["status"] != "skip":
+        r["notes"] = CODEX_NOTE
+    return r
 
 
 def run_wake(name, args, base):
@@ -454,6 +524,8 @@ def main(argv=None):
     ap.add_argument("--cell", action="append", help="run only this cell (repeatable), e.g. claude/tmux")
     ap.add_argument("--allow-skip", action="append", default=[], metavar="CELL",
                     help="a skip in this cell does not fail the run (repeatable; 'harness/terminal')")
+    ap.add_argument("--anthropic-key-file", default="~/.config/anthropic/key", metavar="PATH",
+                    help="Anthropic API key for claude cells (never the subscription login)")
     ap.add_argument("--timeout", type=int, default=240, help="seconds to join and to be acknowledged")
     ap.add_argument("--out-dir", help="default: <repo>/release-gate")
     ap.add_argument("--version")

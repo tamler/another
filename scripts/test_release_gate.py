@@ -16,6 +16,7 @@ def load(name, file):
 gate = load("release_gate", "release_gate.py")
 matrix = load("matrix", "e2e-harness-matrix.py")
 SHA = "a" * 40
+DUMMY_KEY = "sk-ant-dummy-0123456789abcdefghijklmnop"
 
 
 def record(**over):
@@ -117,6 +118,7 @@ elif cmd == "join":
     print(json.dumps({"actor": {"id": "ID", "name": addr}, "credential_path": path}))
 elif cmd == "agent" and a[1] == "list":
     rows = [{"name": "ULID" + str(i), "address": x} for i, x in enumerate([SESSION, *db["actors"].values()])]
+    import time; time.sleep(float(os.environ.get("FAKE_LIST_DELAY", "0")))
     print(json.dumps(rows))
 elif cmd == "send":
     # agent CLI: authority is ANOTHER_CREDENTIAL only; v0.1.1 has no such command
@@ -199,15 +201,20 @@ class Runner(unittest.TestCase):
         for n in ("HERDR", "CMUX"):
             self.env[f"ANOTHER_MATRIX_BIN_{n}"] = str(term)
         self.out = str(b / "out")
+        self.keyfile = b / "key"
+        self.keyfile.write_text(DUMMY_KEY + "\n")
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def go(self, *args, **env):
+        if "--anthropic-key-file" not in args:
+            args = ("--anthropic-key-file", str(self.keyfile), *args)
         old = dict(os.environ)
         os.environ.clear(); os.environ.update(self.env); os.environ.update(env)
         try:
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.output = io.StringIO()
+            with contextlib.redirect_stdout(self.output), contextlib.redirect_stderr(self.output):
                 code = matrix.main(["--out-dir", self.out, "--timeout", "8", "--version", "0.0.0", *args])
         finally:
             os.environ.clear(); os.environ.update(old)
@@ -223,7 +230,7 @@ class Runner(unittest.TestCase):
     def test_pass_and_fallback(self):
         code, rec = self.go("--cell", "claude/plain", FAKE_ACK="1", FAKE_NO_SETUP="1")
         self.assertEqual(code, 0)
-        self.assertEqual(rec["cells"]["claude/plain"], {"status": "pass", "reason": "recipient acknowledged"})
+        self.assertEqual(rec["cells"]["claude/plain"], {"status": "pass", "reason": "recipient acknowledged", "auth": "api-key"})
 
     def test_fail_on_no_ack(self):
         code, rec = self.go("--cell", "claude/plain", "--timeout", "4")
@@ -251,7 +258,7 @@ class Runner(unittest.TestCase):
 
     def test_reply_pass(self):
         code, rec = self.go("--cell", "claude/plain", FAKE_REPLY="1")
-        self.assertEqual(rec["cells"]["claude/plain"], {"status": "pass", "reason": "recipient replied with token"})
+        self.assertEqual(rec["cells"]["claude/plain"], {"status": "pass", "reason": "recipient replied with token", "auth": "api-key"})
 
     def test_judge_ignores_subject_and_unacked(self):
         inbox = json.dumps({"messages": [{"message_id": "M1", "acked_at": None}]})
@@ -275,6 +282,72 @@ class Runner(unittest.TestCase):
         self.assertFalse(any("agent start" in l and " env " in l for l in lines))
         self.assertTrue(any("workspace create" in l and "--env PATH=" in l and "/shim:" in l for l in lines))
         self.assertTrue(any("workspace close w1" in l for l in lines))
+
+    def recorder(self, name):
+        """A fake harness that records what it sees in its scratch environment."""
+        rec = Path(self.tmp.name) / f"{name}.seen"
+        p = Path(self.tmp.name) / f"rec-{name}"
+        p.write_text("#!/bin/sh\n[ \"$1\" = --version ] && { echo h 1; exit 0; }\n"
+                     f"{{ echo \"ARGS=$*\"; echo \"KEY=$ANTHROPIC_API_KEY\"; echo \"HOME=$HOME\"; "
+                     f"cat \"$HOME/.claude.json\" \"$HOME/.codex/config.toml\" 2>/dev/null; "
+                     f"ls -a \"$HOME/.claude\" 2>/dev/null; }} > {rec}\nsleep 30\n")
+        p.chmod(0o755)
+        self.env[f"ANOTHER_MATRIX_BIN_{name.upper()}"] = str(p)
+        return rec
+
+    def test_claude_api_key_cell(self):
+        (Path(self.tmp.name) / ".claude").mkdir()
+        (Path(self.tmp.name) / ".claude.json").write_text("REAL")
+        (Path(self.tmp.name) / ".claude" / ".credentials.json").write_text("REAL")
+        seen = self.recorder("claude")
+        for term in ("plain",):
+            seen.unlink(missing_ok=True)
+            code, rec = self.go("--cell", f"claude/{term}", FAKE_ACK="1", FAKE_LIST_DELAY="1")
+            cell = rec["cells"][f"claude/{term}"]
+            self.assertEqual(cell["status"], "pass", rec)
+            self.assertEqual(cell["auth"], "api-key")
+            text = seen.read_text() if seen.exists() else ""
+            self.assertIn(f"KEY={DUMMY_KEY}", text)  # in the claude process environment only
+            self.assertIn(DUMMY_KEY[-20:], text)  # pre-approved in scratch .claude.json
+            self.assertIn("hasCompletedOnboarding", text)
+            self.assertNotIn("REAL", text)
+            self.assertNotIn(".credentials.json", text)
+            self.assertNotIn(DUMMY_KEY, self.output.getvalue())
+            self.assertNotIn(DUMMY_KEY, json.dumps(rec))
+            self.assertNotIn(DUMMY_KEY, self.log.read_text() if self.log.exists() else "")
+            self.assertNotIn(DUMMY_KEY, (Path(self.out) / next(Path(self.out).glob("*.json")).name).read_text())
+
+    def test_claude_missing_key_fails(self):
+        code, rec = self.go("--cell", "claude/plain", "--anthropic-key-file", str(Path(self.tmp.name) / "none"))
+        cell = rec["cells"]["claude/plain"]
+        self.assertEqual(cell["status"], "fail")
+        self.assertIn("missing", cell["reason"])
+        self.assertEqual(code, 1)
+
+    def test_claude_key_redacted_from_failure(self):
+        c = matrix.Cell("claude", "plain", None, self.tmp.name)
+        c.key = DUMMY_KEY
+        self.assertNotIn(DUMMY_KEY, c.redact(f"boom {DUMMY_KEY} boom"))
+        c.close()
+
+    def test_herdr_claude_key_not_in_argv(self):
+        code, rec = self.go("--cell", "claude/herdr", FAKE_ACK="1")
+        self.assertEqual(rec["cells"]["claude/herdr"]["status"], "pass", rec)
+        self.assertNotIn(DUMMY_KEY, self.log.read_text())
+
+    def test_codex_scratch_trust(self):
+        seen = self.recorder("codex")
+        code, rec = self.go("--cell", "codex/plain", FAKE_ACK="1", FAKE_LIST_DELAY="1")
+        cell = rec["cells"]["codex/plain"]
+        self.assertEqual(cell["status"], "pass", rec)
+        self.assertIn("--dangerously-bypass-hook-trust", cell["notes"])
+        text = seen.read_text()
+        self.assertIn("--dangerously-bypass-hook-trust", text)
+        self.assertIn("hooks = true", text)
+        self.assertIn("trust_level", text)
+        self.assertNotIn(f"HOME={self.tmp.name}\n", text)  # scratch HOME, not the real one
+        self.assertNotIn(DUMMY_KEY, text)  # codex cells never see the Anthropic key
+        self.assertFalse((Path(self.tmp.name) / ".codex").exists())
 
     def test_cmux_inside_cmux_scrubs_and_closes(self):
         code, rec = self.go("--cell", "claude/cmux", FAKE_ACK="1", CMUX_SURFACE_ID="s1", CODEX_HOME="/live")
