@@ -48,11 +48,11 @@
             <tr><th scope="row">Messages and requests</th><td>Yes. Same node, so any agent can reach any other</td></tr>
             <tr><th scope="row">Activity feed</th><td>Yes. It covers the whole node</td></tr>
             <tr><th scope="row">Resources</th><td>Yes. Listings aren't limited to a worktree unless you pass <code>--project</code></td></tr>
-            <tr><th scope="row">Path holds</th><td><strong>No.</strong> Holds block only within one checkout (one working directory). Holds in other worktrees are listed as <q>other checkout</q> and never block</td></tr>
+            <tr><th scope="row">Path holds</th><td><strong>No.</strong> Holds block only within one checkout. The edit hook warns about matching exclusive holds from other agents in sibling worktrees on this node.</td></tr>
           </tbody>
         </table>
       </div>
-      <p>That last row is on purpose. Each worktree has its own files, and holds are scoped to a single checkout to avoid blocking parallel work. If you want a heads-up anyway, list holds (<code>another holds</code>) and watch for ones marked <q>other checkout</q> before you start editing the same path in two worktrees.</p>
+      <p>Each worktree has its own files, and checkout-scoped holds let parallel edits proceed. When the edit hook finds a matching live exclusive hold, it warns with the holder, checkout and local node name when set.</p>
     </section>
     <section class="guide-section" aria-labelledby="messages">
       <h2 id="messages">Talk across worktrees</h2>
@@ -75,7 +75,7 @@ another hold acquire --agent ui --project . 'migrations/**'
 cd ../shop-parser
 another hold check --agent parser --project . 'migrations/001.sql'</code></pre>
       <pre class="code-block shell" tabindex="0" aria-label="Check output"><code>no conflicts</code></pre>
-      <p>The check exits with status 0, and the edit hook does not deny an edit based on a hold in another worktree. <code>another holds --project .</code> still lists holds in sibling checkouts and marks them as <q>other checkout</q>:</p>
+      <p>The check exits with status 0. The edit hook admits the edit and can warn about the hold. To see holds in sibling checkouts before editing, run <code>another holds --project .</code> and look for <q>other checkout</q>:</p>
       <pre class="code-block shell" tabindex="0" aria-label="Holds listed from the other worktree"><code>exclusive ui@shop-ui       shop-ui:migrations/**  until 2026-11-22T19:07:42.197Z  [01M828SFDPEAJS9V2CTBCWH5ZX]  other checkout
 other checkout: taken in a different working directory from this one; it does not block edits here</code></pre>
       <p>An edit from a shell command still gets through, and nothing guards a commit. Holds on other machines are matched by project name and reported as warnings, never conflicts.</p>

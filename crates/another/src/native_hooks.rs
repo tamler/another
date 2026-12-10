@@ -478,7 +478,7 @@ pub fn event(
         }
     }
     let setup_event = setup_event.filter(|_| mail_context.is_some());
-    let reminder = match (activity, mail_context) {
+    let mut reminder = match (activity, mail_context) {
         (Some(reminder), Some(mail)) => Some(format!("{reminder}\n{mail}")),
         (reminder, mail) => reminder.or(mail),
     };
@@ -565,6 +565,33 @@ pub fn event(
                 admission
             };
             store.check_actor_edit(proof, admission)?;
+            match store.sibling_hold_warnings(&proof.actor_id, &targets) {
+                Ok(warnings) if !warnings.is_empty() => {
+                    let text = warnings
+                        .into_iter()
+                        .map(|warning| {
+                            let quoted = |value| crate::hooks::quoted_to(value, 240);
+                            let machine = warning.machine.as_deref().map_or_else(String::new, |name| {
+                                format!(" on machine {}", quoted(name))
+                            });
+                            format!(
+                                "warning: {} overlaps an exclusive hold by {} in checkout {}{} (holds are checkout-local; coordinate)",
+                                quoted(&warning.path),
+                                quoted(&warning.holder),
+                                quoted(&warning.checkout),
+                                machine,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    reminder = Some(match reminder {
+                        Some(context) => format!("{context}\n{text}"),
+                        None => text,
+                    });
+                }
+                Err(error) => tracing::debug!(%error, "could not check holds in other checkouts"),
+                _ => {}
+            }
         } else if !matches!(
             tool,
             "Read" | "read_file" | "Glob" | "Grep" | "Search" | "list_dir" | "Task" | "Agent"
