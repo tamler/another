@@ -159,7 +159,7 @@ Dedicated actors can join without a pane or hooks. Needs reads their authenticat
 
 An actor that is away is not also hung. Hung is only while calls are still arriving. One row per actor and session epoch. The key is `joined_stale:<actor id>:<epoch>` or `joined_hung:<actor id>:<epoch>`. The text line is `joined away` or `joined hung`, then the actor address and the time it began. `reason` is `away` or `hung`. There is no transport and no pane.
 
-**A stuck session.** Sending any prompt in the pane runs the session's hook, which lifts the stop and announces its messages, and the row leaves the list at once. `another transport status --attention` keeps showing the row until the next check.
+**A stuck session.** Sending any prompt in the pane runs the session's hook, which lifts the stop, and the row leaves the list at once. `another transport status --attention` keeps showing the row until the next check.
 
 **The release on a gone session** is printed only when all four hold: no hook of that session has run since it went gone; it has been gone for 15 minutes; a listing Another trusts had seen it live; and the row was checked in the last 5 minutes. One missed listing is not enough: after a Herdr restart every live session can read `gone` for a while. Otherwise the step is `wait: the session may come back`. The release needs `--owner`; the former claimer receives a message.
 

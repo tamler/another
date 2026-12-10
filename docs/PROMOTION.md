@@ -18,9 +18,9 @@ Several agents, one project. Another provides background messaging for coding ag
 
 A path hold is not a disk lock. The edit hook stops covered Claude Code, Codex and Grok CLI edits on held paths. Shell edits bypass it, Cursor has no edit guard, and hooks can fail open. Use separate checkouts for isolation.
 
-### 3. Mid-task notices
+### 3. Reading messages
 
-Messages can arrive while an agent is working. Installed hooks add a short notice after its next tool call, so the agent can check the message without a person copying it between terminals. https://toanother.one
+Messages can arrive while an agent is working. Each agent reads its own inbox. Routine hooks print no message digest. https://toanother.one
 
 ### 4. The handoff I type
 
@@ -40,7 +40,7 @@ ChatGPT and Claude.ai can connect through OAuth to an authenticated Another serv
 
 ### 8. Wake, mis-aimed
 
-I aimed `another wake` at an agent that was mid-edit. Useless. Wake types into an idle tmux pane, and it skips the agent when nothing is waiting. It does not cut into a running turn.
+I aimed `another wake` at an agent that was mid-edit. Useless. Herdr is the only built-in wake transport. For an on-demand wake in tmux, add a command transport in `transports.json` and check the pane is idle first.
 
 ### 9. Two machines
 

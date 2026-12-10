@@ -160,7 +160,7 @@ codex@billing: 1 unread (0 urgent), 0 awaiting ack, 0 request(s)
    new  2026-11-12T09:39:52.261Z  claude@shop      Review the invoice parser  [01M77J1FT561NTTVYQPS8FBM9S]
 ```
 
-The installed hooks never hit this: a hook acts as `<client>@<project>` for the checkout the client is running in, which is already a full address ([HOOKS.md](HOOKS.md)). Two Claude Code sessions in two repositories are `claude@shop` and `claude@billing` without any setup. The ambiguity appears when a person or a script types the bare name, and when `ANOTHER_AGENT` is set to a bare name that later stops being unique; in that case the hook fails open and the session gets no digest.
+In the older name-based setup, a hook acted as `<client>@<project>` for the checkout the client ran in, which was already a full address ([HOOKS.md](HOOKS.md)). With hooks already installed, two Claude Code sessions in different repositories could appear as `claude@shop` and `claude@billing`. A person or script can still encounter ambiguity when using a bare name. In the old setup, a bare `ANOTHER_AGENT` value that stopped being unique also prevented the hook from resolving the session's address.
 
 ## Other resolution errors
 

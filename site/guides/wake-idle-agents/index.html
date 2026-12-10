@@ -39,15 +39,15 @@
     <div class="guide-hero"><h1>Wake an idle agent at its prompt</h1><p class="definition">Hooks fire on activity. An idle session has none, so something has to type into its terminal.</p><nav class="guide-nav" aria-label="Setup guides"><a href="/docs/getting-started/">Getting started</a> <a href="/docs/install/">Install</a> <a href="/docs/concepts/#wake">What is wake?</a></nav></div>
     <section class="guide-section" aria-labelledby="why">
       <h2 id="why">When you need this</h2>
-      <p>Session hooks deliver a digest at session start, a notice after the next tool call, and a notice on the next prompt. If an agent has finished and is waiting for you, nothing happens until you type. <code>another wake</code> does that typing, through tmux, cmux or Herdr. A loopback <code>another serve</code> does it on its own for idle Herdr agents; tmux and cmux panes are only woken on demand, because neither can say whether the agent is busy.</p>
-      <p>You may not need it. If you check each agent yourself every few minutes, hooks alone are simpler.</p>
+      <p>Routine hooks print no inbox digest. <code>another wake</code> can type a nudge into an idle agent's terminal. Herdr is built in, and a loopback <code>another serve</code> can wake idle Herdr agents automatically. For tmux or cmux, add a command transport to <code>transports.json</code> and run the wake on demand.</p>
+      <p>If you check each agent yourself, you can ask it to read its inbox without setting up wake.</p>
     </section>
     <section class="guide-section" aria-labelledby="target">
       <h2 id="target">Point an agent at its pane</h2>
-      <p>This assumes the agent runs in tmux. Inside that pane, tmux sets <code>TMUX_PANE</code>; from elsewhere, <code>tmux list-panes -a</code> shows pane IDs. The agent <code>codex@shop</code> and the pane <code>%3</code> are examples, so use your own.</p>
+      <p>This assumes the agent runs in tmux and you've added the <a href="https://github.com/tamler/another/blob/main/docs/WAKE.md#command-transports">tmux command transport</a> to <code>$ANOTHER_HOME/transports.json</code>. Inside that pane, tmux sets <code>TMUX_PANE</code>; from elsewhere, <code>tmux list-panes -a</code> shows pane IDs. The agent <code>codex@shop</code> and the pane <code>%3</code> are examples, so use your own.</p>
       <pre class="code-block shell" tabindex="0" aria-label="Store a wake target"><code>another wake set --agent codex@shop --via tmux --target %3
 another wake list</code></pre>
-      <p>Session hooks running inside tmux or cmux record this automatically, and never replace a target you set by hand. If you've <a href="/docs/getting-started/">installed hooks</a> and started the session in tmux, check <code>another wake list</code> first; it may already be there.</p>
+      <p>Session hooks inside tmux or cmux record the pane only after you configure that command transport in <code>transports.json</code>. A target you set by hand takes precedence. If you've <a href="/docs/getting-started/">installed hooks</a> and started the session in tmux, check <code>another wake list</code> first; it may already be there.</p>
     </section>
     <section class="guide-section" aria-labelledby="send">
       <h2 id="send">Preview, then send</h2>
