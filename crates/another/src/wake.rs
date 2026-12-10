@@ -28,6 +28,7 @@ use serde::Serialize;
 
 use crate::transport::command::COMMAND_CONFIRMS_GONE;
 use crate::transport::herdr::{HerdrTransport, HERDR_CONFIRMS_GONE, HERDR_WAKES_WEAK_MATCH};
+use crate::transport::resume::{self, Notifier, ResumeTransport};
 use crate::transport::{Config, ListResult, State, Transport, WakeResult};
 
 /// Shown where a wake line may still sit in the agent's input box.
@@ -253,7 +254,7 @@ fn pick_row<'a>(
         working |= state == Some("working");
         let skip = if let Some(via) = via.filter(|v| *v != row.transport) {
             Some(format!("is a {} session, not {via}", row.transport))
-        } else if row.transport != "herdr" {
+        } else if row.transport != "herdr" && row.transport != resume::NAME {
             // A command transport's `status` reports no session id, no program and no
             // directory, so nothing can say who is in the pane just before the wake.
             Some(format!(
@@ -455,7 +456,7 @@ pub fn wake(store: &Store, agent: &str, opts: &WakeOptions) -> Result<WakePlan> 
     let rows = store.transport_sessions()?;
     let mut mine: Vec<&TransportSession> = rows
         .iter()
-        .filter(|r| r.agent == address && r.hook_made())
+        .filter(|r| r.agent == address && r.hook_made() && r.transport != resume::NAME)
         .collect();
     mine.sort_by_key(|r| std::cmp::Reverse(r.hook_seen_at));
     let row_via = |r: &TransportSession| r.transport.parse::<WakeVia>().ok();
@@ -780,7 +781,7 @@ pub fn wake_all(store: &Store, opts: &WakeOptions) -> Result<Vec<WakePlan>> {
     let mut agents: Vec<String> = store
         .transport_sessions()?
         .into_iter()
-        .filter(|r| r.hook_made())
+        .filter(|r| r.hook_made() && r.transport != resume::NAME)
         .map(|r| r.agent)
         .chain(store.wake_targets()?.into_iter().map(|t| t.agent))
         .collect();
@@ -901,7 +902,14 @@ pub fn stamp_session(
     client: &str,
     dir: &Path,
 ) {
-    let Some((transport, target)) = current_target(&crate::transport::config_for(store)) else {
+    // Outside every pane, a session with an id is still reachable by headless resume (or,
+    // where its harness cannot, by a notification): record the evidence of its process.
+    let found = current_target(&crate::transport::config_for(store)).or_else(|| {
+        session_id
+            .filter(|id| !id.is_empty())
+            .map(|_| (resume::NAME.to_string(), resume::live_target()))
+    });
+    let Some((transport, target)) = found else {
         return;
     };
     let cwd = another_core::resolve_dir(dir);
@@ -928,10 +936,18 @@ pub fn stamp_session(
 /// target set by hand is never touched.
 pub fn release_session(store: &Store, agent: &str, session_id: Option<&str>) {
     let here = current_target(&crate::transport::config_for(store));
+    // A session outside every pane keeps its row, marked ended: later mail may resume the
+    // conversation headless. Any other row of the session is deleted.
+    let kept = here.is_none()
+        && store
+            .end_resume_session(agent, session_id.unwrap_or_default())
+            .unwrap_or(false);
     let place = here
         .as_ref()
         .map(|(via, target)| (via.as_str(), target.as_str()));
-    let _ = store.end_transport_session(agent, session_id.unwrap_or_default(), place);
+    if !kept {
+        let _ = store.end_transport_session(agent, session_id.unwrap_or_default(), place);
+    }
     let Ok(Some(captured)) = store.wake_target(agent) else {
         return;
     };
@@ -1131,7 +1147,18 @@ pub struct Waker {
     last_sweep: Option<i64>,
     /// The config refusal last reported, so it is reported once per change.
     config_error: Option<String>,
+    /// Newest message id and time of the last notification per agent.
+    notified: HashMap<String, (String, i64)>,
+    /// How a desktop notification is sent.
+    pub notifier: Notifier,
+    /// Run this instead of the harness's own program for a headless resume (tests).
+    pub resume_program: Option<std::path::PathBuf>,
+    /// How long a started headless resume is watched for an early failure.
+    pub resume_window: Option<Duration>,
 }
+
+/// One notification per agent at most this often, and once per message batch.
+const NOTIFY_GAP_MS: i64 = 5 * 60_000;
 
 impl Default for Waker {
     fn default() -> Waker {
@@ -1164,6 +1191,10 @@ impl Waker {
             last_action: HashMap::new(),
             last_sweep: None,
             config_error: None,
+            notified: HashMap::new(),
+            notifier: Notifier::default(),
+            resume_program: None,
+            resume_window: None,
         }
     }
 
@@ -1318,6 +1349,87 @@ impl Waker {
         Ok(events)
     }
 
+    /// The pass for a session outside any pane. Gone process: resume it headless, through
+    /// the same identity check, reservation and recording as a pane wake. Live or unknown
+    /// process, or a harness with no resume: one notification per message batch.
+    fn pass_resume(
+        &mut self,
+        store: &Store,
+        agent: &str,
+        waiting: &Waiting,
+        row: &TransportSession,
+        rows: &[TransportSession],
+    ) -> Result<(String, String, String)> {
+        let now = store.now();
+        let target = row.target.clone();
+        let Some(line) = default_message(store, agent)?.0 else {
+            return Ok(("skipped".into(), target, "nothing unread".into()));
+        };
+        let client = row.hook_client.clone().unwrap_or_default();
+        let cwd = row.hook_cwd.clone().unwrap_or_default();
+        let mut rt = ResumeTransport::new(&client, &row.session_id, &cwd);
+        rt.program = self.resume_program.clone();
+        if let Some(window) = self.resume_window {
+            rt.window = window;
+        }
+        let why_not = if !resume::can_resume(&client) {
+            Some(format!("{client} has no headless resume"))
+        } else {
+            resume::process_gone(&row.target).err()
+        };
+        if let Some(why) = why_not {
+            let newest = waiting.message_ids[0].clone();
+            let quiet = self
+                .notified
+                .get(agent)
+                .is_some_and(|(id, at)| *id == newest || now - at < NOTIFY_GAP_MS);
+            if quiet {
+                return Ok(("skipped".into(), target, format!("already notified; {why}")));
+            }
+            self.notified.insert(agent.to_string(), (newest, now));
+            let shown = self
+                .notifier
+                .send(&format!("Another: mail for {agent}"), &line);
+            let detail = format!(
+                "{why}; {}",
+                if shown {
+                    "notified"
+                } else {
+                    "notification not shown"
+                }
+            );
+            return Ok(("notified".into(), target, detail));
+        }
+        let step = wake_row(
+            store,
+            &rt,
+            row,
+            rows,
+            &line,
+            Some(&waiting.message_ids),
+            self.wake_weak,
+            "daemon",
+            Some(&self.cancel),
+        )?;
+        Ok(match step {
+            Step::Refused(why) => {
+                self.refused.insert(key(row), now + REFUSED_MS);
+                ("skipped".into(), target, why)
+            }
+            Step::AlreadyAnnounced => (
+                "skipped".into(),
+                target,
+                "already announced by a hook".into(),
+            ),
+            Step::Woke { result, recorded } => {
+                if !recorded {
+                    self.unrecorded.insert(key(row));
+                }
+                (result.outcome.as_str().into(), target, result.detail)
+            }
+        })
+    }
+
     /// Steps 1 to 4 for one agent: (action, target, detail).
     fn pass(
         &mut self,
@@ -1349,6 +1461,9 @@ impl Waker {
             }
         };
         let target = row.target.clone();
+        if row.transport == resume::NAME {
+            return self.pass_resume(store, agent, waiting, row, &rows);
+        }
         let Some(transport) = self.transport(&row.transport) else {
             return Ok(("skipped".into(), target, "no such transport".into()));
         };

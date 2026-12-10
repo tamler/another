@@ -15,6 +15,7 @@ pub use another_core::{Observation, Session, TransportState as State, Tri, WakeO
 
 pub mod command;
 pub mod herdr;
+pub mod resume;
 
 pub use command::{load_config, Config};
 
@@ -198,7 +199,7 @@ pub fn status_report(store: &Store, attention_only: bool) -> Result<StatusReport
                     _ => "none",
                 },
                 hook_made: r.hook_made(),
-                transport_configured: config.provides(&r.transport),
+                transport_configured: config.provides(&r.transport) || r.transport == resume::NAME,
                 origin: origin(&r),
                 stale: r.hook_made() && r.observed_at.is_none_or(|at| now - at > STALE_AFTER_MS),
                 for_ms: r.state_since.map(|at| now - at),

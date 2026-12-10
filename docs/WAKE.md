@@ -93,6 +93,36 @@ A wake that was delivered but did not start work is a recorded failure, and it i
 
 `gone` and `no_answer` are never merged: a transport that cannot be asked says nothing about whether a session is still there. `stuck` is not a state a transport reports. Another shows it for a session whose last wake did not start work.
 
+## Resume wake and notification fallback
+
+A session that runs outside every pane (no Herdr, no configured transport) is still reachable. Its hook records a `resume` row: the session id, the harness, the directory, and as the target the liveness evidence of its interactive process. While it runs the target is `pids:<a>,<b>,...`, the hook's ancestor processes. The session-end hook keeps the row and sets the target to `ended`. This transport is part of the build and needs no `transports.json` entry. Do not name a command transport `resume`: the built-in one wins.
+
+When the daemon finds unannounced mail for such a session, it decides from that evidence only:
+
+| Evidence | What happens |
+|---|---|
+| `ended`, or every recorded ancestor process is dead | The conversation is resumed headless through the harness's own CLI, in the session's directory, with the one safe wake line as a single argument. No shell, no terminal. |
+| Any ancestor alive, no evidence, or a harness with no resume flag (Cursor) | No resume. One desktop notification instead. |
+
+Resume commands, from each tool's `--help`:
+
+| Harness | Command |
+|---|---|
+| Claude Code | `claude --resume <session> -p <line>` |
+| Codex | `codex exec resume <session> <line>` |
+| Grok CLI | `grok --resume <session> -p <line>` |
+| agy | `agy --conversation <session> -p <line>` |
+
+Resuming a conversation headless while its TUI is open can write to the same transcript from two processes. This build has not run that experiment (no model calls were spent), so it never does it: a live or unknown process only gets a notification. The check is conservative on purpose. A terminal multiplexer or login shell that outlives the harness keeps the row "live" until its session-end hook runs. PID reuse also reads as alive. Both fail toward a notification, never toward a second writer.
+
+The resume goes through the same identity check, row reservation, announcement claim and outcome record as a pane wake. Outcomes: `started` (the process was still running after 3 seconds), `unconfirmed` (it exited 0 at once), `refused_blocked` (a process turned out to be alive), `undelivered` (it could not start, exited non-zero, the directory is gone, or the id or line reads like an option). A resumed run is headless and asks no one: tools it needs must already be allowed in the harness's own settings, and its hooks deliver the mail as in any session.
+
+Notifications use `osascript` on macOS and `notify-send` on Linux, with the text as an argument. Elsewhere, or if the program is missing, the daemon logs it. There is one per message batch, and at most one per agent every 5 minutes. A notification claims nothing: the next hook still delivers the mail.
+
+The resume wake is the daemon's; `another wake` and `wake --all` ignore `resume` rows.
+
+Limits: only sessions whose hooks run through the local legacy hook path get a `resume` row. Participating actors (native hooks) are not covered by mail wake, as above.
+
 ## The Herdr transport
 
 The binary is `$HERDR_BIN_PATH`, else `herdr` on `PATH`. Another calls Herdr with exactly three subcommands, each as its own process with no shell:

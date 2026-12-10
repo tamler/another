@@ -717,6 +717,17 @@ impl Store {
                     )?;
                 }
                 Some((old_transport, old_target)) => {
+                    if old_transport == "resume" && old_target != target {
+                        // A resume row's target is its liveness evidence: a session that
+                        // runs again replaces what an earlier run left, and one seen in a
+                        // pane now (a transport configured since) moves there.
+                        tx.execute(
+                            "UPDATE transport_sessions SET transport = ?3, target = ?4,
+                               state = NULL, detail = NULL, state_since = NULL, matched = 0
+                             WHERE agent_id = ?1 AND session_id = ?2",
+                            params![me.id, session_id, transport, target],
+                        )?;
+                    }
                     if session_id.is_empty() && (old_transport != transport || old_target != target)
                     {
                         // Another place: what was observed there says nothing about here.
@@ -763,6 +774,24 @@ impl Store {
                     params![me.id, session_id],
                 )?
             };
+            Ok(n > 0)
+        })
+    }
+
+    /// The session-end hook of a session outside any pane: keep its `resume` row, marked
+    /// `ended`, so mail that arrives later can resume the conversation headless. False when
+    /// there is no such row (the caller then deletes as before).
+    pub fn end_resume_session(&self, agent: &str, session_id: &str) -> Result<bool> {
+        if session_id.is_empty() {
+            return Ok(false);
+        }
+        self.write(|tx| {
+            let me = crate::identity::resolve_delivery_agent(tx, tx.node_id, agent)?;
+            let n = tx.execute(
+                "UPDATE transport_sessions SET target = 'ended'
+                 WHERE agent_id = ?1 AND session_id = ?2 AND transport = 'resume'",
+                params![me.id, session_id],
+            )?;
             Ok(n > 0)
         })
     }

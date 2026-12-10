@@ -1,0 +1,320 @@
+//! The `resume` transport: wake an idle session by resuming its conversation headless
+//! through the harness's own CLI, never through the terminal.
+//!
+//! A hook outside any pane records a `resume` row: the session id, the harness (`hook_client`),
+//! the directory, and as the row's target the liveness evidence of its interactive process:
+//! `pids:<a>,<b>,...` (the hook's ancestors, nearest first) while the session runs, `ended`
+//! once its session-end hook ran. A session is resumed only when that evidence says the
+//! interactive process is gone: `ended`, or every recorded ancestor dead. Anything else
+//! (a live process, or no evidence) means a TUI may still hold the conversation, and the
+//! owner gets one notification instead ([`Notifier`]).
+//!
+//! Flags, from each tool's `--help` (argv only, no shell, the message as one argument):
+//! - Claude Code: `claude --resume <session> -p <line>`
+//! - Codex: `codex exec resume <session> <line>`
+//! - Grok CLI: `grok --resume <session> -p <line>`
+//! - agy: `agy --conversation <session> -p <line>`
+//!
+//! Each runs in the session's recorded directory (Claude and Codex look sessions up per
+//! project). Cursor has no resume flag, so it is notified only.
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use super::{bare, ListResult, Observation, State, Transport, WakeOutcome, WakeResult};
+
+/// The transport name of a session that is outside every pane.
+pub const NAME: &str = "resume";
+/// The row target once the session-end hook ran.
+pub const ENDED: &str = "ended";
+
+/// The harness argv that resumes `session` with `line`, or `None` when the harness has no
+/// headless resume. `line` and `session` never start with `-`, checked by the caller.
+pub fn resume_argv(client: &str, session: &str, line: &str) -> Option<Vec<String>> {
+    let v = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let mut argv = match client {
+        "claude" => v(&["claude", "--resume", session, "-p"]),
+        "codex" => v(&["codex", "exec", "resume", session]),
+        "grok" => v(&["grok", "--resume", session, "-p"]),
+        "agy" => v(&["agy", "--conversation", session, "-p"]),
+        _ => return None,
+    };
+    argv.push(line.to_string());
+    Some(argv)
+}
+
+/// Whether a harness has a headless resume.
+pub fn can_resume(client: &str) -> bool {
+    resume_argv(client, "x", "x").is_some()
+}
+
+/// The row target for a session running now: the hook's ancestor processes.
+pub fn live_target() -> String {
+    let chain = ancestors();
+    if chain.is_empty() {
+        "unknown".to_string()
+    } else {
+        let list: Vec<String> = chain.iter().map(|p| p.to_string()).collect();
+        format!("pids:{}", list.join(","))
+    }
+}
+
+#[cfg(unix)]
+fn parent_of(pid: u32) -> Option<u32> {
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // pid (comm) state ppid ...; comm may hold spaces and parentheses.
+        let rest = stat.rsplit_once(')')?.1;
+        return rest.split_whitespace().nth(1)?.parse().ok();
+    }
+    let out = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+#[cfg(unix)]
+fn ancestors() -> Vec<u32> {
+    let mut chain = Vec::new();
+    // SAFETY: getppid has no preconditions.
+    let mut pid = unsafe { libc::getppid() } as u32;
+    while pid > 1 && chain.len() < 8 && !chain.contains(&pid) {
+        chain.push(pid);
+        match parent_of(pid) {
+            Some(next) => pid = next,
+            None => break,
+        }
+    }
+    chain
+}
+
+#[cfg(not(unix))]
+fn ancestors() -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn alive(_pid: u32) -> bool {
+    true
+}
+
+/// What the row's target says about the interactive process: `Ok` when it is gone, `Err`
+/// with the reason when it may be there.
+pub fn process_gone(target: &str) -> Result<(), String> {
+    if target == ENDED {
+        return Ok(());
+    }
+    let Some(list) = target.strip_prefix("pids:") else {
+        return Err("no record of the session's process".into());
+    };
+    let pids: Vec<u32> = list.split(',').filter_map(|p| p.parse().ok()).collect();
+    if pids.is_empty() {
+        return Err("no record of the session's process".into());
+    }
+    match pids.iter().find(|p| alive(**p)) {
+        Some(p) => Err(format!("process {p} of the session's terminal is alive")),
+        None => Ok(()),
+    }
+}
+
+/// The resume transport of one session row.
+pub struct ResumeTransport {
+    pub client: String,
+    pub session_id: String,
+    pub cwd: PathBuf,
+    /// Run this instead of the harness's name (tests).
+    pub program: Option<PathBuf>,
+    /// How long to watch the started process for an early failure.
+    pub window: Duration,
+}
+
+impl ResumeTransport {
+    pub fn new(client: &str, session_id: &str, cwd: &str) -> ResumeTransport {
+        ResumeTransport {
+            client: client.to_string(),
+            session_id: session_id.to_string(),
+            cwd: PathBuf::from(cwd),
+            program: None,
+            window: Duration::from_secs(3),
+        }
+    }
+
+    fn unsafe_input(&self, line: &str) -> Option<String> {
+        if self.session_id.is_empty() || self.session_id.starts_with('-') {
+            Some("the session id is empty or reads as an option".into())
+        } else if line.trim().is_empty() || line.starts_with('-') {
+            Some("the wake line is empty or reads as an option".into())
+        } else if !self.cwd.is_absolute() || !self.cwd.is_dir() {
+            Some(format!(
+                "the session directory {} is gone",
+                self.cwd.display()
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+impl Transport for ResumeTransport {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn wake(&self, target: &str, line: &str, cancel: Option<&AtomicBool>) -> WakeResult {
+        if let Err(why) = process_gone(target) {
+            return WakeResult::new(WakeOutcome::RefusedBlocked, format!("not resumed: {why}"));
+        }
+        if let Some(why) = self.unsafe_input(line) {
+            return WakeResult::new(WakeOutcome::Undelivered, why);
+        }
+        let Some(mut argv) = resume_argv(&self.client, &self.session_id, line) else {
+            return WakeResult::new(
+                WakeOutcome::Undelivered,
+                format!("{} has no headless resume", self.client),
+            );
+        };
+        if let Some(program) = &self.program {
+            argv[0] = program.display().to_string();
+        }
+        let spawned = Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(&self.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                return WakeResult::new(
+                    WakeOutcome::Undelivered,
+                    format!("could not start {}: {e}", argv[0]),
+                )
+            }
+        };
+        let began = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    return WakeResult::new(
+                        WakeOutcome::Unconfirmed,
+                        format!("{} resumed the session and finished at once", self.client),
+                    )
+                }
+                Ok(Some(status)) => {
+                    return WakeResult::new(
+                        WakeOutcome::Undelivered,
+                        format!("{} exited with {status}", self.client),
+                    )
+                }
+                Ok(None) => {}
+                Err(e) => return WakeResult::new(WakeOutcome::Unknown, e.to_string()),
+            }
+            if began.elapsed() >= self.window || cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Still running: the turn is under way. Reap it on the side.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        WakeResult::new(
+            WakeOutcome::Started,
+            format!("{} is running the resumed session", self.client),
+        )
+    }
+
+    fn status(&self, target: &str, _cancel: Option<&AtomicBool>) -> Observation {
+        let mut seen = match process_gone(target) {
+            Ok(()) => bare(State::Idle, "the session's process is gone"),
+            Err(why) => bare(State::Working, why),
+        };
+        seen.session_id = Some(self.session_id.clone());
+        seen
+    }
+
+    fn list(&self, _cancel: Option<&AtomicBool>) -> ListResult {
+        ListResult::Unsupported
+    }
+
+    fn wake_argv(&self, _target: &str, line: &str) -> Vec<Vec<String>> {
+        resume_argv(&self.client, &self.session_id, line)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// One desktop notification: `osascript` on macOS, `notify-send` on Linux, otherwise a log
+/// line. Text goes as an argument, never into a shell or a script body.
+#[derive(Default)]
+pub struct Notifier {
+    /// Run this instead of the platform's notifier (tests).
+    pub program: Option<PathBuf>,
+}
+
+impl Notifier {
+    pub fn argv(&self, title: &str, text: &str) -> Option<Vec<String>> {
+        let s = |x: &str| x.to_string();
+        let mut argv = if cfg!(target_os = "macos") {
+            vec![
+                s("osascript"),
+                s("-e"),
+                s("on run argv"),
+                s("-e"),
+                s("display notification (item 1 of argv) with title (item 2 of argv)"),
+                s("-e"),
+                s("end run"),
+                s(text),
+                s(title),
+            ]
+        } else if cfg!(target_os = "linux") {
+            vec![
+                s("notify-send"),
+                s("-a"),
+                s("Another"),
+                s("--"),
+                s(title),
+                s(text),
+            ]
+        } else {
+            return None;
+        };
+        if let Some(program) = &self.program {
+            argv[0] = program.display().to_string();
+        }
+        Some(argv)
+    }
+
+    /// Whether a notifier ran and succeeded.
+    pub fn send(&self, title: &str, text: &str) -> bool {
+        let Some(argv) = self.argv(title, text) else {
+            tracing::info!(%title, %text, "no desktop notifier on this platform");
+            return false;
+        };
+        let ran = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match ran {
+            Ok(status) if status.success() => true,
+            other => {
+                tracing::info!(%title, %text, result = ?other.map(|s| s.to_string()), "notification not shown");
+                false
+            }
+        }
+    }
+}

@@ -1272,9 +1272,13 @@ fn capture_uses_capture_env_and_term_program() {
         bin.json(&["transport", "status"])["sessions"]
             .as_array()
             .unwrap()
-            .clone()
+            .iter()
+            .filter(|r| r["transport"] != "resume")
+            .cloned()
+            .collect::<Vec<_>>()
     };
-    // No config: a hook inside tmux records nothing, and stores no wake target.
+    // No config: a hook inside tmux records no tmux row (only a `resume` row, for a wake
+    // that needs no pane), and stores no wake target.
     bin.hook("session-start", "s0", &[tmux]);
     assert!(rows(&bin).is_empty());
     assert!(bin.json(&["wake", "list"]).as_array().unwrap().is_empty());
@@ -1738,13 +1742,15 @@ fn an_upgraded_home_with_tmux_and_cmux_targets_works_once_the_example_is_in_plac
             && err.contains(&bin.home.join("transports.json").display().to_string()),
         "{err}"
     );
-    // A hook inside tmux records nothing yet, and is not an error.
+    // A hook inside tmux records no tmux row yet (only a `resume` one), and is not an error.
     bin.hook("session-start", "s1", &[("TMUX_PANE", "%3")]);
     assert_eq!(
         bin.json(&["transport", "status"])["sessions"]
             .as_array()
             .unwrap()
-            .len(),
+            .iter()
+            .filter(|r| r["transport"] != "resume")
+            .count(),
         1
     );
     assert!(bin.calls().is_empty());
