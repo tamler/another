@@ -119,12 +119,12 @@ independent lifetime.
 | Event | Effect |
 |---|---|
 | Session/child start | Register or resolve under private adapter authority; record attributed presence |
-| Prompt/read/search | Presence; never renew or release files. Session start, prompt and post-tool (not post-tool failure) also show new messages once, short |
+| Prompt/read/search | Record presence without renewing or releasing files. Hooks with message delivery show a short notice once per new message at session start, prompt or successful post-tool, where supported. |
 | Structured edit Pre | Atomically check out exact targets and store call references. A conflict in this checkout or an unknown identity denies the edit. After admission, matching live exclusive holds in sibling checkouts of the same repository can add a warning. |
 | Repeat Pre | Reuse the live lease without moving its deadline; completed/expired calls are not execution authority |
 | Successful Post | Complete the correlated call and renew only its exact, still-live generations |
 | Permission denial, unknown failure, missing Post | No file renewal; the existing deadline remains |
-| Stop | Claim new messages; if there are any and no Stop hook is already active, continue the agent with it |
+| Stop | Claude Code, Codex and Grok CLI can claim new messages and continue the session when no Stop hook is already active. The agy hook records presence and returns `{"decision":"stop"}`. |
 | Session end | Close the authenticated epoch and release its complete dependent scope tree immediately |
 | Late Post/failure | Record old outcome history without restoring released or expired rights |
 
@@ -197,10 +197,9 @@ These are IO budgets, not lease clocks.
 
 ## New messages through hooks
 
-Messages reach a running session through the harness's own hooks, in any terminal,
-with no typing into the terminal. At session start, at each prompt, after each
-tool call and when the agent is about to stop, the hook claims the messages
-that are new to this actor and puts them in the harness's own hook output.
+Messages reach a running session through the harness's own hook output.
+Depending on the harness, delivery can happen at session start, at a prompt,
+after a successful tool call or when the agent is about to stop.
 
 - **Only new messages.** A message is claimed once, by whichever channel (hook, wake)
   reaches it first, and is never injected again. Claiming marks it announced. It
@@ -223,8 +222,8 @@ that are new to this actor and puts them in the harness's own hook output.
   and its prompt hook can only answer `continue`, so Cursor gets messages at session
   start and after tool calls.
 
-The text is built once for all harnesses (`mail_delivery.rs`). Only the envelope
-differs.
+Hooks that deliver messages share the same text format (`mail_delivery.rs`) and
+wrap it in the harness's own reply format.
 
 | Harness | Events used | Messages go in as | Stop can continue | Status |
 |---|---|---|---|---|
@@ -232,12 +231,12 @@ differs.
 | Codex | SessionStart, UserPromptSubmit, PostToolUse, Stop | `hookSpecificOutput.additionalContext`; `decision: block` at Stop | yes, `stop_hook_active` guard | the field names are in the Codex 0.175 binary; needs `/hooks` trust; not run live here |
 | Grok CLI | SessionStart, UserPromptSubmit, PostToolUse, Stop | as Claude Code | yes, `stop_hook_active` (its docs say Claude's `decision` and `reason` work unchanged) | from Grok 1.0.104's own hook reference; not run live here |
 | Cursor | sessionStart, postToolUse | `additional_context` | no Stop in the pack | prompt hook claims nothing; not run live here |
-| agy | SessionStart, PreInvocation, Stop | `injectSteps` with a `systemMessage`; Stop answers `decision: continue` with a `reason` | yes, `continuationActive` guard | from the contract text inside agy 1.5.28; the pack and its wiring belong to the agy lane |
+| agy | SessionStart, PreInvocation, Stop | None | No | Registers sessions and records presence |
 
-agy's `PreInvocation` runs before every model call, so it is the prompt and tool-call
-moment in one; only new messages are injected, so the repetition costs nothing. agy has no
-`PostToolUse` message path: its `PostToolUse` can only rewrite a tool result.
-`mail_delivery::agy_inject` and `mail_delivery::agy_stop` build those replies.
+The installed agy pack returns `{}` at SessionStart and PreInvocation and
+`{"decision":"stop"}` at Stop. Message injection and Stop continuation are unavailable.
+The unused envelope helpers `mail_delivery::agy_inject` and
+`mail_delivery::agy_stop` await verification and wiring.
 
 The unit and integration tests drive fake hook input. A live session in each cell is
 the job of the matrix release gate.

@@ -149,9 +149,6 @@ pub(crate) fn event(
         };
         return Ok(crate::native_hooks::deny(client, &reason));
     }
-    if event == HookEvent::Idle {
-        return Ok(String::new());
-    }
     if client == Client::Cursor {
         return Ok(if event == HookEvent::Prompt {
             json!({"continue":true}).to_string()

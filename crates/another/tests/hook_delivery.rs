@@ -100,6 +100,82 @@ fn with(mut base: Value, extra: Value) -> Value {
 }
 
 #[test]
+fn agy_records_presence_without_claiming_waiting_messages() {
+    let f = Fixture::new();
+    let client = Client::Agy;
+    let input = json!({"conversationId":"agy-session"});
+    assert_eq!(
+        f.event(client, HookEvent::SessionStart, input.clone()),
+        "{}"
+    );
+    let who = f.recipient();
+    f.send(&who, "waiting for agy");
+
+    assert_eq!(
+        f.event(client, HookEvent::SessionStart, input.clone()),
+        "{}"
+    );
+    assert_eq!(f.event(client, HookEvent::Prompt, input.clone()), "{}");
+    assert_eq!(
+        f.event(client, HookEvent::Idle, input),
+        r#"{"decision":"stop"}"#
+    );
+    assert_eq!(f.store.unannounced(&who, "", 5).unwrap().items.len(), 1);
+}
+
+#[test]
+fn subagent_hooks_leave_messages_unannounced() {
+    let f = Fixture::new();
+    let client = Client::Grok;
+    f.event(client, HookEvent::SessionStart, payload(client, "root"));
+    f.event(
+        client,
+        HookEvent::ChildStart,
+        json!({"sessionId":"root", "subagentId":"child"}),
+    );
+    let child = f
+        .store
+        .contract_actors()
+        .unwrap()
+        .into_iter()
+        .find(|actor| actor.parent_actor_id.is_some())
+        .unwrap();
+    f.send(&child.name, "waiting for child");
+
+    for event in [HookEvent::Prompt, HookEvent::PostTool, HookEvent::Idle] {
+        let out = f.event(
+            client,
+            event,
+            json!({"sessionId":"child", "tool_use_id":"read-1", "tool_name":"Read", "tool_input":{}}),
+        );
+        assert!(!out.contains("waiting for child"), "{event:?}: {out}");
+        assert_eq!(
+            f.store.unannounced(&child.name, "", 5).unwrap().items.len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn codex_start_and_prompt_use_the_hook_specific_envelope() {
+    let f = Fixture::new();
+    let client = Client::Codex;
+    let input = payload(client, "codex-session");
+    f.event(client, HookEvent::SessionStart, input.clone());
+    let who = f.recipient();
+    for (event, name) in [
+        (HookEvent::SessionStart, "SessionStart"),
+        (HookEvent::Prompt, "UserPromptSubmit"),
+    ] {
+        f.send(&who, name);
+        let out: Value = serde_json::from_str(&f.event(client, event, input.clone())).unwrap();
+        let hook = &out["hookSpecificOutput"];
+        assert_eq!(hook["hookEventName"], name);
+        assert!(hook["additionalContext"].as_str().unwrap().contains(name));
+    }
+}
+
+#[test]
 fn new_mail_is_injected_once_at_prompt_for_each_harness() {
     for client in [Client::Claude, Client::Codex, Client::Grok] {
         let f = Fixture::new();
@@ -194,11 +270,12 @@ fn stop_blocks_once_per_message_and_respects_the_loop_guard() {
         f.event(client, HookEvent::SessionStart, payload(client, "s4"));
         let who = f.recipient();
         let stop = |active: bool| {
-            f.event(
-                client,
-                HookEvent::Idle,
-                with(payload(client, "s4"), json!({"stop_hook_active":active})),
-            )
+            let guard = if client == Client::Grok {
+                json!({"stopHookActive":active})
+            } else {
+                json!({"stop_hook_active":active})
+            };
+            f.event(client, HookEvent::Idle, with(payload(client, "s4"), guard))
         };
         assert_eq!(stop(false), "", "{client:?}: no mail means no output");
         f.send(&who, "please review");
@@ -305,6 +382,7 @@ fn every_failure_event_form_claims_no_mail() {
         json!({"event":"PostToolUseFailure"}),
         json!({"eventName":"postToolUseFailure"}),
         json!({"hook_event_name":"postToolUseFailure"}),
+        json!({"postToolUseFailure":{}}),
     ]
     .into_iter()
     .enumerate()
@@ -318,6 +396,80 @@ fn every_failure_event_form_claims_no_mail() {
     }
     let next = f.event(client, HookEvent::Prompt, payload(client, "s6"));
     assert!(next.contains("kept for later"), "{next}");
+}
+
+#[test]
+fn grok_failure_event_environment_leaves_messages_unannounced() {
+    use std::io::Write;
+
+    let f = Fixture::new();
+    let client = Client::Grok;
+    let input = payload(client, "grok-failure");
+    f.event(client, HookEvent::SessionStart, input.clone());
+    let who = f.recipient();
+    f.send(&who, "waiting after failed tool");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
+        .args(["hook", "run", "post-tool", "--client", "grok"])
+        .env("HOME", &f.env.home)
+        .env("ANOTHER_HOME", &f.env.another_home)
+        .env("GROK_HOOK_EVENT", "PostToolUseFailure")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let post = with(
+        input.clone(),
+        json!({
+            "cwd": f.dir.path(), "tool_use_id":"failed-tool",
+            "tool_name":"Bash", "tool_input":{"command":"false"}
+        }),
+    );
+    write!(child.stdin.take().unwrap(), "{post}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(!String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("waiting after failed tool"));
+    let next = f.event(client, HookEvent::Prompt, input);
+    assert!(next.contains("waiting after failed tool"), "{next}");
+}
+
+#[test]
+fn suppressed_duplicates_do_not_use_message_slots_or_stop_continues() {
+    let f = Fixture::new();
+    let client = Client::Claude;
+    let input = payload(client, "duplicates");
+    f.event(client, HookEvent::SessionStart, input.clone());
+    let who = f.recipient();
+    for _ in 0..5 {
+        f.send(&who, "duplicate");
+    }
+    for n in 0..4 {
+        f.send(&who, &format!("unique {n}"));
+    }
+    let prompt = f.event(client, HookEvent::Prompt, input.clone());
+    assert_eq!(
+        prompt.lines().filter(|line| line.starts_with("- ")).count(),
+        5,
+        "{prompt}"
+    );
+    assert!(prompt.contains("unique 3"), "{prompt}");
+
+    f.send(&who, "first stop");
+    let first = f.event(client, HookEvent::Idle, input.clone());
+    assert!(first.contains("first stop"), "{first}");
+    for _ in 0..another_core::MAX_STOP_CONTINUES {
+        f.send(&who, "first stop");
+        assert_eq!(f.event(client, HookEvent::Idle, input.clone()), "");
+    }
+    for n in 1..another_core::MAX_STOP_CONTINUES {
+        let subject = format!("later stop {n}");
+        f.send(&who, &subject);
+        let out = f.event(client, HookEvent::Idle, input.clone());
+        assert!(out.contains(&subject), "{out}");
+    }
+    f.send(&who, "past the stop cap");
+    assert_eq!(f.event(client, HookEvent::Idle, input), "");
 }
 
 #[test]

@@ -232,10 +232,7 @@ fn actor(
         return Ok((root, outcome));
     };
     let child_key = binding_key(client, &binding.root_session, Some(child));
-    if matches!(
-        event,
-        HookEvent::PostTool | HookEvent::SessionEnd | HookEvent::Idle
-    ) {
+    if matches!(event, HookEvent::PostTool | HookEvent::SessionEnd) {
         // Resolve retained proof even after the parent closed, without reopening it.
         let child = retain_actor(
             &instance,

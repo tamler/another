@@ -790,7 +790,8 @@ impl Store {
                 [&actor.actor_id],
                 |r| r.get::<_, bool>(0),
             )?;
-            let spent = channel == "stop"
+            let spent = any
+                && channel == "stop"
                 && stop_continues_used(&snapshot, &actor.actor_id)? >= MAX_STOP_CONTINUES;
             snapshot.commit()?;
             Ok(any && !spent)
