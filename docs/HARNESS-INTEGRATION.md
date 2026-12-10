@@ -23,9 +23,14 @@ implemented here. [MCP architecture](https://modelcontextprotocol.io/docs/learn/
 Run `another setup --dry-run` to preview the packs for harnesses on PATH, then
 `another setup` to install them. Codex users must review and trust the hooks
 in Codex `/hooks`. Antigravity CLI (`agy`) uses Another's own group in
-`~/.gemini/config/hooks.json` for registration and presence. Its
-pack has no automatic edit holds. Like the other native packs, it records the
-Herdr pane for a root actor with an active wake subscription.
+`~/.gemini/config/hooks.json` for registration, presence and new message
+summaries. The pack injects summaries at session start and before model calls,
+including calls after tools. Stop can continue with new messages up to three
+times per session. The pack has no automatic edit holds. Like the other
+native packs, it records the Herdr pane for a root actor with an active wake
+subscription.
+With agy 1.5.28 in Herdr, a live session acknowledged a message delivered
+through `PreInvocation` and repeated a separate message after Stop continued.
 
 Setup prints the same agent instructions as `another instructions`. To add
 them to an instructions file, pass its path explicitly with
@@ -169,7 +174,7 @@ if the CLI returns `NO_ACTOR`.
 | Claude Code | `CLAUDE_CODE_SESSION_ID` | Documented for shell tools and hooks. [Environment reference](https://code.claude.com/docs/en/env-vars) |
 | Codex | `CODEX_THREAD_ID` | Passed to the shell runtime. Hook startup must have registered that thread. [Shell runtime source](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/runtimes/mod.rs) |
 | Grok | `GROK_SESSION_ID` | Documented for hooks. Shell-tool inheritance still needs a live check. [Hooks reference](https://docs.grok.com/build/features/hooks) |
-| Antigravity (agy) | `ANTIGRAVITY_CONVERSATION_ID` if provided by the harness or launcher | The agy hook pack registers the actor from the session payload. Shell-tool inheritance and live behavior still need verification. [Hooks reference](https://antigravity.google/docs/hooks/) |
+| Antigravity (agy) | `ANTIGRAVITY_CONVERSATION_ID` if provided by the harness or launcher | The agy hook pack registers the actor from the session payload. The live acknowledgment used the explicit credential path. Automatic shell-tool inheritance still needs verification. [Hooks reference](https://antigravity.google/docs/hooks/) |
 | Cursor | Private record carried by the hook or joined credential | Shell-tool session lookup is unavailable. |
 
 The regular inbox returns recent messages, newest first. `another inbox --new`

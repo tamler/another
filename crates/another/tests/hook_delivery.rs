@@ -1,6 +1,7 @@
 //! In-session mail delivery through each harness's own hooks: new mail once, short, and a
 //! Stop that continues the agent at most once per message.
 
+use std::io::Write;
 use std::process::{Command, Stdio};
 
 use another::hooks::{self, Client, HookEnv, HookEvent, HookInput};
@@ -100,27 +101,86 @@ fn with(mut base: Value, extra: Value) -> Value {
 }
 
 #[test]
-fn agy_records_presence_without_claiming_waiting_messages() {
+fn agy_delivers_pending_messages_through_native_envelopes() {
     let f = Fixture::new();
-    let client = Client::Agy;
-    let input = json!({"conversationId":"agy-session"});
-    assert_eq!(
-        f.event(client, HookEvent::SessionStart, input.clone()),
-        "{}"
-    );
+    let hook = |event: &str, native: &str, extra: Value| -> Value {
+        let input = with(
+            json!({"conversationId":"agy-session", "cwd":f.dir.path(), "hookEventName":native}),
+            extra,
+        );
+        let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
+            .args(["hook", "run", event, "--client", "agy"])
+            .env("HOME", &f.env.home)
+            .env("ANOTHER_HOME", &f.env.another_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(child.stdin.take().unwrap(), "{input}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let start = || hook("session-start", "SessionStart", json!({}));
+    let prompt = || hook("prompt", "PreInvocation", json!({"invocationNum":1}));
+    let stop = |active| {
+        hook(
+            "idle",
+            "Stop",
+            json!({"continuationActive":active, "fullyIdle":true, "terminationReason":"NO_TOOL_CALL"}),
+        )
+    };
+    let envelope = |out: &Value| {
+        out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let stopped = json!({"decision":"stop"});
+    assert_eq!(start(), json!({}));
     let who = f.recipient();
-    f.send(&who, "waiting for agy");
+    for n in 0..6 {
+        f.send(&who, &format!("message {n} <tag>\u{fe0f}"));
+    }
+    let first = envelope(&start());
+    assert!(first.starts_with("Another: new messages"));
+    assert_eq!(
+        first.lines().filter(|line| line.starts_with("- ")).count(),
+        5
+    );
+    assert!(first.contains("1 more"));
+    assert!(first.contains("[tag]"));
+    assert!(!first.contains(['<', '\u{fe0f}']));
+    assert!(!first.contains("secret body text"));
+    assert_eq!(
+        hook(
+            "post-tool",
+            "PostToolUse",
+            json!({"toolCall":{"id":"tool-1","name":"run_command"}})
+        ),
+        json!({})
+    );
+    assert!(envelope(&prompt()).contains("message 5"));
+    assert_eq!(prompt(), json!({}));
+    assert_eq!(f.unread(&who), 6);
 
-    assert_eq!(
-        f.event(client, HookEvent::SessionStart, input.clone()),
-        "{}"
-    );
-    assert_eq!(f.event(client, HookEvent::Prompt, input.clone()), "{}");
-    assert_eq!(
-        f.event(client, HookEvent::Idle, input),
-        r#"{"decision":"stop"}"#
-    );
-    assert_eq!(f.store.unannounced(&who, "", 5).unwrap().items.len(), 1);
+    for n in 0..another_core::MAX_STOP_CONTINUES {
+        let subject = format!("stop message {n}");
+        f.send(&who, &subject);
+        assert_eq!(stop(true), stopped);
+        assert_eq!(hook("idle", "turn-completion", json!({})), stopped);
+        let continued = stop(false);
+        assert_eq!(continued["decision"], "continue");
+        assert!(continued["reason"].as_str().unwrap().contains(&subject));
+        assert_eq!(stop(false), stopped);
+        f.send(&who, &subject);
+        assert_eq!(stop(false), stopped);
+    }
+    f.send(&who, "past the continuation cap");
+    assert_eq!(stop(false), stopped);
+    assert!(envelope(&prompt()).contains("past the continuation cap"));
+    assert_eq!(hook("session-end", "SessionEnd", json!({})), json!({}));
+    assert_eq!(stop(false), stopped);
 }
 
 #[test]

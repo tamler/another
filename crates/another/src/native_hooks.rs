@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::hooks::{Client, HookEnv, HookEvent, HookInput};
+use crate::mail_delivery::{self, Moment};
 
 fn profile(client: Client) -> NativeProfile {
     match client {
@@ -348,13 +349,17 @@ pub fn event(
     client: Client,
     input: &HookInput,
 ) -> Result<String> {
+    if client == Client::Agy && event == HookEvent::PostTool {
+        // PostToolUse has no injection envelope. Leave messages for PreInvocation.
+        return Ok("{}".into());
+    }
     if client == Client::Agy
         && !matches!(
             event,
             HookEvent::SessionStart | HookEvent::Prompt | HookEvent::Idle | HookEvent::SessionEnd
         )
     {
-        bail!("agy only supports lifecycle hooks");
+        bail!("unsupported agy hook event");
     }
     let (registered, native_outcome) = actor(store, env, client, event, input)?;
     let proof = &registered.proof;
@@ -371,7 +376,6 @@ pub fn event(
             String::new()
         });
     }
-    // agy's Stop reply stays main's `decision: stop`; its block contract is unverified.
     if event == HookEvent::Idle && client != Client::Agy {
         return Ok(idle(store, client, &registered, input));
     }
@@ -519,10 +523,27 @@ pub fn event(
         }
     }
     if client == Client::Agy {
-        return Ok(if event == HookEvent::Idle {
-            json!({"decision":"stop"}).to_string()
-        } else {
-            "{}".into()
+        let moment = match event {
+            HookEvent::SessionStart => Some(Moment::SessionStart),
+            HookEvent::Prompt => Some(Moment::Prompt),
+            HookEvent::Idle
+                if input.raw["hookEventName"] == "Stop"
+                    && input.raw["continuationActive"].as_bool() == Some(false) =>
+            {
+                Some(Moment::Stop)
+            }
+            _ => None,
+        };
+        let text = moment
+            .filter(|_| {
+                registered.actor.parent_actor_id.is_none() && registered.actor.closed_at.is_none()
+            })
+            .and_then(|moment| mail_delivery::take(store, proof, moment, client.as_str()));
+        return Ok(match event {
+            HookEvent::Idle => mail_delivery::agy_stop(text.as_deref()),
+            _ => text
+                .as_deref()
+                .map_or_else(|| "{}".into(), mail_delivery::agy_inject),
         });
     }
     if session_callback {
