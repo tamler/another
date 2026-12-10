@@ -161,7 +161,11 @@ Like the sweep and the wake, alerts run only on a loopback server without `--aut
 
 ## Session rows and wake targets
 
-In explicit legacy repair, a hook that runs inside Herdr (`$HERDR_PANE_ID`), or inside a command transport (the variable its `capture_env` names, such as `$TMUX_PANE`), gives its session a row; the session-end hook deletes it. When multiplexers are nested, the transport whose name is `$TERM_PROGRAM` wins, else Herdr, else the first in the order `transports.json` lists them. A hook no longer stores a pane as the agent's wake target. To drop what sessions that never ended cleanly left behind:
+In explicit legacy repair, a hook that runs inside Herdr (`$HERDR_PANE_ID`), or inside a command transport (the variable its `capture_env` names, such as `$TMUX_PANE`), gives its session a row; the session-end hook deletes it. When multiplexers are nested, the transport whose name is `$TERM_PROGRAM` wins, else Herdr, else the first in the order `transports.json` lists them. A hook no longer stores a pane as the agent's wake target.
+
+For participating actors in Herdr, installed native hooks bind a root-session row only when that actor has an active [`wake` alert subscription](ALERTS.md#local-delivery).
+
+To drop what sessions that never ended cleanly left behind:
 
 ```bash
 another wake prune --dry-run

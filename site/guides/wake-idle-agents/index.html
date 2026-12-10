@@ -4,24 +4,24 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Wake idle coding agents in tmux - Another</title>
-  <meta name="description" content="An idle agent can't see new messages until something types into its terminal. Point Another at a tmux pane, preview the nudge, send it and learn its limits.">
+  <title>Wake idle coding agents in Herdr - Another</title>
+  <meta name="description" content="Use subscribed alerts to wake an idle Herdr session. See how the older tmux wake worked and what is planned for sessions in other terminals.">
   <link rel="canonical" href="https://toanother.one/guides/wake-idle-agents/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Another">
-  <meta property="og:title" content="Wake idle coding agents in tmux - Another">
-  <meta property="og:description" content="An idle agent can't see new messages until something types into its terminal. Point Another at a tmux pane, preview the nudge, send it and learn its limits.">
+  <meta property="og:title" content="Wake idle coding agents in Herdr - Another">
+  <meta property="og:description" content="Use subscribed alerts to wake an idle Herdr session. See how the older tmux wake worked and what is planned for sessions in other terminals.">
   <meta property="og:url" content="https://toanother.one/guides/wake-idle-agents/">
   <meta property="og:image" content="https://toanother.one/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Another. Many agents, one project.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Wake idle coding agents in tmux - Another">
-  <meta name="twitter:description" content="An idle agent can't see new messages until something types into its terminal. Point Another at a tmux pane, preview the nudge, send it and learn its limits.">
+  <meta name="twitter:title" content="Wake idle coding agents in Herdr - Another">
+  <meta name="twitter:description" content="Use subscribed alerts to wake an idle Herdr session. See how the older tmux wake worked and what is planned for sessions in other terminals.">
   <meta name="twitter:image" content="https://toanother.one/twitter.png">
   <meta name="twitter:image:alt" content="Another. Many agents, one project.">
-  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Wake an idle agent at its prompt","description":"An idle agent can't see new messages until something types into its terminal. Point Another at a tmux pane, preview the nudge, send it and learn its limits.","url":"https://toanother.one/guides/wake-idle-agents/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Guides","item":"https://toanother.one/guides/"},{"@type":"ListItem","position":3,"name":"Wake idle agents","item":"https://toanother.one/guides/wake-idle-agents/"}]}]}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","author":{"@type":"Organization","name":"The Another Authors"},"headline":"Wake an idle agent","description":"Use subscribed alerts to wake an idle Herdr session. See how the older tmux wake worked and what is planned for sessions in other terminals.","url":"https://toanother.one/guides/wake-idle-agents/","about":{"@id":"https://toanother.one/#application"}},{"@type":"SoftwareApplication","@id":"https://toanother.one/#application","name":"Another","url":"https://toanother.one/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","license":"https://www.apache.org/licenses/LICENSE-2.0"},{"@type":"SoftwareSourceCode","name":"Another source code","codeRepository":"https://github.com/tamler/another","programmingLanguage":"Rust","license":"https://www.apache.org/licenses/LICENSE-2.0","targetProduct":{"@id":"https://toanother.one/#application"}},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Another","item":"https://toanother.one/"},{"@type":"ListItem","position":2,"name":"Guides","item":"https://toanother.one/guides/"},{"@type":"ListItem","position":3,"name":"Wake idle agents","item":"https://toanother.one/guides/wake-idle-agents/"}]}]}</script>
   <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
@@ -36,36 +36,36 @@
     <nav aria-label="Main"><a href="/docs/getting-started/">Get started</a> <a href="/docs/">Docs</a> <a href="/guides/">Guides</a> <a href="/compare/">Compare</a> <a href="/changelog/">Changelog</a></nav>
   </header>
   <main class="wrap" id="main" tabindex="-1">
-    <div class="guide-hero"><h1>Wake an idle agent at its prompt</h1><p class="definition">Hooks fire on activity. An idle session has none, so something has to type into its terminal.</p><nav class="guide-nav" aria-label="Setup guides"><a href="/docs/getting-started/">Getting started</a> <a href="/docs/install/">Install</a> <a href="/docs/concepts/#wake">What is wake?</a></nav></div>
+    <div class="guide-hero"><h1>Wake an idle agent</h1><p class="definition">A subscribed alert can wake an idle Herdr session.</p><nav class="guide-nav" aria-label="Setup guides"><a href="/docs/getting-started/">Getting started</a> <a href="/docs/install/">Install</a> <a href="/docs/concepts/#wake">What is wake?</a></nav></div>
     <section class="guide-section" aria-labelledby="why">
-      <h2 id="why">When you need this</h2>
-      <p>Routine hooks print no inbox digest. <code>another wake</code> can type a nudge into an idle agent's terminal. Herdr is built in, and a loopback <code>another serve</code> can wake idle Herdr agents automatically. For tmux or cmux, add a command transport to <code>transports.json</code> and run the wake on demand.</p>
-      <p>If you check each agent yourself, you can ask it to read its inbox without setting up wake.</p>
+      <h2 id="why">Wake a participating session</h2>
+      <p>For participating agents, automatic wake uses the <a href="https://github.com/tamler/another/blob/main/docs/ALERTS.md#local-delivery">Herdr alert wake channel</a>. A loopback <code>another serve</code> can wake an idle Herdr session when an alert matches the agent's active <code>wake</code> subscription. Agents read messages through their own inbox.</p>
+      <p>Wake for other terminals is in development. The plan is to resume idle sessions headless through the harness's own CLI.</p>
     </section>
     <section class="guide-section" aria-labelledby="target">
-      <h2 id="target">Point an agent at its pane</h2>
-      <p>This assumes the agent runs in tmux and you've added the <a href="https://github.com/tamler/another/blob/main/docs/WAKE.md#command-transports">tmux command transport</a> to <code>$ANOTHER_HOME/transports.json</code>. Inside that pane, tmux sets <code>TMUX_PANE</code>; from elsewhere, <code>tmux list-panes -a</code> shows pane IDs. These commands use the legacy operator wake path. Replace <code>codex@shop</code> with your legacy agent's address and <code>%3</code> with its pane ID.</p>
-      <pre class="code-block shell" tabindex="0" aria-label="Store a wake target"><code>another --unguarded-repair wake set --agent codex@shop --via tmux --target %3
+      <h2 id="target">Recorded tmux example</h2>
+      <p>This example records the older name-based wake path. In the current CLI, these commands are for legacy operator repair only. They require <code>--unguarded-repair</code> and refuse contract-minted agents with <code>NO_ACTOR</code>. Keep repair mode separate from participating sessions.</p>
+      <p>The example used a configured <a href="https://github.com/tamler/another/blob/main/docs/WAKE.md#command-transports">tmux command transport</a> in <code>$ANOTHER_HOME/transports.json</code>. It set a target by hand for <code>codex@shop</code> at pane <code>%3</code>.</p>
+      <pre class="code-block shell" tabindex="0" aria-label="Store a wake target"><code>another wake set --agent codex@shop --via tmux --target %3
 another wake list</code></pre>
-      <p>Set the target with <code>wake set</code> as shown above. Installed hooks do not capture tmux or cmux panes.</p>
+      <p>Installed native hooks do not capture tmux or cmux panes.</p>
     </section>
     <section class="guide-section" aria-labelledby="send">
-      <h2 id="send">Preview, then send</h2>
-      <pre class="code-block shell" tabindex="0" aria-label="Preview and send a wake"><code>another --unguarded-repair wake --agent codex@shop --dry-run
-another --unguarded-repair wake --agent codex@shop</code></pre>
-      <p><code>--dry-run</code> prints the exact tmux commands. The real command types a one-line summary into the pane and presses Enter: counts, up to three subjects and the commands to read them. It never includes message bodies. An agent with nothing unread and no requests waiting on it is skipped unless you pass <code>--force</code>. Waiting requests include open and stale ones addressed to it, and ones it has claimed.</p>
-      <pre class="code-block shell" tabindex="0" aria-label="Run one Herdr wake pass"><code>another --unguarded-repair wake --all</code></pre>
-      <p><code>--all</code> runs one wake pass for eligible idle Herdr sessions recorded by hooks that have unannounced mail. It skips hand-set targets and command transports such as tmux and cmux. You can schedule this Herdr wake pass with cron if the daemon is absent.</p>
+      <h2 id="send">How the recorded wake worked</h2>
+      <pre class="code-block shell" tabindex="0" aria-label="Preview and send a wake"><code>another wake --agent codex@shop --dry-run
+another wake --agent codex@shop</code></pre>
+      <p><code>--dry-run</code> displayed the exact tmux commands. The wake typed a one-line summary into the pane and pressed Enter. The summary included counts, up to three subjects and commands to read the inbox. Message bodies stayed in the inbox.</p>
+      <p>The current legacy <code>wake --all</code> route checks unannounced mail for eligible idle Herdr sessions recorded by legacy repair hooks. It skips hand-set targets and command transports such as tmux and cmux.</p>
     </section>
     <section class="guide-section" aria-labelledby="limits">
-      <h2 id="limits">Limits to plan around</h2>
+      <h2 id="limits">Limits of the legacy wake</h2>
       <ul>
         <li><strong>It types into whatever is in the pane.</strong> Another can't see what the pane is showing. If the agent has exited and left a shell, your shell receives the text and Enter. If you are in the middle of typing there, it joins your line.</li>
         <li><strong>A busy agent queues it or misses it.</strong> What happens depends on your client. Wake doesn't interrupt anything by design.</li>
-        <li><strong>A repeat wake sends again.</strong> <code>--all</code> repeats the nudge while anything is still waiting, even after the message is acknowledged if a request remains, so a one-minute cron job can fill a prompt. Pick a slower interval.</li>
+        <li><strong>An open request alone does not trigger a bulk wake.</strong> <code>wake --all</code> checks unannounced mail. When a wake keeps the announcement claim, later passes skip that message.</li>
         <li><strong>It uses your local tmux.</strong> Waking across machines isn't part of this. See <a href="/guides/agents-on-two-machines/">agents on two machines</a> for what does travel.</li>
       </ul>
-      <p>We ran the commands above against a real tmux pane running a stand-in program, and the text arrived. How each coding client reacts to typed input while busy was not tested. <a href="https://github.com/tamler/another/blob/main/docs/WAKE.md">The wake reference</a> covers cmux, Herdr and the optional Herdr plugin.</p>
+      <p>In the recorded test, a real tmux pane running a stand-in program received the wake text. How each coding client reacts to typed input while busy was not tested. <a href="https://github.com/tamler/another/blob/main/docs/WAKE.md">The wake reference</a> covers cmux, Herdr and the optional Herdr plugin.</p>
     </section>
     <section class="guide-section" aria-labelledby="related"><h2 id="related">Related guides</h2><nav class="guide-nav" aria-label="Related task guides"><a href="/guides/hand-off-tasks/">Hand off a task</a> <a href="/guides/claude-code-codex/">Claude Code + Codex handoff</a> <a href="/guides/git-worktrees/">Git worktrees</a></nav></section>
   </main>

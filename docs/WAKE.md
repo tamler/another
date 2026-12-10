@@ -122,6 +122,8 @@ Two things follow from how Herdr works. After `not_started` the line may still s
 
 Another keeps one row per agent **session**, not per agent name: two sessions under one name are two rows, each with its own state, its own wakes and its own stop.
 
+For participating actors in Herdr, installed native hooks bind a root-session row only when that actor has an active [`wake` alert subscription](ALERTS.md#local-delivery).
+
 - In explicit legacy repair, a hook that runs inside Herdr (`$HERDR_PANE_ID` is set) or inside a command transport (the variable named by its `capture_env` is set) makes sure the session's row exists, with the client's session id from the hook input and that pane as the place to look first. When several of those variables are set, because one multiplexer runs inside another, the transport whose name equals `$TERM_PROGRAM` wins, else Herdr, else the first one in the order the config lists them. Session start and every prompt stamp the row; tool hooks stamp it at most once a minute per session.
 - The session-end hook deletes that session's row, and only that one.
 - From then on the session is found in Herdr by its **session id**, never by its pane alone. Herdr reports a session id for Claude Code agents, and it is the same id the hook saw. When the pane moves, the row follows it.
@@ -377,7 +379,7 @@ Nothing is filled in with a guess.
 Earlier builds had tmux and cmux built in. They are gone. After the upgrade:
 
 - A stored tmux or cmux target stays stored. Until `transports.json` defines a transport of that name, `another wake --agent` refuses it, types nothing, and says what to set; `another wake list` and `another doctor` mark it, and `another transport status` marks the row an earlier wake to it left. Copy the example above into `~/.another/transports.json` and the same commands run as before. Another writes no config for you.
-- With a configured transport, an explicit legacy repair hook inside tmux or cmux records a session row. Installed native hooks do not capture those panes. To store a wake target, use `another --unguarded-repair wake set` with a legacy agent.
+- With a configured transport, an explicit legacy repair hook inside tmux or cmux records a session row. Installed native hooks do not capture those panes. To store a wake target, use `another wake set` in legacy repair mode.
 - A pane that an earlier build captured for an agent is forgotten when that agent's session ends, also while the transport is not configured. Until then it is used by `another wake --agent` once the transport is configured, unless the agent has left (see the limits above). A target you set by hand is kept.
 - The cmux target `notify` used to mean `cmux notify`. It has no meaning now and a wake to it is refused. Use the `cmux-notify` transport of the example, and set the target again: `another wake set --agent <agent> --via cmux-notify --target notify` (that transport ignores the target, which still has to be given).
 
