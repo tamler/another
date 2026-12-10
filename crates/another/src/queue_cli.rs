@@ -21,9 +21,11 @@ use crate::templates::UsageError;
 
 pub(crate) fn requires_actor(cmd: &QueueCmd) -> bool {
     match cmd {
-        QueueCmd::Propose { who, .. }
-        | QueueCmd::Admit { who, .. }
-        | QueueCmd::Reject { who, .. }
+        // These two operations verify the delegate key in the write transaction.
+        QueueCmd::Propose { who, .. } | QueueCmd::Admit { who, .. } => {
+            !who.owner && delegate_key().is_none()
+        }
+        QueueCmd::Reject { who, .. }
         | QueueCmd::Edit { who, .. }
         | QueueCmd::Next { who }
         | QueueCmd::Note { who, .. }
@@ -315,6 +317,10 @@ pub enum QueueDelegateCmd {
 /// The variable a delegate's key is read from, and nowhere else.
 const ADMIT_KEY_VAR: &str = "ANOTHER_ADMIT_KEY";
 
+fn delegate_key() -> Option<String> {
+    std::env::var(ADMIT_KEY_VAR).ok().filter(|k| !k.is_empty())
+}
+
 fn usage(message: String) -> anyhow::Error {
     UsageError(message).into()
 }
@@ -402,7 +408,7 @@ fn admitter(
     Ok((
         QueueCaller::Agent {
             agent,
-            admit_key: std::env::var(ADMIT_KEY_VAR).ok().filter(|k| !k.is_empty()),
+            admit_key: delegate_key(),
         },
         None,
     ))
@@ -494,7 +500,6 @@ pub fn run(store: &Store, cmd: QueueCmd, json: bool) -> anyhow::Result<ExitCode>
                 kind: kind.into(),
             };
             input.validate()?;
-            // A proposal needs no key: an agent proposes as itself.
             let caller = if who.owner {
                 as_owner(|| {
                     Ok(format!(
@@ -511,7 +516,7 @@ pub fn run(store: &Store, cmd: QueueCmd, json: bool) -> anyhow::Result<ExitCode>
                                 .into(),
                         )
                     })?,
-                    admit_key: None,
+                    admit_key: delegate_key(),
                 }
             };
             let item = store.queue_propose(&caller, input)?;

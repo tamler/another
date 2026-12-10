@@ -73,7 +73,7 @@ another queue done Q1 --agent bob --summary "Review recorded" --file notes.md
 
 Bob should receive the admitted item. The result records the summary and a file reference. See the [work queue guide](docs/QUEUE.md) for claim limits and handoffs.
 
-For scripted admission, the owner can name a delegate with `another queue delegate add`. The delegate admits with `--agent <itself>` and its key in `ANOTHER_ADMIT_KEY` instead of `--owner`. A delegate admit of a security or data-loss item also needs `--reason`; see [admission and claims](docs/QUEUE.md#admission-and-claims).
+For scripted admission, the owner can name a delegate with `another queue delegate add`. The delegate can run `queue propose` and `queue admit` under guarded participation with `--agent <name>` and its key in `ANOTHER_ADMIT_KEY`. A delegate admit of a security or data-loss item also needs `--reason`. See [admission and claims](docs/QUEUE.md#admission-and-claims).
 
 ### Connect real agent sessions
 

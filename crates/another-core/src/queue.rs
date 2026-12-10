@@ -1309,23 +1309,32 @@ fn is_delegate_key(conn: &Connection, agent_id: &str, key: &str) -> Result<bool>
     Ok(stored.is_some_and(|h| crate::crypto::secrets_eq(&h, &digest)))
 }
 
+fn keyed_delegate(
+    conn: &Connection,
+    node_id: &str,
+    agent: &str,
+    key: Option<&str>,
+) -> Result<AgentRef> {
+    let me = resolve_agent(conn, node_id, agent)?;
+    match key {
+        Some(key) if is_delegate_key(conn, &me.id, key)? => Ok(me),
+        Some(_) => Err(Error::Forbidden(format!(
+            "missing or wrong delegate key for {}: the owner gives one with another queue delegate add {} --owner",
+            me.address, me.address
+        ))),
+        None => Err(Error::Forbidden(format!(
+            "{} is not an admitter: only the owner (--owner at a terminal) or a delegate with its key in ANOTHER_ADMIT_KEY decides this",
+            me.address
+        ))),
+    }
+}
+
 /// The caller as an admitter: the owner, or a delegate that presented its key.
 fn admitter(conn: &Connection, node_id: &str, caller: &QueueCaller) -> Result<Authority> {
     match caller {
         QueueCaller::Owner => Ok(Authority::Owner),
         QueueCaller::Agent { agent, admit_key } => {
-            let me = resolve_agent(conn, node_id, agent)?;
-            match admit_key {
-                Some(key) if is_delegate_key(conn, &me.id, key)? => Ok(Authority::Delegate(me)),
-                Some(_) => Err(Error::Forbidden(format!(
-                    "missing or wrong delegate key for {}: the owner gives one with another queue delegate add {} --owner",
-                    me.address, me.address
-                ))),
-                None => Err(Error::Forbidden(format!(
-                    "{} is not an admitter: only the owner (--owner at a terminal) or a delegate with its key in ANOTHER_ADMIT_KEY decides this",
-                    me.address
-                ))),
-            }
+            keyed_delegate(conn, node_id, agent, admit_key.as_deref()).map(Authority::Delegate)
         }
     }
 }
@@ -1731,15 +1740,25 @@ impl Store {
         self.write(|tx| queue_sweep_tx(tx, None))
     }
 
-    /// Propose an item. Any local agent may, and so may the owner. Nothing is mailed.
+    /// Propose an item as the owner, a local actor, or a keyed delegate. Nothing is mailed.
     pub fn queue_propose(&self, caller: &QueueCaller, input: ProposeItem) -> Result<QueueItem> {
         input.validate()?;
         self.write(|tx| {
-            let proposer = match caller {
-                QueueCaller::Owner => None,
-                QueueCaller::Agent { agent, .. } => Some(crate::identity::resolve_acting_agent(
-                    tx, tx.node_id, agent,
-                )?),
+            let (proposer, keyed) = match caller {
+                QueueCaller::Owner => (None, false),
+                QueueCaller::Agent {
+                    agent,
+                    admit_key: Some(key),
+                } if matches!(tx.caller, crate::store::Caller::Guarded) => (
+                    Some(keyed_delegate(tx, tx.node_id, agent, Some(key))?),
+                    true,
+                ),
+                QueueCaller::Agent { agent, .. } => (
+                    Some(crate::identity::resolve_acting_agent(
+                        tx, tx.node_id, agent,
+                    )?),
+                    false,
+                ),
             };
             let actor = proposer.as_ref().map_or("owner", |a| a.address.as_str());
             let proposer_id = proposer.as_ref().map(|a| a.id.as_str());
@@ -1761,21 +1780,29 @@ impl Store {
                 ],
             )?;
             let row = find_item(tx, tx.node_id, &item_id)?;
+            let mut payload = json!({
+                "kind": input.kind.as_str(),
+                "title": input.title,
+                "body": input.body,
+                "scope": input.scope,
+                "done_condition": input.done_when,
+                "proposed_by": proposer_id,
+            });
+            let mut detail = json!({ "kind": input.kind.as_str() });
+            if keyed {
+                payload["authority"] = json!("delegate");
+                payload["via"] = json!("key");
+                detail["authority"] = json!("delegate");
+                detail["via"] = json!("key");
+            }
             record_tx(
                 tx,
                 &row,
                 actor,
                 "queue.proposed",
-                json!({
-                    "kind": input.kind.as_str(),
-                    "title": input.title,
-                    "body": input.body,
-                    "scope": input.scope,
-                    "done_condition": input.done_when,
-                    "proposed_by": proposer_id,
-                }),
+                payload,
                 None,
-                Some(json!({ "kind": input.kind.as_str() })),
+                Some(detail),
             )?;
             if let Some(id) = proposer_id {
                 touch(tx, id)?;
