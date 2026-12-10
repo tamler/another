@@ -169,6 +169,22 @@ pub struct ActorInbox {
     pub messages: Vec<InboxItem>,
 }
 
+/// One message a hook announced: sender and subject only, never the body.
+#[derive(Debug, Clone, Serialize)]
+pub struct NewMail {
+    pub message_id: String,
+    pub from: String,
+    pub subject: String,
+    pub importance: Importance,
+}
+
+/// What [`Store::take_actor_new_mail`] claimed, and how many new messages wait beyond it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ActorNewMail {
+    pub items: Vec<NewMail>,
+    pub more: u32,
+}
+
 const MAX_ACTOR_INBOX_MESSAGES: u32 = 100;
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -722,6 +738,72 @@ impl Store {
                     request: None,
                 },
             )
+        })
+    }
+
+    /// New mail for a hook to show an actor, oldest first. In one transaction it picks at
+    /// most `limit` unread deliveries that no channel has announced and marks them
+    /// announced for `channel` (`session_start`, `prompt`, `post_tool` or `stop`), so the
+    /// same message is never injected twice. It never marks anything read or acknowledged:
+    /// the agent does that. `more` counts new messages left for a later call. A closed
+    /// actor gets nothing.
+    pub fn take_actor_new_mail(
+        &self,
+        proof: &ActorProof,
+        channel: &str,
+        client: Option<&str>,
+        limit: u32,
+    ) -> Result<ActorNewMail> {
+        self.write(|tx| {
+            let actor = crate::actor_leases::actor_for_read(tx, proof, tx.now)?;
+            let empty = ActorNewMail {
+                items: Vec::new(),
+                more: 0,
+            };
+            if actor.closed_at.is_some() {
+                return Ok(empty);
+            }
+            let candidates: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT d.message_id FROM deliveries d
+                     WHERE d.agent_id = ?1 AND d.read_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM announcements a
+                                       WHERE a.agent_id = d.agent_id AND a.message_id = d.message_id)
+                     ORDER BY d.rowid ASC LIMIT 200",
+                )?;
+                let rows = stmt.query_map([&actor.actor_id], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            if candidates.is_empty() {
+                return Ok(empty);
+            }
+            let take = (limit as usize).min(candidates.len());
+            let me = AgentRef {
+                id: actor.actor_id.clone(),
+                address: actor.name.clone(),
+                node_id: tx.node_id.to_string(),
+            };
+            let claimed = crate::stats::claim_announcement_tx(
+                tx,
+                &me,
+                &candidates[..take],
+                channel,
+                client,
+            )?;
+            let mut items = Vec::new();
+            for id in &claimed {
+                let message = load_message(tx, id)?;
+                items.push(NewMail {
+                    message_id: message.message_id,
+                    from: message.from,
+                    subject: message.subject,
+                    importance: message.importance,
+                });
+            }
+            Ok(ActorNewMail {
+                items,
+                more: (candidates.len() - take) as u32,
+            })
         })
     }
 

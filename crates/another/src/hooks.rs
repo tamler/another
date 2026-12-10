@@ -101,6 +101,7 @@ impl Client {
                     spec("SubagentStart", HookEvent::ChildStart, 5, None),
                     spec("UserPromptSubmit", HookEvent::Prompt, 5, None),
                     spec("SessionEnd", HookEvent::SessionEnd, 3, None),
+                    spec("Stop", HookEvent::Idle, 5, None),
                     spec("PostToolUse", HookEvent::PostTool, 5, None),
                     spec("PostToolUseFailure", HookEvent::PostTool, 5, None),
                     spec("PreToolUse", HookEvent::PreEdit, 5, None),
@@ -127,6 +128,7 @@ fn codex_status(event: HookEvent) -> &'static str {
         HookEvent::ChildStart => "Another: registering this child",
         HookEvent::Prompt => "Another: recording actor presence",
         HookEvent::PostTool => "Another: recording the tool outcome",
+        HookEvent::Idle => "Another: checking for new mail",
         HookEvent::PreEdit => "Another: checking file holds before an edit",
         HookEvent::SessionEnd => "Another: closing this session",
     }
@@ -164,6 +166,8 @@ pub enum HookEvent {
     PostTool,
     /// Before a file edit: hold the file, or stop the edit if another agent holds it.
     PreEdit,
+    /// The agent is about to stop (the harness's Stop event): continue with new mail.
+    Idle,
 }
 
 impl HookEvent {
@@ -175,6 +179,7 @@ impl HookEvent {
             HookEvent::SessionEnd => "session-end",
             HookEvent::PostTool => "post-tool",
             HookEvent::PreEdit => "pre-edit",
+            HookEvent::Idle => "idle",
         }
     }
 
@@ -2709,7 +2714,7 @@ mod tests {
                 { "command": "notify.sh" },
             ] }],
             // Not an event Another manages, so not inspected (as in `install_into`).
-            "Stop": [{ "hooks": [
+            "PreCompact": [{ "hooks": [
                 { "command": "'/y/hooks/another-hook.sh' prompt --client claude" },
             ] }],
         } });

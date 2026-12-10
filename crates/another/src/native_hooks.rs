@@ -192,13 +192,19 @@ fn actor(
     }
     let grant_path = instance.join("participant.json");
     // Late/unknown Post or End must not enroll a new participant/root.
-    if matches!(event, HookEvent::PostTool | HookEvent::SessionEnd) && !grant_path.is_file() {
+    if matches!(
+        event,
+        HookEvent::PostTool | HookEvent::SessionEnd | HookEvent::Idle
+    ) && !grant_path.is_file()
+    {
         bail!("NO_ACTOR: native event has no private adapter registration");
     }
     let participant = participant(store, &grant_path)?;
     let root_key = binding_key(client, &binding.root_session, None);
-    if (matches!(event, HookEvent::PostTool | HookEvent::SessionEnd)
-        || (client == Client::Grok && event == HookEvent::PreEdit))
+    if (matches!(
+        event,
+        HookEvent::PostTool | HookEvent::SessionEnd | HookEvent::Idle
+    ) || (client == Client::Grok && event == HookEvent::PreEdit))
         && !store.has_native_actor(&participant, &root_key)?
     {
         bail!("NO_ACTOR: native event has no registered root");
@@ -213,7 +219,10 @@ fn actor(
         return Ok((root, outcome));
     };
     let child_key = binding_key(client, &binding.root_session, Some(child));
-    if matches!(event, HookEvent::PostTool | HookEvent::SessionEnd) {
+    if matches!(
+        event,
+        HookEvent::PostTool | HookEvent::SessionEnd | HookEvent::Idle
+    ) {
         // Resolve retained proof even after the parent closed, without reopening it.
         let child = retain_actor(
             &instance,
@@ -297,6 +306,30 @@ fn shell(tool: &str) -> bool {
     )
 }
 
+/// The harness's Stop event: block the stop once for new mail so the agent carries on
+/// with it. Never blocks when the harness says a Stop hook already kept it going, so a
+/// message can cause at most one continuation (it is also claimed once). Fails open.
+fn idle(store: &Store, client: Client, registered: &RegisteredActor, input: &HookInput) -> String {
+    let active = ["stop_hook_active", "stopHookActive"]
+        .iter()
+        .any(|key| input.raw.get(*key).and_then(Value::as_bool) == Some(true));
+    if active
+        || client == Client::Cursor
+        || registered.actor.parent_actor_id.is_some()
+        || registered.actor.closed_at.is_some()
+    {
+        return String::new();
+    }
+    crate::mail_delivery::take(
+        store,
+        &registered.proof,
+        crate::mail_delivery::Moment::Stop,
+        client.as_str(),
+    )
+    .map(|text| crate::mail_delivery::stop_block(&text))
+    .unwrap_or_default()
+}
+
 /// No implicit allow decision bypasses the client's own permission prompt.
 pub fn event(
     store: &Store,
@@ -315,6 +348,9 @@ pub fn event(
             .unwrap_or("native-session-end");
         store.end_actor_session(proof, id)?;
         return Ok(String::new());
+    }
+    if event == HookEvent::Idle {
+        return Ok(idle(store, client, &registered, input));
     }
     let patch = crate::native_patch::CodexPatch::parse(client, input);
     let inbox = crate::codex_inbox::ReadCall::recognize(
@@ -475,6 +511,25 @@ pub fn event(
             }
             Err(error) => tracing::warn!(%error, "could not read hook alerts"),
             _ => {}
+        }
+    }
+    // New mail goes in through the harness's own hook output, in any terminal. A subagent
+    // never claims the session's mail, and Cursor's prompt hook can only answer
+    // `continue`, so it claims nothing there.
+    let moment = match event {
+        HookEvent::SessionStart => Some(crate::mail_delivery::Moment::SessionStart),
+        HookEvent::Prompt if client != Client::Cursor => Some(crate::mail_delivery::Moment::Prompt),
+        HookEvent::PostTool => Some(crate::mail_delivery::Moment::PostTool),
+        _ => None,
+    };
+    if let Some(moment) = moment.filter(|_| {
+        registered.actor.parent_actor_id.is_none() && registered.actor.closed_at.is_none()
+    }) {
+        if let Some(mail) = crate::mail_delivery::take(store, proof, moment, client.as_str()) {
+            mail_context = Some(match mail_context {
+                Some(context) => format!("{context}\n{mail}"),
+                None => mail,
+            });
         }
     }
     let setup_event = setup_event.filter(|_| mail_context.is_some());

@@ -214,7 +214,7 @@ pub(crate) fn claim_announcement_tx(
             claimed.push(id.clone());
         }
     }
-    if !claimed.is_empty() && matches!(channel, "post_tool" | "prompt") {
+    if !claimed.is_empty() && matches!(channel, "post_tool" | "prompt" | "stop") {
         tx.emit(
             &me.address,
             NOTICE_EVENT,

@@ -97,6 +97,7 @@ independent lifetime.
 | Repeat Pre | Reuse the live lease without moving its deadline; completed/expired calls are not execution authority |
 | Successful Post | Complete the correlated call and renew only its exact, still-live generations |
 | Permission denial, unknown failure, missing Post | No file renewal; the existing deadline remains |
+| Stop | Claim new mail; if there is any and no Stop hook is already active, continue the agent with it |
 | Session end | Close the authenticated epoch and release its complete dependent scope tree immediately |
 | Late Post/failure | Record old outcome history without restoring released or expired rights |
 
@@ -167,9 +168,53 @@ These are IO budgets, not lease clocks.
 | Cursor | not checked (absent from PATH) |
 | Gemini | not checked |
 
+## New mail through hooks
+
+Mail reaches a running session through the harness's own hooks, in any terminal,
+with no typing into the terminal. At session start, at each prompt, after each
+tool call and when the agent is about to stop, the hook claims the messages
+that are new to this actor and puts them in the harness's own hook output.
+
+- **Only new mail.** A message is claimed once, by whichever channel (hook, wake)
+  reaches it first, and is never injected again. Claiming marks it announced. It
+  does not mark it read or acknowledged: the agent does that with `another inbox`.
+- **Short.** One line per message, `sender: subject`, at most 5 messages and 600
+  characters in all. What does not fit is counted: `N more: another inbox`. Bodies
+  are never injected. The line says the text was written by the sender.
+- **Stop continues the agent.** For Claude Code, Codex and Grok CLI the Stop hook
+  answers `{"decision":"block","reason":...}` when there is new mail, so the agent
+  carries on with it instead of going idle. Two guards stop a loop: it does not
+  block when the harness says a Stop hook already kept the agent going
+  (`stop_hook_active`), and a claimed message is never claimed again.
+- **Fails open.** A missing or broken home, a locked database or an unknown
+  session prints nothing and exits 0. Edit hooks still fail closed.
+- **Subagents** never claim the session's mail. Cursor has no Stop hook in the pack
+  and its prompt hook can only answer `continue`, so Cursor gets mail at session
+  start and after tool calls.
+
+The text is built once for all harnesses (`mail_delivery.rs`). Only the envelope
+differs.
+
+| Harness | Events used | Mail goes in as | Stop can continue | Status |
+|---|---|---|---|---|
+| Claude Code | SessionStart, UserPromptSubmit, PostToolUse, Stop | stdout text at start and prompt; `additionalContext` after a tool; `decision: block` at Stop | yes, `stop_hook_active` guard | envelope matches the existing pack; Stop block per Claude Code's public hook docs; not run live here |
+| Codex | SessionStart, UserPromptSubmit, PostToolUse, Stop | `hookSpecificOutput.additionalContext`; `decision: block` at Stop | yes, `stop_hook_active` guard | the field names are in the Codex 0.175 binary; needs `/hooks` trust; not run live here |
+| Grok CLI | SessionStart, UserPromptSubmit, PostToolUse, Stop | as Claude Code | yes, `stop_hook_active` (its docs say Claude's `decision` and `reason` work unchanged) | from Grok 1.0.104's own hook reference; not run live here |
+| Cursor | sessionStart, postToolUse | `additional_context` | no Stop in the pack | prompt hook claims nothing; not run live here |
+| agy | SessionStart, PreInvocation, Stop | `injectSteps` with a `systemMessage`; Stop answers `decision: continue` with a `reason` | yes, `continuationActive` guard | from the contract text inside agy 1.5.28; the pack and its wiring belong to the agy lane |
+
+agy's `PreInvocation` runs before every model call, so it is the prompt and tool-call
+moment in one; only new mail is injected, so the repetition costs nothing. agy has no
+`PostToolUse` mail path: its `PostToolUse` can only rewrite a tool result.
+`mail_delivery::agy_inject` and `mail_delivery::agy_stop` build those replies.
+
+The unit and integration tests drive fake hook input. A live session in each cell is
+the job of the matrix release gate.
+
 ## Quiet output and idle reminder
 
-Routine hooks emit no inbox, queue or wake digest. They emit only actual conflict
+Routine hooks emit no queue or wake digest and no mail except the new mail above.
+They emit only actual conflict
 notices, the short stale-actor reminder, and required native control JSON.
 The notice budget is 1000 characters.
 

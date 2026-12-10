@@ -147,7 +147,7 @@ fn installed(rel: &str) -> usize {
     if rel.contains(".cursor") {
         4
     } else {
-        7
+        8
     }
 }
 
@@ -209,8 +209,8 @@ fn claude_install_preserves_existing_config_and_is_idempotent() {
     );
     assert_eq!(
         ours(&after),
-        7,
-        "SessionStart, UserPromptSubmit, SessionEnd, PostToolUse, PreToolUse"
+        8,
+        "SessionStart, UserPromptSubmit, SessionEnd, Stop, PostToolUse, PreToolUse"
     );
     assert!(commands(&after)
         .iter()
@@ -289,7 +289,7 @@ fn installs_every_client_format() {
         .any(|n| n.as_str().unwrap().contains("/hooks")));
 
     let codex = env.read(".codex/hooks.json");
-    assert_eq!(ours(&codex), 7);
+    assert_eq!(ours(&codex), 8);
     assert!(codex["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
@@ -298,7 +298,7 @@ fn installs_every_client_format() {
     assert_eq!(codex["hooks"]["PreToolUse"][0]["matcher"], Value::Null);
 
     let grok = env.read(".grok/hooks/another.json");
-    assert_eq!(ours(&grok), 7);
+    assert_eq!(ours(&grok), 8);
     assert_eq!(
         grok["hooks"]["SessionEnd"][0]["hooks"][0]["type"],
         "command"
@@ -1134,7 +1134,8 @@ fn install_and_uninstall_clean_up_pre_rename_hooks() {
     assert!(!env.home.join(".grok/hooks/wyres.json").exists());
 }
 
-const CODEX_LABELS: [(&str, &str); 7] = [
+const CODEX_LABELS: [(&str, &str); 8] = [
+    ("Stop", "Another: checking for new mail"),
     ("SessionStart", "Another: registering this session"),
     ("UserPromptSubmit", "Another: recording actor presence"),
     ("PostToolUse", "Another: recording the tool outcome"),
@@ -1458,7 +1459,7 @@ fn codex_fresh_install_writes_labels_and_description() {
     let env = Env::new();
     assert_eq!(install_changes(&env, "codex"), ["create"]);
     let after = env.read(".codex/hooks.json");
-    assert_eq!(ours(&after), 7);
+    assert_eq!(ours(&after), 8);
     for (event, label) in CODEX_LABELS {
         assert_eq!(our_handler(&after, event)["statusMessage"], label);
     }
@@ -1507,7 +1508,7 @@ fn codex_refresh_labels_hooks_installed_before_labels() {
     assert!(!has_key(&old, "statusMessage"));
     assert_eq!(install_changes(&env, "codex"), ["update"]);
     let after = env.read(".codex/hooks.json");
-    assert_eq!(ours(&after), 7);
+    assert_eq!(ours(&after), 8);
     for (event, label) in CODEX_LABELS {
         assert_eq!(our_handler(&after, event)["statusMessage"], label);
     }
