@@ -23,11 +23,11 @@ fn text(b: &[u8]) -> String {
 }
 
 fn command(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
-    let mut cmd = {
-        let mut legacy_fixture_command = Command::new(env!("CARGO_BIN_EXE_another"));
-        legacy_fixture_command.arg("--unguarded-repair");
-        legacy_fixture_command
-    };
+    guarded_command(home, &[&["--unguarded-repair"][..], args].concat(), env)
+}
+
+fn guarded_command(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_another"));
     cmd.args(args)
         .env("ANOTHER_HOME", home)
         .env_remove("ANOTHER_AGENT")
@@ -695,6 +695,94 @@ fn owner_actions_need_a_terminal() {
             .iter()
             .any(|d| d.agent == "cy"));
     }
+}
+
+#[test]
+fn keyed_delegate_admission_under_guarded_participation() {
+    let fx = Fx::new();
+    let key = fx.delegate_key();
+    let wrong_key = "adk_".to_owned() + &"0".repeat(64);
+    let item = fx.propose("ann", "guarded admission", QueueKind::Work);
+    let run = |args: &[&str], agent: &str, supplied_key: Option<&str>| {
+        let args = [&["--json"][..], args, &["--agent", agent]].concat();
+        let env = supplied_key.map(|key| ("ANOTHER_ADMIT_KEY", key));
+        let out = guarded_command(&fx.home, &args, env.as_slice())
+            .output()
+            .unwrap();
+        for stream in [&out.stdout, &out.stderr] {
+            let stream = text(stream);
+            assert!(!stream.contains(&key) && !stream.contains(&wrong_key));
+        }
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.success(), value)
+    };
+    let refuse = |args: &[&str], agent: &str, supplied_key: Option<&str>| {
+        let before = fx.snapshot();
+        let events = fx.store.events(100_000).unwrap().len();
+        let (ok, value) = run(args, agent, supplied_key);
+        assert!(!ok);
+        assert_eq!(value["error"]["code"], "forbidden");
+        assert_eq!(fx.snapshot(), before);
+        assert_eq!(fx.store.events(100_000).unwrap().len(), events);
+    };
+    let admit = ["queue", "admit", &item.label];
+    let propose = [
+        "queue",
+        "propose",
+        "--title",
+        "delegate finding",
+        "--kind",
+        "security",
+        "--scope",
+        "M1",
+        "--done-when",
+        "the tests pass",
+    ];
+    for args in [&admit[..], &propose[..]] {
+        refuse(args, "arch", None);
+        refuse(args, "arch", Some(&wrong_key));
+        refuse(args, "bob", Some(&key));
+    }
+    let (ok, value) = run(&admit, "arch", Some(&key));
+    assert!(ok, "{value}");
+    assert_eq!(value["state"], "ready");
+    assert_eq!(value["admitted"]["by"], "arch");
+    assert_eq!(value["admitted"]["authority"], "delegate");
+    assert_eq!(value["history"][1]["detail"]["via"], "key");
+
+    let (ok, proposal) = run(&propose, "arch", Some(&key));
+    assert!(ok, "{proposal}");
+    assert_eq!(proposal["proposed_by"], "arch");
+    assert_eq!(proposal["history"][0]["detail"]["authority"], "delegate");
+    assert_eq!(proposal["history"][0]["detail"]["via"], "key");
+    let finding = proposal["label"].as_str().unwrap();
+    let before = fx.snapshot();
+    let (ok, value) = run(&["queue", "admit", finding], "arch", Some(&key));
+    assert!(!ok);
+    assert_eq!(value["error"]["code"], "invalid");
+    assert_eq!(fx.snapshot(), before);
+    let (ok, value) = run(
+        &["queue", "admit", finding, "--reason", "regression evidence"],
+        "arch",
+        Some(&key),
+    );
+    assert!(ok, "{value}");
+    assert_eq!(value["admitted"]["self_admitted"], true);
+
+    for args in [
+        vec!["queue", "note", finding, "--body", "note"],
+        vec!["queue", "reject", &item.label, "--reason", "reject"],
+        vec!["queue", "edit", &item.label, "--scope", "M2"],
+        vec!["queue", "release", &item.label, "--reason", "release"],
+    ] {
+        refuse(&args, "arch", Some(&key));
+    }
+    fx.store
+        .queue_delegate_remove(&QueueCaller::Owner, "arch")
+        .unwrap();
+    let waiting = fx.propose("ann", "after revocation", QueueKind::Work);
+    refuse(&["queue", "admit", &waiting.label], "arch", Some(&key));
+    refuse(&propose, "arch", Some(&key));
 }
 
 // T18
