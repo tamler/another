@@ -405,7 +405,7 @@ fn hook_check(another_home: &Path) -> Check {
         .collect();
     if installed.is_empty() {
         return check("hooks", Level::Info, "not installed for any client")
-            .fix("another hook install --client claude (or codex, grok, cursor, all)");
+            .fix("another setup or another hook install --client claude");
     }
     let ours = env.script_path();
     for (client, config) in &installed {

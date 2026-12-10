@@ -16,6 +16,9 @@ pub(crate) fn event(
     event: HookEvent,
     input: &HookInput,
 ) -> Result<String> {
+    if event == HookEvent::Idle {
+        anyhow::bail!("idle hooks require a registered native actor");
+    }
     let Some(client) = hooks::effective_client(client, env, event) else {
         return Ok(String::new());
     };
@@ -36,6 +39,7 @@ pub(crate) fn event(
                 Client::Codex => Program::Codex,
                 Client::Grok => Program::Grok,
                 Client::Cursor => Program::Cursor,
+                Client::Agy => Program::Other,
             },
             project: Some(project.abs_path),
             model: None,
