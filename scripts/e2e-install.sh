@@ -74,9 +74,8 @@ configs_digest() {
   done
 }
 
-# The flag a build needs for name-selected writes. A build with one lease model
-# (SPEC-B7) refuses them with NO_ACTOR unless the operator selects legacy repair; older
-# builds have no such flag and accept names.
+# The flag guarded builds need for name-selected fixture operations, including
+# inbox reads. Older builds have no such flag and accept names.
 repair() {
   if "$1" --help 2>/dev/null | grep -qF -- "--unguarded-repair"; then
     printf '%s\n' "--unguarded-repair"
@@ -98,7 +97,7 @@ seed() {
 verify() {
   local bin=$1 out r
   r=$(repair "$bin")
-  out=$("$bin" --json inbox --agent bob@shop)
+  out=$("$bin" $r --json inbox --agent bob@shop)
   expect "bob's inbox ($bin)" '"subject": "e2e hello"' "$out"
   out=$("$bin" --json holds)
   expect "live holds ($bin)" '"pattern": "src/a.rs"' "$out"
@@ -114,7 +113,7 @@ verify() {
 # name, and a plain name cannot write without explicit repair.
 verify_cutover() {
   local bin=$1 out
-  out=$("$bin" --json inbox --agent bob@shop)
+  out=$("$bin" --unguarded-repair --json inbox --agent bob@shop)
   expect "bob's inbox after cutover ($bin)" '"subject": "e2e hello"' "$out"
   out=$("$bin" --json holds)
   reject "live holds after cutover ($bin)" '"pattern": "src/a.rs"' "$out"
@@ -140,6 +139,10 @@ fresh() {
     fail "a plain name sent mail without repair: $out"
   fi
   expect "guarded name refusal" "NO_ACTOR" "$out"
+  if out=$("$new" --json inbox --agent bob@shop 2>&1); then
+    fail "a plain name read mail without repair: $out"
+  fi
+  expect "guarded inbox name refusal" "NO_ACTOR" "$out"
 
   step "hook packs: install"
   local out
@@ -200,10 +203,10 @@ upgrade() {
   verify_cutover "$new"
   "$new" --json board >/dev/null || fail "board after the upgrade (schema not current)"
   local id
-  id=$("$new" --json inbox --agent bob@shop | sed -n 's/.*"message_id": "\([0-9A-Z]*\)".*/\1/p' | head -1)
+  id=$("$new" --unguarded-repair --json inbox --agent bob@shop | sed -n 's/.*"message_id": "\([0-9A-Z]*\)".*/\1/p' | head -1)
   [ -n "$id" ] || fail "no message id after the upgrade"
   "$new" --unguarded-repair reply -f bob@shop -b "after upgrade" "$id" >/dev/null
-  out=$("$new" --json inbox --agent alice@shop)
+  out=$("$new" --unguarded-repair --json inbox --agent alice@shop)
   expect "reply written by the new build" "after upgrade" "$out"
 
   step "the old build refuses the newer schema"
