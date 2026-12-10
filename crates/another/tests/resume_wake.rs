@@ -469,8 +469,8 @@ fn a_joined_actors_ended_resume_row_survives_session_end_and_can_be_reserved() {
         .reserve_alert_wake(&rows[0], true, (60_000, 600_000))
         .unwrap();
     assert!(
-        matches!(reserved, Reservation::Reserved(_)),
-        "closed scope must not block"
+        !matches!(reserved, Reservation::Reserved(_)),
+        "a closed scope is never resumed: {reserved:?}"
     );
 }
 
@@ -549,7 +549,7 @@ fn a_revoked_joined_actor_keeps_no_resume_row_and_is_never_reserved() {
 }
 
 #[test]
-fn a_resume_from_a_dead_pid_row_records_the_child_and_the_next_alert_still_reserves() {
+fn a_resume_from_a_dead_pid_row_records_the_child_and_the_closed_scope_still_refuses() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("home")).unwrap();
     let (_actor, row) = joined_ended(&store, dir.path(), "again-actor");
@@ -559,12 +559,9 @@ fn a_resume_from_a_dead_pid_row_records_the_child_and_the_next_alert_still_reser
         .unwrap());
     let moved = store.transport_sessions().unwrap().remove(0);
     assert_eq!(moved.target, "pids:4242");
-    // The scope is still closed; the second alert reserves from the dead child's row.
+    // The scope is still closed, so no alert reserves it again.
     let r = store.reserve_alert_wake(&moved, true, (0, 0)).unwrap();
-    assert!(
-        matches!(r, Reservation::Reserved(_)),
-        "second alert refused"
-    );
+    assert!(!matches!(r, Reservation::Reserved(_)), "closed: {r:?}");
     // A dead pids row is recorded too, not only an ended one.
     assert!(store
         .mark_resume_child(&row.agent_id, "s-1", "pids:4242", 4343)
@@ -643,4 +640,77 @@ fn the_opt_in_file_is_kept_on_corrupt_input_and_the_name_is_checked() {
     let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     assert!(another::wake::resume_enabled(&fx.store, "worker"));
+}
+
+#[test]
+fn a_participating_actor_never_aborts_the_pass_and_gets_no_message_wake() {
+    let mut fx = Fx::new("exec sleep 2");
+    let actor = fx.store.join_actor("aaa-actor").unwrap();
+    let cwd = fx.root.join("work").to_string_lossy().into_owned();
+    fx.store
+        .stamp_actor_transport_session(
+            &actor.proof,
+            "s-9",
+            "resume",
+            "pids:99999999",
+            "claude",
+            &cwd,
+        )
+        .unwrap();
+    assert!(fx
+        .store
+        .end_actor_resume_session(&actor.proof, "s-9")
+        .unwrap());
+    fx.store.end_actor_session(&actor.proof, "end-9").unwrap();
+    another::wake::set_resume_enabled(&fx.store, "aaa-actor", true).unwrap();
+    let _ = fx.store.send_message(SendMessage {
+        from: "sender".into(),
+        to: vec!["aaa-actor".into()],
+        subject: "for the actor".into(),
+        body: "b".into(),
+        ..Default::default()
+    });
+    fx.stamp("claude", "ended");
+    fx.mail("for the worker");
+    fx.clock.fetch_add(3_000_000, Ordering::SeqCst);
+    let events = fx.tick();
+    assert!(
+        events.iter().any(|e| e.0 == "started"),
+        "the later agent is still woken: {events:?}"
+    );
+    let notified = fx.recorded("notify.out").unwrap_or_default().join("\n");
+    assert!(!notified.contains("for the actor"), "{notified}");
+    assert!(!notified.contains("aaa-actor"), "{notified}");
+}
+
+#[test]
+fn an_alert_reservation_for_a_closed_actor_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("home")).unwrap();
+    let (_actor, row) = joined_ended(&store, dir.path(), "closed-actor");
+    let r = store.reserve_alert_wake(&row, true, (0, 0)).unwrap();
+    assert!(matches!(r, Reservation::Refused(_)), "{r:?}");
+}
+
+#[test]
+fn the_resumed_child_inherits_no_pane_or_session_identity() {
+    std::env::set_var("HERDR_PANE_ID", "pane-x");
+    std::env::set_var("TMUX_PANE", "%9");
+    std::env::set_var("ANOTHER_AGENT", "someone");
+    std::env::set_var("CLAUDE_CODE_SESSION_ID", "other-session");
+    let mut fx = Fx::new("env > \"$(dirname \"$0\")/env.out\"; exec sleep 2");
+    fx.stamp("claude", "ended");
+    fx.mail("hello");
+    let events = fx.tick();
+    assert_eq!(events[0].0, "started", "{events:?}");
+    let env = std::fs::read_to_string(fx.root.join("env.out")).unwrap();
+    for gone in [
+        "HERDR_PANE_ID",
+        "TMUX_PANE",
+        "ANOTHER_AGENT",
+        "CLAUDE_CODE_SESSION_ID",
+    ] {
+        assert!(!env.contains(&format!("{gone}=")), "{gone} leaked: {env}");
+    }
+    assert!(env.contains("ANOTHER_RESUME_PARENT="));
 }

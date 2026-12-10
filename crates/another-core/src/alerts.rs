@@ -1136,6 +1136,10 @@ fn alert_of(conn: &Connection, row: &LogRow) -> Option<AlertEvent> {
         ev.project = ev.agent.as_deref().and_then(project_of);
         return Some(ev);
     }
+    // A peer's session ending is not this node's: it makes no alert (and so no wake).
+    if row.kind == "session.ended" && !row.local {
+        return None;
+    }
     let (event, status) = match row.kind.as_str() {
         "session.ended" => ("agent.done", None),
         "queue.proposed" => ("queue.proposed", None),
@@ -2703,4 +2707,28 @@ pub fn inspect(home: &Path, now: i64) -> Result<AlertsReport> {
         report.file_problem = Some(missing_file_problem(home));
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod local_only_tests {
+    use super::*;
+
+    fn row(local: bool) -> LogRow {
+        LogRow {
+            seq: 1,
+            event_id: "e".into(),
+            local,
+            ts: 1,
+            actor: "a".into(),
+            kind: "session.ended".into(),
+            payload: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn a_peers_session_end_makes_no_alert() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(alert_of(&conn, &row(true)).is_some());
+        assert!(alert_of(&conn, &row(false)).is_none());
+    }
 }

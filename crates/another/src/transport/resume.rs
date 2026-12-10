@@ -32,6 +32,13 @@ const MAX_LINE_CHARS: usize = 1000;
 const NOTIFY_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The transport name of a session that is outside every pane.
+const SESSION_ENV: [&str; 4] = [
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "GROK_SESSION_ID",
+    "GROK_HOOK_EVENT",
+];
+
 pub const NAME: &str = "resume";
 /// The row target once the session-end hook ran.
 pub const ENDED: &str = "ended";
@@ -218,7 +225,22 @@ impl Transport for ResumeTransport {
         if let Some(program) = &self.program {
             argv[0] = program.display().to_string();
         }
-        let spawned = Command::new(&argv[0])
+        let mut cmd = Command::new(&argv[0]);
+        // The child is its own session: nothing of the daemon's pane, multiplexer or
+        // another session's identity is inherited (ANOTHER_HOME stays).
+        for (k, _) in std::env::vars_os() {
+            let k = k.to_string_lossy().into_owned();
+            let ours = k.starts_with("ANOTHER_") && k != "ANOTHER_HOME";
+            if ours
+                || k.starts_with("HERDR_")
+                || k.starts_with("TMUX")
+                || k.starts_with("CMUX_")
+                || SESSION_ENV.contains(&k.as_str())
+            {
+                cmd.env_remove(&k);
+            }
+        }
+        let spawned = cmd
             .args(&argv[1..])
             .current_dir(&self.cwd)
             .env(PARENT_ENV, std::process::id().to_string())

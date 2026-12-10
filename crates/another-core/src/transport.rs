@@ -1055,17 +1055,15 @@ impl Store {
                 {
                     return Ok(Reservation::Refused("its session row changed"));
                 }
-                // An ended `resume` row exists because its session closed: that is the
-                // state it is woken from, so only a still-open session is checked then.
-                // After its first resume the target is the child's pid, still closed.
-                let ended_resume = row.transport == "resume";
+                // A closed scope stays closed: a resumed child would run its hooks and
+                // agent CLI against it and fail, so a closed actor is never resumed.
                 let actor_live: Option<bool> = tx
                     .query_row(
-                        "SELECT a.retired_at IS NULL AND (?3 OR s.closed_at IS NULL)
+                        "SELECT a.retired_at IS NULL AND s.closed_at IS NULL
                             AND a.parent_actor_id IS NULL AND s.opened_at <= ?2
                      FROM contract_actors a JOIN session_scopes s ON s.scope_id = a.session_scope_id
                      WHERE a.actor_id = ?1",
-                        params![me.id, row.hook_seen_at, ended_resume],
+                        params![me.id, row.hook_seen_at],
                         |r| r.get(0),
                     )
                     .optional()?;

@@ -512,6 +512,16 @@ pub(crate) fn resume_gate(
     ResumeGate::Go
 }
 
+/// Names and ids of participating (contract) actors.
+fn participating(store: &Store) -> std::collections::HashSet<String> {
+    store
+        .contract_actors()
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|a| [a.name, a.actor_id])
+        .collect()
+}
+
 /// Deliver a native alert through the same idle-session and identity checks as mail.
 /// A Herdr row is woken through Herdr. A session outside any pane (a `resume` row) is
 /// resumed headless when its process is gone, else the owner gets one notification.
@@ -562,7 +572,7 @@ pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
     ) else {
         return Tri::No;
     };
-    // Alerts are built from this node's own events only, so they are local by construction.
+    // Alerts come from this node's own events only: `session.ended` of a peer makes none.
     let why = match resume_gate(store, agent, row, &all) {
         ResumeGate::Go => {
             let rt = ResumeTransport::new(
@@ -570,7 +580,7 @@ pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
                 &row.session_id,
                 row.hook_cwd.as_deref().unwrap_or(""),
             );
-            return match wake_row(
+            match wake_row(
                 store,
                 &rt,
                 row,
@@ -581,9 +591,11 @@ pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
                 "alert",
                 None,
             ) {
-                Ok(Step::Woke { result, .. }) => result.delivered(),
-                _ => Tri::No,
-            };
+                Ok(Step::Woke { result, .. }) => return result.delivered(),
+                // A closed or changed session is not resumed; the owner is told instead.
+                Ok(Step::Refused(why)) => why,
+                _ => return Tri::No,
+            }
         }
         ResumeGate::Wait(_) => return Tri::No,
         ResumeGate::Notify(why) => why,
@@ -1529,6 +1541,10 @@ impl Waker {
             .collect();
         agents.sort();
         agents.dedup();
+        // Participating actors are on the alert path only: message wake refuses them, so
+        // they get neither a reservation nor a message notification here.
+        let actors = participating(store);
+        agents.retain(|a| !actors.contains(a));
         for agent in agents {
             if self.cancel.load(Ordering::SeqCst) || (!due_at_start && self.sweep_due(store)) {
                 break;
@@ -1552,7 +1568,15 @@ impl Waker {
             {
                 continue;
             }
-            let (action, target, detail) = self.pass(store, &agent, &waiting)?;
+            // One agent's failure never stops the pass for the others.
+            let (action, target, detail) = match self.pass(store, &agent, &waiting) {
+                Ok(done) => done,
+                Err(e) => {
+                    tracing::warn!(%agent, "wake pass failed: {e}");
+                    self.next_check.insert(agent.clone(), now + REFUSED_MS);
+                    continue;
+                }
+            };
             // A wake call is always reported; a pass that made none only when it changed.
             let woke = WakeOutcome::parse(&action).is_some();
             if woke || self.last_action.get(&agent) != Some(&action) {
