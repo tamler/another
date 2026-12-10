@@ -129,14 +129,63 @@ the path to its local credential file, which is readable and writable only
 by the file owner (mode `0600`). Keep the file contents private. The
 credential acts for one actor on this node.
 
-Use the printed `ANOTHER_HOME` and `ANOTHER_CREDENTIAL` values when invoking
+Run `another instructions` for the short command guide. Use the printed
+`ANOTHER_HOME` and `ANOTHER_CREDENTIAL` values for the agent CLI,
 `another heartbeat`, `another adapter call`, or `another leave`. The adapter
 call accepts a single request on stdin in the JSON format below and prints
 the result. For example, send `{"major":1,"minor":0,"request_id":"check-1","operation":{"op":"inbox"}}`
-to fetch the actor's inbox. The same interface supports mail, status, holds
+to fetch the actor's inbox. The same interface supports messages, status, holds
 and queue operations. `another leave` closes the actor and removes its
 credential. The local operator can revoke an actor with
 `another remove-joined <exact-address> --owner` and confirm at the terminal.
+
+### Agent CLI
+
+```sh
+another inbox
+another send reviewer 'Ready for review' 'Checks passed.'
+another reply MESSAGE_ID 'I will review it.'
+another ack MESSAGE_ID
+another hold src/main.rs
+another hold release src/main.rs
+```
+
+Use the recipient's address from Another. Hold paths are relative to the
+current directory and are interpreted literally. The first hold in a new
+checkout registers its project.
+Holds are exclusive and use the default checkout TTL. A conflicting hold
+returns exit status 3.
+
+On Unix, the CLI uses `ANOTHER_CREDENTIAL` when set. It accepts a joined
+credential or an owner-only actor record carried privately by a native
+hook. Otherwise it looks for the hook's retained root actor record using
+the session identifier below. The identifier locates a local record and
+the record supplies the proof checked by Another. An agent name supplies no
+proof. Install the hook pack or use the credential printed by `another join`
+if the CLI returns `NO_ACTOR`.
+
+| Harness | Root record lookup | Where the identifier is available |
+| --- | --- | --- |
+| Claude Code | `CLAUDE_CODE_SESSION_ID` | Documented for shell tools and hooks. [Environment reference](https://code.claude.com/docs/en/env-vars) |
+| Codex | `CODEX_THREAD_ID` | Passed to the shell runtime. Hook startup must have registered that thread. [Shell runtime source](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/runtimes/mod.rs) |
+| Grok | `GROK_SESSION_ID` | Documented for hooks. Shell-tool inheritance still needs a live check. [Hooks reference](https://docs.grok.com/build/features/hooks) |
+| Antigravity (agy) | `ANTIGRAVITY_CONVERSATION_ID` if provided by the harness or launcher | The agy hook pack registers the actor from the session payload. Shell-tool inheritance and live behavior still need verification. [Hooks reference](https://antigravity.google/docs/hooks/) |
+| Cursor | Private record carried by the hook or joined credential | Shell-tool session lookup is unavailable. |
+
+The regular inbox returns recent messages, newest first. `another inbox --new`
+takes unannounced unread messages, oldest delivery first. It claims only the
+rows returned and shares announcement state with other local delivery
+channels. This keeps concurrent calls from taking the same rows. Use
+`another ack` to mark a message read and acknowledged.
+
+Inbox text shows one line per message with its ID, sender, age in seconds,
+subject, and up to 120 characters of body. `another inbox --json` writes
+one compact object with a `messages` array. Each entry has string fields
+`id`, `from`, `subject`, and `preview`, and an integer `age_seconds`.
+Sender and subject are also capped at 120 characters, and control and
+whitespace characters are rendered as spaces. A page contains up to ten
+messages and fits in 16 KiB. With `--new --json`, an empty poll returns
+`{"messages":[]}`.
 
 ### Report liveness, status and progress
 
@@ -369,7 +418,7 @@ existing files and refuses an invalid marker.
 
 The result includes the caller's public address, unread count and up to
 five newest unread messages. A size-limited entry includes its message
-ID and an omission notice. Reading again leaves mail unread. Native paging,
+ID and an omission notice. Reading again leaves messages unread. Native paging,
 retrieval of oversized bodies and acknowledgement are still open. A separate
 stdio actor has its own mailbox. The hook and store share the operator's
 local account. Claude may retain the result in a transcript or share it
@@ -555,14 +604,14 @@ a full database backup also restores the setting in that backup.
 
 With the candidate hooks enabled, a Codex session or child receives its
 own Another address, request path and current request line in hook
-context. To read the inbox, ask that agent to check its mail. Its native
+context. To read the inbox, ask that agent to check its messages. Its native
 `apply_patch` tool must replace the whole line at that path with
 `{"op":"inbox","attempt":"read1"}` using a fresh attempt ID each time.
 The sandbox must allow writes to the request directory. For example,
 with the default home, launch `codex --add-dir "$HOME/.another/native-codex-inbox"`
 to include the request directories for future children. This grants filesystem
 write access to the request tree. Another's guarded hooks check each caller's
-own path before returning mail. Keep the database and adapter credentials
+own path before returning messages. Keep the database and adapter credentials
 outside the sandbox's writable roots. The request file contains only the
 operation and attempt ID.
 
@@ -883,7 +932,7 @@ messages, acknowledge a delivery and discover admitted work without a hook
 pack. Reading a message leaves it unread until the recipient acknowledges it.
 A host that launches several agents can also use the private event interface
 to read each registered child's inbox on demand. The host retains each child's
-proof and routes the newest unread message to that child. Older mail becomes
+proof and routes the newest unread message to that child. Older messages become
 visible as newer messages are acknowledged.
 [Integrate a host with its own backend](#private-integration-contract).
 Real Claude Code and Codex sessions exchanged messages in both directions
@@ -996,7 +1045,7 @@ claims of full native runtime or human acceptance.
 On 30 Nov 2026, Claude Code 2.1.332 completed a read/write smoke in a temporary
 Git project: a model copied a random marker, and hook records showed actor
 registration, checkout, renewal, edit completion, release and session close.
-This verifies that specific Claude runtime path. Mail, requests and ready-work
+This verifies that specific Claude runtime path. Messages, requests and ready-work
 discovery were not part of the smoke, and it does not establish Codex, Grok or
 Cursor runtime coverage.
 

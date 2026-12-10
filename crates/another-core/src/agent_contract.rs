@@ -145,6 +145,10 @@ pub enum CompatibilityAction {
     ReleaseHolds {
         hold_ids: Vec<String>,
     },
+    ReleaseHoldPaths {
+        base: std::path::PathBuf,
+        paths: Vec<String>,
+    },
     RegisterResource {
         name: String,
         kind: crate::ResourceKind,
@@ -185,6 +189,10 @@ pub enum CompatibilityAction {
     },
     Acknowledge {
         message_id: String,
+    },
+    Reply {
+        message_id: String,
+        body: String,
     },
     ClaimRequest {
         request_id: String,
@@ -306,6 +314,26 @@ impl Store {
                                 effect_may_have_committed,
                                 scoped.release_holds(&key, &hold_ids),
                             )?,
+                            CompatibilityAction::ReleaseHoldPaths { base, paths } => {
+                                if !base.is_absolute() || paths.is_empty() {
+                                    return Err(Error::Invalid(
+                                        "release requires an absolute base and at least one path"
+                                            .into(),
+                                    ));
+                                }
+                                let paths: Vec<_> = paths
+                                    .into_iter()
+                                    .map(|shown| crate::ReleasePath {
+                                        path: base.join(&shown),
+                                        shown,
+                                        maybe_id: false,
+                                    })
+                                    .collect();
+                                compatibility_effect(
+                                    effect_may_have_committed,
+                                    scoped.release_paths(&key, &paths, None),
+                                )?
+                            }
                             CompatibilityAction::RegisterResource {
                                 name,
                                 kind,
@@ -393,6 +421,17 @@ impl Store {
                                 compatibility_effect(
                                     effect_may_have_committed,
                                     scoped.acknowledge(&key, &[message_id], true),
+                                )?
+                            }
+                            CompatibilityAction::Reply { message_id, body } => {
+                                compatibility_effect(
+                                    effect_may_have_committed,
+                                    scoped.reply(crate::Reply {
+                                        from: key,
+                                        message_id,
+                                        body,
+                                        ..Default::default()
+                                    }),
                                 )?
                             }
                             CompatibilityAction::ClaimRequest { request_id } => {

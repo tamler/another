@@ -11,9 +11,9 @@
 # Run it from anywhere: sh examples/federation-hub-two-spokes.sh
 # ANOTHER_BIN picks the binary (default: `another` on PATH).
 #
-# alice and bob are plain names, not minted actors, so their send and reply use the
-# explicit operator repair mode (--unguarded-repair). Participating agents send through
-# the private another.agent/1 channel instead (docs/AGENT-CONTRACT.md).
+# alice and bob are operator-selected legacy records. Reading and writing their
+# messages uses explicit repair (--unguarded-repair). Participating agents use
+# a credential (docs/HARNESS-INTEGRATION.md).
 set -eu
 
 another="${ANOTHER_BIN:-another}"
@@ -28,7 +28,7 @@ cleanup() {
     rm -rf "$scratch"
 }
 trap cleanup EXIT
-unset ANOTHER_AGENT
+unset ANOTHER_AGENT ANOTHER_CREDENTIAL
 
 # Run `another` as one node: on <node> <args...>
 on() {
@@ -97,14 +97,14 @@ message=$(printf '%s\n' "$sent" | field message_id)
 [ -n "$message" ] || { echo "send failed: $sent" >&2; exit 1; }
 on laptop sync
 on runner sync
-on runner inbox --agent bob
+on runner --unguarded-repair inbox --agent bob
 on runner --unguarded-repair reply --from bob --body "Yes, it is yours from 18:00 to 20:00." "$message"
 on runner sync
 on laptop sync
-on laptop inbox --agent alice
+on laptop --unguarded-repair inbox --agent alice
 
 # Check the outcome, so this script doubles as a smoke test.
-inbox=$(quiet laptop --json inbox --agent alice)
+inbox=$(quiet laptop --unguarded-repair --json inbox --agent alice)
 printf '%s\n' "$inbox" | grep -q 'Re: GPU box free after 18:00?' || {
     echo "alice did not get bob's reply: $inbox" >&2
     exit 1
