@@ -650,6 +650,9 @@ pub(crate) fn inbox_page(
     })
 }
 
+/// Most times a Stop hook may continue one session with new mail.
+pub const MAX_STOP_CONTINUES: u32 = 3;
+
 impl Store {
     pub(crate) fn deliver_inbox_alert(
         &self,
@@ -745,8 +748,9 @@ impl Store {
     /// most `limit` unread deliveries that no channel has announced and marks them
     /// announced for `channel` (`session_start`, `prompt`, `post_tool` or `stop`), so the
     /// same message is never injected twice. It never marks anything read or acknowledged:
-    /// the agent does that. `more` counts new messages left for a later call. A closed
-    /// actor gets nothing.
+    /// the agent does that. `more` counts new messages left for a later call. The proof is
+    /// checked first, so a forged, stale or closed one is refused even when no mail waits.
+    /// The `stop` channel works at most [`MAX_STOP_CONTINUES`] times per session.
     pub fn take_actor_new_mail(
         &self,
         proof: &ActorProof,
@@ -754,16 +758,21 @@ impl Store {
         client: Option<&str>,
         limit: u32,
     ) -> Result<ActorNewMail> {
-        // No unread unannounced mail is the common case: do not take the write lock for it.
+        // No unread unannounced mail is the common case: do not take the write lock for
+        // it. The proof is checked first, so a wrong proof never learns whether mail waits.
         let any = self.read(|conn| {
-            Ok(conn.query_row(
+            let snapshot = conn.unchecked_transaction()?;
+            let actor = crate::actor_leases::actor_for_read(&snapshot, proof, self.now())?;
+            let any = snapshot.query_row(
                 "SELECT EXISTS (SELECT 1 FROM deliveries d
                  WHERE d.agent_id = ?1 AND d.read_at IS NULL
                    AND NOT EXISTS (SELECT 1 FROM announcements a
                                    WHERE a.agent_id = d.agent_id AND a.message_id = d.message_id))",
-                [&proof.actor_id],
+                [&actor.actor_id],
                 |r| r.get::<_, bool>(0),
-            )?)
+            )?;
+            snapshot.commit()?;
+            Ok(any)
         })?;
         if !any {
             return Ok(ActorNewMail {
@@ -777,8 +786,19 @@ impl Store {
                 items: Vec::new(),
                 more: 0,
             };
-            if actor.closed_at.is_some() {
-                return Ok(empty);
+            // Two agents that answer each other must not keep each other running: a
+            // session gets a limited number of Stop continuations. Its mail still shows
+            // at the next session start, prompt or tool call.
+            if channel == "stop" {
+                let used: u32 = tx.query_row(
+                    "SELECT COUNT(DISTINCT announced_at) FROM announcements
+                     WHERE agent_id = ?1 AND channel = 'stop' AND duplicate_of IS NULL",
+                    [&actor.actor_id],
+                    |r| r.get(0),
+                )?;
+                if used >= MAX_STOP_CONTINUES {
+                    return Ok(empty);
+                }
             }
             let candidates: Vec<String> = {
                 let mut stmt = tx.prepare(
@@ -806,15 +826,15 @@ impl Store {
             let mut at = 0;
             while claimed.len() < limit && at < candidates.len() {
                 let end = (at + (limit - claimed.len())).min(candidates.len());
-                claimed.extend(crate::stats::claim_announcement_tx(
+                claimed.extend(crate::stats::claim_announcements_quiet(
                     tx,
                     &me,
                     &candidates[at..end],
                     channel,
-                    client,
                 )?);
                 at = end;
             }
+            crate::stats::emit_notified(tx, &me, &claimed, channel, client)?;
             let mut items = Vec::new();
             for id in &claimed {
                 let message = load_message(tx, id)?;

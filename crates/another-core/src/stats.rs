@@ -162,6 +162,19 @@ pub(crate) fn claim_announcement_tx(
     channel: &str,
     client: Option<&str>,
 ) -> Result<Vec<String>> {
+    let claimed = claim_announcements_quiet(tx, me, message_ids, channel)?;
+    emit_notified(tx, me, &claimed, channel, client)?;
+    Ok(claimed)
+}
+
+/// Claim without the `push.notified` event, for a caller that claims in several steps
+/// and emits one event for the whole delivery.
+pub(crate) fn claim_announcements_quiet(
+    tx: &crate::store::Tx<'_>,
+    me: &crate::identity::AgentRef,
+    message_ids: &[String],
+    channel: &str,
+) -> Result<Vec<String>> {
     let mut claimed = Vec::new();
     for id in message_ids {
         let eligible = tx
@@ -214,6 +227,16 @@ pub(crate) fn claim_announcement_tx(
             claimed.push(id.clone());
         }
     }
+    Ok(claimed)
+}
+
+pub(crate) fn emit_notified(
+    tx: &crate::store::Tx<'_>,
+    me: &crate::identity::AgentRef,
+    claimed: &[String],
+    channel: &str,
+    client: Option<&str>,
+) -> Result<()> {
     if !claimed.is_empty() && matches!(channel, "post_tool" | "prompt" | "stop") {
         tx.emit(
             &me.address,
@@ -223,11 +246,11 @@ pub(crate) fn claim_announcement_tx(
                 "agent": me.address,
                 "channel": channel,
                 "client": client,
-                "message_ids": ids(&claimed),
+                "message_ids": ids(claimed),
             }),
         )?;
     }
-    Ok(claimed)
+    Ok(())
 }
 
 impl Store {
@@ -317,8 +340,12 @@ impl Store {
                         }
                     }
                     "push.notified" => match s("channel").as_str() {
-                        "post_tool" => {
-                            out.notices_mid_task += 1;
+                        "post_tool" | "stop" => {
+                            if s("channel") == "stop" {
+                                out.notices_prompt += 1;
+                            } else {
+                                out.notices_mid_task += 1;
+                            }
                             let agent_id = s("agent_id");
                             for m in message_ids() {
                                 pushed.push((agent_id.clone(), m, ts));

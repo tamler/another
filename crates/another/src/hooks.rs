@@ -198,6 +198,8 @@ impl HookEvent {
             // Runs on every tool call: even a fully locked database must cost under ~100 ms.
             HookEvent::PostTool => Duration::from_millis(50),
             HookEvent::PreEdit => PRE_EDIT_LOCK_WAIT,
+            // Fails open well inside the harness's 5 second hook timeout.
+            HookEvent::Idle => Duration::from_secs(2),
             _ => Duration::from_secs(5),
         }
     }

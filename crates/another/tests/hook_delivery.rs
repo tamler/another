@@ -274,13 +274,117 @@ fn a_cursor_prompt_claims_no_mail() {
     let f = Fixture::new();
     let client = Client::Cursor;
     f.event(client, HookEvent::SessionStart, payload(client, "s5"));
-    let Some(who) = f.store.contract_actors().unwrap().pop().map(|a| a.name) else {
-        return;
-    };
+    let who = f.recipient();
     f.send(&who, "cursor mail");
     let out = f.event(client, HookEvent::Prompt, payload(client, "s5"));
     assert_eq!(out, r#"{"continue":true}"#);
-    assert_eq!(f.unread(&who), 1);
+    // The prompt claimed nothing: the next tool call still shows it.
+    let tool = f.event(
+        client,
+        HookEvent::PostTool,
+        with(
+            payload(client, "s5"),
+            json!({"tool_use_id":"c1","tool_name":"Read","tool_input":{}}),
+        ),
+    );
+    assert!(tool.contains("cursor mail"), "{tool}");
+}
+
+#[test]
+fn every_failure_event_form_claims_no_mail() {
+    let f = Fixture::new();
+    let client = Client::Claude;
+    f.event(client, HookEvent::SessionStart, payload(client, "s6"));
+    let who = f.recipient();
+    f.send(&who, "kept for later");
+    for (n, extra) in [
+        json!({"event":"PostToolUseFailure"}),
+        json!({"eventName":"postToolUseFailure"}),
+        json!({"hook_event_name":"postToolUseFailure"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = with(
+            payload(client, "s6"),
+            json!({"tool_use_id":format!("g{n}"),"tool_name":"Bash","tool_input":{"command":"false"}}),
+        );
+        let out = f.event(client, HookEvent::PostTool, with(body, extra.clone()));
+        assert!(!out.contains("kept for later"), "{extra}: {out}");
+    }
+    let next = f.event(client, HookEvent::Prompt, payload(client, "s6"));
+    assert!(next.contains("kept for later"), "{next}");
+}
+
+#[test]
+fn a_forged_proof_is_refused_with_or_without_waiting_mail() {
+    let f = Fixture::new();
+    let client = Client::Claude;
+    f.event(client, HookEvent::SessionStart, payload(client, "s7"));
+    let actor = f.store.contract_actors().unwrap().remove(0);
+    let forged = another_core::ActorProof {
+        actor_id: actor.actor_id.clone(),
+        session_epoch: actor.session_epoch,
+        secret: "not-the-secret".into(),
+    };
+    assert!(f
+        .store
+        .take_actor_new_mail(&forged, "prompt", None, 5)
+        .is_err());
+    f.send(&actor.name, "waiting");
+    assert!(f
+        .store
+        .take_actor_new_mail(&forged, "prompt", None, 5)
+        .is_err());
+    assert_eq!(f.unread(&actor.name), 1);
+}
+
+#[test]
+fn two_agents_answering_each_other_stop_after_the_continue_cap() {
+    let f = Fixture::new();
+    let client = Client::Claude;
+    f.event(client, HookEvent::SessionStart, payload(client, "ping"));
+    f.event(client, HookEvent::SessionStart, payload(client, "pong"));
+    let names: Vec<String> = f
+        .store
+        .contract_actors()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.name)
+        .collect();
+    assert_eq!(names.len(), 2);
+    let sessions = ["ping", "pong"];
+    f.send(&names[0], "msg 0");
+    let mut blocks = [0u32; 2];
+    let mut sent = 1;
+    let mut last_round_blocked = true;
+    for _ in 0..30 {
+        last_round_blocked = false;
+        for i in 0..2 {
+            let out = f.event(
+                client,
+                HookEvent::Idle,
+                with(
+                    payload(client, sessions[i]),
+                    json!({"stop_hook_active":false}),
+                ),
+            );
+            if !out.is_empty() {
+                blocks[i] += 1;
+                last_round_blocked = true;
+                // The agent answers the other one, which would wake it again.
+                f.send(&names[1 - i], &format!("msg {sent}"));
+                sent += 1;
+            }
+        }
+        if !last_round_blocked {
+            break;
+        }
+    }
+    assert!(!last_round_blocked, "the loop never stopped: {blocks:?}");
+    let cap = another_core::MAX_STOP_CONTINUES;
+    assert!(blocks.iter().all(|b| *b <= cap), "{blocks:?}");
+    assert!(blocks.contains(&cap), "{blocks:?}");
 }
 
 #[test]
@@ -294,6 +398,8 @@ fn a_broken_home_never_blocks_the_agent() {
             let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
                 .args(["hook", "run", event, "--client", "claude"])
                 .env("ANOTHER_HOME", &home)
+                .env("HOME", dir.path())
+                .env_remove("GROK_HOOK_EVENT")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()

@@ -527,8 +527,16 @@ pub fn event(
     // A failed tool call's reply cannot carry the mail with a matching event name, so it
     // claims none: the mail goes out on the next hook. A structured inbox or outbox reply
     // stays as it is.
-    let failed =
-        input.raw.get("hook_event_name").and_then(Value::as_str) == Some("PostToolUseFailure");
+    let failure_name = |name: &str| matches!(name, "PostToolUseFailure" | "postToolUseFailure");
+    let failed = ["hook_event_name", "event", "eventName"]
+        .iter()
+        .filter_map(|key| input.raw.get(*key).and_then(Value::as_str))
+        .any(failure_name)
+        || input
+            .raw
+            .get("postToolUseFailure")
+            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+        || std::env::var("GROK_HOOK_EVENT").is_ok_and(|name| failure_name(&name));
     if let Some(moment) = moment.filter(|_| {
         registered.actor.parent_actor_id.is_none()
             && registered.actor.closed_at.is_none()

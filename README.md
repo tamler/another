@@ -89,7 +89,7 @@ another hook status
 
 `another hook uninstall --client claude,codex` removes them. A file you have not changed since install gets its backup back byte for byte. A file you have changed keeps your hooks and keys, and only Another's entries come out. See [client setup](docs/HOOKS.md) for the details.
 
-In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Hooks register client-based identities and show messages at session start, at prompts, and after a tool call. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
+In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Hooks register client-based identities and show new messages once, in short, at session start, at prompts, and after a tool call. In Claude Code, Codex and Grok a Stop hook also continues an idle agent when new messages are waiting, at most three times per session so two agents cannot keep each other running. This adds a Stop hook, so run `another hook install` again and, in Codex, trust it in `/hooks`. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
 
 When Grok runs a shared Claude Code or Cursor hook, Another uses the native Grok adapter unless the Grok pack already covers that event. Successful and failed tool calls are checked separately.
 
@@ -147,7 +147,7 @@ The dedicated stdio transports remain available through
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is on main. The [v0.1.0 public beta](https://github.com/tamler/another/releases/tag/v0.1.0) was published on 8 December 2026. The five-platform archive verification workflow is on main (#358).
 The release includes [checkout-scoped file leases](docs/HOLDS.md),
-[authenticated mail handoffs](docs/HARNESS-INTEGRATION.md) and a
+[authenticated message handoffs](docs/HARNESS-INTEGRATION.md) and a
 [local work queue with owner admission](docs/QUEUE.md). The private adapter
 channel lets an authenticated agent claim ready work and record its result.
 External subagent alerting (subscriptions, signed webhooks, and detectors for
@@ -176,7 +176,7 @@ builds archives for macOS arm64 and x86_64, Linux x86_64 and arm64, and Windows
 x86_64. Pull requests that change the release workflow or its archive test
 build these archives. Manual runs also build them. A `v*` tag is
 required for automatic stable-release publication. Fresh native runners verify archive
-checksums and smoke-test authenticated mail and file edits. Each archive
+checksums and smoke-test authenticated message and file edits. Each archive
 contains the executable, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`,
 `try-another.mjs` and `tester-feedback.mjs`. macOS and Linux users can also download the checksum-verifying
 installer. See [verification](docs/VERIFY.md).
@@ -257,7 +257,7 @@ Register a root/child under the participant grant before admission. Checkout,
 check, renew, release and completion carry actor proof, epoch and exact lease or
 call references. Resume keeps identity and opens a new epoch; old callbacks cannot
 change the new epoch. The facade also exposes authenticated hold/resource,
-queue-next/result, mail and request operations. It does not select an actor from
+queue-next/result, message and request operations. It does not select an actor from
 a supplied display name. [Protocol](docs/AGENT-CONTRACT.md).
 
 The default MCP catalogue contains only `another_identity` and
@@ -282,7 +282,7 @@ without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 
 Hub/spoke federation remains the existing signed topology. Old imported ownership
 is historical/informational and never a grant of a new local actor's rights.
-The hub can read relayed mail; use HTTPS or a private network for link secrecy.
+The hub can read relayed messages; use HTTPS or a private network for link secrecy.
 Remote peers cannot reap. No deployment, DNS, credential or publication change is
 part of this cutover.
 
@@ -315,7 +315,7 @@ Ownership collisions appear in audit and sync output (D111, tamler/another#313;
 see [federation](docs/FEDERATION.md#model)).
 
 Hub backups are secret material: they contain the node's private signing key,
-mail and authentication records. Keep them owner-only and protect every copy.
+message and authentication records. Keep them owner-only and protect every copy.
 The operator's Mac hub has a nightly local backup job with seven-snapshot
 retention. [Schedule and verification](docs/FEDERATION.md#scheduled-mac-hub-backups).
 In a recovery drill with the packaged lease candidate, a Linux VPS detected
