@@ -57,7 +57,7 @@ pub struct AgentArg {
 }
 
 #[derive(Debug, Args)]
-pub struct OptionalHeartbeatAgent {
+pub struct OptionalAgentArg {
     #[arg(long, short = 'a', env = "ANOTHER_AGENT")]
     pub agent: Option<String>,
 }
@@ -167,31 +167,16 @@ pub enum Command {
     /// Send a message.
     Send {
         /// Sender: name or name@project (default: $ANOTHER_AGENT).
-        #[arg(
-            long,
-            short = 'f',
-            env = "ANOTHER_AGENT",
-            required_unless_present = "template"
-        )]
+        #[arg(long, short = 'f', env = "ANOTHER_AGENT")]
         from: Option<String>,
         /// Recipients (repeat or comma-separate).
-        #[arg(
-            long,
-            short = 't',
-            value_delimiter = ',',
-            required_unless_present = "template"
-        )]
+        #[arg(long, short = 't', value_delimiter = ',')]
         to: Vec<String>,
         /// CC recipients (more than one is allowed).
         #[arg(long, value_delimiter = ',')]
         cc: Vec<String>,
         /// Subject line (optional).
-        #[arg(
-            long,
-            short = 's',
-            required_unless_present = "template",
-            conflicts_with = "template"
-        )]
+        #[arg(long, short = 's', conflicts_with = "template")]
         subject: Option<String>,
         /// Message body; `-` reads stdin.
         #[arg(long, short = 'b', default_value = "", conflicts_with = "template")]
@@ -204,6 +189,12 @@ pub enum Command {
         /// malformed or duplicate entries are usage errors (exit 2).
         #[arg(long = "field", value_name = "KEY=VALUE", requires = "template")]
         fields: Vec<String>,
+        /// Recipient for an authenticated send.
+        recipient: Option<String>,
+        /// Subject for an authenticated send.
+        title: Option<String>,
+        /// Body for an authenticated send.
+        text: Option<String>,
         #[arg(long, short = 'i', default_value = "normal")]
         importance: String,
         /// Ask recipients to acknowledge.
@@ -225,10 +216,12 @@ pub enum Command {
         message_id: String,
         /// Reply-from agent name.
         #[arg(long, short = 'f', env = "ANOTHER_AGENT")]
-        from: String,
+        from: Option<String>,
         /// Reply body; `-` reads stdin.
         #[arg(long, short = 'b')]
-        body: String,
+        body: Option<String>,
+        /// Body for an authenticated reply.
+        text: Option<String>,
         /// Reply to all original recipients.
         #[arg(long)]
         all: bool,
@@ -240,7 +233,10 @@ pub enum Command {
     /// List an agent's messages and open requests.
     Inbox {
         #[command(flatten)]
-        agent: AgentArg,
+        agent: OptionalAgentArg,
+        /// Take only mail that has not been announced yet.
+        #[arg(long)]
+        new: bool,
         /// Only unread messages.
         #[arg(long)]
         unread: bool,
@@ -253,7 +249,7 @@ pub enum Command {
     /// Mark messages read and acknowledged.
     Ack {
         #[command(flatten)]
-        agent: AgentArg,
+        agent: OptionalAgentArg,
         #[arg(required = true)]
         message_ids: Vec<String>,
         /// Mark messages read (changes state) without acknowledging. --read-only is a compatibility alias.
@@ -294,8 +290,16 @@ pub enum Command {
         due: Option<i64>,
     },
     /// Acquire, check, renew or release path holds.
-    #[command(subcommand)]
-    Hold(HoldCmd),
+    #[command(
+        subcommand_precedence_over_arg = true,
+        args_conflicts_with_subcommands = true
+    )]
+    Hold {
+        #[command(subcommand)]
+        command: Option<HoldCmd>,
+        /// Paths to hold as the authenticated actor.
+        paths: Vec<String>,
+    },
     /// List live path holds.
     Holds {
         /// Project path or slug.
@@ -307,7 +311,7 @@ pub enum Command {
     /// Observe presence; --end releases session rights immediately.
     Heartbeat {
         #[command(flatten)]
-        agent: OptionalHeartbeatAgent,
+        agent: OptionalAgentArg,
         /// Session is starting: record a `session.started` event.
         #[arg(long, conflicts_with = "end")]
         start: bool,
@@ -1033,7 +1037,7 @@ pub enum HoldCmd {
     /// and directories ("I am done with this file", so another agent can pick it up).
     Release {
         #[command(flatten)]
-        agent: AgentArg,
+        agent: OptionalAgentArg,
         /// Base directory for relative paths: a project path or slug (default: the current
         /// directory). Nothing is registered.
         #[arg(long, short = 'p')]
@@ -1254,7 +1258,7 @@ pub(crate) fn body_arg(body: String) -> anyhow::Result<String> {
 }
 
 /// Whether a `--project` value names a directory rather than a project slug.
-fn looks_like_path(p: &str) -> bool {
+pub(crate) fn looks_like_path(p: &str) -> bool {
     p.contains('/') || p.contains('\\') || p == "." || p == ".."
 }
 
@@ -1588,6 +1592,11 @@ fn client_shown(text: &str) -> String {
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let json = cli.json;
     let home = cli.home.as_deref();
+    if !cli.unguarded_repair {
+        if let Some(result) = crate::agent_cli::run(&cli)? {
+            return Ok(result);
+        }
+    }
     if let Some(path) = &cli.credential {
         use crate::adapter_stdio::Session;
         let home = home
@@ -2037,12 +2046,16 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         | Command::Release { .. }
         | Command::Resource(_)
         | Command::Wake { .. }
-        | Command::Hold(
-            HoldCmd::Acquire { .. }
-            | HoldCmd::Renew { .. }
-            | HoldCmd::Release { .. }
-            | HoldCmd::RequestRelease { .. },
-        ) => true,
+        | Command::Hold {
+            command:
+                Some(
+                    HoldCmd::Acquire { .. }
+                    | HoldCmd::Renew { .. }
+                    | HoldCmd::Release { .. }
+                    | HoldCmd::RequestRelease { .. },
+                ),
+            ..
+        } => true,
         Command::Queue(cmd) => crate::queue_cli::requires_actor(cmd),
         Command::Subscribe(cmd) => crate::alerts_cli::requires_actor(cmd),
         _ => false,
@@ -2164,6 +2177,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             thread,
             template,
             fields,
+            recipient: _,
+            title: _,
+            text: _,
         } => {
             // Optional to clap only so that `--template list` works without it.
             let Some(from) = from else {
@@ -2206,11 +2222,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             all,
             importance,
             ack,
+            text,
         } => {
             let m = store.reply(Reply {
-                from,
+                from: from.context("reply needs --from in repair mode")?,
                 message_id,
-                body: body_arg(body)?,
+                body: body_arg(body.or(text).context("reply needs a body")?)?,
                 all,
                 importance: importance.map(|i| i.parse()).transpose()?,
                 ack_required: ack,
@@ -2222,9 +2239,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             unread,
             urgent,
             limit,
+            new,
         } => {
+            anyhow::ensure!(!new, "inbox --new requires an actor credential");
             let inbox = store.inbox(
-                &agent.agent,
+                &agent.agent.context("inbox needs --agent in repair mode")?,
                 InboxQuery {
                     unread_only: unread,
                     urgent_only: urgent,
@@ -2238,7 +2257,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             message_ids,
             mark_read_only,
         } => {
-            let out = store.acknowledge(&agent.agent, &message_ids, !mark_read_only)?;
+            let who = agent.agent.context("ack needs --agent in repair mode")?;
+            let out = store.acknowledge(&who, &message_ids, !mark_read_only)?;
             emit(json, &out, |o| {
                 format!(
                     "{} updated, {} unchanged",
@@ -2283,15 +2303,22 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             })?;
             emit(json, &r, |r| output::requests(std::slice::from_ref(r)))
         }
-        Command::Hold(HoldCmd::Acquire {
-            agent,
-            project,
-            paths,
-            ttl,
-            shared,
-            reason,
-            repo_wide,
-        }) => {
+        Command::Hold { command: None, .. } => {
+            anyhow::bail!("path shorthand requires an actor credential")
+        }
+        Command::Hold {
+            command:
+                Some(HoldCmd::Acquire {
+                    agent,
+                    project,
+                    paths,
+                    ttl,
+                    shared,
+                    reason,
+                    repo_wide,
+                }),
+            ..
+        } => {
             let project = project_key(&store, &agent.agent, project.project)?;
             let paths = resolve_hold_paths(&store, &project, paths);
             let report = store.acquire_holds(AcquireHolds {
@@ -2311,12 +2338,16 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 emitted
             }
         }
-        Command::Hold(HoldCmd::Check {
-            agent,
-            project,
-            paths,
-            shared,
-        }) => {
+        Command::Hold {
+            command:
+                Some(HoldCmd::Check {
+                    agent,
+                    project,
+                    paths,
+                    shared,
+                }),
+            ..
+        } => {
             let project = project_key(&store, &agent.agent, project.project)?;
             let paths = resolve_hold_paths(&store, &project, paths);
             let conflicts = store.check_holds(&agent.agent, &project, &paths, !shared)?;
@@ -2334,19 +2365,34 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 emitted
             }
         }
-        Command::Hold(HoldCmd::RequestRelease { agent, hold_id }) => {
+        Command::Hold {
+            command: Some(HoldCmd::RequestRelease { agent, hold_id }),
+            ..
+        } => {
             let message = store.request_hold_release(&agent.agent, &hold_id)?;
             emit(json, &message, output::sent)
         }
-        Command::Hold(HoldCmd::Renew { agent, hold_ids }) => {
+        Command::Hold {
+            command: Some(HoldCmd::Renew { agent, hold_ids }),
+            ..
+        } => {
             let holds = store.renew_holds(&agent.agent, &hold_ids)?;
             emit(json, &holds, |h| output::holds(h))
         }
-        Command::Hold(HoldCmd::Release {
-            agent,
-            project,
-            targets,
-        }) => {
+        Command::Hold {
+            command:
+                Some(HoldCmd::Release {
+                    agent,
+                    project,
+                    targets,
+                }),
+            ..
+        } => {
+            let agent = AgentArg {
+                agent: agent
+                    .agent
+                    .context("hold release needs --agent in repair mode")?,
+            };
             let (ids, notes) = release_holds(&store, &agent.agent, project, targets)?;
             // On stderr, so `--json` output stays the list of released ids.
             for note in &notes {

@@ -202,23 +202,7 @@ impl Session {
 
     #[cfg(unix)]
     pub(crate) fn from_credential(store: Store, path: &Path) -> Result<Self> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .context("opening private actor credential")?;
-        let metadata = file.metadata()?;
-        anyhow::ensure!(
-            metadata.is_file()
-                && metadata.mode() & 0o777 == 0o600
-                && metadata.uid() == unsafe { libc::geteuid() }
-                && metadata.len() <= 4096,
-            "actor credential must be an owner-only regular file"
-        );
-        let proof: ActorProof = serde_json::from_reader(file.take(4096))
-            .map_err(|_| anyhow!("invalid private actor credential"))?;
+        let proof: ActorProof = read_private_actor_file(path, 4096)?;
         let name = store.agent(&proof.actor_id)?.address;
         let expected = credential_path(
             store
@@ -256,10 +240,14 @@ impl Session {
             .context("credential must be inside the Another home")?;
         let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"));
         let instruction = format!(
-            "You are {}. Use ANOTHER_HOME={} and ANOTHER_CREDENTIAL={} with another heartbeat or another adapter call.",
+            "You are {}. Use ANOTHER_HOME={} and ANOTHER_CREDENTIAL={} with another inbox, send, reply, ack, hold, and heartbeat.",
             self.name, quote(home), quote(path),
         );
         Ok(json!({"actor": self.identity(), "credential_path": path, "instruction": instruction}))
+    }
+
+    pub(crate) fn into_actor(self) -> (Store, ActorProof) {
+        (self.store, self.proof)
     }
 
     pub(crate) fn touch(&self) -> Result<()> {
@@ -505,6 +493,30 @@ impl Session {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn read_private_actor_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<T> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .context("opening private actor credential")?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file()
+            && metadata.mode() & 0o777 == 0o600
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.len() <= max_bytes,
+        "actor credential must be an owner-only regular file"
+    );
+    serde_json::from_reader(file.take(max_bytes))
+        .map_err(|_| anyhow!("invalid private actor credential"))
 }
 
 pub(crate) fn credential_path(home: &Path, actor_id: &str) -> PathBuf {

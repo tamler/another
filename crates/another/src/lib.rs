@@ -1,6 +1,7 @@
 //! Another daemon and CLI: MCP tools over the core store, served on stdio or loopback HTTP.
 
 mod adapter_stdio;
+mod agent_cli;
 pub mod alerts_cli;
 mod atomic_write;
 mod bin_path;

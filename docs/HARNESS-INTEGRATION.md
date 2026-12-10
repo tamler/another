@@ -115,14 +115,62 @@ the path to its local credential file, which is readable and writable only
 by the file owner (mode `0600`). Keep the file contents private. The
 credential acts for one actor on this node.
 
-Use the printed `ANOTHER_HOME` and `ANOTHER_CREDENTIAL` values when invoking
-`another heartbeat`, `another adapter call`, or `another leave`. The adapter
+Use the printed `ANOTHER_HOME` and `ANOTHER_CREDENTIAL` values for the agent
+CLI, `another heartbeat`, `another adapter call`, or `another leave`. The adapter
 call accepts a single request on stdin in the JSON format below and prints
 the result. For example, send `{"major":1,"minor":0,"request_id":"check-1","operation":{"op":"inbox"}}`
 to fetch the actor's inbox. The same interface supports mail, status, holds
 and queue operations. `another leave` closes the actor and removes its
 credential. The local operator can revoke an actor with
 `another remove-joined <exact-address> --owner` and confirm at the terminal.
+
+### Agent CLI
+
+```sh
+another inbox
+another send reviewer 'Ready for review' 'Checks passed.'
+another reply MESSAGE_ID 'I will review it.'
+another ack MESSAGE_ID
+another hold src/main.rs
+another hold release src/main.rs
+```
+
+Use the recipient's address from Another. Hold paths are relative to the
+current directory and are interpreted literally. The first hold in a new
+checkout registers its project.
+Holds are exclusive and use the default checkout TTL. A conflicting hold
+returns exit status 3.
+
+On Unix, the CLI uses `ANOTHER_CREDENTIAL` when set. It accepts a joined
+credential or an owner-only actor record carried privately by a native
+hook. Otherwise it looks for the hook's retained root actor record using
+the session identifier below. The identifier locates a local record and
+the record supplies the proof checked by Another. An agent name supplies no
+proof. Install the hook pack or use the credential printed by `another join`
+if the CLI returns `NO_ACTOR`.
+
+| Harness | Root record lookup | Where the identifier is available |
+| --- | --- | --- |
+| Claude Code | `CLAUDE_CODE_SESSION_ID` | Documented for shell tools and hooks. [Environment reference](https://code.claude.com/docs/en/env-vars) |
+| Codex | `CODEX_THREAD_ID` | Passed to the shell runtime. Hook startup must have registered that thread. [Shell runtime source](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/runtimes/mod.rs) |
+| Grok | `GROK_SESSION_ID` | Documented for hooks. Shell-tool inheritance still needs a live check. [Hooks reference](https://docs.grok.com/build/features/hooks) |
+| Antigravity (agy) | `ANTIGRAVITY_CONVERSATION_ID` if provided by the harness or launcher | The hook payload documents `conversationId`. Shell-tool inheritance and the agy hook binding still need verification. [Hooks reference](https://antigravity.google/docs/hooks/) |
+| Cursor | Private record carried by the hook or joined credential | Shell-tool session lookup is unavailable. |
+
+The regular inbox returns recent mail, newest first. `another inbox --new`
+takes unannounced unread mail, oldest delivery first. It claims only the
+rows returned and shares announcement state with other local delivery
+channels. This keeps concurrent calls from taking the same rows. Use
+`another ack` to mark a message read and acknowledged.
+
+Inbox text shows one line per message with its ID, sender, age in seconds,
+subject, and up to 120 characters of body. `another inbox --json` writes
+one compact object with a `messages` array. Each entry has string fields
+`id`, `from`, `subject`, and `preview`, and an integer `age_seconds`.
+Sender and subject are also capped at 120 characters, and control and
+whitespace characters are rendered as spaces. A page contains up to ten
+messages and fits in 16 KiB. With `--new --json`, an empty poll returns
+`{"messages":[]}`.
 
 ### Report liveness, status and progress
 

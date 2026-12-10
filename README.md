@@ -143,6 +143,9 @@ needs until it leaves or the owner removes it. See
 [the harness guide](docs/HARNESS-INTEGRATION.md#onboard-a-local-agent).
 The dedicated stdio transports remain available through
 `another adapter stdio --label NAME` and `another serve --stdio --join NAME`.
+The [agent CLI](docs/HARNESS-INTEGRATION.md#agent-cli) uses the joined
+credential or a supported hook session binding for `inbox`, `send`,
+`reply`, `ack`, and `hold`.
 
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is on main. The [v0.1.0 public beta](https://github.com/tamler/another/releases/tag/v0.1.0) was published on 8 December 2026. The five-platform archive verification workflow is on main (#358).
@@ -376,7 +379,7 @@ Logs go to stderr: `info` and above for `another serve`, `warn` and above for ev
 | Exit status | `0` success, `1` error, `2` bad arguments, `3` conflict (holds that overlap, acting on a closed request, claiming or completing a request another agent has claimed). A `forbidden` error, such as releasing a request someone else owns, exits 1. An error prints `another: <what happened>` and, when the next step is not obvious, a `hint:` line; `--json` prints `{"error": {"code", "message", "hint?"}}` on stdout |
 | Node | `another init`, `another status`, `another node show`, `another node name [<name>]` (no name prints the current one), `another events` |
 | Agents | `another agent register <name> --program claude\|codex\|grok\|cursor\|grok_bot\|other [--project PATH]`, `another agent list` |
-| Messages | `another send`, `another inbox`, `another reply <message-id>`, `another ack <message-id>`, `another threads`, `another thread <id>` |
+| Messages | `another send <agent> <subject> [body]`, `another inbox [--new]`, `another reply <message-id> <text>`, `another ack <message-id>`, `another threads`, `another thread <id>` |
 | Requests | `another requests`, `another request claim\|release\|complete\|cancel <id>` (recorded walkthrough: [docs/REQUESTS.md](docs/REQUESTS.md)) |
 | Work queue | `another queue propose\|list\|show\|next\|note\|release\|done` for agents; `another queue admit\|reject\|edit` for the owner (`--owner`, at a terminal) or a delegate (key in `$ANOTHER_ADMIT_KEY`); `another queue limit set\|default\|list`, `another queue delegate add\|remove\|list`, `another queue grace [<duration>]`, `another queue list --needs-owner`, `another queue audit` (`next` exits with status 3 when the agent is at its limit; [docs/QUEUE.md](docs/QUEUE.md)) |
 | What needs the owner | `another needs [--brief] [--limit N] [--json]` (read-only, exits 1 when the list cannot be read and prints a CLI error object with `--json`. Database open failures include the hint `run another doctor`. [docs/NEEDS.md](docs/NEEDS.md)) |

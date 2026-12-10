@@ -440,6 +440,7 @@ impl Store {
                         limit: 5,
                         ..Default::default()
                     },
+                    false,
                 )?))),
                 Some(grant) => Ok(Some(NativeReadResult::Ready(
                     grant.scope.clone(),

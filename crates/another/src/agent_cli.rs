@@ -1,0 +1,382 @@
+//! Short CLI commands backed by the guarded actor contract.
+
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use another_core::{
+    ActorProof, AgentEnvelope, AgentOperation, CompatibilityAction, InboxQuery, Store,
+};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::adapter_stdio::Session;
+use crate::cli::{body_arg, Cli, Command, HoldCmd, EXIT_CONFLICT};
+
+const NO_ACTOR: &str =
+    "NO_ACTOR: start a session with Another hooks or set ANOTHER_CREDENTIAL to the file from another join";
+const MAX_MAIL: u32 = 10;
+
+pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
+    match &cli.command {
+        Command::Send {
+            template: Some(name),
+            ..
+        } if name == "list" => return Ok(None),
+        Command::Inbox { .. }
+        | Command::Send { .. }
+        | Command::Reply { .. }
+        | Command::Ack { .. }
+        | Command::Hold {
+            command: None | Some(HoldCmd::Release { .. }),
+            ..
+        } => {}
+        Command::Heartbeat {
+            start: false,
+            end: false,
+            keep: false,
+            ..
+        } => {}
+        _ => return Ok(None),
+    }
+    let home = cli
+        .home
+        .clone()
+        .map_or_else(another_core::default_home, Ok)?;
+    let open = || Store::open_quick(&home, Duration::from_millis(300));
+    let (store, proof) = if let Some(path) = &cli.credential {
+        if let Some(proof) = native_credential(&home, path) {
+            (open()?, proof)
+        } else {
+            Session::from_credential(open()?, path)
+                .map_err(|_| no_actor())?
+                .into_actor()
+        }
+    } else {
+        let proof = native_proof(&home).ok_or_else(no_actor)?;
+        (open()?, proof)
+    };
+    let selected = match &cli.command {
+        Command::Send { from, .. } | Command::Reply { from, .. } => from.as_deref(),
+        Command::Inbox { agent, .. }
+        | Command::Ack { agent, .. }
+        | Command::Heartbeat { agent, .. }
+        | Command::Hold {
+            command: Some(HoldCmd::Release { agent, .. }),
+            ..
+        } => agent.agent.as_deref(),
+        _ => None,
+    };
+    if let Some(selected) = selected {
+        let caller = store.agent(&proof.actor_id)?;
+        if selected != caller.address && selected != caller.agent_id {
+            return Err(no_actor().into());
+        }
+    }
+    let apply = |action| {
+        call(
+            &store,
+            AgentOperation::Compatibility {
+                actor: proof.clone(),
+                action,
+            },
+        )
+        .and_then(|mut response| {
+            response["result"]
+                .as_object_mut()
+                .and_then(|result| result.remove("projection"))
+                .context("actor contract returned no projection")
+        })
+    };
+
+    let result = match &cli.command {
+        Command::Inbox {
+            new,
+            unread,
+            urgent,
+            limit,
+            ..
+        } => {
+            let limit = (*limit).clamp(1, MAX_MAIL);
+            anyhow::ensure!(!new || !urgent, "--new and --urgent cannot be combined");
+            let page = if *new {
+                store.take_actor_cli_mail(&proof, limit)?
+            } else {
+                store.actor_inbox(
+                    &proof,
+                    InboxQuery {
+                        limit,
+                        unread_only: *unread,
+                        urgent_only: *urgent,
+                    },
+                )?
+            };
+            let now = store.now();
+            let messages: Vec<_> = page
+                .messages
+                .into_iter()
+                .map(|item| {
+                    let message = item.message;
+                    let created = another_core::parse_ts(&message.created_at).unwrap_or(now);
+                    MailLine {
+                        id: message.message_id,
+                        from: preview(&message.from, 120),
+                        age_seconds: now.saturating_sub(created).max(0) / 1000,
+                        subject: preview(&message.subject, 120),
+                        preview: preview(&message.body, 120),
+                    }
+                })
+                .collect();
+            if cli.json {
+                println!("{}", serde_json::json!({"messages": messages}));
+            } else {
+                for item in messages {
+                    println!(
+                        "{} {} {}s {} | {}",
+                        item.id, item.from, item.age_seconds, item.subject, item.preview
+                    );
+                }
+            }
+            return Ok(Some(ExitCode::SUCCESS));
+        }
+        Command::Send {
+            recipient,
+            title,
+            text,
+            to,
+            subject,
+            body,
+            cc,
+            template,
+            thread,
+            importance,
+            ack,
+            request,
+            due,
+            ..
+        } => {
+            anyhow::ensure!(
+                cc.is_empty()
+                    && template.is_none()
+                    && thread.is_none()
+                    && importance == "normal"
+                    && !ack,
+                "use send <agent> <subject> [body]"
+            );
+            let to = match recipient {
+                Some(recipient) if to.is_empty() => vec![recipient.clone()],
+                None if !to.is_empty() => to.clone(),
+                _ => anyhow::bail!("use send <agent> <subject> [body]"),
+            };
+            let subject = title
+                .as_ref()
+                .or(subject.as_ref())
+                .context("send needs a subject")?;
+            apply(CompatibilityAction::Send {
+                to,
+                subject: subject.clone(),
+                body: body_arg(text.as_ref().unwrap_or(body).clone())?,
+                create_request: *request || due.is_some(),
+                due_in_seconds: *due,
+            })?
+        }
+        Command::Reply {
+            message_id,
+            body,
+            text,
+            all,
+            importance,
+            ack,
+            ..
+        } => {
+            anyhow::ensure!(
+                !all && importance.is_none() && !ack,
+                "use reply <id> <text>"
+            );
+            let body = text
+                .as_ref()
+                .or(body.as_ref())
+                .context("reply needs a body")?;
+            apply(CompatibilityAction::Reply {
+                message_id: message_id.clone(),
+                body: body_arg(body.clone())?,
+            })?
+        }
+        Command::Ack {
+            message_ids,
+            mark_read_only,
+            ..
+        } => {
+            anyhow::ensure!(message_ids.len() == 1 && !mark_read_only, "use ack <id>");
+            apply(CompatibilityAction::Acknowledge {
+                message_id: message_ids[0].clone(),
+            })?
+        }
+        Command::Hold {
+            command: None,
+            paths,
+        } => {
+            anyhow::ensure!(!paths.is_empty(), "use hold <paths>");
+            let cwd = std::env::current_dir()?;
+            let directory = crate::cli::project_dir(&store, &cwd)?;
+            let project = match store.project_containing(&directory)? {
+                Some(project) => project.abs_path,
+                None => crate::cli::project_dir(&store, &crate::hooks::project_root(&cwd))?,
+            };
+            let paths = paths
+                .iter()
+                .map(|path| {
+                    let target = another_core::resolve_existing(&cwd.join(path));
+                    let relative = target
+                        .strip_prefix(&project)
+                        .with_context(|| format!("path {path:?} is outside the project"))?;
+                    let relative = relative.to_str().context("hold paths must be UTF-8")?;
+                    Ok(another_core::glob_literal(relative))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            apply(CompatibilityAction::Hold {
+                paths,
+                project,
+                ttl_seconds: None,
+            })?
+        }
+        Command::Hold {
+            command: Some(HoldCmd::Release {
+                project, targets, ..
+            }),
+            ..
+        } => {
+            let cwd = std::env::current_dir()?;
+            let base = match project {
+                Some(project) if crate::cli::looks_like_path(project) => cwd.join(project),
+                Some(slug) => store.project(slug)?.abs_path.into(),
+                None => cwd,
+            };
+            apply(CompatibilityAction::ReleaseHoldPaths {
+                base,
+                paths: targets.clone(),
+            })?
+        }
+        Command::Heartbeat { .. } => {
+            if store.is_joined_actor(&proof.actor_id)? {
+                store.actor_heartbeat(&proof)?;
+            } else {
+                store.actor_activity(&proof)?;
+            }
+            return Ok(Some(ExitCode::SUCCESS));
+        }
+        _ => unreachable!("filtered above"),
+    };
+    let conflict = result["conflicts"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty());
+    if cli.json || conflict {
+        println!("{result}");
+    } else if let Some(id) = result["message_id"].as_str() {
+        println!("{id}");
+    } else if let Some(ids) = result["released"].as_array() {
+        println!("{} released", ids.len());
+    } else if let Some(holds) = result["granted"].as_array() {
+        println!("{} held", holds.len());
+    } else if let Some(ids) = result["updated"].as_array() {
+        println!("{} acknowledged", ids.len());
+    } else {
+        println!("ok");
+    }
+    Ok(Some(if conflict {
+        ExitCode::from(EXIT_CONFLICT)
+    } else {
+        ExitCode::SUCCESS
+    }))
+}
+
+fn no_actor() -> another_core::Error {
+    another_core::Error::Forbidden(NO_ACTOR.into())
+}
+
+fn call(store: &Store, operation: AgentOperation) -> Result<Value> {
+    Ok(store.agent_contract(AgentEnvelope {
+        major: 1,
+        minor: 0,
+        request_id: another_core::crypto::request_nonce()?,
+        required_features: Vec::new(),
+        operation,
+    })?)
+}
+
+#[derive(Serialize)]
+struct MailLine {
+    id: String,
+    from: String,
+    age_seconds: i64,
+    subject: String,
+    preview: String,
+}
+
+fn preview(text: &str, limit: usize) -> String {
+    text.chars()
+        .take(limit)
+        .map(|c| {
+            if another_core::is_unsafe_text_char(c) || c.is_whitespace() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn native_proof(home: &Path) -> Option<ActorProof> {
+    use another_core::RegisteredActor;
+
+    let mut matches = [
+        ("claude", "CLAUDE_CODE_SESSION_ID"),
+        ("codex", "CODEX_THREAD_ID"),
+        ("grok", "GROK_SESSION_ID"),
+        ("agy", "ANTIGRAVITY_CONVERSATION_ID"),
+    ]
+    .into_iter()
+    .filter_map(|(client, variable)| {
+        let id = std::env::var(variable).ok()?;
+        if id.is_empty() || id.len() > 512 {
+            return None;
+        }
+        let key = serde_json::to_string(&(client, id, None::<String>)).ok()?;
+        let path = home.join("adapters/v1").join(client).join(format!(
+            "{}.json",
+            another_core::crypto::sha256_hex(key.as_bytes()),
+        ));
+        let registered: RegisteredActor =
+            crate::adapter_stdio::read_private_actor_file(&path, 8192).ok()?;
+        (registered.actor.native_key == key && registered.actor.parent_actor_id.is_none())
+            .then_some(registered.proof)
+    });
+    let proof = matches.next()?;
+    matches.next().is_none().then_some(proof)
+}
+
+#[cfg(unix)]
+fn native_credential(home: &Path, path: &Path) -> Option<ActorProof> {
+    let adapter_root = home.join("adapters/v1").canonicalize().ok()?;
+    let directory = path.parent()?.canonicalize().ok()?;
+    let client = directory.strip_prefix(&adapter_root).ok()?.to_str()?;
+    if !matches!(client, "claude" | "codex" | "grok" | "agy" | "cursor") {
+        return None;
+    }
+    let record: another_core::RegisteredActor =
+        crate::adapter_stdio::read_private_actor_file(path, 8192).ok()?;
+    let digest = another_core::crypto::sha256_hex(record.actor.native_key.as_bytes());
+    (path.file_name()?.to_str()? == format!("{digest}.json")).then_some(record.proof)
+}
+
+#[cfg(not(unix))]
+fn native_credential(_home: &Path, _path: &Path) -> Option<ActorProof> {
+    None
+}
+
+#[cfg(not(unix))]
+fn native_proof(_home: &Path) -> Option<ActorProof> {
+    None
+}
