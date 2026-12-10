@@ -565,7 +565,7 @@ pub fn event(
                 admission
             };
             store.check_actor_edit(proof, admission)?;
-            match store.sibling_hold_warnings(&targets) {
+            match store.sibling_hold_warnings(&proof.actor_id, &targets) {
                 Ok(warnings) if !warnings.is_empty() => {
                     let text = warnings
                         .into_iter()

@@ -617,23 +617,27 @@ fn in_checkout(prefix: &str, pattern: &str) -> String {
 /// hold shown here is one that would refuse some path in `dir`. An empty `dir` is the whole
 /// project. Letter case follows the volume (`fold`), as in [`overlap_on_volume`].
 pub(crate) fn known_to_reach(pattern: &str, dir: &str, fold: bool) -> bool {
-    let reach = |pattern: &str, dir: &str| {
-        if dir.is_empty() || pattern == "**" {
+    known_overlap(pattern, dir, fold, true)
+}
+
+fn known_overlap(pattern: &str, path: &str, fold: bool, path_may_be_dir: bool) -> bool {
+    let reach = |pattern: &str, path: &str| {
+        if path.is_empty() || pattern == "**" {
             return true;
         }
         match literal_pattern(pattern) {
-            Some(lit) => covers(&lit, dir) || covers(dir, &lit),
+            Some(lit) => covers(&lit, path) || (path_may_be_dir && covers(path, &lit)),
             None if pattern.len() > MAX_HOLD_PATTERN_BYTES => false,
             None => {
                 let mut budget = WALK_BUDGET;
-                glob_walk(pattern, dir, true, &mut budget) == Touch::Yes
+                glob_walk(pattern, path, path_may_be_dir, &mut budget) == Touch::Yes
             }
         }
     };
-    reach(pattern, dir)
+    reach(pattern, path)
         || (fold
             && (literal_pattern(pattern).is_some() || !pattern.contains('['))
-            && reach(&pattern.to_lowercase(), &dir.to_lowercase()))
+            && reach(&pattern.to_lowercase(), &path.to_lowercase()))
 }
 
 /// Whether the volume holding the existing directory `dir` treats names that differ only
@@ -2189,7 +2193,11 @@ fn holds_by_id(conn: &Connection, ids: &[String]) -> Result<Vec<Hold>> {
 impl Store {
     /// Advisory only. Keep the read separate from admission and bound both lock waits
     /// and the scan of historical leases. A failed lookup leaves admission alone.
-    pub fn sibling_hold_warnings(&self, targets: &[String]) -> Result<Vec<SiblingHoldWarning>> {
+    pub fn sibling_hold_warnings(
+        &self,
+        actor_id: &str,
+        targets: &[String],
+    ) -> Result<Vec<SiblingHoldWarning>> {
         const BUDGET: Duration = Duration::from_millis(50);
         const MAX_WARNINGS: usize = 10;
         let deadline = Instant::now() + BUDGET;
@@ -2239,7 +2247,8 @@ impl Store {
             warnings.len() == MAX_WARNINGS
         };
         let now = self.now();
-        let mut scoped = db.prepare(
+        let scan = (|| -> rusqlite::Result<()> {
+            let mut scoped = db.prepare(
                 "SELECT h.pattern, a.address, pr.repo_prefix, pr.checkout
                  FROM project_repos pr
                  JOIN holds h ON h.project_id = pr.project_id
@@ -2247,79 +2256,89 @@ impl Store {
                  JOIN nodes n ON n.node_id = h.node_id
                  WHERE pr.repo_key = ?1 AND pr.checkout != ?2 AND pr.checkout != ''
                    AND n.is_local = 1 AND h.exclusive = 1
-                   AND h.released_at IS NULL AND h.expires_at > ?3
-                   AND NOT EXISTS (SELECT 1 FROM lease_projections lp WHERE lp.projection_id = h.hold_id)",
-        )?;
-        for (link, _, path, fold) in &checkouts {
-            let mut rows = scoped.query(params![
-                crate::repo::stored_key(&link.key),
-                link.checkout,
-                now
-            ])?;
-            while let Some(row) = rows.next()? {
-                if Instant::now() >= deadline {
-                    return Ok(Vec::new());
-                }
-                let pattern: String = row.get(0)?;
-                let prefix: String = row.get(2)?;
-                if known_to_reach(&in_checkout(&prefix, &pattern), path, *fold)
-                    && add_warning(path, row.get(1)?, row.get(3)?)
-                {
-                    return Ok(warnings);
-                }
-            }
-        }
-        // Native exact-file leases are keyed by absolute path and do not have a
-        // project row. Scan once and reuse repository links for files in the same directory.
-        let mut exact = db.prepare(
-            "SELECT r.subject_key, a.name, a.actor_id
-             FROM right_leases r
-             JOIN contract_actors a ON a.actor_id = r.owner_actor_id
-             JOIN session_scopes s ON s.scope_id = r.session_scope_id
-             WHERE r.subject_kind = 'file' AND r.released_at IS NULL AND r.expires_at > ?1
-               AND s.closed_at IS NULL AND s.epoch = r.session_epoch",
-        )?;
-        let mut rows = exact.query([now])?;
-        let mut links = HashMap::new();
-        while let Some(row) = rows.next()? {
-            if Instant::now() >= deadline {
-                return Ok(Vec::new());
-            }
-            let held: String = row.get(0)?;
-            let held = Path::new(&held);
-            let Some((parent, file)) = held.parent().zip(held.file_name()) else {
-                continue;
-            };
-            let file = file.to_string_lossy();
-            let same =
-                |a: &str, b: &str, fold| a == b || (fold && a.to_lowercase() == b.to_lowercase());
-            for (link, target_file, path, fold) in &checkouts {
-                if Instant::now() >= deadline {
-                    return Ok(Vec::new());
-                }
-                if !same(&file, target_file, *fold) {
-                    continue;
-                }
-                let Some(other) = links
-                    .entry(parent.to_path_buf())
-                    .or_insert_with(|| crate::repo::link_for(parent))
-                else {
-                    continue;
-                };
-                if other.key == link.key
-                    && other.checkout != link.checkout
-                    && same(&other.prefix, &link.prefix, *fold)
-                {
-                    let name: String = row.get(1)?;
-                    let id: String = row.get(2)?;
-                    if add_warning(path, format!("{name} ({id})"), other.checkout.clone()) {
-                        return Ok(warnings);
+                   AND h.released_at IS NULL AND h.expires_at > ?3 AND h.agent_id != ?4
+                   AND NOT EXISTS (
+                       SELECT 1 FROM lease_projections lp WHERE lp.projection_id = h.hold_id
+                   )",
+            )?;
+            for (link, _, path, fold) in &checkouts {
+                let mut rows = scoped.query(params![
+                    crate::repo::stored_key(&link.key),
+                    link.checkout,
+                    now,
+                    actor_id
+                ])?;
+                while let Some(row) = rows.next()? {
+                    if Instant::now() >= deadline {
+                        return Ok(());
+                    }
+                    let pattern: String = row.get(0)?;
+                    let prefix: String = row.get(2)?;
+                    if known_overlap(&in_checkout(&prefix, &pattern), path, *fold, false)
+                        && add_warning(path, row.get(1)?, row.get(3)?)
+                    {
+                        return Ok(());
                     }
                 }
             }
-        }
-        if Instant::now() >= deadline {
-            return Ok(Vec::new());
+            // Native exact-file leases are keyed by absolute path and do not have a
+            // project row. Scan once and reuse repository links for files in the same directory.
+            let mut exact = db.prepare(
+                "SELECT r.subject_key, a.name, a.actor_id
+                 FROM right_leases r
+                 JOIN contract_actors a ON a.actor_id = r.owner_actor_id
+                 JOIN session_scopes s ON s.scope_id = r.session_scope_id
+                 WHERE r.subject_kind = 'file' AND r.released_at IS NULL AND r.expires_at > ?1
+                   AND s.closed_at IS NULL AND s.epoch = r.session_epoch AND r.owner_actor_id != ?2",
+            )?;
+            let mut rows = exact.query(params![now, actor_id])?;
+            let mut links = HashMap::new();
+            while let Some(row) = rows.next()? {
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
+                let held: String = row.get(0)?;
+                let held = Path::new(&held);
+                let Some((parent, file)) = held.parent().zip(held.file_name()) else {
+                    continue;
+                };
+                let file = file.to_string_lossy();
+                let same = |a: &str, b: &str, fold| {
+                    a == b || (fold && a.to_lowercase() == b.to_lowercase())
+                };
+                for (link, target_file, path, fold) in &checkouts {
+                    if Instant::now() >= deadline {
+                        return Ok(());
+                    }
+                    if !same(&file, target_file, *fold) {
+                        continue;
+                    }
+                    let Some(other) = links
+                        .entry(parent.to_path_buf())
+                        .or_insert_with(|| crate::repo::link_for(parent))
+                    else {
+                        continue;
+                    };
+                    if other.key == link.key
+                        && other.checkout != link.checkout
+                        && same(&other.prefix, &link.prefix, *fold)
+                    {
+                        let name: String = row.get(1)?;
+                        let id: String = row.get(2)?;
+                        if add_warning(path, format!("{name} ({id})"), other.checkout.clone()) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = scan {
+            // The progress handler interrupts SQLite at the same deadline as the loops.
+            // Keep warnings from rows we already matched in either case.
+            if error.sqlite_error_code() != Some(rusqlite::ErrorCode::OperationInterrupted) {
+                return Err(error.into());
+            }
         }
         Ok(warnings)
     }

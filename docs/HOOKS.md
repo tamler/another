@@ -102,6 +102,7 @@ independent lifetime.
 
 Sibling checkout warnings appear in the PreToolUse notice and include the
 holder, checkout and machine when known. The lookup is local and best effort.
+Like cross-machine warnings, the hook checks each edit independently and can repeat the same warning on later edits.
 See [Holds and checkouts](HOLDS.md#holds-and-checkouts).
 
 ## Check it live

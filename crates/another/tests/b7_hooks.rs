@@ -195,6 +195,16 @@ fn checkout_edit(
     session: &str,
     call: &str,
 ) -> anyhow::Result<String> {
+    edit_file(f, dir, session, call, "file.md")
+}
+
+fn edit_file(
+    f: &Fixture,
+    dir: &std::path::Path,
+    session: &str,
+    call: &str,
+    file: &str,
+) -> anyhow::Result<String> {
     hooks::run(
         &f.store,
         &f.env,
@@ -203,7 +213,7 @@ fn checkout_edit(
         HookInput::parse(
             &json!({"cwd":dir, "session_id":session, "tool_use_id":call,
             "hook_event_name":"PreToolUse", "tool_name":"Write",
-            "tool_input":{"file_path":"file.md"}})
+            "tool_input":{"file_path":file}})
             .to_string(),
         ),
     )
@@ -315,33 +325,100 @@ fn another_clone_warns_without_blocking() {
 }
 
 #[test]
+fn same_session_editing_the_same_path_in_two_worktrees_gets_no_warning() {
+    let f = Fixture::new();
+    let (main, sibling) = repositories(&f, "worktree");
+    assert!(checkout_edit(&f, &main, "editor", "first")
+        .unwrap()
+        .is_empty());
+    assert!(checkout_edit(&f, &sibling, "editor", "second")
+        .unwrap()
+        .is_empty());
+}
+
+fn hold_paths(f: &Fixture, project: &std::path::Path, paths: &[&str], exclusive: bool) {
+    let store = f.store.clone().unguarded_repair();
+    let project = project.to_str().unwrap().to_string();
+    let agent = store
+        .register_agent(RegisterAgent {
+            name: "glob-holder".into(),
+            program: Program::Claude,
+            project: Some(project.clone()),
+            model: None,
+            description: None,
+        })
+        .unwrap();
+    let report = store
+        .acquire_holds(AcquireHolds {
+            agent: agent.address,
+            project,
+            paths: paths.iter().map(|path| (*path).into()).collect(),
+            exclusive,
+            ttl_seconds: None,
+            reason: None,
+            repo_wide: false,
+        })
+        .unwrap();
+    assert_eq!(report.granted.len(), paths.len());
+}
+
+#[test]
+fn sibling_holds_below_an_exact_file_target_do_not_warn() {
+    let f = Fixture::new();
+    let (main, sibling) = repositories(&f, "worktree");
+    std::fs::create_dir(main.join("foo")).unwrap();
+    std::fs::write(sibling.join("foo"), "file").unwrap();
+    hold_paths(&f, &main, &["foo/bar.rs", "foo/*.md"], true);
+    assert!(edit_file(&f, &sibling, "editor", "first", "foo")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn nested_literal_brackets_warn_only_on_the_same_path() {
+    let f = Fixture::new();
+    let (main, sibling) = repositories(&f, "worktree");
+    let nested = main.join("app/[id]");
+    std::fs::create_dir_all(&nested).unwrap();
+    hold_paths(&f, &nested, &["f.md"], true);
+    let reply = edit_file(&f, &sibling, "editor", "matching", "app/[id]/f.md").unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert!(
+        reply["hookSpecificOutput"]["permissionDecision"].is_null(),
+        "{reply}"
+    );
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("warning: \"app/[id]/f.md\""), "{context}");
+    assert!(edit_file(&f, &sibling, "editor", "different", "app/i/f.md")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn default_local_node_name_is_omitted_from_each_edit_warning() {
+    let f = Fixture::new();
+    assert_eq!(f.store.node().unwrap().display_name, "local");
+    let (main, sibling) = repositories(&f, "worktree");
+    checkout_edit(&f, &main, "holder", "first").unwrap();
+    for call in ["second", "third"] {
+        let reply = checkout_edit(&f, &sibling, "editor", call).unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let context = reply["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains("warning: \"file.md\""), "{context}");
+        assert!(!context.contains(" on machine "), "{context}");
+    }
+}
+
+#[test]
 fn sibling_exclusive_glob_warns_and_shared_glob_stays_quiet() {
     for exclusive in [true, false] {
         let f = Fixture::new();
         let (main, sibling) = repositories(&f, "worktree");
-        let store = f.store.clone().unguarded_repair();
-        let project = main.to_str().unwrap().to_string();
-        let agent = store
-            .register_agent(RegisterAgent {
-                name: "glob-holder".into(),
-                program: Program::Claude,
-                project: Some(project.clone()),
-                model: None,
-                description: None,
-            })
-            .unwrap();
-        let report = store
-            .acquire_holds(AcquireHolds {
-                agent: agent.address,
-                project,
-                paths: vec!["*.md".into(), "file.*".into()],
-                exclusive,
-                ttl_seconds: None,
-                reason: None,
-                repo_wide: false,
-            })
-            .unwrap();
-        assert_eq!(report.granted.len(), 2);
+        hold_paths(&f, &main, &["*.md", "file.*"], exclusive);
         let reply = checkout_edit(&f, &sibling, "editor", "first").unwrap();
         if exclusive {
             let reply: Value = serde_json::from_str(&reply).unwrap();

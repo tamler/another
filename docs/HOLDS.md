@@ -72,11 +72,9 @@ A hold blocks only inside the checkout it was taken in. A checkout is one workin
 - for a file outside git, the registered project directory that contains it;
 - a file in neither is not held.
 
-A hold can block an edit when the file's checkout is the hold's checkout and the hold's pattern, read from the top of that checkout, matches the file's path from there. After admitting an edit, the native hook checks for matching live exclusive holds from this node in other checkouts of the same repository. It warns with the holder's name, checkout and local node name when set. A failed or timed-out warning lookup leaves the edit admitted. The warning lookup is specific to the edit hook.
+A hold can block an edit when the file's checkout is the hold's checkout and the hold's pattern, read from the top of that checkout, matches the file's path from there. After admitting an edit, the native hook checks for matching live exclusive holds from other actors on this node in other checkouts of the same repository. It warns with the holder's name, checkout and local node name when set. A failed or timed-out warning lookup leaves the edit admitted. If the lookup runs out of time, the hook reports the matches it already found.
 
 `another holds` lists holds with their projects and marks holds taken in another checkout than the one the command is run in:
-
-The explicit operator repair hook compares resolved paths to recognize a checkout, then keeps its registered project spelling as the hold key. If both a symlink spelling and its resolved path are registered, it prefers the resolved-path row used by earlier repair versions. This avoids creating another project just because the filesystem reports a different spelling. A checkout it registers for the first time is stored under its resolved path, the way `project ensure` and `agent register --project` store it, so a session started through a symlink and an agent registered through it name one project.
 
 ```text
 exclusive codex@w1         w1:src/a.rs  until 2026-11-17T13:00:30.288Z  (editing (taken by the edit hook))  [01M7MQSGWGDZMF8TB8BGYKW8QZ]
@@ -88,7 +86,7 @@ A marked hold is not a reason to leave a file alone in your own checkout. With `
 
 | Case | Result |
 |---|---|
-| The main checkout and a linked worktree, beside it or inside it (`.claude/worktrees/x`) | Two checkouts. No hold of one applies to a file of the other, also not `**` with `--repo-wide`. |
+| The main checkout and a linked worktree, beside it or inside it (`.claude/worktrees/x`) | Two checkouts. Holds, including `**` with `--repo-wide`, block only inside their own checkout. The edit hook can warn about matches in the other checkout. |
 | Two clones, on any branches, also the same branch | Two checkouts. |
 | A submodule or a nested repository | Its own checkout. An outer hold does not apply inside it. |
 | A project registered at a subdirectory of a checkout | The same checkout as the top-level project. Paths are compared from the checkout's top, so a hold on `api/**` in a project at `src` overlaps `src/api/x.rs` in the top-level project. A literal hold keeps each directory name on that path literal, so `f.md` in a project at `app/[id]` does not overlap `app/i`. A pattern written as a glob is joined in front of the directory name as spelled, so `*.md` there is the same pattern as `app/[id]/*.md` and still uses the character class. |
@@ -99,6 +97,8 @@ A marked hold is not a reason to leave a file alone in your own checkout. With `
 | `git init` in a directory Another first saw outside git | Still treated as outside git. It matters only for a project registered at a subdirectory. |
 
 The checkout is found from files, without running git, and kept in a node-local cache that is filled the first time a project is used. Holds on other machines are still matched by project name and reported as warnings, never conflicts (D26).
+
+The explicit operator repair hook compares resolved paths to recognize a checkout, then keeps its registered project spelling as the hold key. If both a symlink spelling and its resolved path are registered, it prefers the resolved-path row used by earlier repair versions. This avoids creating another project just because the filesystem reports a different spelling. A checkout it registers for the first time is stored under its resolved path, the way `project ensure` and `agent register --project` store it, so a session started through a symlink and an agent registered through it name one project.
 
 Nested registered directories outside git are related even when they are not the same checkout. If a shared notes folder is one project and a subfolder of it is registered as another, which happens when sessions start in both, holds in the two projects are compared as paths from the outer folder, so `sub/notes.md` held in the outer project stops an edit of `notes.md` in the inner one, and the other way round. Folders that only share a name prefix (`work/a` and `work/ab`) are not nested. A subfolder name with glob characters (`app/[id]`) is taken literally.
 
