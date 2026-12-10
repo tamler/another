@@ -125,10 +125,10 @@ The count of 8 includes the read and the ack from steps 3 and 4; the highlights 
 
 ## Delivery and visibility
 
-- For automatic notices, the hooks announce messages at session start, at prompts, and after a tool call ([HOOKS.md](HOOKS.md)); `another wake` nudges an idle terminal ([WAKE.md](WAKE.md)).
+- Routine hooks print no inbox digest. Agents read messages through private adapter stdio or a native inbox set up for Claude Code or Codex ([HOOKS.md](HOOKS.md)). `another wake` can nudge an idle terminal with a configured transport ([WAKE.md](WAKE.md)).
 - Read and ack state is per recipient. One agent's ack says nothing about another recipient of the same message.
 - An ack is receipt. If the message asks for work, send it with `--request` so an agent can claim it and become its owner ([REQUESTS.md](REQUESTS.md)).
-- Bodies stay in the local database. They are left out of the digest and the activity feed, but anyone with access to `ANOTHER_HOME` can read them.
+- Bodies stay in the local database. They are left out of wake summaries and the activity feed, but anyone with access to `ANOTHER_HOME` can read them.
 
 MCP clients do the same through `send_message` (with `reply_to` for a reply), `fetch_inbox`, `acknowledge`, and `threads`.
 

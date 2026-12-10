@@ -39,7 +39,7 @@ Keeping agents busy is not the goal. An agent that is busy on work nobody agreed
 - Teams, shared multi-user hosting, or a hosted service.
 - Topologies other than hub and spoke between machines one person owns. No mesh.
 - A plugin platform. Integration is the MCP tools, the CLI and the transport adapter interface.
-- An adapter for every terminal multiplexer. Herdr and Rex are maintained; anything else uses the generic command adapter.
+- An adapter for every terminal multiplexer. Herdr is built in. Other multiplexers use a configured command adapter.
 - Turning holds into locks. A hold is an expiring, recorded claim; a separate checkout is the real boundary.
 - Killing processes automatically. Reaping stays a human decision on the owning machine.
 - End-to-end encrypted relay, a TUI, an A2A bridge, telemetry or a paid tier.

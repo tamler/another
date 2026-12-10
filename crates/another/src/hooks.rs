@@ -129,7 +129,7 @@ fn codex_status(event: HookEvent) -> &'static str {
         HookEvent::ChildStart => "Another: registering this child",
         HookEvent::Prompt => "Another: recording actor presence",
         HookEvent::PostTool => "Another: recording the tool outcome",
-        HookEvent::Idle => "Another: checking for new mail",
+        HookEvent::Idle => "Another: checking for new messages",
         HookEvent::PreEdit => "Another: checking file holds before an edit",
         HookEvent::SessionEnd => "Another: closing this session",
     }

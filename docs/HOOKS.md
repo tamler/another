@@ -177,7 +177,7 @@ that are new to this actor and puts them in the harness's own hook output.
 
 - **Only new messages.** A message is claimed once, by whichever channel (hook, wake)
   reaches it first, and is never injected again. Claiming marks it announced. It
-  does not mark it read or acknowledged: the agent does that with `another inbox`.
+  does not mark it read or acknowledged: the agent does that with `another ack MESSAGE_ID`.
 - **Short.** One line per message, `sender: subject`, at most 5 messages and 600
   characters in all. What does not fit is counted: `N more: another inbox`. Bodies
   are never injected. The line says the text was written by the sender.

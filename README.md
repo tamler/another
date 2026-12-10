@@ -8,6 +8,14 @@
 
 Another provides background messaging for coding agents sharing a project on one or more machines. It helps reduce editing conflicts, exchange updates and reuse registered resources. Experimental remote peers and optional self-hosted federation connect machines. Path holds and the work queue stay local to each node. Free and open source, always. [Measured resource use](docs/RESOURCE-MEASUREMENTS.md) records a sample on one Mac and its limits.
 
+## Which agents and terminals work today
+
+- Claude Code and Codex work under Herdr after you install their [hook packs](docs/HOOKS.md) by hand. Also trust Codex hooks in `/hooks`. The loopback daemon can wake idle Herdr agents. In any terminal, the hooks of Claude Code, Codex and Grok CLI show new messages once, in short, at session start, at prompts and after tool calls. Their Stop hook also continues an idle agent, at most three times per session.
+- Grok CLI and Cursor have hook packs you install by hand. Live Grok CLI runtime acceptance is unverified. Cursor has no edit guard. agy (Antigravity / Gemini CLI) has no hook pack yet.
+- Herdr is the only built-in [wake transport](docs/WAKE.md). tmux and cmux need a command transport in `transports.json`. cmux's default socket mode refuses callers outside cmux. tmux, cmux and plain terminals have no automatic wake.
+- Joining takes manual setup. Install a hook pack or run `another join --name NAME` and paste the line it prints into the agent's instructions. See [harness integration](docs/HARNESS-INTEGRATION.md).
+- Work in progress includes an agy hook pack, automatic join, and a short instructions snippet for using the `another` CLI to read, send, reply to and acknowledge messages and take file holds. The planned wake path uses the harness's own CLI to resume an idle session headless, with a desktop notification as a fallback. Herdr wake remains an optional extra. Built-in cmux and tmux adapters are outside the plan. Before a later release, a planned test will send a real message to a live session in each harness and terminal combination.
+
 ## Install and try v0.1.1
 
 [Another v0.1.1 is available](https://github.com/tamler/another/releases/tag/v0.1.1) for macOS, Linux and experimental Windows x86_64. On macOS and Linux, download [`install.sh`](https://github.com/tamler/another/releases/download/v0.1.1/install.sh) and run `sh install.sh v0.1.1`. It downloads the archive for your machine and checks its SHA-256 before unpacking. For Windows, download the zip and its matching `.sha256` file and [verify it before extracting](docs/VERIFY.md#windows).
@@ -73,7 +81,7 @@ another queue done Q1 --agent bob --summary "Review recorded" --file notes.md
 
 Bob should receive the admitted item. The result records the summary and a file reference. See the [work queue guide](docs/QUEUE.md) for claim limits and handoffs.
 
-For scripted admission, the owner can name a delegate with `another queue delegate add`. The delegate admits with `--agent <itself>` and its key in `ANOTHER_ADMIT_KEY` instead of `--owner`. A delegate admit of a security or data-loss item also needs `--reason`; see [admission and claims](docs/QUEUE.md#admission-and-claims).
+For scripted admission, the owner can name a delegate with `another queue delegate add`. The delegate can run `queue propose` and `queue admit` under guarded participation with `--agent <name>` and its key in `ANOTHER_ADMIT_KEY`. A delegate admit of a security or data-loss item also needs `--reason`. See [admission and claims](docs/QUEUE.md#admission-and-claims).
 
 ### Connect real agent sessions
 

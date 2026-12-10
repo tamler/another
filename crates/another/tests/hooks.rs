@@ -1135,7 +1135,7 @@ fn install_and_uninstall_clean_up_pre_rename_hooks() {
 }
 
 const CODEX_LABELS: [(&str, &str); 8] = [
-    ("Stop", "Another: checking for new mail"),
+    ("Stop", "Another: checking for new messages"),
     ("SessionStart", "Another: registering this session"),
     ("UserPromptSubmit", "Another: recording actor presence"),
     ("PostToolUse", "Another: recording the tool outcome"),

@@ -15,9 +15,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_clock(Clock::System)
+    }
+
+    fn with_clock(clock: Clock) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("state");
-        let store = Store::open_with_clock(&home, Clock::System).unwrap();
+        let store = Store::open_with_clock(&home, clock).unwrap();
         let env = HookEnv {
             home: dir.path().join("user"),
             another_home: home,
@@ -106,7 +110,7 @@ fn new_mail_is_injected_once_at_prompt_for_each_harness() {
         );
         let who = f.recipient();
         let quiet = f.event(client, HookEvent::Prompt, payload(client, "s1"));
-        assert!(!quiet.contains("new mail"), "{client:?}: {quiet}");
+        assert!(!quiet.contains("new messages"), "{client:?}: {quiet}");
         f.send(&who, "deploy window moved");
         let first = f.event(client, HookEvent::Prompt, payload(client, "s1"));
         assert!(first.contains("deploy window moved"), "{client:?}: {first}");
@@ -385,6 +389,28 @@ fn two_agents_answering_each_other_stop_after_the_continue_cap() {
     let cap = another_core::MAX_STOP_CONTINUES;
     assert!(blocks.iter().all(|b| *b <= cap), "{blocks:?}");
     assert!(blocks.contains(&cap), "{blocks:?}");
+}
+
+#[test]
+fn the_stop_cap_holds_on_a_frozen_clock() {
+    let (clock, _handle) = Clock::manual(1_800_000_000_000);
+    let f = Fixture::with_clock(clock);
+    let client = Client::Claude;
+    f.event(client, HookEvent::SessionStart, payload(client, "s1"));
+    let who = f.recipient();
+    let mut blocks = 0;
+    for n in 0..6 {
+        f.send(&who, &format!("msg {n}"));
+        let out = f.event(
+            client,
+            HookEvent::Idle,
+            with(payload(client, "s1"), json!({"stop_hook_active":false})),
+        );
+        if !out.is_empty() {
+            blocks += 1;
+        }
+    }
+    assert_eq!(blocks, another_core::MAX_STOP_CONTINUES);
 }
 
 #[test]

@@ -6,10 +6,10 @@ Current participating policy: contract-minted actors authorize actions; names an
 
 - sweeps expired holds and overdue requests every 30 seconds, and releases legacy repair queue claims with no sign of life for the historical grace period (`another queue grace`). Participating queue claims need no sweep: they end at their lease deadline or at session end ([QUEUE.md](QUEUE.md#release-expiry-and-results));
 - asks each transport in use (Herdr) what it can see every 30 seconds, and records it per agent session ("The sweep", below);
-- wakes an idle agent session when a message is waiting and no hook has announced it ("Waking idle agents", below);
+- wakes an idle agent session when a message is waiting and no channel has announced it ("Waking idle agents", below);
 - every 10 minutes, drops session rows and captured wake targets that have aged out.
 
-Waking through a transport is a core part of Another, and hooks are the fallback everywhere (D84). Hooks work without the daemon: holds still expire when the next command looks at them, and a message still reaches a session at its next tool call or prompt. Without the daemon an idle agent is not woken, no session is checked, and `another transport status` says so.
+Waking through a transport is a core part of Another, and hooks are the fallback everywhere (D84). Hooks work without the daemon: holds still expire when the next command looks at them, and agents can still read messages through their own inbox channels. Without the daemon an idle agent is not woken automatically, no session is checked, and `another transport status` says so.
 
 On every supported platform, `another daemon status` reports `healthy` only when a successful `/health` response names the same `node_id` as the current home's database, opened read-only. Another node, a missing node id, malformed JSON or an unreadable database reports `healthy no`, with a detail. A failed connection reports that `/health` could not be reached; a non-numeric or non-loopback bind reports that the address was not checked. The check contacts only a numeric loopback address, follows no redirects and reads at most 16 KiB. `another doctor` checks launchd on macOS and the systemd user unit on Linux, reading the installed definition's `ANOTHER_HOME` on both platforms to flag another home, and reusing its server check's result without another network call. Doctor warns when a response names a different node, but still accepts a successful response with no readable node id or no local database identity; its `healthy` row does not guarantee identity in those cases.
 
@@ -126,16 +126,16 @@ The sweep writes no event in steady state, whatever the agents do.
 
 ## Waking idle agents
 
-Messages reach a working agent through its `post-tool` hook at the next tool call ([HOOKS.md](HOOKS.md)). An agent sitting at its prompt makes no tool calls, so the daemon wakes it instead:
+Agents read messages through their own inbox channels. Routine hooks print no inbox digest ([HOOKS.md](HOOKS.md)). The loopback daemon can nudge an idle Herdr session:
 
 1. Every 2 seconds (`--wake-secs`) it looks, for each agent with a session row, for unread messages that no channel has announced yet. A pass with nothing new starts no process.
 2. The daemon waits 2 seconds after a message arrives, so a burst of messages becomes one wake.
-3. It picks the agent's session to wake: the `idle` one (Herdr's `idle` or `done`) whose hooks ran last, even while a sibling session of the same agent is working. Sessions that are stopped after a wake that did not start work, were woken less than 60 seconds ago, or are in any other state are left out. If no session remains and one is `working`, the message is left to that session's `post-tool` hook and the daemon looks again in 5 seconds. A session that vanished or cannot be asked is the sweep's business alone.
+3. It picks the agent's session to wake: the `idle` one (Herdr's `idle` or `done`) whose hooks ran last, even while a sibling session of the same agent is working. Sessions that are stopped after a wake that did not start work, were woken less than 60 seconds ago, or are in any other state are left out. If no session remains and one is `working`, the message stays available in the inbox and the daemon looks again in 5 seconds. A session that vanished or cannot be asked is the sweep's business alone.
 4. It asks Herdr about that pane now with `herdr agent get <pane>`, and goes on only if the answer is `idle` and identifies the session. Any other answer is written nowhere, and that session is not asked again for 30 seconds.
-5. Only after Herdr has answered, and in one transaction, it reads the session's row again, reserves it for this wake and claims the message. A hook that announced the message meanwhile wins and no prompt is sent. A stop or a wake that another pass recorded meanwhile is seen, so two passes that overlap (two daemons on one home, or `another wake --all` beside the daemon) do not both type into one pane.
+5. Only after Herdr has answered, and in one transaction, it reads the session's row again, reserves it for this wake and claims the message. If another delivery path already claimed the message, no prompt is sent. A stop or a wake that another pass recorded meanwhile is seen, so two passes that overlap (two daemons on one home, or `another wake --all` beside the daemon) do not both type into one pane.
 6. It runs `herdr agent prompt` and records the outcome as a `transport.wake` event and on the session row, in one transaction with the claim.
 
-A wake has seven possible outcomes ([WAKE.md](WAKE.md#what-a-wake-can-end-as)). `started` and `unconfirmed` keep the claim. Every other outcome gives the claim back, so the hooks announce the message at the agent's next turn. A wake that was delivered but did not start work (`not_started`), or whose answer could not be read (`unknown`), is a recorded failure and **stops** that session: a line that was or may have been typed is never typed again by the daemon. A session that could not be reached at all (`undelivered`) is tried once a minute, and after three in a row once per 10 minutes.
+A wake has seven possible outcomes ([WAKE.md](WAKE.md#what-a-wake-can-end-as)). `started` and `unconfirmed` keep the claim. Every other outcome releases the announcement claim, making the unread message eligible for another announcement or wake. Keeping or releasing the claim leaves inbox access unchanged. A wake that was delivered but did not start work (`not_started`), or whose answer could not be read (`unknown`), is a recorded failure and **stops** that session: a line that was or may have been typed is never typed again by the daemon. A session that could not be reached at all (`undelivered`) is tried once a minute, and after three in a row once per 10 minutes.
 
 The gap after a wake is 60 seconds per session, not per agent name: after a claim was given back, another idle session of the same agent may be woken for the same message inside that minute, so one message is typed at most once per session.
 
@@ -161,7 +161,11 @@ Like the sweep and the wake, alerts run only on a loopback server without `--aut
 
 ## Session rows and wake targets
 
-A hook that runs inside Herdr (`$HERDR_PANE_ID`), or inside a command transport (the variable its `capture_env` names, such as `$TMUX_PANE`), gives its session a row; the session-end hook deletes it. When multiplexers are nested, the transport whose name is `$TERM_PROGRAM` wins, else Herdr, else the first in the order `transports.json` lists them. A hook no longer stores a pane as the agent's wake target. To drop what sessions that never ended cleanly left behind:
+In explicit legacy repair, a hook that runs inside Herdr (`$HERDR_PANE_ID`), or inside a command transport (the variable its `capture_env` names, such as `$TMUX_PANE`), gives its session a row; the session-end hook deletes it. When multiplexers are nested, the transport whose name is `$TERM_PROGRAM` wins, else Herdr, else the first in the order `transports.json` lists them. A hook no longer stores a pane as the agent's wake target.
+
+For participating actors in Herdr, installed native hooks bind a root-session row only when that actor has an active [`wake` alert subscription](ALERTS.md#local-delivery).
+
+To drop what sessions that never ended cleanly left behind:
 
 ```bash
 another wake prune --dry-run
@@ -191,7 +195,7 @@ An event id that is not in this node's log is refused with `unknown event id "<i
 |---|---|
 | Edits stopped by a hold, and distinct collisions (agent, holder, path) | `hold.blocked` events, written by the edit guard with both identities, the paths and the projects |
 | Holds taken by the edit hook | `hold.acquired` events marked `auto` |
-| Mid-task notices, notices at a prompt | `push.notified` events, with the message ids announced |
+| Legacy repair notices after a tool call or at a prompt | `push.notified` events, with the message ids announced |
 | Herdr wakes sent and failed | `transport.wake` events written by the daemon, with the agent, session, pane, outcome and message ids. Outcome `started` counts as sent; `not_started`, `undelivered` and `unknown` count as failed; the other outcomes count as neither. Wakes by hand and by `another wake --all` are not counted. `push.woke` events from earlier builds still count. |
 | Messages pushed, and how many were then read, acknowledged or answered | Pushed message ids, checked against later reads, acknowledgements and replies by the same agent |
 | Requests created, claimed and completed | `request.*` events |

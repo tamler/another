@@ -744,7 +744,7 @@ impl Store {
         })
     }
 
-    /// New mail for a hook to show an actor, oldest first. In one transaction it picks at
+    /// New messages for a hook to show an actor, oldest first. In one transaction it picks at
     /// most `limit` unread deliveries that no channel has announced and marks them
     /// announced for `channel` (`session_start`, `prompt`, `post_tool` or `stop`), so the
     /// same message is never injected twice. It never marks anything read or acknowledged:
@@ -771,8 +771,10 @@ impl Store {
                 [&actor.actor_id],
                 |r| r.get::<_, bool>(0),
             )?;
+            let spent = channel == "stop"
+                && stop_continues_used(&snapshot, &actor.actor_id)? >= MAX_STOP_CONTINUES;
             snapshot.commit()?;
-            Ok(any)
+            Ok(any && !spent)
         })?;
         if !any {
             return Ok(ActorNewMail {
@@ -789,16 +791,8 @@ impl Store {
             // Two agents that answer each other must not keep each other running: a
             // session gets a limited number of Stop continuations. Its mail still shows
             // at the next session start, prompt or tool call.
-            if channel == "stop" {
-                let used: u32 = tx.query_row(
-                    "SELECT COUNT(DISTINCT announced_at) FROM announcements
-                     WHERE agent_id = ?1 AND channel = 'stop' AND duplicate_of IS NULL",
-                    [&actor.actor_id],
-                    |r| r.get(0),
-                )?;
-                if used >= MAX_STOP_CONTINUES {
-                    return Ok(empty);
-                }
+            if channel == "stop" && stop_continues_used(tx, &actor.actor_id)? >= MAX_STOP_CONTINUES {
+                return Ok(empty);
             }
             let candidates: Vec<String> = {
                 let mut stmt = tx.prepare(
@@ -1109,4 +1103,17 @@ fn thread_participants(conn: &Connection, thread_id: &str) -> Result<Vec<String>
         ))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Stop continuations already used by a session: one `push.notified` event on channel
+/// `stop` is written per continuation that showed messages. Suppressed claims (closed
+/// holds, repeats) write none, and the count does not depend on timestamps.
+fn stop_continues_used(conn: &rusqlite::Connection, actor_id: &str) -> Result<u32> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE kind = 'push.notified'
+           AND json_extract(payload, '$.agent_id') = ?1
+           AND json_extract(payload, '$.channel') = 'stop'",
+        [actor_id],
+        |r| r.get(0),
+    )?)
 }
