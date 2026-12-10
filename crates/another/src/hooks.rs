@@ -1,7 +1,8 @@
 //! Native hook installation and fail-closed participating edit admission.
 //! Private adapter grants bind native sessions to contract-minted actors.
 //! Presence never renews files. Only exact admitted edit operations do so.
-//! Routine events are quiet except conflicts and one idle reminder.
+//! Routine events are quiet except conflicts and new mail, which session start, prompt,
+//! post-tool and stop hooks show once, short.
 //! Legacy digest helpers are available only through explicit operator repair.
 
 use std::io::{IsTerminal, Read};
@@ -136,6 +137,7 @@ impl Client {
                     spec("SubagentStart", HookEvent::ChildStart, 5, None),
                     spec("UserPromptSubmit", HookEvent::Prompt, 5, None),
                     spec("SessionEnd", HookEvent::SessionEnd, 3, None),
+                    spec("Stop", HookEvent::Idle, 5, None),
                     spec("PostToolUse", HookEvent::PostTool, 5, None),
                     spec("PostToolUseFailure", HookEvent::PostTool, 5, None),
                     spec("PreToolUse", HookEvent::PreEdit, 5, None),
@@ -162,9 +164,9 @@ fn codex_status(event: HookEvent) -> &'static str {
         HookEvent::ChildStart => "Another: registering this child",
         HookEvent::Prompt => "Another: recording actor presence",
         HookEvent::PostTool => "Another: recording the tool outcome",
+        HookEvent::Idle => "Another: checking for new messages",
         HookEvent::PreEdit => "Another: checking file holds before an edit",
         HookEvent::SessionEnd => "Another: closing this session",
-        HookEvent::Idle => "Another: checking unread mail",
     }
 }
 
@@ -196,6 +198,7 @@ pub enum HookEvent {
     ChildStart,
     Prompt,
     SessionEnd,
+    /// The agent is about to stop (the harness's Stop event): continue with new messages.
     Idle,
     /// After each tool call: mention mail that arrived mid-task.
     PostTool,
@@ -230,6 +233,8 @@ impl HookEvent {
             // Runs on every tool call: even a fully locked database must cost under ~100 ms.
             HookEvent::PostTool => Duration::from_millis(50),
             HookEvent::PreEdit => PRE_EDIT_LOCK_WAIT,
+            // Fails open well inside the harness's 5 second hook timeout.
+            HookEvent::Idle => Duration::from_secs(2),
             _ => Duration::from_secs(5),
         }
     }
@@ -1571,7 +1576,7 @@ fn quoted(text: &str) -> String {
 /// written the row. When every character is one of `[A-Za-z0-9._@-]` it is printed bare,
 /// cut at `max` characters. Otherwise it is printed as [`quoted_to`] prints a subject,
 /// with the same bound, so it cannot end its item or stand as a line of Another's.
-fn shown_value(value: &str, max: usize) -> String {
+pub(crate) fn shown_value(value: &str, max: usize) -> String {
     match plain_address(value) {
         Some(plain) => another_core::display_line(plain, max),
         None => quoted_to(value, max),
@@ -2806,7 +2811,7 @@ mod tests {
                 { "command": "notify.sh" },
             ] }],
             // Not an event Another manages, so not inspected (as in `install_into`).
-            "Stop": [{ "hooks": [
+            "PreCompact": [{ "hooks": [
                 { "command": "'/y/hooks/another-hook.sh' prompt --client claude" },
             ] }],
         } });

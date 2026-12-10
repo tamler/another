@@ -169,6 +169,22 @@ pub struct ActorInbox {
     pub messages: Vec<InboxItem>,
 }
 
+/// One message a hook announced: sender and subject only, never the body.
+#[derive(Debug, Clone, Serialize)]
+pub struct NewMail {
+    pub message_id: String,
+    pub from: String,
+    pub subject: String,
+    pub importance: Importance,
+}
+
+/// What [`Store::take_actor_new_mail`] claimed, and how many new messages wait beyond it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ActorNewMail {
+    pub items: Vec<NewMail>,
+    pub more: u32,
+}
+
 const MAX_ACTOR_INBOX_MESSAGES: u32 = 100;
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -643,6 +659,9 @@ pub(crate) fn inbox_page(
     })
 }
 
+/// Most times a Stop hook may continue one session with new mail.
+pub const MAX_STOP_CONTINUES: u32 = 3;
+
 impl Store {
     pub(crate) fn deliver_inbox_alert(
         &self,
@@ -741,6 +760,116 @@ impl Store {
                     request: None,
                 },
             )
+        })
+    }
+
+    /// New messages for a hook to show an actor, oldest first. In one transaction it picks at
+    /// most `limit` unread deliveries that no channel has announced and marks them
+    /// announced for `channel` (`session_start`, `prompt`, `post_tool` or `stop`), so the
+    /// same message is never injected twice. It never marks anything read or acknowledged:
+    /// the agent does that. `more` counts new messages left for a later call. The proof is
+    /// checked first, so a forged, stale or closed one is refused even when no mail waits.
+    /// The `stop` channel works at most [`MAX_STOP_CONTINUES`] times per session.
+    pub fn take_actor_new_mail(
+        &self,
+        proof: &ActorProof,
+        channel: &str,
+        client: Option<&str>,
+        limit: u32,
+    ) -> Result<ActorNewMail> {
+        // No unread unannounced mail is the common case: do not take the write lock for
+        // it. The proof is checked first, so a wrong proof never learns whether mail waits.
+        let any = self.read(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let actor = crate::actor_leases::actor_for_read(&snapshot, proof, self.now())?;
+            let any = snapshot.query_row(
+                "SELECT EXISTS (SELECT 1 FROM deliveries d
+                 WHERE d.agent_id = ?1 AND d.read_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM announcements a
+                                   WHERE a.agent_id = d.agent_id AND a.message_id = d.message_id))",
+                [&actor.actor_id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            let spent = any
+                && channel == "stop"
+                && stop_continues_used(&snapshot, &actor.actor_id)? >= MAX_STOP_CONTINUES;
+            snapshot.commit()?;
+            Ok(any && !spent)
+        })?;
+        if !any {
+            return Ok(ActorNewMail {
+                items: Vec::new(),
+                more: 0,
+            });
+        }
+        self.write(|tx| {
+            let actor = crate::actor_leases::actor_for_read(tx, proof, tx.now)?;
+            let empty = ActorNewMail {
+                items: Vec::new(),
+                more: 0,
+            };
+            // Two agents that answer each other must not keep each other running: a
+            // session gets a limited number of Stop continuations. Its mail still shows
+            // at the next session start, prompt or tool call.
+            if channel == "stop" && stop_continues_used(tx, &actor.actor_id)? >= MAX_STOP_CONTINUES {
+                return Ok(empty);
+            }
+            let candidates: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT d.message_id FROM deliveries d
+                     WHERE d.agent_id = ?1 AND d.read_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM announcements a
+                                       WHERE a.agent_id = d.agent_id AND a.message_id = d.message_id)
+                     ORDER BY d.rowid ASC LIMIT 200",
+                )?;
+                let rows = stmt.query_map([&actor.actor_id], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            if candidates.is_empty() {
+                return Ok(empty);
+            }
+            let me = AgentRef {
+                id: actor.actor_id.clone(),
+                address: actor.name.clone(),
+                node_id: tx.node_id.to_string(),
+            };
+            // Suppressed rows (closed holds, repeats) must not use up the slice: go on
+            // until `limit` are claimed or the candidates run out.
+            let limit = limit as usize;
+            let mut claimed: Vec<String> = Vec::new();
+            let mut at = 0;
+            while claimed.len() < limit && at < candidates.len() {
+                let end = (at + (limit - claimed.len())).min(candidates.len());
+                claimed.extend(crate::stats::claim_announcements_quiet(
+                    tx,
+                    &me,
+                    &candidates[at..end],
+                    channel,
+                )?);
+                at = end;
+            }
+            crate::stats::emit_notified(tx, &me, &claimed, channel, client)?;
+            let mut items = Vec::new();
+            for id in &claimed {
+                let message = load_message(tx, id)?;
+                items.push(NewMail {
+                    message_id: message.message_id,
+                    from: message.from,
+                    subject: message.subject,
+                    importance: message.importance,
+                });
+            }
+            Ok(ActorNewMail {
+                items,
+                more: tx.query_row(
+                    "SELECT COUNT(*) FROM deliveries d
+                     WHERE d.agent_id = ?1 AND d.read_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM announcements a
+                                       WHERE a.agent_id = d.agent_id AND a.message_id = d.message_id)",
+                    [&actor.actor_id],
+                    |r| r.get::<_, u32>(0),
+                )?,
+            })
         })
     }
 
@@ -1024,4 +1153,17 @@ fn thread_participants(conn: &Connection, thread_id: &str) -> Result<Vec<String>
         ))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Stop continuations already used by a session: one `push.notified` event on channel
+/// `stop` is written per continuation that showed messages. Suppressed claims (closed
+/// holds, repeats) write none, and the count does not depend on timestamps.
+fn stop_continues_used(conn: &rusqlite::Connection, actor_id: &str) -> Result<u32> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE kind = 'push.notified'
+           AND json_extract(payload, '$.agent_id') = ?1
+           AND json_extract(payload, '$.channel') = 'stop'",
+        [actor_id],
+        |r| r.get(0),
+    )?)
 }

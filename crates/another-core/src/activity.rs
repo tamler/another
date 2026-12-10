@@ -443,6 +443,8 @@ pub(crate) fn item(conn: &Connection, row: EventRow) -> Result<ActivityItem> {
                 .map_or(0, Vec::len);
             let when = if s("channel") == "post_tool" {
                 "mid-task"
+            } else if s("channel") == "stop" {
+                "when it went idle"
             } else {
                 "at a prompt"
             };

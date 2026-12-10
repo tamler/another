@@ -316,6 +316,30 @@ fn shell(tool: &str) -> bool {
     )
 }
 
+/// The harness's Stop event: block the stop once for new mail so the agent carries on
+/// with it. Never blocks when the harness says a Stop hook already kept it going, so a
+/// message can cause at most one continuation (it is also claimed once). Fails open.
+fn idle(store: &Store, client: Client, registered: &RegisteredActor, input: &HookInput) -> String {
+    let active = ["stop_hook_active", "stopHookActive"]
+        .iter()
+        .any(|key| input.raw.get(*key).and_then(Value::as_bool) == Some(true));
+    if active
+        || client == Client::Cursor
+        || registered.actor.parent_actor_id.is_some()
+        || registered.actor.closed_at.is_some()
+    {
+        return String::new();
+    }
+    crate::mail_delivery::take(
+        store,
+        &registered.proof,
+        crate::mail_delivery::Moment::Stop,
+        client.as_str(),
+    )
+    .map(|text| crate::mail_delivery::stop_block(&text))
+    .unwrap_or_default()
+}
+
 /// No implicit allow decision bypasses the client's own permission prompt.
 pub fn event(
     store: &Store,
@@ -347,6 +371,10 @@ pub fn event(
             String::new()
         });
     }
+    // agy's Stop reply stays main's `decision: stop`; its block contract is unverified.
+    if event == HookEvent::Idle && client != Client::Agy {
+        return Ok(idle(store, client, &registered, input));
+    }
     let patch = crate::native_patch::CodexPatch::parse(client, input);
     let inbox = crate::codex_inbox::ReadCall::recognize(
         store,
@@ -362,6 +390,7 @@ pub fn event(
         _ => None,
     };
     let mut mail_context = None;
+    let mut structured_reply = false;
     if event == HookEvent::PostTool {
         if let Some(call_id) = input.call_id.as_deref() {
             // Finish an admitted edit even if the operator revoked its policy or the
@@ -439,6 +468,7 @@ pub fn event(
                 };
             }
         }
+        structured_reply = mail_context.is_some();
         // Ended epochs may record late outcomes, never activity/presence.
         if registered.actor.closed_at.is_some() {
             return Ok(String::new());
@@ -514,6 +544,41 @@ pub fn event(
             }
             Err(error) => tracing::warn!(%error, "could not read hook alerts"),
             _ => {}
+        }
+    }
+    // New mail goes in through the harness's own hook output, in any terminal. A subagent
+    // never claims the session's mail, and Cursor's prompt hook can only answer
+    // `continue`, so it claims nothing there.
+    let moment = match event {
+        HookEvent::SessionStart => Some(crate::mail_delivery::Moment::SessionStart),
+        HookEvent::Prompt if client != Client::Cursor => Some(crate::mail_delivery::Moment::Prompt),
+        HookEvent::PostTool => Some(crate::mail_delivery::Moment::PostTool),
+        _ => None,
+    };
+    // A failed tool call's reply cannot carry the mail with a matching event name, so it
+    // claims none: the mail goes out on the next hook. A structured inbox or outbox reply
+    // stays as it is.
+    let failure_name = |name: &str| matches!(name, "PostToolUseFailure" | "postToolUseFailure");
+    let failed = ["hook_event_name", "event", "eventName"]
+        .iter()
+        .filter_map(|key| input.raw.get(*key).and_then(Value::as_str))
+        .any(failure_name)
+        || input
+            .raw
+            .get("postToolUseFailure")
+            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+        || std::env::var("GROK_HOOK_EVENT").is_ok_and(|name| failure_name(&name));
+    if let Some(moment) = moment.filter(|_| {
+        registered.actor.parent_actor_id.is_none()
+            && registered.actor.closed_at.is_none()
+            && !failed
+            && !structured_reply
+    }) {
+        if let Some(mail) = crate::mail_delivery::take(store, proof, moment, client.as_str()) {
+            mail_context = Some(match mail_context {
+                Some(context) => format!("{context}\n{mail}"),
+                None => mail,
+            });
         }
     }
     let setup_event = setup_event.filter(|_| mail_context.is_some());
