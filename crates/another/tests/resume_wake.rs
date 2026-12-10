@@ -692,12 +692,11 @@ fn an_alert_reservation_for_a_closed_actor_is_refused() {
     assert!(matches!(r, Reservation::Refused(_)), "{r:?}");
 }
 
+/// The probe the test below runs in a child process, so the test binary's own
+/// environment is never changed.
 #[test]
-fn the_resumed_child_inherits_no_pane_or_session_identity() {
-    std::env::set_var("HERDR_PANE_ID", "pane-x");
-    std::env::set_var("TMUX_PANE", "%9");
-    std::env::set_var("ANOTHER_AGENT", "someone");
-    std::env::set_var("CLAUDE_CODE_SESSION_ID", "other-session");
+#[ignore]
+fn env_probe() {
     let mut fx = Fx::new("env > \"$(dirname \"$0\")/env.out\"; exec sleep 2");
     fx.stamp("claude", "ended");
     fx.mail("hello");
@@ -713,4 +712,77 @@ fn the_resumed_child_inherits_no_pane_or_session_identity() {
         assert!(!env.contains(&format!("{gone}=")), "{gone} leaked: {env}");
     }
     assert!(env.contains("ANOTHER_RESUME_PARENT="));
+    let home = fx.root.join("home");
+    assert!(
+        env.lines()
+            .any(|l| l == format!("ANOTHER_HOME={}", home.display())),
+        "wrong home: {env}"
+    );
+}
+
+fn run_probe(other_home: Option<&Path>) {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--ignored", "--exact", "env_probe"])
+        .env("HERDR_PANE_ID", "pane-x")
+        .env("TMUX_PANE", "%9")
+        .env("ANOTHER_AGENT", "someone")
+        .env("CLAUDE_CODE_SESSION_ID", "other-session");
+    match other_home {
+        Some(h) => cmd.env("ANOTHER_HOME", h),
+        None => cmd.env_remove("ANOTHER_HOME"),
+    };
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn the_resumed_child_inherits_no_identity_and_gets_the_stores_home() {
+    let other = tempfile::tempdir().unwrap();
+    run_probe(None);
+    run_probe(Some(other.path()));
+}
+
+#[test]
+fn a_cancel_during_the_watch_window_still_records_the_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    script(
+        &root.join("harness"),
+        &root.join("harness.out"),
+        "exec sleep 2",
+    );
+    let mut rt = ResumeTransport::new("claude", "sess", root.to_str().unwrap());
+    rt.program = Some(root.join("harness"));
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let r = rt.wake("ended", "hi", Some(&cancel));
+    assert_eq!(r.outcome, WakeOutcome::Unconfirmed, "{r:?}");
+    assert!(rt.started_pid().is_some());
+}
+
+#[test]
+fn an_alert_never_resumes_and_notifies_once_for_a_resume_row() {
+    let fx = Fx::new("exit 0");
+    fx.stamp("claude", "ended");
+    let notifier = another::transport::resume::Notifier {
+        program: Some(fx.root.join("notify")),
+    };
+    let first = another::wake::wake_alert_with(&fx.store, "worker", "queue.proposed x", &notifier);
+    assert_eq!(first, Tri::Yes);
+    let again = another::wake::wake_alert_with(&fx.store, "worker", "queue.proposed y", &notifier);
+    assert_eq!(again, Tri::Yes);
+    // One notification, and the harness never ran.
+    assert!(fx
+        .recorded("notify.out")
+        .unwrap()
+        .join(" ")
+        .contains("queue.proposed x"));
+    assert!(fx.recorded("harness.out").is_none());
+    // An agent with no session row gets nothing.
+    let none = another::wake::wake_alert_with(&fx.store, "sender", "z", &notifier);
+    assert_eq!(none, Tri::No);
 }

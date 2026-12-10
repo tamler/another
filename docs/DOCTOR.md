@@ -14,7 +14,7 @@ ok    hooks     installed for claude, codex, grok, cursor
 ok    server    answering on 127.0.0.1:7466
 ok    daemon    one.toanother.another loaded, pid 969, healthy
 skip  peers     not checked until the database check passes
-info  transports herdr only (no transports.json, so no command transport)
+info  transports herdr and the built-in resume (no transports.json, so no command transport)
 warn  resources 2 lapsed: long_job eval-run (for 3 h), model_server ollama@11434 (for 2 d)
                 fix: another orphans
 info  listeners 3 unregistered (lsof): port 5173 node, port 8000 python3, port 11434 ollama

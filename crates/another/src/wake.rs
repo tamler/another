@@ -362,7 +362,10 @@ fn wake_row(
         Reservation::Refused(why) => return Ok(Step::Refused(format!("{} {why}", row.target))),
     };
     let result = transport.wake(&row.target, line, cancel);
-    if result.outcome == WakeOutcome::Started {
+    if matches!(
+        result.outcome,
+        WakeOutcome::Started | WakeOutcome::Unconfirmed
+    ) {
         if let Some(pid) = transport.started_pid() {
             // The run is the session's process now: no second resume beside it.
             let _ = store.mark_resume_child(&row.agent_id, &row.session_id, &row.target, pid);
@@ -523,17 +526,23 @@ fn participating(store: &Store) -> std::collections::HashSet<String> {
 }
 
 /// Deliver a native alert through the same idle-session and identity checks as mail.
-/// A Herdr row is woken through Herdr. A session outside any pane (a `resume` row) is
-/// resumed headless when its process is gone, else the owner gets one notification.
+/// A Herdr row is woken through Herdr. An alert never starts a headless resume: for an
+/// agent that has only a session outside any pane (a `resume` row), the owner gets one
+/// desktop notification per agent in a while, and the alert counts as delivered by it.
 pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
+    wake_alert_with(store, agent, line, &Notifier::default())
+}
+
+/// `wake_alert` with the notifier given (tests use a fake one).
+pub fn wake_alert_with(store: &Store, agent: &str, line: &str, notifier: &Notifier) -> Tri {
     let Ok(all) = store.transport_sessions() else {
         return Tri::No;
     };
-    let mut rows = all.clone();
-    rows.retain(|r| r.transport != resume::NAME);
-    let has_pane_row = rows
+    let rows: Vec<TransportSession> = all
         .iter()
-        .any(|r| r.agent == agent && r.hook_made() && r.state.as_deref() != Some("gone"));
+        .filter(|r| r.transport != resume::NAME)
+        .cloned()
+        .collect();
     if let Ok(row) = pick_row(
         &rows,
         agent,
@@ -557,52 +566,16 @@ pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
             _ => Tri::No,
         };
     }
-    // A session in a pane that is busy or not seen idle is not replaced by an old
-    // resume row of the same agent.
-    if has_pane_row {
+    // A session in a pane that is busy or not seen idle is not replaced by a resume row.
+    let has_pane_row = rows
+        .iter()
+        .any(|r| r.agent == agent && r.hook_made() && r.state.as_deref() != Some("gone"));
+    let has_resume_row = all
+        .iter()
+        .any(|r| r.agent == agent && r.transport == resume::NAME);
+    if has_pane_row || !has_resume_row {
         return Tri::No;
     }
-    let Ok(row) = pick_row(
-        &all,
-        agent,
-        Some(resume::NAME),
-        HERDR_WAKES_WEAK_MATCH,
-        store.now(),
-        |_| None,
-    ) else {
-        return Tri::No;
-    };
-    // Alerts come from this node's own events only: `session.ended` of a peer makes none.
-    let why = match resume_gate(store, agent, row, &all) {
-        ResumeGate::Go => {
-            let rt = ResumeTransport::new(
-                row.hook_client.as_deref().unwrap_or_default(),
-                &row.session_id,
-                row.hook_cwd.as_deref().unwrap_or(""),
-            );
-            match wake_row(
-                store,
-                &rt,
-                row,
-                &all,
-                line,
-                None,
-                HERDR_WAKES_WEAK_MATCH,
-                "alert",
-                None,
-            ) {
-                Ok(Step::Woke { result, .. }) => return result.delivered(),
-                // A closed or changed session is not resumed; the owner is told instead.
-                Ok(Step::Refused(why)) => why,
-                _ => return Tri::No,
-            }
-        }
-        ResumeGate::Wait(_) => return Tri::No,
-        ResumeGate::Notify(why) => why,
-    };
-    tracing::info!(%agent, %why, "alert not resumed; notifying");
-    // A session that may be open, or one not allowed to resume: one notification per agent
-    // (per home) in a while, never a resume.
     static LAST: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
     let now = store.now();
     let slot = format!(
@@ -618,13 +591,14 @@ pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
             .iter()
             .any(|(a, at)| *a == slot && now - at < NOTIFY_GAP_MS)
         {
-            return Tri::No;
+            // Already told in this window: not a failure to retry.
+            return Tri::Yes;
         }
         last.retain(|(a, _)| *a != slot);
         last.push((slot, now));
     }
-    Notifier::default().send(&format!("Another: alert for {agent}"), line, None);
-    Tri::No
+    notifier.send(&format!("Another: alert for {agent}"), line, None);
+    Tri::Yes
 }
 
 fn record(
@@ -1610,7 +1584,8 @@ impl Waker {
         };
         let client = row.hook_client.clone().unwrap_or_default();
         let cwd = row.hook_cwd.clone().unwrap_or_default();
-        let mut rt = ResumeTransport::new(&client, &row.session_id, &cwd);
+        let mut rt = ResumeTransport::new(&client, &row.session_id, &cwd)
+            .with_home(store.db_path().and_then(|p| p.parent()));
         rt.program = self.resume_program.clone();
         if let Some(window) = self.resume_window {
             rt.window = window;

@@ -31,7 +31,6 @@ const MAX_LINE_CHARS: usize = 1000;
 /// How long one notifier command may run.
 const NOTIFY_DEADLINE: Duration = Duration::from_secs(5);
 
-/// The transport name of a session that is outside every pane.
 const SESSION_ENV: [&str; 4] = [
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_THREAD_ID",
@@ -39,6 +38,7 @@ const SESSION_ENV: [&str; 4] = [
     "GROK_HOOK_EVENT",
 ];
 
+/// The transport name of a session that is outside every pane.
 pub const NAME: &str = "resume";
 /// The row target once the session-end hook ran.
 pub const ENDED: &str = "ended";
@@ -164,6 +164,8 @@ pub struct ResumeTransport {
     pub cwd: PathBuf,
     /// Run this instead of the harness's name (tests).
     pub program: Option<PathBuf>,
+    /// The store's home, handed to the child as `ANOTHER_HOME`.
+    pub home: Option<PathBuf>,
     /// How long to watch the started process for an early failure.
     pub window: Duration,
     /// The process id of the run left going by the last `wake` (0: none).
@@ -177,9 +179,16 @@ impl ResumeTransport {
             session_id: session_id.to_string(),
             cwd: PathBuf::from(cwd),
             program: None,
+            home: None,
             window: Duration::from_secs(3),
             child: AtomicU32::new(0),
         }
+    }
+
+    /// Run the child against this home (the store that started it).
+    pub fn with_home(mut self, home: Option<&std::path::Path>) -> ResumeTransport {
+        self.home = home.map(|h| h.to_path_buf());
+        self
     }
 
     /// The wake line as one short line without control characters.
@@ -227,10 +236,10 @@ impl Transport for ResumeTransport {
         }
         let mut cmd = Command::new(&argv[0]);
         // The child is its own session: nothing of the daemon's pane, multiplexer or
-        // another session's identity is inherited (ANOTHER_HOME stays).
+        // another session's identity is inherited (ANOTHER_HOME is the store's).
         for (k, _) in std::env::vars_os() {
             let k = k.to_string_lossy().into_owned();
-            let ours = k.starts_with("ANOTHER_") && k != "ANOTHER_HOME";
+            let ours = k.starts_with("ANOTHER_");
             if ours
                 || k.starts_with("HERDR_")
                 || k.starts_with("TMUX")
@@ -239,6 +248,9 @@ impl Transport for ResumeTransport {
             {
                 cmd.env_remove(&k);
             }
+        }
+        if let Some(home) = &self.home {
+            cmd.env("ANOTHER_HOME", home);
         }
         let spawned = cmd
             .args(&argv[1..])
@@ -276,7 +288,9 @@ impl Transport for ResumeTransport {
                 Err(e) => return WakeResult::new(WakeOutcome::Unknown, e.to_string()),
             }
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                // Not watched for the whole window: the start is not confirmed.
+                // Not watched for the whole window: the start is not confirmed, but the
+                // run is left going, so it is recorded as the session's process.
+                self.child.store(child.id(), Ordering::SeqCst);
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
