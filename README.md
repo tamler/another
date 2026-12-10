@@ -150,7 +150,7 @@ credential or a supported hook session binding for `inbox`, `send`,
 The original seven milestones are on main. The approved SPEC-B7 actor/lease
 cutover (one lease model, owner decision Q1) is on main. The [v0.1.0 public beta](https://github.com/tamler/another/releases/tag/v0.1.0) was published on 8 December 2026. The five-platform archive verification workflow is on main (#358).
 The release includes [checkout-scoped file leases](docs/HOLDS.md),
-[authenticated mail handoffs](docs/HARNESS-INTEGRATION.md) and a
+[authenticated message handoffs](docs/HARNESS-INTEGRATION.md) and a
 [local work queue with owner admission](docs/QUEUE.md). The private adapter
 channel lets an authenticated agent claim ready work and record its result.
 External subagent alerting (subscriptions, signed webhooks, and detectors for
@@ -179,7 +179,7 @@ builds archives for macOS arm64 and x86_64, Linux x86_64 and arm64, and Windows
 x86_64. Pull requests that change the release workflow or its archive test
 build these archives. Manual runs also build them. A `v*` tag is
 required for automatic stable-release publication. Fresh native runners verify archive
-checksums and smoke-test authenticated mail and file edits. Each archive
+checksums and smoke-test authenticated messages and file edits. Each archive
 contains the executable, `LICENSE`, `NOTICE`, `README.md`, `START-HERE.md`,
 `try-another.mjs` and `tester-feedback.mjs`. macOS and Linux users can also download the checksum-verifying
 installer. See [verification](docs/VERIFY.md).
@@ -260,7 +260,7 @@ Register a root/child under the participant grant before admission. Checkout,
 check, renew, release and completion carry actor proof, epoch and exact lease or
 call references. Resume keeps identity and opens a new epoch; old callbacks cannot
 change the new epoch. The facade also exposes authenticated hold/resource,
-queue-next/result, mail and request operations. It does not select an actor from
+queue-next/result, message and request operations. It does not select an actor from
 a supplied display name. [Protocol](docs/AGENT-CONTRACT.md).
 
 The default MCP catalogue contains only `another_identity` and
@@ -275,7 +275,7 @@ without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 - [Actor contract, leases and coverage](docs/AGENT-CONTRACT.md)
 - [Read-only actor, lease and operation status](docs/STATUS.md)
 - [Path holds](docs/HOLDS.md), [hook packs](docs/HOOKS.md)
-- [Work queue](docs/QUEUE.md), [requests and mail](docs/REQUESTS.md)
+- [Work queue](docs/QUEUE.md), [requests and messages](docs/REQUESTS.md)
 - [Resource registry and physical cleanup](docs/RESOURCES.md)
 - [Wake transports](docs/WAKE.md), [owner needs](docs/NEEDS.md)
 - [Alerts for subscribers (public beta)](docs/ALERTS.md)
@@ -285,7 +285,7 @@ without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 
 Hub/spoke federation remains the existing signed topology. Old imported ownership
 is historical/informational and never a grant of a new local actor's rights.
-The hub can read relayed mail; use HTTPS or a private network for link secrecy.
+The hub can read relayed messages. Use HTTPS or a private network for link secrecy.
 Remote peers cannot reap. No deployment, DNS, credential or publication change is
 part of this cutover.
 
@@ -318,7 +318,7 @@ Ownership collisions appear in audit and sync output (D111, tamler/another#313;
 see [federation](docs/FEDERATION.md#model)).
 
 Hub backups are secret material: they contain the node's private signing key,
-mail and authentication records. Keep them owner-only and protect every copy.
+messages and authentication records. Keep them owner-only and protect every copy.
 The operator's Mac hub has a nightly local backup job with seven-snapshot
 retention. [Schedule and verification](docs/FEDERATION.md#scheduled-mac-hub-backups).
 In a recovery drill with the packaged lease candidate, a Linux VPS detected
