@@ -1,6 +1,6 @@
 #!/bin/sh
 # Explicit unguarded operator repair demonstration of historical records.
-# Participating agents require private adapter authority; names below do not supply it.
+# All name-selected operations use explicit repair. Participating agents use a credential.
 # Two operator-selected records hand a piece of work over through Another:
 #
 #   alice holds the file she is changing and asks bob for a review (a claimable request);
@@ -16,11 +16,11 @@ another="${ANOTHER_BIN:-another}"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/another-handoff.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 export ANOTHER_HOME="$scratch/home"
-unset ANOTHER_AGENT
+unset ANOTHER_AGENT ANOTHER_CREDENTIAL
 
 # Print a step, then run it.
 step() {
-    printf '\n$ another %s\n' "$*"
+    printf '\n$ another --unguarded-repair %s\n' "$*"
     "$another" --unguarded-repair "$@"
 }
 
@@ -45,7 +45,7 @@ step agent register bob --program codex --project .
 step hold acquire --agent alice@shop src/api.rs --reason "reworking the API"
 
 # alice asks bob for a review. --request makes it claimable, so it is clear who owns it.
-printf '\n$ another --json send --from alice@shop --to bob@shop --request ...\n'
+printf '\n$ another --unguarded-repair --json send --from alice@shop --to bob@shop --request ...\n'
 sent=$("$another" --unguarded-repair --json send --from alice@shop --to bob@shop --request \
     --subject "Review the API change in src/api.rs" \
     --body "The handler now returns 404 for a missing order. Please check the error shape.")
@@ -53,12 +53,12 @@ message=$(printf '%s\n' "$sent" | field message_id)
 request=$(printf '%s\n' "$sent" | field request_id)
 [ -n "$message" ] && [ -n "$request" ] || { echo "send did not return ids: $sent" >&2; exit 1; }
 
-# bob's session start (or his next tool call) shows the same thing his inbox does.
+# Read the message from bob's historical record.
 step inbox --agent bob@shop
 step request claim --agent bob@shop "$request"
-# bob marks alice's message read and acknowledged: it leaves his inbox.
+# bob marks alice's message read and acknowledged.
 step ack --agent bob@shop "$message"
-printf '\n$ another --json reply --from bob@shop ... %s\n' "$message"
+printf '\n$ another --unguarded-repair --json reply --from bob@shop ... %s\n' "$message"
 replied=$("$another" --unguarded-repair --json reply --from bob@shop \
     --body "Looks right. One nit: say which order id was missing." "$message")
 reply=$(printf '%s\n' "$replied" | field message_id)
@@ -70,7 +70,7 @@ step request complete --agent bob@shop --note "reviewed, one nit" "$request"
 step inbox --agent alice@shop
 step thread "$message"
 # She acknowledges both, by id, as herself.
-alice_inbox=$("$another" --json inbox --agent alice@shop)
+alice_inbox=$("$another" --unguarded-repair --json inbox --agent alice@shop)
 # Completing the request must have told alice: a "Done:" notice is in her inbox.
 printf '%s\n' "$alice_inbox" | grep -q '"subject": *"Done: Review the API change in src/api.rs"' || {
     echo "alice got no Done: notice for the completed request: $alice_inbox" >&2
@@ -94,7 +94,7 @@ holds=$("$another" --json holds)
     echo "a hold is still live: $holds" >&2
     exit 1
 }
-# bob's reply reached alice, and both inboxes are empty: everything was read and acknowledged.
+# bob's reply reached alice, and neither inbox has unread messages.
 case " $notices " in
 *" $reply "*) ;;
 *)
@@ -103,9 +103,9 @@ case " $notices " in
     ;;
 esac
 for who in alice@shop bob@shop; do
-    inbox=$("$another" --json inbox --agent "$who")
+    inbox=$("$another" --unguarded-repair --json inbox --agent "$who")
     printf '%s\n' "$inbox" | grep -q '"unread": *0,' || {
-        echo "$who still has unread mail: $inbox" >&2
+        echo "$who still has unread messages: $inbox" >&2
         exit 1
     }
 done

@@ -8,6 +8,8 @@ schema, unavailable binary, malformed identity or exhausted lock budget.
 ## Install and trust
 
 ```sh
+another setup --dry-run
+another setup
 another hook install --client claude
 another hook install --client codex
 another hook status
@@ -17,7 +19,17 @@ another hook uninstall --client claude
 Installation preserves other handlers and configuration permissions, backs up
 changed files and uses a small POSIX wrapper. It edits no shell launcher.
 Claude uses `~/.claude/settings.json`, Codex `~/.codex/hooks.json`, Grok
-`~/.grok/hooks/another.json`, and Cursor `~/.cursor/hooks.json`.
+`~/.grok/hooks/another.json`, Cursor `~/.cursor/hooks.json`, and Antigravity
+CLI `~/.gemini/config/hooks.json`. Another edits only its named `another`
+group in the Antigravity file. The `cmux` group and other owners' settings
+are preserved on install and uninstall.
+
+`another setup` installs the packs for executable `claude`, `codex`, `grok`,
+`cursor` and `agy` commands found on PATH. The shell installer runs setup
+unless `ANOTHER_NO_SETUP=1` is set.
+Setup prints the agent instructions, also available from `another instructions`.
+Use `another setup --append-instructions AGENTS.md` to append them. Combine it
+with `--dry-run` to preview the file change. MCP is optional.
 
 Uninstall writes the newest backup without Another entries back byte for byte
 when installing into that backup, with the current Another binary path,
@@ -65,6 +77,21 @@ Codex requires the user to review/trust new or changed hooks in `/hooks`.
 Configuration presence is not execution evidence. Another cannot grant trust,
 and does not recommend `--dangerously-bypass-hook-trust`.
 
+## Antigravity CLI
+
+Start a fresh `agy` conversation and use `/hooks` to inspect the active
+entries. Another reads `conversationId` and the working directory from the
+hook input. It registers on `SessionStart`, records presence on
+`PreInvocation` and `Stop`, and closes the actor when it receives
+`SessionEnd`.
+`SessionEnd` and `turn-completion` are included for compatibility with the
+observed CLI configuration. The agy 1.5.27 plugin validator reports both as
+unknown events. Immediate actor close depends on the harness emitting
+`SessionEnd`.
+Automatic edit holds require
+verified edit arguments and outcomes and are unavailable with this pack.
+See the [Antigravity hook reference](https://antigravity.google/docs/hooks/?tab=cli).
+
 ## Identity and private storage
 
 The CLI enrolls the adapter locally and mints an individual canonical root
@@ -92,11 +119,12 @@ independent lifetime.
 | Event | Effect |
 |---|---|
 | Session/child start | Register or resolve under private adapter authority; record attributed presence |
-| Prompt/read/search | Presence only; never renew or release files |
+| Prompt/read/search | Record presence without renewing or releasing files. Hooks with message delivery show a short notice once per new message at session start, prompt or successful post-tool, where supported. |
 | Structured edit Pre | Atomically check out exact targets and store call references. A conflict in this checkout or an unknown identity denies the edit. After admission, matching live exclusive holds in sibling checkouts of the same repository can add a warning. |
 | Repeat Pre | Reuse the live lease without moving its deadline; completed/expired calls are not execution authority |
 | Successful Post | Complete the correlated call and renew only its exact, still-live generations |
 | Permission denial, unknown failure, missing Post | No file renewal; the existing deadline remains |
+| Stop | Claude Code, Codex and Grok CLI can claim new messages and continue the session when no Stop hook is already active. The agy hook records presence and returns `{"decision":"stop"}`. |
 | Session end | Close the authenticated epoch and release its complete dependent scope tree immediately |
 | Late Post/failure | Record old outcome history without restoring released or expired rights |
 
@@ -167,9 +195,56 @@ These are IO budgets, not lease clocks.
 | Cursor | not checked (absent from PATH) |
 | Gemini | not checked |
 
+## New messages through hooks
+
+Messages reach a running session through the harness's own hook output.
+Depending on the harness, delivery can happen at session start, at a prompt,
+after a successful tool call or when the agent is about to stop.
+
+- **Only new messages.** A message is claimed once, by whichever channel (hook, wake)
+  reaches it first, and is never injected again. Claiming marks it announced. It
+  does not mark it read or acknowledged: the agent does that with `another ack MESSAGE_ID`.
+- **Short.** One line per message, `sender: subject`, at most 5 messages and 600
+  characters in all. What does not fit is counted: `N more: another inbox`. Bodies
+  are never injected. The line says the text was written by the sender.
+- **Stop continues the agent.** For Claude Code, Codex and Grok CLI the Stop hook
+  answers `{"decision":"block","reason":...}` when there are new messages, so the agent
+  carries on with them instead of going idle. Two guards stop a loop: it does not
+  block when the harness says a Stop hook already kept the agent going
+  (`stop_hook_active`), and a claimed message is never claimed again. A third
+  guard caps the loop two agents can start by answering each other: a session is
+  continued by Stop at most 3 times (`MAX_STOP_CONTINUES`). After that its new
+  messages still arrive at the next session start, prompt or tool call, but Stop
+  lets the agent go idle.
+- **Fails open.** A missing or broken home, a locked database or an unknown
+  session prints nothing and exits 0. Edit hooks still fail closed.
+- **Subagents** never claim the session's messages. Cursor has no Stop hook in the pack
+  and its prompt hook can only answer `continue`, so Cursor gets messages at session
+  start and after tool calls.
+
+Hooks that deliver messages share the same text format (`mail_delivery.rs`) and
+wrap it in the harness's own reply format.
+
+| Harness | Events used | Messages go in as | Stop can continue | Status |
+|---|---|---|---|---|
+| Claude Code | SessionStart, UserPromptSubmit, PostToolUse, Stop | stdout text at start and prompt; `additionalContext` after a tool; `decision: block` at Stop | yes, `stop_hook_active` guard | envelope matches the existing pack; Stop block per Claude Code's public hook docs; not run live here |
+| Codex | SessionStart, UserPromptSubmit, PostToolUse, Stop | `hookSpecificOutput.additionalContext`; `decision: block` at Stop | yes, `stop_hook_active` guard | the field names are in the Codex 0.175 binary; needs `/hooks` trust; not run live here |
+| Grok CLI | SessionStart, UserPromptSubmit, PostToolUse, Stop | as Claude Code | yes, `stop_hook_active` (its docs say Claude's `decision` and `reason` work unchanged) | from Grok 1.0.104's own hook reference; not run live here |
+| Cursor | sessionStart, postToolUse | `additional_context` | no Stop in the pack | prompt hook claims nothing; not run live here |
+| agy | SessionStart, PreInvocation, Stop | None | No | Registers sessions and records presence |
+
+The installed agy pack returns `{}` at SessionStart and PreInvocation and
+`{"decision":"stop"}` at Stop. Message injection and Stop continuation are unavailable.
+The unused envelope helpers `mail_delivery::agy_inject` and
+`mail_delivery::agy_stop` await verification and wiring.
+
+The unit and integration tests drive fake hook input. A live session in each cell is
+the job of the matrix release gate.
+
 ## Quiet output and idle reminder
 
-Routine hooks emit no inbox, queue or wake digest. They emit only actual conflict
+Routine hooks emit no queue or wake digest and no messages except the new messages above.
+They emit only actual conflict
 notices, the short stale-actor reminder, and required native control JSON.
 The notice budget is 1000 characters.
 

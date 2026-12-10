@@ -19,6 +19,7 @@ fn profile(client: Client) -> NativeProfile {
         Client::Codex => NativeProfile::Codex0171,
         Client::Grok => NativeProfile::Grok1092,
         Client::Cursor => NativeProfile::Cursor20261122,
+        Client::Agy => NativeProfile::Agy,
     }
 }
 
@@ -47,30 +48,36 @@ pub(crate) fn enroll(store: &Store, home: &Path) -> Result<Value> {
     )
 }
 
-/// Create once. A concurrent reader of an unfinished write refuses this event and
-/// retries on a later hook; it never invents a second identity or overwrites proof.
-///
 /// Privacy check: on Unix a grant readable or writable by group or others is refused.
 /// On Windows there is no mode bit to check and Another adds no ACL code: the grant
 /// inherits the ACL of the Another home, which under the default per-user profile
 /// (`%USERPROFILE%\.another`) only that user and administrators can read. A home
 /// placed in a shared folder (`ANOTHER_HOME`) is not protected; that is a stated limit.
-fn participant(store: &Store, path: &Path) -> Result<ParticipantProof> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            bail!("private adapter grant must not be a symlink");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
-                bail!("private adapter grant is not private");
-            }
+fn read_participant(path: &Path) -> Result<Option<ParticipantProof>> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    if !meta.is_file() {
+        bail!("private adapter grant must be a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            bail!("private adapter grant is not private");
         }
     }
-    if let Ok(raw) = fs::read(path) {
-        return serde_json::from_slice(&raw)
-            .map_err(|_| anyhow::anyhow!("invalid private adapter grant"));
+    let proof = serde_json::from_slice(&fs::read(path)?)
+        .map_err(|_| anyhow::anyhow!("invalid private adapter grant"))?;
+    Ok(Some(proof))
+}
+
+/// Create once. A concurrent reader of an unfinished write refuses the event and can
+/// retry on a later hook without inventing a second identity or overwriting proof.
+fn participant(store: &Store, path: &Path) -> Result<ParticipantProof> {
+    if let Some(proof) = read_participant(path)? {
+        return Ok(proof);
     }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -94,8 +101,7 @@ fn participant(store: &Store, path: &Path) -> Result<ParticipantProof> {
             Ok(proof)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            serde_json::from_slice(&fs::read(path)?)
-                .map_err(|_| anyhow::anyhow!("private adapter grant is not ready"))
+            read_participant(path)?.context("private adapter grant is not ready")
         }
         Err(e) => Err(e.into()),
     }
@@ -187,16 +193,29 @@ fn actor(
         None
     };
     let binding = map_native_actor(profile(client), &input.raw, known_parent.as_deref())?;
+    if client == Client::Agy && binding.root_session != native_session {
+        bail!("NO_ACTOR: native identity is contradictory");
+    }
     if event == HookEvent::ChildStart && binding.child_id.is_none() {
         bail!("NO_ACTOR: dependent start has no child discriminator");
     }
     let grant_path = instance.join("participant.json");
-    // Late/unknown Post or End must not enroll a new participant/root.
-    if matches!(event, HookEvent::PostTool | HookEvent::SessionEnd) && !grant_path.is_file() {
-        bail!("NO_ACTOR: native event has no private adapter registration");
-    }
-    let participant = participant(store, &grant_path)?;
+    // Late callbacks must not enroll a new participant.
+    let participant = if matches!(
+        event,
+        HookEvent::Idle | HookEvent::PostTool | HookEvent::SessionEnd
+    ) {
+        read_participant(&grant_path)?
+            .context("NO_ACTOR: native event has no private adapter registration")?
+    } else {
+        participant(store, &grant_path)?
+    };
     let root_key = binding_key(client, &binding.root_session, None);
+    if event == HookEvent::Idle || (event == HookEvent::SessionEnd && client == Client::Agy) {
+        let key = binding_key(client, &binding.root_session, binding.child_id.as_deref());
+        let registered = store.resolve_registered_actor(&participant, &key)?;
+        return Ok((retain_actor(&instance, &key, registered)?, binding.outcome));
+    }
     if (matches!(event, HookEvent::PostTool | HookEvent::SessionEnd)
         || (client == Client::Grok && event == HookEvent::PreEdit))
         && !store.has_native_actor(&participant, &root_key)?
@@ -297,6 +316,30 @@ fn shell(tool: &str) -> bool {
     )
 }
 
+/// The harness's Stop event: block the stop once for new mail so the agent carries on
+/// with it. Never blocks when the harness says a Stop hook already kept it going, so a
+/// message can cause at most one continuation (it is also claimed once). Fails open.
+fn idle(store: &Store, client: Client, registered: &RegisteredActor, input: &HookInput) -> String {
+    let active = ["stop_hook_active", "stopHookActive"]
+        .iter()
+        .any(|key| input.raw.get(*key).and_then(Value::as_bool) == Some(true));
+    if active
+        || client == Client::Cursor
+        || registered.actor.parent_actor_id.is_some()
+        || registered.actor.closed_at.is_some()
+    {
+        return String::new();
+    }
+    crate::mail_delivery::take(
+        store,
+        &registered.proof,
+        crate::mail_delivery::Moment::Stop,
+        client.as_str(),
+    )
+    .map(|text| crate::mail_delivery::stop_block(&text))
+    .unwrap_or_default()
+}
+
 /// No implicit allow decision bypasses the client's own permission prompt.
 pub fn event(
     store: &Store,
@@ -305,6 +348,14 @@ pub fn event(
     client: Client,
     input: &HookInput,
 ) -> Result<String> {
+    if client == Client::Agy
+        && !matches!(
+            event,
+            HookEvent::SessionStart | HookEvent::Prompt | HookEvent::Idle | HookEvent::SessionEnd
+        )
+    {
+        bail!("agy only supports lifecycle hooks");
+    }
     let (registered, native_outcome) = actor(store, env, client, event, input)?;
     let proof = &registered.proof;
     if event == HookEvent::SessionEnd {
@@ -318,7 +369,15 @@ pub fn event(
             let _ = store.end_actor_resume_session(proof, session);
         }
         store.end_actor_session(proof, id)?;
-        return Ok(String::new());
+        return Ok(if client == Client::Agy {
+            "{}".into()
+        } else {
+            String::new()
+        });
+    }
+    // agy's Stop reply stays main's `decision: stop`; its block contract is unverified.
+    if event == HookEvent::Idle && client != Client::Agy {
+        return Ok(idle(store, client, &registered, input));
     }
     let patch = crate::native_patch::CodexPatch::parse(client, input);
     let inbox = crate::codex_inbox::ReadCall::recognize(
@@ -335,6 +394,7 @@ pub fn event(
         _ => None,
     };
     let mut mail_context = None;
+    let mut structured_reply = false;
     if event == HookEvent::PostTool {
         if let Some(call_id) = input.call_id.as_deref() {
             // Finish an admitted edit even if the operator revoked its policy or the
@@ -412,6 +472,7 @@ pub fn event(
                 };
             }
         }
+        structured_reply = mail_context.is_some();
         // Ended epochs may record late outcomes, never activity/presence.
         if registered.actor.closed_at.is_some() {
             return Ok(String::new());
@@ -428,10 +489,10 @@ pub fn event(
         mail_context = crate::codex_inbox::setup(store, &env.another_home, &registered)
             .unwrap_or_else(|_| Some("Another inbox unavailable. Ask the operator to check the private request directory.".into()));
     }
-    if matches!(event, HookEvent::SessionStart | HookEvent::Prompt)
-        && !(client == Client::Cursor && event == HookEvent::Prompt)
-    {
-        if registered.actor.parent_actor_id.is_none()
+    let session_callback = matches!(event, HookEvent::SessionStart | HookEvent::Prompt)
+        && !(client == Client::Cursor && event == HookEvent::Prompt);
+    if session_callback {
+        let capture = registered.actor.parent_actor_id.is_none()
             && another_core::alerts::load_subscriptions(&env.another_home).is_ok_and(|subs| {
                 subs.iter().any(|sub| {
                     !sub.paused
@@ -440,8 +501,8 @@ pub fn event(
                             .channels
                             .contains(&another_core::alerts::AlertChannel::Wake)
                 })
-            })
-        {
+            });
+        if capture {
             // In a Herdr pane the row is the pane; anywhere else it is a resume row with
             // the evidence of the session's process (headless resume or one notification).
             let place = match std::env::var("HERDR_PANE_ID") {
@@ -466,6 +527,15 @@ pub fn event(
                 }
             }
         }
+    }
+    if client == Client::Agy {
+        return Ok(if event == HookEvent::Idle {
+            json!({"decision":"stop"}).to_string()
+        } else {
+            "{}".into()
+        });
+    }
+    if session_callback {
         match store.take_actor_alerts(
             &env.another_home,
             proof,
@@ -484,6 +554,41 @@ pub fn event(
             }
             Err(error) => tracing::warn!(%error, "could not read hook alerts"),
             _ => {}
+        }
+    }
+    // New mail goes in through the harness's own hook output, in any terminal. A subagent
+    // never claims the session's mail, and Cursor's prompt hook can only answer
+    // `continue`, so it claims nothing there.
+    let moment = match event {
+        HookEvent::SessionStart => Some(crate::mail_delivery::Moment::SessionStart),
+        HookEvent::Prompt if client != Client::Cursor => Some(crate::mail_delivery::Moment::Prompt),
+        HookEvent::PostTool => Some(crate::mail_delivery::Moment::PostTool),
+        _ => None,
+    };
+    // A failed tool call's reply cannot carry the mail with a matching event name, so it
+    // claims none: the mail goes out on the next hook. A structured inbox or outbox reply
+    // stays as it is.
+    let failure_name = |name: &str| matches!(name, "PostToolUseFailure" | "postToolUseFailure");
+    let failed = ["hook_event_name", "event", "eventName"]
+        .iter()
+        .filter_map(|key| input.raw.get(*key).and_then(Value::as_str))
+        .any(failure_name)
+        || input
+            .raw
+            .get("postToolUseFailure")
+            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+        || std::env::var("GROK_HOOK_EVENT").is_ok_and(|name| failure_name(&name));
+    if let Some(moment) = moment.filter(|_| {
+        registered.actor.parent_actor_id.is_none()
+            && registered.actor.closed_at.is_none()
+            && !failed
+            && !structured_reply
+    }) {
+        if let Some(mail) = crate::mail_delivery::take(store, proof, moment, client.as_str()) {
+            mail_context = Some(match mail_context {
+                Some(context) => format!("{context}\n{mail}"),
+                None => mail,
+            });
         }
     }
     let setup_event = setup_event.filter(|_| mail_context.is_some());
