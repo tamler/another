@@ -577,7 +577,7 @@ fn dir_below(outer: &str, inner: &str, fold: bool) -> Option<String> {
 /// A literal path as a hold pattern that matches only itself: each glob metacharacter is
 /// written as a one-character class (`[*]`, `[[]`), the form hold patterns already use for
 /// literal names. A directory such as `app/[id]` then stays a literal prefix.
-fn glob_literal(path: &str) -> String {
+pub fn glob_literal(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for c in path.chars() {
         if matches!(c, '*' | '?' | '[' | ']' | '{' | '}') {
@@ -2460,7 +2460,16 @@ impl Store {
         let (mut report, slug, patterns) = self.write(|tx| {
             sweep_tx(tx)?;
             let me = crate::identity::resolve_acting_agent(tx, tx.node_id, &input.agent)?;
-            let project = find_project(tx, tx.node_id, &input.project)?;
+            let project = match find_project(tx, tx.node_id, &input.project) {
+                Err(Error::NotFound(_))
+                    if scope.is_none()
+                        && matches!(tx.caller, crate::store::Caller::Actor(_))
+                        && Path::new(&input.project).is_absolute() =>
+                {
+                    crate::identity::ensure_project_tx(tx, &me.address, &input.project)?
+                }
+                found => found?,
+            };
             let mut patterns: Vec<(String, String)> = Vec::new();
             for raw in &input.paths {
                 let p = normalize_pattern(&project, raw)?;

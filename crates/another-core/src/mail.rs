@@ -596,6 +596,7 @@ pub(crate) fn inbox_page(
     agent_id: &str,
     address: &str,
     query: InboxQuery,
+    new_only: bool,
 ) -> Result<ActorInbox> {
     let (unread, urgent_unread, awaiting_ack): (u32, u32, u32) = conn.query_row(
         "SELECT
@@ -614,12 +615,20 @@ pub(crate) fn inbox_page(
          WHERE d.agent_id = ?1
            AND (?2 = 0 OR d.read_at IS NULL)
            AND (?3 = 0 OR m.importance IN ('high', 'urgent'))
-         ORDER BY m.created_at DESC, m.message_id DESC
+           AND (?5 = 0 OR NOT EXISTS (SELECT 1 FROM announcements a
+             WHERE a.agent_id = d.agent_id AND a.message_id = d.message_id))
+         ORDER BY CASE WHEN ?5 THEN d.rowid END ASC, m.created_at DESC, m.message_id DESC
          LIMIT ?4",
     )?;
     let rows = stmt
         .query_map(
-            params![agent_id, query.unread_only, query.urgent_only, limit],
+            params![
+                agent_id,
+                query.unread_only,
+                query.urgent_only,
+                limit,
+                new_only
+            ],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -711,8 +720,18 @@ impl Store {
     /// Reply within the original message's thread.
     pub fn reply(&self, input: Reply) -> Result<Message> {
         self.write(|tx| {
-            let original = load_message(tx, &input.message_id)?;
             let me = crate::identity::resolve_acting_agent(tx, tx.node_id, &input.from)?;
+            let visible: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages m WHERE m.message_id = ?1
+                 AND (m.sender_id = ?2 OR EXISTS (SELECT 1 FROM deliveries d
+                   WHERE d.message_id = m.message_id AND d.agent_id = ?2)))",
+                params![input.message_id, me.id],
+                |row| row.get(0),
+            )?;
+            if !visible {
+                return Err(Error::NotFound("unknown message in your mail".into()));
+            }
+            let original = load_message(tx, &input.message_id)?;
             let mut to = vec![original.from.clone()];
             let mut cc = Vec::new();
             if input.all {
@@ -858,7 +877,7 @@ impl Store {
         // A view must not materialize expiry or claim notifications.
         self.read(|conn| {
             let me = resolve_agent(conn, self.node_id(), who)?;
-            let page = inbox_page(conn, &me.id, &me.address, query)?;
+            let page = inbox_page(conn, &me.id, &me.address, query, false)?;
             let requests = list_requests_for_inbox(conn, &me.id)?;
             Ok(Inbox {
                 agent: me.address,
@@ -885,8 +904,38 @@ impl Store {
             // Bind authorization, unread count and message selection to one snapshot.
             let snapshot = conn.unchecked_transaction()?;
             let actor = crate::actor_leases::actor_for_read(&snapshot, proof, self.now())?;
-            let page = inbox_page(&snapshot, &actor.actor_id, &actor.name, query)?;
+            let page = inbox_page(&snapshot, &actor.actor_id, &actor.name, query, false)?;
             snapshot.commit()?;
+            Ok(page)
+        })
+    }
+
+    /// Atomically take the next page of unannounced actor mail.
+    pub fn take_actor_cli_mail(&self, proof: &ActorProof, limit: u32) -> Result<ActorInbox> {
+        self.touch_joined_actor(proof, false)?;
+        if !(1..=MAX_ACTOR_INBOX_MESSAGES).contains(&limit) {
+            return Err(Error::Invalid("invalid actor inbox limit".into()));
+        }
+        self.write(|tx| {
+            let actor = crate::actor_leases::actor_for_read(tx, proof, tx.now)?;
+            let page = inbox_page(
+                tx,
+                &actor.actor_id,
+                &actor.name,
+                InboxQuery {
+                    limit,
+                    unread_only: true,
+                    urgent_only: false,
+                },
+                true,
+            )?;
+            for item in &page.messages {
+                tx.execute(
+                    "INSERT INTO announcements (agent_id, message_id, channel, announced_at)
+                     VALUES (?1, ?2, 'agent_cli', ?3)",
+                    params![actor.actor_id, item.message.message_id, tx.now],
+                )?;
+            }
             Ok(page)
         })
     }
