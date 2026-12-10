@@ -575,21 +575,57 @@ fn a_resume_from_a_dead_pid_row_records_the_child_and_the_next_alert_still_reser
         .unwrap());
 }
 
+impl Fx {
+    fn pane(&self, state: &str) {
+        self.store
+            .stamp_transport_session("worker", "sess-2", "herdr", "p-1", "claude", "/")
+            .unwrap();
+        let conn = rusqlite::Connection::open(self.store.db_path().unwrap()).unwrap();
+        conn.execute(
+            "UPDATE transport_sessions SET state = ?1 WHERE session_id = 'sess-2'",
+            [state],
+        )
+        .unwrap();
+    }
+}
+
 #[test]
-fn a_busy_pane_row_is_not_replaced_by_an_old_resume_row_in_the_pass() {
+fn a_working_pane_row_is_not_replaced_by_an_old_resume_row_in_the_pass() {
     let mut fx = Fx::new("exit 0");
     fx.stamp("claude", "ended");
-    fx.store
-        .stamp_transport_session("worker", "sess-2", "herdr", "p-1", "claude", "/")
-        .unwrap();
+    fx.pane("working");
     fx.mail("one");
     let events = fx.tick();
-    assert!(
-        events.iter().all(|e| e.0 != "started" && e.0 != "notified"),
-        "{events:?}"
-    );
+    assert_eq!(events[0].0, "working", "{events:?}");
     assert!(fx.recorded("harness.out").is_none());
     assert!(fx.recorded("notify.out").is_none());
+}
+
+#[test]
+fn an_idle_pane_row_is_picked_over_a_newer_resume_row() {
+    let mut fx = Fx::new("exit 0");
+    fx.pane("idle");
+    fx.clock.fetch_add(1000, Ordering::SeqCst);
+    fx.stamp("claude", "ended");
+    fx.mail("one");
+    let events = fx.tick();
+    // The pane row was chosen (no Herdr transport is registered here), not the resume row.
+    assert_eq!(events[0].0, "skipped", "{events:?}");
+    assert!(events[0].1.contains("no such transport"), "{events:?}");
+    assert!(fx.recorded("harness.out").is_none());
+    assert!(fx.recorded("notify.out").is_none());
+}
+
+#[test]
+fn a_gone_pane_row_does_not_block_a_resume_row() {
+    let mut fx = Fx::new("exit 0");
+    fx.pane("gone");
+    fx.clock.fetch_add(1000, Ordering::SeqCst);
+    fx.stamp("claude", "ended");
+    fx.mail("one");
+    let events = fx.tick();
+    assert!(events.iter().any(|e| e.0 == "unconfirmed"), "{events:?}");
+    assert!(fx.recorded("harness.out").is_some());
 }
 
 #[test]

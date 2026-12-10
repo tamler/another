@@ -347,7 +347,14 @@ fn wake_row(
     let reservation = if trigger == "alert" {
         store.reserve_alert_wake(row, weak, gaps)?
     } else {
-        store.reserve_transport_wake(&row.agent, &row.session_id, claim, weak, gaps)?
+        store.reserve_transport_wake(
+            &row.agent,
+            &row.session_id,
+            claim,
+            weak,
+            gaps,
+            (&row.transport, &row.target),
+        )?
     };
     let claimed = match reservation {
         Reservation::Reserved(claimed) => claimed,
@@ -423,6 +430,7 @@ pub fn set_resume_enabled(store: &Store, agent: &str, on: bool) -> Result<()> {
     if agent.is_empty() || agent.chars().any(char::is_control) {
         anyhow::bail!("the agent name is empty or has control characters");
     }
+    let _ = std::fs::remove_file(path.with_extension(format!("json.{}.tmp", std::process::id())));
     let mut agents = resume_agents_checked(store)?;
     agents.retain(|a| a != agent);
     if on {
@@ -431,11 +439,11 @@ pub fn set_resume_enabled(store: &Store, agent: &str, on: bool) -> Result<()> {
     agents.sort();
     // Write a private temp file, then rename: no window with loose permissions and no
     // half-written list.
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -445,7 +453,10 @@ pub fn set_resume_enabled(store: &Store, agent: &str, on: bool) -> Result<()> {
         f.write_all(serde_json::to_string_pretty(&agents)?.as_bytes())?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, &path)?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -510,7 +521,9 @@ pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
     };
     let mut rows = all.clone();
     rows.retain(|r| r.transport != resume::NAME);
-    let has_pane_row = rows.iter().any(|r| r.agent == agent && r.hook_made());
+    let has_pane_row = rows
+        .iter()
+        .any(|r| r.agent == agent && r.hook_made() && r.state.as_deref() != Some("gone"));
     if let Ok(row) = pick_row(
         &rows,
         agent,
@@ -1659,7 +1672,22 @@ impl Waker {
                 None
             }
         };
-        let row = match pick_row(&rows, agent, None, self.wake_weak, now, held) {
+        let pane_rows: Vec<TransportSession> = rows
+            .iter()
+            .filter(|r| r.transport != resume::NAME)
+            .cloned()
+            .collect();
+        let has_pane_row = pane_rows
+            .iter()
+            .any(|r| r.agent == agent && r.hook_made() && r.state.as_deref() != Some("gone"));
+        let picked = match pick_row(&pane_rows, agent, None, self.wake_weak, now, held) {
+            Ok(row) => Ok(row),
+            // A session in a pane that is busy or not seen idle is not replaced by an
+            // old resume row of the same agent.
+            Err(e) if has_pane_row => Err(e),
+            Err(_) => pick_row(&rows, agent, Some(resume::NAME), self.wake_weak, now, held),
+        };
+        let row = match picked {
             Ok(row) => row,
             Err((why, working)) => {
                 // A working sibling gets the mail from its post-tool hook.
@@ -1673,17 +1701,6 @@ impl Waker {
         };
         let target = row.target.clone();
         if row.transport == resume::NAME {
-            // A pane row that is busy or not idle is not replaced by an old resume row.
-            if rows
-                .iter()
-                .any(|r| r.agent == agent && r.transport != resume::NAME && r.hook_made())
-            {
-                return Ok((
-                    "skipped".into(),
-                    target,
-                    "a live pane session of this agent is not idle".into(),
-                ));
-            }
             return self.pass_resume(store, agent, waiting, row, &rows);
         }
         let Some(transport) = self.transport(&row.transport) else {

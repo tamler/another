@@ -2810,6 +2810,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             cmd: Some(WakeCmd::Resume { agent, off }),
             ..
         } => {
+            let agent = agent.trim().to_string();
+            if agent.is_empty() || agent.chars().any(char::is_control) {
+                anyhow::bail!("the agent name is empty or has control characters");
+            }
             crate::queue_cli::owner_terminal()?;
             crate::queue_cli::owner_confirm(&format!(
                 "{} headless resume of {agent}'s idle sessions (a model turn with the harness's own permissions)",

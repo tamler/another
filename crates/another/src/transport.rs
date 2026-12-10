@@ -205,7 +205,7 @@ pub fn status_report(store: &Store, attention_only: bool) -> Result<StatusReport
                     _ => "none",
                 },
                 hook_made: r.hook_made(),
-                transport_configured: config.provides(&r.transport) || r.transport == resume::NAME,
+                transport_configured: config.provides(&r.transport),
                 origin: origin(&r),
                 stale: r.hook_made()
                     && r.transport != resume::NAME

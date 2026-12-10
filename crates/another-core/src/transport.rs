@@ -988,8 +988,17 @@ impl Store {
         claim: Option<&[String]>,
         weak: bool,
         (gap_ms, slow_gap_ms): (i64, i64),
+        seen: (&str, &str),
     ) -> Result<Reservation> {
-        self.reserve_wake(agent, session_id, claim, weak, (gap_ms, slow_gap_ms), None)
+        self.reserve_wake(
+            agent,
+            session_id,
+            claim,
+            weak,
+            (gap_ms, slow_gap_ms),
+            None,
+            Some(seen),
+        )
     }
 
     /// Reserve an alert wake for the same transport session just observed idle.
@@ -1006,9 +1015,11 @@ impl Store {
             weak,
             gaps,
             Some(observed),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reserve_wake(
         &self,
         agent: &str,
@@ -1017,6 +1028,7 @@ impl Store {
         weak: bool,
         (gap_ms, slow_gap_ms): (i64, i64),
         alert: Option<&TransportSession>,
+        seen: Option<(&str, &str)>,
     ) -> Result<Reservation> {
         self.write(|tx| {
             let me = if alert.is_some() {
@@ -1031,6 +1043,11 @@ impl Store {
             else {
                 return Ok(Reservation::Refused("its session row is gone"));
             };
+            // The (transport, target) the caller saw must still be the row's: a hook of a
+            // reopened session may have changed it since.
+            if seen.is_some_and(|(t, g)| row.transport != t || row.target != g) {
+                return Ok(Reservation::Refused("its session row changed"));
+            }
             if let Some(observed) = alert {
                 if row.agent_id != observed.agent_id
                     || row.target != observed.target
