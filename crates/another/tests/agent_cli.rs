@@ -25,8 +25,9 @@ fn json(mut command: Command, args: &[&str]) -> Value {
     let output = execute(command, args);
     assert!(
         output.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "{args:?}: {}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
     );
     serde_json::from_slice(&output.stdout).unwrap()
 }
@@ -97,6 +98,9 @@ fn joined_actors_use_short_commands_and_incremental_mail() {
         serde_json::json!([])
     );
     assert!(execute(as_actor(&bob), &["heartbeat"]).status.success());
+    let templates = execute(as_actor(&bob), &["send", "--template", "list"]);
+    assert!(templates.status.success());
+    assert!(String::from_utf8_lossy(&templates.stdout).contains("review"));
 
     let hold = json(as_actor(&alice), &["hold", "example[1].txt"]);
     assert_eq!(hold["granted"].as_array().unwrap().len(), 1);
@@ -106,6 +110,10 @@ fn joined_actors_use_short_commands_and_incremental_mail() {
         json(as_actor(&bob), &["hold", "release", "example[1].txt"])["released"],
         serde_json::json!([])
     );
+    let release = execute(as_actor(&bob), &["hold", "release", "example[1].txt"]);
+    assert!(release.status.success());
+    assert_eq!(String::from_utf8_lossy(&release.stdout), "0 released\n");
+    assert!(String::from_utf8_lossy(&release.stderr).contains("nothing of yours is held"));
     assert_eq!(
         json(as_actor(&alice), &["hold", "release", "example[1].txt"])["released"]
             .as_array()
@@ -166,43 +174,164 @@ fn joined_actors_use_short_commands_and_incremental_mail() {
 }
 
 #[test]
-fn native_hook_record_authenticates_only_its_session() {
+fn joined_heartbeat_reports_a_database_lock() {
     let root = tempfile::tempdir().unwrap();
-    let temp = root.path();
-    let home = temp.join("home");
+    let home = root.path();
+    let joined = json(command(home, home), &["join", "--name", "worker"]);
+    let mut heartbeat = command(home, home);
+    heartbeat.env(
+        "ANOTHER_CREDENTIAL",
+        joined["credential_path"].as_str().unwrap(),
+    );
+
+    let mut db = rusqlite::Connection::open(home.join(another_core::DB_FILE)).unwrap();
+    let lock = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let output = execute(heartbeat, &["heartbeat", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "db", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("database is locked"),
+        "{error}"
+    );
+    lock.rollback().unwrap();
+}
+
+#[test]
+fn hold_uses_nested_checkout_under_a_registered_project() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let parent = root.path().join("parent");
+    let checkout = parent.join("child");
+    let subdir = checkout.join("src");
     std::fs::create_dir(&home).unwrap();
-    let mut start = command(&home, temp)
-        .args(["hook", "run", "session-start", "--client", "codex"])
+    std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    std::fs::create_dir(&subdir).unwrap();
+    std::fs::write(parent.join("top.txt"), "").unwrap();
+    std::fs::write(subdir.join("inner.txt"), "").unwrap();
+
+    let joined = json(command(&home, &parent), &["join", "--name", "worker"]);
+    let credential = joined["credential_path"].as_str().unwrap();
+    let actor = |cwd: &Path| {
+        let mut command = command(&home, cwd);
+        command.env("ANOTHER_CREDENTIAL", credential);
+        command
+    };
+    json(actor(&parent), &["hold", "top.txt"]);
+    let held = json(actor(&subdir), &["hold", "inner.txt"]);
+    assert_eq!(held["granted"][0]["pattern"], "src/inner.txt");
+    let released = json(actor(&subdir), &["hold", "release", "inner.txt"]);
+    assert_eq!(released["released"][0], held["granted"][0]["hold_id"]);
+}
+
+fn hook(home: &Path, cwd: &Path, client: &str, session: &str, event: &str, native_event: &str) {
+    let mut callback = command(home, cwd)
+        .args(["hook", "run", event, "--client", client])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
     serde_json::to_writer(
-        start.stdin.as_mut().unwrap(),
+        callback.stdin.as_mut().unwrap(),
         &serde_json::json!({
-            "session_id": "native-cli-fixture",
-            "cwd": temp,
-            "hook_event_name": "SessionStart",
-            "source": "startup",
+            "session_id": session,
+            "cwd": cwd,
+            "hook_event_name": native_event,
         }),
     )
     .unwrap();
-    start.stdin.take().unwrap().flush().unwrap();
-    assert!(start.wait().unwrap().success());
+    callback.stdin.take().unwrap().flush().unwrap();
+    assert!(callback.wait().unwrap().success());
+}
 
-    let native = |session: &str| {
+#[test]
+fn native_hook_record_authenticates_only_its_session() {
+    let root = tempfile::tempdir().unwrap();
+    let temp = root.path();
+    let home = temp.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let codex_id = "native-codex-fixture";
+    let claude_id = "native-claude-fixture";
+    hook(
+        &home,
+        temp,
+        "codex",
+        codex_id,
+        "session-start",
+        "SessionStart",
+    );
+    hook(
+        &home,
+        temp,
+        "claude",
+        claude_id,
+        "session-start",
+        "SessionStart",
+    );
+
+    let native = |variable: &str, session: &str| {
         let mut command = command(&home, temp);
-        command.env("CODEX_THREAD_ID", session);
+        command.env(variable, session);
         command
     };
-    assert!(execute(native("native-cli-fixture"), &["heartbeat"])
-        .status
-        .success());
+    let codex = || native("CODEX_THREAD_ID", codex_id);
+    let claude = || native("CLAUDE_CODE_SESSION_ID", claude_id);
+    let key = serde_json::json!(["codex", codex_id, null]).to_string();
+    let status = json(command(&home, temp), &["status"]);
+    let codex_name = status["actors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|actor| actor["native_key"] == key)
+        .and_then(|actor| actor["name"].as_str())
+        .unwrap();
+
+    assert!(execute(codex(), &["heartbeat"]).status.success());
     assert_eq!(
-        json(native("native-cli-fixture"), &["inbox", "--new"]),
+        json(codex(), &["inbox", "--new"]),
         serde_json::json!({"messages":[]})
     );
-    let rejected = execute(native("another-thread"), &["inbox"]);
+    let sent = json(claude(), &["send", codex_name, "Native mail"]);
+    let id = sent["message_id"].as_str().unwrap();
+    let record = home.join("adapters/v1/codex").join(format!(
+        "{}.json",
+        another_core::crypto::sha256_hex(key.as_bytes())
+    ));
+    let mut carried = command(&home, temp);
+    carried.env("ANOTHER_CREDENTIAL", record);
+    assert_eq!(json(carried, &["inbox", "--new"])["messages"][0]["id"], id);
+    assert_eq!(json(codex(), &["reply", id, "Received"])["reply_to"], id);
+    assert_eq!(json(codex(), &["ack", id])["updated"][0], id);
+    assert_eq!(
+        json(codex(), &["hold", "native.txt"])["granted"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        json(codex(), &["hold", "release", "native.txt"])["released"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let rejected = execute(native("CODEX_THREAD_ID", "another-thread"), &["inbox"]);
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("NO_ACTOR"));
+    let mut ambiguous = codex();
+    ambiguous.env("CLAUDE_CODE_SESSION_ID", claude_id);
+    let rejected = execute(ambiguous, &["inbox"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("NO_ACTOR"));
+    hook(&home, temp, "codex", codex_id, "session-end", "SessionEnd");
+    let closed = execute(codex(), &["inbox"]);
+    assert!(!closed.status.success());
+    assert!(String::from_utf8_lossy(&closed.stderr).contains("CLOSED_SESSION"));
 }

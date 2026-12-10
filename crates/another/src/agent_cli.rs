@@ -11,19 +11,13 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::adapter_stdio::Session;
-use crate::cli::{body_arg, Cli, Command, HoldCmd, EXIT_CONFLICT};
+use crate::adapter_stdio::{load_joined_credential, no_actor};
+use crate::cli::{body_arg, terminal_safe, Cli, Command, HoldCmd, EXIT_CONFLICT};
 
-const NO_ACTOR: &str =
-    "NO_ACTOR: start a session with Another hooks or set ANOTHER_CREDENTIAL to the file from another join";
 const MAX_MAIL: u32 = 10;
 
 pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
     match &cli.command {
-        Command::Send {
-            template: Some(name),
-            ..
-        } if name == "list" => return Ok(None),
         Command::Inbox { .. }
         | Command::Send { .. }
         | Command::Reply { .. }
@@ -46,13 +40,12 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
         .map_or_else(another_core::default_home, Ok)?;
     let open = || Store::open_quick(&home, Duration::from_millis(300));
     let (store, proof) = if let Some(path) = &cli.credential {
-        if let Some(proof) = native_credential(&home, path) {
-            (open()?, proof)
-        } else {
-            Session::from_credential(open()?, path)
-                .map_err(|_| no_actor())?
-                .into_actor()
-        }
+        let store = open()?;
+        let proof = match native_credential(&home, path) {
+            Some(proof) => proof,
+            None => load_joined_credential(&store, path)?.0,
+        };
+        (store, proof)
     } else {
         let proof = native_proof(&home).ok_or_else(no_actor)?;
         (open()?, proof)
@@ -219,17 +212,21 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
         } => {
             anyhow::ensure!(!paths.is_empty(), "use hold <paths>");
             let cwd = std::env::current_dir()?;
-            let directory = crate::cli::project_dir(&store, &cwd)?;
-            let project = match store.project_containing(&directory)? {
-                Some(project) => project.abs_path,
-                None => crate::cli::project_dir(&store, &crate::hooks::project_root(&cwd))?,
+            let project = if let Some(root) = another_core::git_root(&cwd, true) {
+                crate::cli::project_dir(&store, &root)?
+            } else {
+                let directory = crate::cli::project_dir(&store, &cwd)?;
+                store
+                    .project_containing(&directory)?
+                    .map_or(directory, |project| project.abs_path)
             };
+            let project_root = another_core::resolve_existing(Path::new(&project));
             let paths = paths
                 .iter()
                 .map(|path| {
                     let target = another_core::resolve_existing(&cwd.join(path));
                     let relative = target
-                        .strip_prefix(&project)
+                        .strip_prefix(&project_root)
                         .with_context(|| format!("path {path:?} is outside the project"))?;
                     let relative = relative.to_str().context("hold paths must be UTF-8")?;
                     Ok(another_core::glob_literal(relative))
@@ -276,6 +273,11 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
     } else if let Some(id) = result["message_id"].as_str() {
         println!("{id}");
     } else if let Some(ids) = result["released"].as_array() {
+        if let Some(notes) = result["notes"].as_array() {
+            for note in notes.iter().filter_map(Value::as_str) {
+                eprintln!("another: {}", terminal_safe(note));
+            }
+        }
         println!("{} released", ids.len());
     } else if let Some(holds) = result["granted"].as_array() {
         println!("{} held", holds.len());
@@ -289,10 +291,6 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
     } else {
         ExitCode::SUCCESS
     }))
-}
-
-fn no_actor() -> another_core::Error {
-    another_core::Error::Forbidden(NO_ACTOR.into())
 }
 
 fn call(store: &Store, operation: AgentOperation) -> Result<Value> {

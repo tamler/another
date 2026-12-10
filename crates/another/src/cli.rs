@@ -1033,8 +1033,8 @@ pub enum HoldCmd {
         /// Hold ids (empty means all of your live holds).
         hold_ids: Vec<String>,
     },
-    /// Release your holds: all of them, the given hold ids, or the ones on the given files
-    /// and directories ("I am done with this file", so another agent can pick it up).
+    /// Release your holds on the given files or directories.
+    /// Repair mode also accepts hold IDs and releases all holds when no targets are given.
     Release {
         #[command(flatten)]
         agent: OptionalAgentArg,
@@ -1042,9 +1042,8 @@ pub enum HoldCmd {
         /// directory). Nothing is registered.
         #[arg(long, short = 'p')]
         project: Option<String>,
-        /// Hold ids, files or directories. A file whose whole name looks like a hold id is
-        /// given as `./NAME`.
-        #[arg(value_name = "ID_OR_PATH")]
+        /// File or directory paths. In repair mode, prefix an ID-shaped file name with `./`.
+        #[arg(value_name = "PATH")]
         targets: Vec<String>,
     },
 }
@@ -1569,7 +1568,7 @@ fn absolutize_file_targets(envelope: &mut another_core::AgentEnvelope, cwd: &Pat
     }
 }
 
-fn terminal_safe(text: &str) -> String {
+pub(crate) fn terminal_safe(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '\n' | '\t' => c,
@@ -1592,6 +1591,15 @@ fn client_shown(text: &str) -> String {
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let json = cli.json;
     let home = cli.home.as_deref();
+    // The template listing needs no sender, recipient or database (FINDINGS-177 T1, T2).
+    if matches!(&cli.command, Command::Send { template: Some(name), .. } if name == "list") {
+        if json {
+            println!("{}", crate::templates::listing_json());
+        } else {
+            print!("{}", crate::templates::listing());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if !cli.unguarded_repair {
         if let Some(result) = crate::agent_cli::run(&cli)? {
             return Ok(result);
@@ -1606,19 +1614,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Session::from_credential(Store::open_quick(&home, Duration::from_millis(300))?, path)
         };
         match &cli.command {
-            Command::Heartbeat {
-                start: false,
-                end: false,
-                keep: false,
-                ..
-            } => {
-                session()?;
-            }
             Command::Leave => session()?.close()?,
             Command::Adapter(AdapterCmd::Call) => {
                 println!("{}", crate::adapter_stdio::call(&session()?)?);
             }
-            _ => anyhow::bail!("use --credential with heartbeat, leave or adapter call"),
+            _ => anyhow::bail!(
+                "use --credential with inbox, send, reply, ack, hold <paths>, hold release, heartbeat, leave or adapter call"
+            ),
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -1655,20 +1657,6 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             anyhow::bail!("this command requires --credential")
         }
         _ => {}
-    }
-    // The template listing needs no sender, recipient or database (FINDINGS-177 T1, T2).
-    if let Command::Send {
-        template: Some(t), ..
-    } = &cli.command
-    {
-        if t == "list" {
-            if json {
-                println!("{}", crate::templates::listing_json());
-            } else {
-                print!("{}", crate::templates::listing());
-            }
-            return Ok(ExitCode::SUCCESS);
-        }
     }
     if let Command::Serve {
         stdio,

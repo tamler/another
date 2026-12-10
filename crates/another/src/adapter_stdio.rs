@@ -202,19 +202,8 @@ impl Session {
 
     #[cfg(unix)]
     pub(crate) fn from_credential(store: Store, path: &Path) -> Result<Self> {
-        let proof: ActorProof = read_private_actor_file(path, 4096)?;
+        let (proof, expected) = load_joined_credential(&store, path)?;
         let name = store.agent(&proof.actor_id)?.address;
-        let expected = credential_path(
-            store
-                .db_path()
-                .and_then(Path::parent)
-                .context("missing Another home")?,
-            &proof.actor_id,
-        );
-        anyhow::ensure!(
-            path.canonicalize()? == expected.canonicalize()?,
-            "use the credential path printed by join"
-        );
         store.actor_heartbeat(&proof)?;
         Ok(Self {
             store,
@@ -244,10 +233,6 @@ impl Session {
             self.name, quote(home), quote(path),
         );
         Ok(json!({"actor": self.identity(), "credential_path": path, "instruction": instruction}))
-    }
-
-    pub(crate) fn into_actor(self) -> (Store, ActorProof) {
-        (self.store, self.proof)
     }
 
     pub(crate) fn touch(&self) -> Result<()> {
@@ -517,6 +502,42 @@ pub(crate) fn read_private_actor_file<T: serde::de::DeserializeOwned>(
     );
     serde_json::from_reader(file.take(max_bytes))
         .map_err(|_| anyhow!("invalid private actor credential"))
+}
+
+/// Load the joined proof without updating presence. The caller authenticates it
+/// through the operation that uses it.
+#[cfg(unix)]
+pub(crate) fn load_joined_credential(store: &Store, path: &Path) -> Result<(ActorProof, PathBuf)> {
+    let proof: ActorProof = read_private_actor_file(path, 4096).map_err(|_| no_actor())?;
+    if !store.is_joined_actor(&proof.actor_id)? {
+        return Err(no_actor().into());
+    }
+    let expected = credential_path(
+        store
+            .db_path()
+            .and_then(Path::parent)
+            .context("missing Another home")?,
+        &proof.actor_id,
+    );
+    let actual = path.canonicalize().map_err(|_| no_actor())?;
+    if actual != expected.canonicalize().map_err(|_| no_actor())? {
+        return Err(no_actor().into());
+    }
+    Ok((proof, expected))
+}
+
+pub(crate) fn no_actor() -> another_core::Error {
+    another_core::Error::Forbidden(
+        "NO_ACTOR: start a session with Another hooks or set ANOTHER_CREDENTIAL to the file from another join".into(),
+    )
+}
+
+#[cfg(not(unix))]
+pub(crate) fn load_joined_credential(
+    _store: &Store,
+    _path: &Path,
+) -> Result<(ActorProof, PathBuf)> {
+    bail!("file-backed join requires Unix owner-only file permissions")
 }
 
 pub(crate) fn credential_path(home: &Path, actor_id: &str) -> PathBuf {
