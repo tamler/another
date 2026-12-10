@@ -19,6 +19,7 @@ fn profile(client: Client) -> NativeProfile {
         Client::Codex => NativeProfile::Codex0171,
         Client::Grok => NativeProfile::Grok1092,
         Client::Cursor => NativeProfile::Cursor20261122,
+        Client::Agy => NativeProfile::Agy,
     }
 }
 
@@ -47,30 +48,36 @@ pub(crate) fn enroll(store: &Store, home: &Path) -> Result<Value> {
     )
 }
 
-/// Create once. A concurrent reader of an unfinished write refuses this event and
-/// retries on a later hook; it never invents a second identity or overwrites proof.
-///
 /// Privacy check: on Unix a grant readable or writable by group or others is refused.
 /// On Windows there is no mode bit to check and Another adds no ACL code: the grant
 /// inherits the ACL of the Another home, which under the default per-user profile
 /// (`%USERPROFILE%\.another`) only that user and administrators can read. A home
 /// placed in a shared folder (`ANOTHER_HOME`) is not protected; that is a stated limit.
-fn participant(store: &Store, path: &Path) -> Result<ParticipantProof> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            bail!("private adapter grant must not be a symlink");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
-                bail!("private adapter grant is not private");
-            }
+fn read_participant(path: &Path) -> Result<Option<ParticipantProof>> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    if !meta.is_file() {
+        bail!("private adapter grant must be a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            bail!("private adapter grant is not private");
         }
     }
-    if let Ok(raw) = fs::read(path) {
-        return serde_json::from_slice(&raw)
-            .map_err(|_| anyhow::anyhow!("invalid private adapter grant"));
+    let proof = serde_json::from_slice(&fs::read(path)?)
+        .map_err(|_| anyhow::anyhow!("invalid private adapter grant"))?;
+    Ok(Some(proof))
+}
+
+/// Create once. A concurrent reader of an unfinished write refuses the event and can
+/// retry on a later hook without inventing a second identity or overwriting proof.
+fn participant(store: &Store, path: &Path) -> Result<ParticipantProof> {
+    if let Some(proof) = read_participant(path)? {
+        return Ok(proof);
     }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -94,8 +101,7 @@ fn participant(store: &Store, path: &Path) -> Result<ParticipantProof> {
             Ok(proof)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            serde_json::from_slice(&fs::read(path)?)
-                .map_err(|_| anyhow::anyhow!("private adapter grant is not ready"))
+            read_participant(path)?.context("private adapter grant is not ready")
         }
         Err(e) => Err(e.into()),
     }
@@ -187,16 +193,29 @@ fn actor(
         None
     };
     let binding = map_native_actor(profile(client), &input.raw, known_parent.as_deref())?;
+    if client == Client::Agy && binding.root_session != native_session {
+        bail!("NO_ACTOR: native identity is contradictory");
+    }
     if event == HookEvent::ChildStart && binding.child_id.is_none() {
         bail!("NO_ACTOR: dependent start has no child discriminator");
     }
     let grant_path = instance.join("participant.json");
-    // Late/unknown Post or End must not enroll a new participant/root.
-    if matches!(event, HookEvent::PostTool | HookEvent::SessionEnd) && !grant_path.is_file() {
-        bail!("NO_ACTOR: native event has no private adapter registration");
-    }
-    let participant = participant(store, &grant_path)?;
+    // Late callbacks must not enroll a new participant.
+    let participant = if matches!(
+        event,
+        HookEvent::Idle | HookEvent::PostTool | HookEvent::SessionEnd
+    ) {
+        read_participant(&grant_path)?
+            .context("NO_ACTOR: native event has no private adapter registration")?
+    } else {
+        participant(store, &grant_path)?
+    };
     let root_key = binding_key(client, &binding.root_session, None);
+    if event == HookEvent::Idle || (event == HookEvent::SessionEnd && client == Client::Agy) {
+        let key = binding_key(client, &binding.root_session, binding.child_id.as_deref());
+        let registered = store.resolve_registered_actor(&participant, &key)?;
+        return Ok((retain_actor(&instance, &key, registered)?, binding.outcome));
+    }
     if (matches!(event, HookEvent::PostTool | HookEvent::SessionEnd)
         || (client == Client::Grok && event == HookEvent::PreEdit))
         && !store.has_native_actor(&participant, &root_key)?
@@ -305,6 +324,14 @@ pub fn event(
     client: Client,
     input: &HookInput,
 ) -> Result<String> {
+    if client == Client::Agy
+        && !matches!(
+            event,
+            HookEvent::SessionStart | HookEvent::Prompt | HookEvent::Idle | HookEvent::SessionEnd
+        )
+    {
+        bail!("agy only supports lifecycle hooks");
+    }
     let (registered, native_outcome) = actor(store, env, client, event, input)?;
     let proof = &registered.proof;
     if event == HookEvent::SessionEnd {
@@ -314,7 +341,11 @@ pub fn event(
             .and_then(Value::as_str)
             .unwrap_or("native-session-end");
         store.end_actor_session(proof, id)?;
-        return Ok(String::new());
+        return Ok(if client == Client::Agy {
+            "{}".into()
+        } else {
+            String::new()
+        });
     }
     let patch = crate::native_patch::CodexPatch::parse(client, input);
     let inbox = crate::codex_inbox::ReadCall::recognize(
@@ -424,11 +455,10 @@ pub fn event(
         mail_context = crate::codex_inbox::setup(store, &env.another_home, &registered)
             .unwrap_or_else(|_| Some("Another inbox unavailable. Ask the operator to check the private request directory.".into()));
     }
-    if matches!(event, HookEvent::SessionStart | HookEvent::Prompt)
-        && !(client == Client::Cursor && event == HookEvent::Prompt)
-    {
-        if registered.actor.parent_actor_id.is_none()
-            && std::env::var_os("HERDR_PANE_ID").is_some()
+    let session_callback = matches!(event, HookEvent::SessionStart | HookEvent::Prompt)
+        && !(client == Client::Cursor && event == HookEvent::Prompt);
+    if session_callback {
+        let capture = std::env::var_os("HERDR_PANE_ID").is_some()
             && another_core::alerts::load_subscriptions(&env.another_home).is_ok_and(|subs| {
                 subs.iter().any(|sub| {
                     !sub.paused
@@ -437,8 +467,8 @@ pub fn event(
                             .channels
                             .contains(&another_core::alerts::AlertChannel::Wake)
                 })
-            })
-        {
+            });
+        if registered.actor.parent_actor_id.is_none() && capture {
             if let (Some(session), Some(cwd), Ok(target)) = (
                 input.session_id.as_deref(),
                 input.cwd.as_deref(),
@@ -457,6 +487,15 @@ pub fn event(
                 }
             }
         }
+    }
+    if client == Client::Agy {
+        return Ok(if event == HookEvent::Idle {
+            json!({"decision":"stop"}).to_string()
+        } else {
+            "{}".into()
+        });
+    }
+    if session_callback {
         match store.take_actor_alerts(
             &env.another_home,
             proof,
