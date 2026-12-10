@@ -8,6 +8,12 @@ the record retains who admitted it and when.
 ## Admission and claims
 
 The owner still acts explicitly at a terminal with `--owner` and a typed yes.
+Under guarded participation, a delegate can run `queue propose` and
+`queue admit` with `--agent <name>` and its key in `ANOTHER_ADMIT_KEY`.
+The queue history records the delegate's name and how it authenticated.
+The key grants no authority for `queue note`, claims, or other guarded queue
+commands.
+
 An owner-set limit controls each actor's claimed, unfinished items; the default
 is one and zero means no seat. Changing a limit does not release work.
 

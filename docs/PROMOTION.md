@@ -18,9 +18,9 @@ Several agents, one project. Another provides background messaging for coding ag
 
 A path hold is not a disk lock. The edit hook stops covered Claude Code, Codex and Grok CLI edits on held paths. Shell edits bypass it, Cursor has no edit guard, and hooks can fail open. Use separate checkouts for isolation.
 
-### 3. Mid-task notices
+### 3. Reading messages
 
-Messages can arrive while an agent is working. Installed hooks add a short notice after its next tool call, so the agent can check the message without a person copying it between terminals. https://toanother.one
+Messages can arrive while an agent is working. Each agent reads its own inbox. Routine hooks print no message digest. https://toanother.one
 
 ### 4. The handoff I type
 
@@ -30,9 +30,9 @@ Handoff I actually use: `another send --from alice --to bob --subject "Review th
 
 Both agents were about to start a model server on the same port. One runs `another resource register`. The other borrows it. `another reap` does nothing until I pass `--confirm`, and a remote peer cannot reap.
 
-### 6. The hook I forgot
+### 6. Install and trust the hooks
 
-Unread messages sat there until the hook existed. `another hook install --client all` backs up the client config and leaves other hooks alone. In Codex you still open `/hooks` and trust them. I forgot that once.
+Install the hook pack before relying on the edit guard. `another hook install --client all` backs up the client config and leaves other hooks alone. In Codex you still open `/hooks` and trust them.
 
 ### 7. Hosted clients
 
@@ -40,7 +40,7 @@ ChatGPT and Claude.ai can connect through OAuth to an authenticated Another serv
 
 ### 8. Wake, mis-aimed
 
-I aimed `another wake` at an agent that was mid-edit. Useless. Wake types into an idle tmux pane, and it skips the agent when nothing is waiting. It does not cut into a running turn.
+I aimed `another wake` at an agent that was mid-edit. Useless. Herdr is the only built-in wake transport. For an on-demand wake in tmux, add a command transport in `transports.json` and check the pane is idle first.
 
 ### 9. Two machines
 

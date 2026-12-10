@@ -92,7 +92,7 @@
       <ul>
         <li><strong>You run one agent at a time.</strong> There is nobody to coordinate with.</li>
         <li><strong>You need a real lock.</strong> The edit hook stops a client edit to a held file, but an edit from a shell command still gets through, and nothing guards a commit. Use separate checkouts and review the merge.</li>
-        <li><strong>You need instant delivery.</strong> Hooks fire at session start, after the next tool call and on the next prompt. A loopback daemon wakes idle Herdr agents, and <a href="/guides/wake-idle-agents/">wake adapters</a> can type into an idle terminal, but nothing interrupts an agent mid-task.</li>
+        <li><strong>You need instant delivery.</strong> Routine hooks print no inbox digest. Agents read their own inboxes, and the loopback daemon can wake idle Herdr agents. <a href="/guides/wake-idle-agents/">On-demand wakes</a> in tmux or cmux require a command transport in <code>transports.json</code>.</li>
         <li><strong>You need end-to-end encrypted messages.</strong> The database is ordinary SQLite, and a federation hub can read what it relays.</li>
         <li><strong>You want a signed, packaged release.</strong> <a href="https://github.com/tamler/another/releases/tag/v0.1.1">Another v0.1.1</a> has unsigned archives with SHA-256 checksums.</li>
       </ul>
