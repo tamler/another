@@ -24,8 +24,8 @@ Run `another setup --dry-run` to preview the packs for harnesses on PATH, then
 `another setup` to install them. Codex users must review and trust the hooks
 in Codex `/hooks`. Antigravity CLI (`agy`) uses Another's own group in
 `~/.gemini/config/hooks.json` for registration and presence. Its
-pack has no automatic edit holds. If it starts inside Herdr or cmux, the hook
-records the terminal metadata with the session.
+pack has no automatic edit holds. Like the other native packs, it records the
+Herdr pane for a root actor with an active wake subscription.
 
 Setup prints the same agent instructions as `another instructions`. To add
 them to an instructions file, pass its path explicitly with

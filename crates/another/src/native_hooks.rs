@@ -48,30 +48,36 @@ pub(crate) fn enroll(store: &Store, home: &Path) -> Result<Value> {
     )
 }
 
-/// Create once. A concurrent reader of an unfinished write refuses this event and
-/// retries on a later hook; it never invents a second identity or overwrites proof.
-///
 /// Privacy check: on Unix a grant readable or writable by group or others is refused.
 /// On Windows there is no mode bit to check and Another adds no ACL code: the grant
 /// inherits the ACL of the Another home, which under the default per-user profile
 /// (`%USERPROFILE%\.another`) only that user and administrators can read. A home
 /// placed in a shared folder (`ANOTHER_HOME`) is not protected; that is a stated limit.
-fn participant(store: &Store, path: &Path) -> Result<ParticipantProof> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            bail!("private adapter grant must not be a symlink");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
-                bail!("private adapter grant is not private");
-            }
+fn read_participant(path: &Path) -> Result<Option<ParticipantProof>> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    if !meta.is_file() {
+        bail!("private adapter grant must be a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            bail!("private adapter grant is not private");
         }
     }
-    if let Ok(raw) = fs::read(path) {
-        return serde_json::from_slice(&raw)
-            .map_err(|_| anyhow::anyhow!("invalid private adapter grant"));
+    let proof = serde_json::from_slice(&fs::read(path)?)
+        .map_err(|_| anyhow::anyhow!("invalid private adapter grant"))?;
+    Ok(Some(proof))
+}
+
+/// Create once. A concurrent reader of an unfinished write refuses the event and can
+/// retry on a later hook without inventing a second identity or overwriting proof.
+fn participant(store: &Store, path: &Path) -> Result<ParticipantProof> {
+    if let Some(proof) = read_participant(path)? {
+        return Ok(proof);
     }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -95,8 +101,7 @@ fn participant(store: &Store, path: &Path) -> Result<ParticipantProof> {
             Ok(proof)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            serde_json::from_slice(&fs::read(path)?)
-                .map_err(|_| anyhow::anyhow!("private adapter grant is not ready"))
+            read_participant(path)?.context("private adapter grant is not ready")
         }
         Err(e) => Err(e.into()),
     }
@@ -188,23 +193,28 @@ fn actor(
         None
     };
     let binding = map_native_actor(profile(client), &input.raw, known_parent.as_deref())?;
+    if client == Client::Agy && binding.root_session != native_session {
+        bail!("NO_ACTOR: native identity is contradictory");
+    }
     if event == HookEvent::ChildStart && binding.child_id.is_none() {
         bail!("NO_ACTOR: dependent start has no child discriminator");
     }
     let grant_path = instance.join("participant.json");
-    // Late/unknown Post or End must not enroll a new participant/root.
-    let agy_existing =
-        client == Client::Agy && matches!(event, HookEvent::Idle | HookEvent::SessionEnd);
-    if (agy_existing || matches!(event, HookEvent::PostTool | HookEvent::SessionEnd))
-        && !grant_path.is_file()
-    {
-        bail!("NO_ACTOR: native event has no private adapter registration");
-    }
-    let participant = participant(store, &grant_path)?;
+    // Late callbacks must not enroll a new participant.
+    let participant = if matches!(
+        event,
+        HookEvent::Idle | HookEvent::PostTool | HookEvent::SessionEnd
+    ) {
+        read_participant(&grant_path)?
+            .context("NO_ACTOR: native event has no private adapter registration")?
+    } else {
+        participant(store, &grant_path)?
+    };
     let root_key = binding_key(client, &binding.root_session, None);
-    if agy_existing {
-        let registered = store.resolve_registered_actor(&participant, &root_key)?;
-        return Ok((retain_actor(&instance, &root_key, registered)?, None));
+    if event == HookEvent::Idle || (event == HookEvent::SessionEnd && client == Client::Agy) {
+        let key = binding_key(client, &binding.root_session, binding.child_id.as_deref());
+        let registered = store.resolve_registered_actor(&participant, &key)?;
+        return Ok((retain_actor(&instance, &key, registered)?, binding.outcome));
     }
     if (matches!(event, HookEvent::PostTool | HookEvent::SessionEnd)
         || (client == Client::Grok && event == HookEvent::PreEdit))
@@ -448,42 +458,27 @@ pub fn event(
     let session_callback = matches!(event, HookEvent::SessionStart | HookEvent::Prompt)
         && !(client == Client::Cursor && event == HookEvent::Prompt);
     if session_callback {
-        let capture = client == Client::Agy
-            || (std::env::var_os("HERDR_PANE_ID").is_some()
-                && another_core::alerts::load_subscriptions(&env.another_home).is_ok_and(|subs| {
-                    subs.iter().any(|sub| {
-                        !sub.paused
-                            && sub.subscriber == registered.actor.name
-                            && sub
-                                .channels
-                                .contains(&another_core::alerts::AlertChannel::Wake)
-                    })
-                }));
+        let capture = std::env::var_os("HERDR_PANE_ID").is_some()
+            && another_core::alerts::load_subscriptions(&env.another_home).is_ok_and(|subs| {
+                subs.iter().any(|sub| {
+                    !sub.paused
+                        && sub.subscriber == registered.actor.name
+                        && sub
+                            .channels
+                            .contains(&another_core::alerts::AlertChannel::Wake)
+                })
+            });
         if registered.actor.parent_actor_id.is_none() && capture {
-            let target = std::env::var("HERDR_PANE_ID")
-                .ok()
-                .filter(|id| !id.is_empty())
-                .map(|id| ("herdr", id))
-                .or_else(|| {
-                    (client == Client::Agy)
-                        .then(|| std::env::var("CMUX_SURFACE_ID").ok())
-                        .flatten()
-                        .filter(|id| !id.is_empty())
-                        .map(|id| ("cmux", id))
-                });
-            let session = if client == Client::Agy {
-                input.raw["conversationId"].as_str()
-            } else {
-                input.session_id.as_deref()
-            };
-            if let (Some(session), Some(cwd), Some((transport, target))) =
-                (session, input.cwd.as_deref(), target)
-            {
+            if let (Some(session), Some(cwd), Ok(target)) = (
+                input.session_id.as_deref(),
+                input.cwd.as_deref(),
+                std::env::var("HERDR_PANE_ID"),
+            ) {
                 let cwd = another_core::resolve_dir(cwd);
                 if let Err(error) = store.stamp_actor_transport_session(
                     proof,
                     session,
-                    transport,
+                    "herdr",
                     &target,
                     client.as_str(),
                     &cwd,

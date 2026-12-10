@@ -84,7 +84,7 @@ impl Client {
             Client::Codex => home.join(".codex").join("hooks.json"),
             Client::Grok => home.join(".grok").join("hooks").join("another.json"),
             Client::Cursor => home.join(".cursor").join("hooks.json"),
-            Client::Agy => home.join(".gemini/config/hooks.json"),
+            Client::Agy => home.join(".gemini").join("config").join("hooks.json"),
         }
     }
 
@@ -433,12 +433,16 @@ fn object_entry<'a>(
         .with_context(|| format!("\"{key}\" is not an object; not modifying it"))
 }
 
-fn array_entry<'a>(map: &'a mut Map<String, Value>, key: &str) -> Result<&'a mut Vec<Value>> {
+fn array_entry<'a>(
+    map: &'a mut Map<String, Value>,
+    group: &str,
+    key: &str,
+) -> Result<&'a mut Vec<Value>> {
     let v = map
         .entry(key.to_string())
         .or_insert_with(|| Value::Array(Vec::new()));
     v.as_array_mut()
-        .with_context(|| format!("hooks.{key} is not an array; not modifying it"))
+        .with_context(|| format!("{group}.{key} is not an array; not modifying it"))
 }
 
 /// Add or refresh our entries in a config, leaving every other key and hook alone.
@@ -457,10 +461,11 @@ fn install_into(client: Client, env: &HookEnv, root: &mut Map<String, Value>) ->
             root.insert("description".into(), json!(CODEX_DESCRIPTION));
         }
     }
-    let hooks = object_entry(root, client.hooks_key())?;
+    let group = client.hooks_key();
+    let hooks = object_entry(root, group)?;
     for spec in client.specs() {
         let command = command_for(env, client, spec.event);
-        let groups = array_entry(hooks, spec.key)?;
+        let groups = array_entry(hooks, group, spec.key)?;
         let timeout = spec.timeout;
         let mut ours = json!({ "type": "command", "command": command, "timeout": timeout });
         if client == Client::Codex {
@@ -1129,14 +1134,16 @@ pub fn setup(env: &HookEnv, path: &std::ffi::OsStr, dry_run: bool) -> Result<Hoo
     let clients: Vec<_> = Client::ALL
         .into_iter()
         .filter(|client| {
-            std::env::split_paths(path).any(|dir| {
-                let program = client.as_str();
-                runnable(&dir.join(program))
-                    || (cfg!(windows)
-                        && ["exe", "cmd", "bat"]
-                            .iter()
-                            .any(|ext| runnable(&dir.join(program).with_extension(ext))))
-            })
+            std::env::split_paths(path)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .any(|dir| {
+                    let program = client.as_str();
+                    runnable(&dir.join(program))
+                        || (cfg!(windows)
+                            && ["exe", "cmd", "bat"]
+                                .iter()
+                                .any(|ext| runnable(&dir.join(program).with_extension(ext))))
+                })
         })
         .collect();
     if clients.is_empty() {

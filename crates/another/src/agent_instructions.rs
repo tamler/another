@@ -27,6 +27,15 @@ pub(crate) fn append(path: &Path, dry_run: bool) -> Result<String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => regular(metadata)?,
         Err(error) if error.kind() == ErrorKind::NotFound && dry_run => {
+            let parent = path
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            ensure!(
+                parent.is_dir(),
+                "instructions parent must be an existing directory: {}",
+                parent.display()
+            );
             return Ok(describe("Create"));
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -52,6 +61,10 @@ pub(crate) fn append(path: &Path, dry_run: bool) -> Result<String> {
         return Ok(describe("Keep existing"));
     }
     if dry_run {
+        options
+            .append(true)
+            .open(path)
+            .with_context(|| describe("Open for append"))?;
         return Ok(describe("Append"));
     }
     let separator = if existing.is_empty() || existing.ends_with("\n\n") {

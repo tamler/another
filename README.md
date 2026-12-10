@@ -87,7 +87,7 @@ another hook status
 
 The prebuilt shell installer runs setup automatically. Set `ANOTHER_NO_SETUP=1` to install the binary alone. Use `another hook install --client claude,codex` to select packs explicitly.
 
-Setup prints a short agent instructions snippet. Run `another instructions` to print it on its own, or `another setup --append-instructions AGENTS.md` to add it to a file you choose.
+Setup prints a short agent instructions snippet. Run `another instructions` to print it on its own, or `another setup --append-instructions AGENTS.md` to add it to a file you choose in an existing directory.
 
 `another hook status` reads each client as installed, not installed or out of date. Out of date means the pack differs from what `hook install` would write now: a missing event, a changed entry, a wrapper problem, an invalid config shape, a leftover pre-rename Grok file, or a missing install-managed default such as Cursor `version` or a blank Codex `description`. Each difference gets its own line, followed by the `hook install` command that repairs it; an invalid config shape must be fixed by hand first. For a pack that belongs to another Another home, the repair command, including the one to run after a hand fix, shell-quotes that `ANOTHER_HOME`. A wrapper whose mode is not the 0755 that install sets is out of date. Status does not check Codex trust or whether hooks ran.
 

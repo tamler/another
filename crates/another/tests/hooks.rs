@@ -73,8 +73,19 @@ impl Env {
     }
 
     fn hook(&self, event: &str, client: &str, stdin: &Value, extra_env: &[(&str, &str)]) -> String {
+        self.run_hook(event, client, stdin, extra_env, client == "agy")
+    }
+
+    fn run_hook(
+        &self,
+        event: &str,
+        client: &str,
+        stdin: &Value,
+        extra_env: &[(&str, &str)],
+        native: bool,
+    ) -> String {
         let args = ["hook", "run", event, "--client", client];
-        let mut cmd = if client == "agy" {
+        let mut cmd = if native {
             self.native_cmd(&args)
         } else {
             self.cmd(&args)
@@ -404,6 +415,7 @@ fn agy_install_drift_and_uninstall_preserve_other_owners() {
 
 #[test]
 fn agy_hooks_register_capture_and_close() {
+    use another_core::alerts::{AlertChannel, NewSubscription, SubscribeCaller};
     use another_core::{ParticipantProof, Store};
 
     let env = Env::new();
@@ -422,32 +434,49 @@ fn agy_hooks_register_capture_and_close() {
         &[("CMUX_SURFACE_ID", "surface:1")],
     );
     assert_eq!(start_output.trim(), "{}");
-    let sessions = store.transport_sessions().unwrap();
-    assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].session_id, session);
-    assert_eq!(sessions[0].transport, "cmux");
-    assert_eq!(sessions[0].target, "surface:1");
+    assert!(store.transport_sessions().unwrap().is_empty());
 
     let grant = env.another_home.join("adapters/v1/agy/participant.json");
     let participant: ParticipantProof =
         serde_json::from_slice(&std::fs::read(grant).unwrap()).unwrap();
     let key = json!(["agy", session, null]).to_string();
-    assert!(store
+    let actor = store
         .resolve_registered_actor(&participant, &key)
         .unwrap()
-        .actor
-        .closed_at
-        .is_none());
+        .actor;
+    assert!(actor.closed_at.is_none());
 
+    env.hook("prompt", "agy", &start, &[("HERDR_PANE_ID", "test:p1")]);
+    assert!(store.transport_sessions().unwrap().is_empty());
+    store
+        .subscribe(
+            &env.another_home,
+            &SubscribeCaller::Owner,
+            NewSubscription {
+                label: "wake".into(),
+                subscriber: Some(actor.name),
+                events: vec!["lane.done".into()],
+                scopes: vec!["all".into()],
+                channels: vec![AlertChannel::Wake],
+            },
+        )
+        .unwrap();
+    env.hook("prompt", "agy", &start, &[("CMUX_SURFACE_ID", "surface:1")]);
+    assert!(store.transport_sessions().unwrap().is_empty());
     let prompt = env.hook(
         "prompt",
         "agy",
         &json!({
             "hookEventName":"PreInvocation", "conversationId":session, "cwd":env.repo,
         }),
-        &[],
+        &[("HERDR_PANE_ID", "test:p1")],
     );
     assert_eq!(prompt.trim(), "{}");
+    let sessions = store.transport_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session_id, session);
+    assert_eq!(sessions[0].transport, "herdr");
+    assert_eq!(sessions[0].target, "test:p1");
 
     let stop = json!({
         "hookEventName":"Stop", "conversationId":session, "fullyIdle":true,
@@ -467,6 +496,52 @@ fn agy_hooks_register_capture_and_close() {
         .actor
         .closed_at
         .is_some());
+}
+
+#[test]
+fn idle_and_end_require_an_existing_native_actor() {
+    use another_core::{ParticipantProof, Store};
+
+    for client in ["claude", "codex", "cursor", "grok", "agy"] {
+        let env = Env::new();
+        let store = Store::open(&env.another_home).unwrap();
+        let adapter = env.another_home.join("adapters/v1").join(client);
+        let grant = adapter.join("participant.json");
+        let input = |session: &str| {
+            if client == "agy" {
+                json!({"conversationId":session,"cwd":env.repo})
+            } else {
+                json!({"session_id":session,"cwd":env.repo})
+            }
+        };
+        for event in ["idle", "session-end"] {
+            env.run_hook(event, client, &input("unknown"), &[], true);
+            assert!(!grant.exists(), "{client} enrolled on {event}");
+        }
+
+        env.run_hook("session-start", client, &input("known"), &[], true);
+        let participant: ParticipantProof =
+            serde_json::from_slice(&std::fs::read(grant).unwrap()).unwrap();
+        for event in ["idle", "session-end"] {
+            env.run_hook(event, client, &input("unknown"), &[], true);
+            let key = json!([client, "unknown", null]).to_string();
+            assert!(store.resolve_registered_actor(&participant, &key).is_err());
+        }
+        env.run_hook("session-end", client, &input("known"), &[], true);
+        let key = json!([client, "known", null]).to_string();
+        let closed = store
+            .resolve_registered_actor(&participant, &key)
+            .unwrap()
+            .actor;
+        assert!(closed.closed_at.is_some());
+        env.run_hook("idle", client, &input("known"), &[], true);
+        let after = store
+            .resolve_registered_actor(&participant, &key)
+            .unwrap()
+            .actor;
+        assert_eq!(after.closed_at, closed.closed_at);
+        assert_eq!(after.session_epoch, closed.session_epoch);
+    }
 }
 
 #[test]
@@ -564,6 +639,45 @@ fn setup_detects_runnable_harnesses_and_plans_before_writing() {
         .unwrap()
         .iter()
         .all(|change| change["change"] == "unchanged"));
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_ignores_empty_path_entries_and_rejects_invalid_instruction_targets() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let env = Env::new();
+    let agy = env.repo.join("agy");
+    std::fs::write(&agy, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let preview = || {
+        let mut command = env.native_cmd(&["--json", "setup", "--dry-run"]);
+        command.current_dir(&env.repo);
+        command
+    };
+    for output in [
+        preview().env_remove("PATH").output().unwrap(),
+        preview().env("PATH", ":/missing:").output().unwrap(),
+    ] {
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["changes"], json!([]));
+    }
+
+    let link = env.repo.join("AGENTS.md");
+    symlink(&agy, &link).unwrap();
+    let missing_parent = env.repo.join("missing/GEMINI.md");
+    for path in [&link, &env.repo, &missing_parent] {
+        for dry_run in [true, false] {
+            let mut command = env.native_cmd(&["setup", "--append-instructions"]);
+            command.arg(path).env("PATH", &env.repo);
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            assert!(!command.output().unwrap().status.success());
+            assert!(!env.home.join(".gemini").exists());
+        }
+    }
 }
 
 fn stdin_for(repo: &Path, session: &str) -> Value {
