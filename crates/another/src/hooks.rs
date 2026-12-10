@@ -47,10 +47,25 @@ pub enum Client {
     Codex,
     Grok,
     Cursor,
+    Agy,
 }
 
 impl Client {
-    pub const ALL: [Client; 4] = [Client::Claude, Client::Codex, Client::Grok, Client::Cursor];
+    pub const ALL: [Client; 5] = [
+        Client::Claude,
+        Client::Codex,
+        Client::Grok,
+        Client::Cursor,
+        Client::Agy,
+    ];
+
+    fn hooks_key(self) -> &'static str {
+        if self == Client::Agy {
+            "another"
+        } else {
+            "hooks"
+        }
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -58,6 +73,7 @@ impl Client {
             Client::Codex => "codex",
             Client::Grok => "grok",
             Client::Cursor => "cursor",
+            Client::Agy => "agy",
         }
     }
 
@@ -68,6 +84,7 @@ impl Client {
             Client::Codex => home.join(".codex").join("hooks.json"),
             Client::Grok => home.join(".grok").join("hooks").join("another.json"),
             Client::Cursor => home.join(".cursor").join("hooks.json"),
+            Client::Agy => home.join(".gemini").join("config").join("hooks.json"),
         }
     }
 
@@ -75,7 +92,18 @@ impl Client {
     pub(crate) fn installed_configs(self, home: &Path) -> impl Iterator<Item = (PathBuf, String)> {
         std::iter::once(self.config_path(home))
             .chain((self == Client::Grok).then(|| legacy_grok_path(home)))
-            .filter_map(|path| read_ours(&path).map(|text| (path, text)))
+            .filter_map(move |path| self.read_installed(&path).map(|text| (path, text)))
+    }
+
+    fn read_installed(self, path: &Path) -> Option<String> {
+        let text = read_ours(path)?;
+        if self == Client::Agy
+            && serde_json::from_str::<Value>(&text)
+                .is_ok_and(|root| !mentions_ours(&root[self.hooks_key()].to_string()))
+        {
+            return None;
+        }
+        Some(text)
     }
 
     /// The hook entries Another installs for this client.
@@ -87,6 +115,13 @@ impl Client {
             matcher,
         };
         match self {
+            Client::Agy => vec![
+                spec("SessionStart", HookEvent::SessionStart, 10, None),
+                spec("SessionEnd", HookEvent::SessionEnd, 10, None),
+                spec("PreInvocation", HookEvent::Prompt, 10, None),
+                spec("Stop", HookEvent::Idle, 10, None),
+                spec("turn-completion", HookEvent::Idle, 10, None),
+            ],
             Client::Cursor => vec![
                 spec("sessionStart", HookEvent::SessionStart, 10, None),
                 spec("beforeSubmitPrompt", HookEvent::Prompt, 5, None),
@@ -129,6 +164,7 @@ fn codex_status(event: HookEvent) -> &'static str {
         HookEvent::PostTool => "Another: recording the tool outcome",
         HookEvent::PreEdit => "Another: checking file holds before an edit",
         HookEvent::SessionEnd => "Another: closing this session",
+        HookEvent::Idle => "Another: checking unread mail",
     }
 }
 
@@ -160,6 +196,7 @@ pub enum HookEvent {
     ChildStart,
     Prompt,
     SessionEnd,
+    Idle,
     /// After each tool call: mention mail that arrived mid-task.
     PostTool,
     /// Before a file edit: hold the file, or stop the edit if another agent holds it.
@@ -173,6 +210,7 @@ impl HookEvent {
             HookEvent::ChildStart => "child-start",
             HookEvent::Prompt => "prompt",
             HookEvent::SessionEnd => "session-end",
+            HookEvent::Idle => "idle",
             HookEvent::PostTool => "post-tool",
             HookEvent::PreEdit => "pre-edit",
         }
@@ -395,12 +433,16 @@ fn object_entry<'a>(
         .with_context(|| format!("\"{key}\" is not an object; not modifying it"))
 }
 
-fn array_entry<'a>(map: &'a mut Map<String, Value>, key: &str) -> Result<&'a mut Vec<Value>> {
+fn array_entry<'a>(
+    map: &'a mut Map<String, Value>,
+    group: &str,
+    key: &str,
+) -> Result<&'a mut Vec<Value>> {
     let v = map
         .entry(key.to_string())
         .or_insert_with(|| Value::Array(Vec::new()));
     v.as_array_mut()
-        .with_context(|| format!("hooks.{key} is not an array; not modifying it"))
+        .with_context(|| format!("{group}.{key} is not an array; not modifying it"))
 }
 
 /// Add or refresh our entries in a config, leaving every other key and hook alone.
@@ -419,20 +461,23 @@ fn install_into(client: Client, env: &HookEnv, root: &mut Map<String, Value>) ->
             root.insert("description".into(), json!(CODEX_DESCRIPTION));
         }
     }
-    let hooks = object_entry(root, "hooks")?;
+    let group = client.hooks_key();
+    let hooks = object_entry(root, group)?;
     for spec in client.specs() {
         let command = command_for(env, client, spec.event);
-        let groups = array_entry(hooks, spec.key)?;
+        let groups = array_entry(hooks, group, spec.key)?;
         let timeout = spec.timeout;
         let mut ours = json!({ "type": "command", "command": command, "timeout": timeout });
         if client == Client::Codex {
             ours["statusMessage"] = json!(codex_status(spec.event));
         }
-        if client == Client::Cursor {
-            // Cursor: a flat list of hook definitions per event.
+        if matches!(client, Client::Cursor | Client::Agy) {
+            if client == Client::Cursor {
+                ours = json!({ "command": command, "timeout": timeout });
+            }
             match groups.iter_mut().find(|h| is_ours(h)) {
-                Some(h) => *h = json!({ "command": command, "timeout": timeout }),
-                None => groups.push(json!({ "command": command, "timeout": timeout })),
+                Some(h) => *h = ours,
+                None => groups.push(ours),
             }
             let mut kept = false;
             groups.retain(|h| !is_ours(h) || !std::mem::replace(&mut kept, true));
@@ -488,7 +533,10 @@ fn install_into(client: Client, env: &HookEnv, root: &mut Map<String, Value>) ->
 
 /// Remove our entries; drop groups and event lists only when we emptied them.
 fn uninstall_from(client: Client, root: &mut Map<String, Value>) {
-    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+    let Some(hooks) = root
+        .get_mut(client.hooks_key())
+        .and_then(Value::as_object_mut)
+    else {
         return;
     };
     for spec in client.specs() {
@@ -497,7 +545,7 @@ fn uninstall_from(client: Client, root: &mut Map<String, Value>) {
             continue;
         };
         let before = groups.len();
-        if client == Client::Cursor {
+        if matches!(client, Client::Cursor | Client::Agy) {
             groups.retain(|h| !is_ours(h));
         } else {
             groups.retain_mut(|g| {
@@ -513,6 +561,9 @@ fn uninstall_from(client: Client, root: &mut Map<String, Value>) {
             hooks.remove(key);
         }
     }
+    if client == Client::Agy && hooks.is_empty() {
+        root.remove(client.hooks_key());
+    }
 }
 
 /// After our entries are gone, undo keys install added that are still as install wrote
@@ -525,7 +576,7 @@ fn drop_inserted_keys(
     root: &mut Map<String, Value>,
     pre: Option<&Map<String, Value>>,
 ) {
-    if contains_ours(root) {
+    if client == Client::Agy || contains_ours(root) {
         return;
     }
     if client == Client::Codex
@@ -617,7 +668,7 @@ fn wrapper_paths(client: Client, root: &Map<String, Value>) -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
-    let Some(hooks) = root.get("hooks").and_then(Value::as_object) else {
+    let Some(hooks) = root.get(client.hooks_key()).and_then(Value::as_object) else {
         return out;
     };
     for spec in client.specs() {
@@ -660,7 +711,7 @@ fn first_sh_word(command: &str) -> Option<String> {
 pub fn drift(env: &HookEnv, client: Client) -> Vec<String> {
     let path = client.config_path(&env.home);
     let legacy = legacy_grok_path(&env.home);
-    let current_ours = read_ours(&path).is_some();
+    let current_ours = client.read_installed(&path).is_some();
     let legacy_ours = client == Client::Grok && read_ours(&legacy).is_some();
     if !current_ours && !legacy_ours {
         return Vec::new();
@@ -726,12 +777,13 @@ pub fn drift(env: &HookEnv, client: Client) -> Vec<String> {
         None => install.clone(),
     };
 
-    let hooks = root.get("hooks");
+    let hooks_key = client.hooks_key();
+    let hooks = root.get(hooks_key);
     let mut shape_bad = false;
     if matches!(hooks, Some(value) if !value.is_object()) {
         shape_bad = true;
         out.push(format!(
-            "\"hooks\" is not an object; fix the config, then run `{after_fix}`"
+            "\"{hooks_key}\" is not an object; fix the config, then run `{after_fix}`"
         ));
     }
     let hooks_obj = hooks.and_then(Value::as_object);
@@ -741,7 +793,7 @@ pub fn drift(env: &HookEnv, client: Client) -> Vec<String> {
             Some(v) if !v.is_array() => {
                 shape_bad = true;
                 out.push(format!(
-                    "hooks.{} is not an array; fix the config, then run `{after_fix}`",
+                    "{hooks_key}.{} is not an array; fix the config, then run `{after_fix}`",
                     spec.key
                 ));
             }
@@ -846,6 +898,9 @@ fn plan_config(client: Client, env: &HookEnv, install: bool) -> Result<FileChang
     } else {
         match &before {
             None => (ChangeKind::Unchanged, None),
+            Some(_) if client == Client::Agy && client.read_installed(&path).is_none() => {
+                (ChangeKind::Unchanged, None)
+            }
             Some(b) => {
                 let pre = if client == Client::Grok || !mentions_ours(b) {
                     None
@@ -1001,10 +1056,13 @@ pub fn install(
         && Client::ALL
             .iter()
             .filter(|c| !clients.contains(c))
-            .flat_map(|c| c.installed_configs(&env.home))
-            .any(|(_, config)| {
+            .flat_map(|c| {
+                c.installed_configs(&env.home)
+                    .map(move |(_, config)| (c, config))
+            })
+            .any(|(client, config)| {
                 serde_json::from_str::<Value>(&config).is_ok_and(|config| {
-                    configured_commands(&config["hooks"])
+                    configured_commands(&config[client.hooks_key()])
                         .into_iter()
                         .filter_map(command_executable)
                         .any(|path| path.file_name().is_some_and(|name| name == MARKER))
@@ -1072,6 +1130,32 @@ pub fn install(
     })
 }
 
+pub fn setup(env: &HookEnv, path: &std::ffi::OsStr, dry_run: bool) -> Result<HookReport> {
+    let clients: Vec<_> = Client::ALL
+        .into_iter()
+        .filter(|client| {
+            std::env::split_paths(path)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .any(|dir| {
+                    let program = client.as_str();
+                    runnable(&dir.join(program))
+                        || (cfg!(windows)
+                            && ["exe", "cmd", "bat"]
+                                .iter()
+                                .any(|ext| runnable(&dir.join(program).with_extension(ext))))
+                })
+        })
+        .collect();
+    if clients.is_empty() {
+        return Ok(HookReport {
+            dry_run,
+            changes: Vec::new(),
+            notes: vec!["No supported harnesses found on PATH.".into()],
+        });
+    }
+    install(env, &clients, true, dry_run)
+}
+
 // ---------------------------------------------------------------------------
 // `another hook run`
 
@@ -1099,6 +1183,14 @@ impl HookInput {
         let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
         let cwd = s("cwd")
+            .filter(|cwd| !cwd.is_empty())
+            .or_else(|| {
+                v["workspacePaths"]
+                    .get(0)?
+                    .as_str()
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+            })
             .or_else(|| s("workspaceRoot"))
             .or_else(|| {
                 v.get("workspace_roots")
@@ -1110,7 +1202,8 @@ impl HookInput {
             .map(PathBuf::from);
         let session_id = s("session_id")
             .or_else(|| s("sessionId"))
-            .or_else(|| s("conversation_id"));
+            .or_else(|| s("conversation_id"))
+            .or_else(|| s("conversationId").filter(|id| !id.trim().is_empty()));
         let tool_name = s("tool_name").or_else(|| s("toolName"));
         let tool_input = v
             .get("tool_input")
@@ -1323,7 +1416,7 @@ pub(crate) fn effective_client(client: Client, env: &HookEnv, event: HookEvent) 
     let Some(grok_event) = std::env::var_os("GROK_HOOK_EVENT") else {
         return Some(client);
     };
-    if client == Client::Grok {
+    if matches!(client, Client::Grok | Client::Agy) {
         return Some(client);
     }
     let specs = Client::Grok.specs();
@@ -2046,6 +2139,8 @@ pub fn run_hook(
                 }
             }
             match (event, client) {
+                (HookEvent::Idle, Client::Agy) => json!({"decision":"stop"}).to_string(),
+                (_, Client::Agy) => "{}".into(),
                 (HookEvent::PreEdit, _) => crate::native_hooks::deny(client, PRE_EDIT_CHECK_DENY),
                 (HookEvent::Prompt, Client::Cursor) => json!({ "continue": true }).to_string(),
                 _ => String::new(),
@@ -2447,14 +2542,16 @@ mod tests {
     }
 
     #[test]
-    fn every_client_gets_post_tool_and_only_safe_clients_get_the_edit_guard() {
+    fn tool_hooks_follow_each_clients_supported_events() {
         for client in Client::ALL {
             let specs = client.specs();
-            assert!(specs.iter().any(|s| s.event == HookEvent::PostTool));
+            assert_eq!(
+                specs.iter().any(|s| s.event == HookEvent::PostTool),
+                client != Client::Agy
+            );
             let guard = specs.iter().find(|s| s.event == HookEvent::PreEdit);
             match client {
-                Client::Cursor => assert!(guard.is_none()),
-                Client::Codex => assert_eq!(guard.unwrap().matcher, None),
+                Client::Cursor | Client::Agy => assert!(guard.is_none()),
                 _ => assert_eq!(guard.unwrap().matcher, None),
             }
         }

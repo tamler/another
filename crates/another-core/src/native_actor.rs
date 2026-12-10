@@ -13,6 +13,7 @@ pub enum NativeProfile {
     Codex0171,
     Grok1092,
     Cursor20261122,
+    Agy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,6 +55,19 @@ pub fn map_native_actor(
     payload: &Value,
     known_parent: Option<&str>,
 ) -> Result<NativeBinding> {
+    if profile == NativeProfile::Agy {
+        let session = field(payload, &["conversationId"])
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(missing)?;
+        return Ok(NativeBinding {
+            root_session: session.to_owned(),
+            child_id: None,
+            call_id: None,
+            session_end: payload["hookEventName"] == "SessionEnd",
+            outcome: None,
+            shell_proof_available: false,
+        });
+    }
     let session =
         field(payload, &["session_id", "sessionId", "conversation_id"]).ok_or_else(missing)?;
     let event = field(payload, &["hook_event_name", "event", "eventName"]).unwrap_or("");
@@ -64,6 +78,7 @@ pub fn map_native_actor(
         || payload.get("parent_agent_id").is_some_and(|v| !v.is_null())
         || transcript_binding.is_some();
     let (root_session, child_id) = match profile {
+        NativeProfile::Agy => unreachable!("handled above"),
         NativeProfile::Claude21330 | NativeProfile::Codex0171 => {
             if let Some(child) = explicit_child {
                 if transcript_binding

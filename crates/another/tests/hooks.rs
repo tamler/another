@@ -46,10 +46,14 @@ impl Env {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = self.native_cmd(&["--unguarded-repair"]);
+        c.args(args);
+        c
+    }
+
+    fn native_cmd(&self, args: &[&str]) -> Command {
         let mut c = cli::another_cmd(&self.another_home);
-        c.arg("--unguarded-repair")
-            .args(args)
-            .env("HOME", &self.home);
+        c.args(args).env("HOME", &self.home);
         c
     }
 
@@ -69,7 +73,23 @@ impl Env {
     }
 
     fn hook(&self, event: &str, client: &str, stdin: &Value, extra_env: &[(&str, &str)]) -> String {
-        let mut cmd = self.cmd(&["hook", "run", event, "--client", client]);
+        self.run_hook(event, client, stdin, extra_env, client == "agy")
+    }
+
+    fn run_hook(
+        &self,
+        event: &str,
+        client: &str,
+        stdin: &Value,
+        extra_env: &[(&str, &str)],
+        native: bool,
+    ) -> String {
+        let args = ["hook", "run", event, "--client", client];
+        let mut cmd = if native {
+            self.native_cmd(&args)
+        } else {
+            self.cmd(&args)
+        };
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -340,6 +360,324 @@ fn installs_every_client_format() {
         json!({ "version": 1, "hooks": { "afterFileEdit": [{ "command": "fmt.sh" }] } })
     );
     assert!(!env.another_home.join("hooks/another-hook.sh").exists());
+}
+
+#[test]
+fn agy_install_drift_and_uninstall_preserve_other_owners() {
+    let env = Env::new();
+    let run = |args: &[&str]| {
+        let output = env.native_cmd(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let rel = ".gemini/config/hooks.json";
+    let original = json!({
+        "cmux": {"SessionStart":[{"command":"cmux hook","timeout":10}]}
+    });
+    env.write(rel, &original);
+    let original_bytes = std::fs::read(env.home.join(rel)).unwrap();
+    run(&["hook", "install", "--client", "agy"]);
+    let mut installed = env.read(rel);
+    assert_eq!(installed["cmux"], original["cmux"]);
+    assert_eq!(ours(&installed["another"]), 5);
+    assert_eq!(env.backups(rel), 1);
+    run(&["hook", "install", "--client", "agy"]);
+    assert_eq!(env.backups(rel), 1);
+
+    run(&["hook", "uninstall", "--client", "agy"]);
+    assert_eq!(std::fs::read(env.home.join(rel)).unwrap(), original_bytes);
+
+    run(&["hook", "install", "--client", "agy"]);
+    installed["another"]["PreInvocation"][0]["timeout"] = json!(4);
+    installed["cmux"]["enabled"] = json!(false);
+    env.write(rel, &installed);
+    let report: Value = serde_json::from_slice(&run(&["--json", "hook", "status"])).unwrap();
+    let agy = report
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "agy")
+        .unwrap();
+    assert_eq!(agy["installed"], true);
+    assert!(agy["drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| { entry.as_str().unwrap().contains("entries differ") }));
+
+    run(&["hook", "uninstall", "--client", "agy"]);
+    assert_eq!(env.read(rel), json!({"cmux":installed["cmux"]}));
+}
+
+#[test]
+fn agy_hooks_register_capture_and_close() {
+    use another_core::alerts::{AlertChannel, NewSubscription, SubscribeCaller};
+    use another_core::{ParticipantProof, Store};
+
+    let env = Env::new();
+    let session = "agy-fixture";
+    let start = json!({
+        "hookEventName":"SessionStart",
+        "conversationId":session,
+        "cwd":"",
+        "workspacePaths":[env.repo],
+    });
+    let store = Store::open(&env.another_home).unwrap();
+    let start_output = env.hook(
+        "session-start",
+        "agy",
+        &start,
+        &[("CMUX_SURFACE_ID", "surface:1")],
+    );
+    assert_eq!(start_output.trim(), "{}");
+    assert!(store.transport_sessions().unwrap().is_empty());
+
+    let grant = env.another_home.join("adapters/v1/agy/participant.json");
+    let participant: ParticipantProof =
+        serde_json::from_slice(&std::fs::read(grant).unwrap()).unwrap();
+    let key = json!(["agy", session, null]).to_string();
+    let actor = store
+        .resolve_registered_actor(&participant, &key)
+        .unwrap()
+        .actor;
+    assert!(actor.closed_at.is_none());
+
+    env.hook("prompt", "agy", &start, &[("HERDR_PANE_ID", "test:p1")]);
+    assert!(store.transport_sessions().unwrap().is_empty());
+    store
+        .subscribe(
+            &env.another_home,
+            &SubscribeCaller::Owner,
+            NewSubscription {
+                label: "wake".into(),
+                subscriber: Some(actor.name),
+                events: vec!["lane.done".into()],
+                scopes: vec!["all".into()],
+                channels: vec![AlertChannel::Wake],
+            },
+        )
+        .unwrap();
+    env.hook("prompt", "agy", &start, &[("CMUX_SURFACE_ID", "surface:1")]);
+    assert!(store.transport_sessions().unwrap().is_empty());
+    let prompt = env.hook(
+        "prompt",
+        "agy",
+        &json!({
+            "hookEventName":"PreInvocation", "conversationId":session, "cwd":env.repo,
+        }),
+        &[("HERDR_PANE_ID", "test:p1")],
+    );
+    assert_eq!(prompt.trim(), "{}");
+    let sessions = store.transport_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session_id, session);
+    assert_eq!(sessions[0].transport, "herdr");
+    assert_eq!(sessions[0].target, "test:p1");
+
+    let stop = json!({
+        "hookEventName":"Stop", "conversationId":session, "fullyIdle":true,
+        "terminationReason":"NO_TOOL_CALL", "continuationActive":false,
+    });
+    let idle = env.hook("idle", "agy", &stop, &[]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&idle).unwrap()["decision"],
+        "stop"
+    );
+
+    let end = json!({"hookEventName":"SessionEnd", "conversationId":session});
+    assert_eq!(env.hook("session-end", "agy", &end, &[]).trim(), "{}");
+    assert!(store
+        .resolve_registered_actor(&participant, &key)
+        .unwrap()
+        .actor
+        .closed_at
+        .is_some());
+}
+
+#[test]
+fn idle_and_end_require_an_existing_native_actor() {
+    use another_core::{ParticipantProof, Store};
+
+    for client in ["claude", "codex", "cursor", "grok", "agy"] {
+        let env = Env::new();
+        let store = Store::open(&env.another_home).unwrap();
+        let adapter = env.another_home.join("adapters/v1").join(client);
+        let grant = adapter.join("participant.json");
+        let input = |session: &str| {
+            if client == "agy" {
+                json!({"conversationId":session,"cwd":env.repo})
+            } else {
+                json!({"session_id":session,"cwd":env.repo})
+            }
+        };
+        for event in ["idle", "session-end"] {
+            env.run_hook(event, client, &input("unknown"), &[], true);
+            assert!(!grant.exists(), "{client} enrolled on {event}");
+        }
+
+        env.run_hook("session-start", client, &input("known"), &[], true);
+        let participant: ParticipantProof =
+            serde_json::from_slice(&std::fs::read(grant).unwrap()).unwrap();
+        for event in ["idle", "session-end"] {
+            env.run_hook(event, client, &input("unknown"), &[], true);
+            let key = json!([client, "unknown", null]).to_string();
+            assert!(store.resolve_registered_actor(&participant, &key).is_err());
+        }
+        env.run_hook("session-end", client, &input("known"), &[], true);
+        let key = json!([client, "known", null]).to_string();
+        let closed = store
+            .resolve_registered_actor(&participant, &key)
+            .unwrap()
+            .actor;
+        assert!(closed.closed_at.is_some());
+        env.run_hook("idle", client, &input("known"), &[], true);
+        let after = store
+            .resolve_registered_actor(&participant, &key)
+            .unwrap()
+            .actor;
+        assert_eq!(after.closed_at, closed.closed_at);
+        assert_eq!(after.session_epoch, closed.session_epoch);
+    }
+}
+
+#[test]
+fn setup_prints_instructions_and_appends_only_on_request() {
+    let env = Env::new();
+    let path = env.repo.join("AGENTS.md");
+    let file = path.to_str().unwrap();
+    std::fs::write(&path, "# Existing instructions").unwrap();
+    let run = |args: &[&str]| {
+        let output = env
+            .native_cmd(args)
+            .env("PATH", &env.repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let instructions = run(&["instructions"]);
+    for command in ["inbox", "send", "reply", "ack", "hold", "hold release"] {
+        assert!(instructions.contains(&format!("`another {command}")));
+    }
+    assert!(instructions.contains("at session start and between tasks"));
+    assert!(run(&["setup"]).ends_with(&format!("\n\n{instructions}")));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# Existing instructions"
+    );
+    assert!(
+        run(&["setup", "--dry-run", "--append-instructions", file]).contains("Append instructions")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# Existing instructions"
+    );
+    let expected = format!("# Existing instructions\n\n{instructions}");
+    for _ in 0..2 {
+        assert!(run(&["setup", "--append-instructions", file]).contains(instructions.trim_end()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_detects_runnable_harnesses_and_plans_before_writing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let bin = env.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["agy", "codex", "cursor"] {
+        std::fs::write(bin.join(name), "#!/bin/sh\nexit 0\n").unwrap();
+    }
+    for name in ["agy", "codex"] {
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let setup = |args: &[&str]| {
+        cli::another_cmd(&env.another_home)
+            .args(["--json", "setup"])
+            .args(args)
+            .env("HOME", &env.home)
+            .env("PATH", &bin)
+            .output()
+            .unwrap()
+    };
+    let preview = setup(&["--dry-run"]);
+    assert!(preview.status.success());
+    let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(report["changes"].as_array().unwrap().len(), 3);
+    assert!(report["notes"][0].as_str().unwrap().contains("/hooks"));
+    assert!(!env.home.join(".gemini").exists());
+    assert!(!env.another_home.exists());
+
+    let agy = env.home.join(".gemini/config/hooks.json");
+    std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
+    std::fs::write(&agy, "{// invalid\n}").unwrap();
+    assert!(!setup(&[]).status.success());
+    assert!(!env.home.join(".codex").exists());
+    assert!(!env.another_home.exists());
+    assert_eq!(std::fs::read_to_string(&agy).unwrap(), "{// invalid\n}");
+
+    std::fs::write(&agy, "{}").unwrap();
+    assert!(setup(&[]).status.success());
+    assert_eq!(ours(&env.read(".gemini/config/hooks.json")), 5);
+    assert_eq!(ours(&env.read(".codex/hooks.json")), 7);
+    assert!(!env.home.join(".cursor").exists());
+    let repeat = setup(&[]);
+    assert!(repeat.status.success());
+    let report: Value = serde_json::from_slice(&repeat.stdout).unwrap();
+    assert!(report["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|change| change["change"] == "unchanged"));
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_ignores_empty_path_entries_and_rejects_invalid_instruction_targets() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let env = Env::new();
+    let agy = env.repo.join("agy");
+    std::fs::write(&agy, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let preview = || {
+        let mut command = env.native_cmd(&["--json", "setup", "--dry-run"]);
+        command.current_dir(&env.repo);
+        command
+    };
+    for output in [
+        preview().env_remove("PATH").output().unwrap(),
+        preview().env("PATH", ":/missing:").output().unwrap(),
+    ] {
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["changes"], json!([]));
+    }
+
+    let link = env.repo.join("AGENTS.md");
+    symlink(&agy, &link).unwrap();
+    let missing_parent = env.repo.join("missing/GEMINI.md");
+    for path in [&link, &env.repo, &missing_parent] {
+        for dry_run in [true, false] {
+            let mut command = env.native_cmd(&["setup", "--append-instructions"]);
+            command.arg(path).env("PATH", &env.repo);
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            assert!(!command.output().unwrap().status.success());
+            assert!(!env.home.join(".gemini").exists());
+        }
+    }
 }
 
 fn stdin_for(repo: &Path, session: &str) -> Value {

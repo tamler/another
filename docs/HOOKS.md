@@ -8,6 +8,8 @@ schema, unavailable binary, malformed identity or exhausted lock budget.
 ## Install and trust
 
 ```sh
+another setup --dry-run
+another setup
 another hook install --client claude
 another hook install --client codex
 another hook status
@@ -17,7 +19,17 @@ another hook uninstall --client claude
 Installation preserves other handlers and configuration permissions, backs up
 changed files and uses a small POSIX wrapper. It edits no shell launcher.
 Claude uses `~/.claude/settings.json`, Codex `~/.codex/hooks.json`, Grok
-`~/.grok/hooks/another.json`, and Cursor `~/.cursor/hooks.json`.
+`~/.grok/hooks/another.json`, Cursor `~/.cursor/hooks.json`, and Antigravity
+CLI `~/.gemini/config/hooks.json`. Another edits only its named `another`
+group in the Antigravity file. The `cmux` group and other owners' settings
+are preserved on install and uninstall.
+
+`another setup` installs the packs for executable `claude`, `codex`, `grok`,
+`cursor` and `agy` commands found on PATH. The shell installer runs setup
+unless `ANOTHER_NO_SETUP=1` is set.
+Setup prints the agent instructions, also available from `another instructions`.
+Use `another setup --append-instructions AGENTS.md` to append them. Combine it
+with `--dry-run` to preview the file change. MCP is optional.
 
 Uninstall writes the newest backup without Another entries back byte for byte
 when installing into that backup, with the current Another binary path,
@@ -64,6 +76,21 @@ The default `grok@<project>` address applies only in explicit
 Codex requires the user to review/trust new or changed hooks in `/hooks`.
 Configuration presence is not execution evidence. Another cannot grant trust,
 and does not recommend `--dangerously-bypass-hook-trust`.
+
+## Antigravity CLI
+
+Start a fresh `agy` conversation and use `/hooks` to inspect the active
+entries. Another reads `conversationId` and the working directory from the
+hook input. It registers on `SessionStart`, records presence on
+`PreInvocation` and `Stop`, and closes the actor when it receives
+`SessionEnd`.
+`SessionEnd` and `turn-completion` are included for compatibility with the
+observed CLI configuration. The agy 1.5.27 plugin validator reports both as
+unknown events. Immediate actor close depends on the harness emitting
+`SessionEnd`.
+Automatic edit holds require
+verified edit arguments and outcomes and are unavailable with this pack.
+See the [Antigravity hook reference](https://antigravity.google/docs/hooks/?tab=cli).
 
 ## Identity and private storage
 
