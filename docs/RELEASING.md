@@ -1,0 +1,65 @@
+# Releasing Another
+
+A release is a tag `vX.Y.Z`. Before you tag, the live harness matrix must pass on the commit you are releasing. The matrix proves that each harness joins and receives a real message in each terminal. Delivery goes through hooks and the CLI, never through the terminal, so the terminal must not matter.
+
+## Steps
+
+1. Merge everything for the release. Note the commit, `TESTED`.
+2. Run the matrix on macOS, where cmux and agy live, from inside cmux so the cmux cells can run:
+
+   ```sh
+   ANOTHER_MATRIX_LIVE=1 python3 scripts/e2e-harness-matrix.py
+   ```
+
+   It starts real sessions and uses your logins, so it refuses to run without `ANOTHER_MATRIX_LIVE=1`. On Linux run the same command; the cmux cells and agy may be unavailable there, and Linux is an extra check, not the record that gates the release.
+3. Commit the record `release-gate/<version>-<first 12 of TESTED>.json` on top of `TESTED`. That commit must change nothing else.
+4. Tag that receipt commit `vX.Y.Z` and push the tag. `release.yml` runs `scripts/release_gate.py`, which checks the tag points to a commit whose only change is its parent's record, and that the record passes. A missing or failing record stops the publish.
+
+## What the runner does
+
+For each of 16 cells (claude, codex, grok, agy, each in herdr, cmux, tmux and plain) it makes a scratch git project, a scratch `ANOTHER_HOME` and a scratch `HOME`, installs hooks with `another setup` (falling back to `another hook install --client <name>`), starts the harness interactively in that terminal, waits for the session to join, sends one message with a unique token from a second joined actor, and passes only if the session acknowledges or replies with the token before `--timeout` (default 240 seconds). Then it closes every session, socket and temp dir.
+
+- herdr: `herdr workspace create` then `herdr agent start`.
+- tmux: a private `-L` socket, killed at the end.
+- plain: a pty.
+- cmux: only when the runner itself runs inside cmux. The cmux socket is cmuxOnly and the runner never changes that setting. Outside cmux the cell is a skip with that reason.
+
+One idle-wake case per harness (`<harness>/wake`) runs when the build has the headless resume wake. Until then it is a skip, and a skip in a wake cell does not block a release; a failure does.
+
+Results are `pass`, `fail` or `skip` with a reason. The exit code is non-zero on any fail, and on any skip unless you name it with `--allow-skip harness/terminal`. A record that allows skips cannot gate a release: `release_gate.py` needs all 16 cells to pass.
+
+## Scratch homes and logins
+
+The runner never edits live harness config. Per cell it copies only these login files into the scratch `HOME`, and only if they exist:
+
+| Harness | Copied |
+|---|---|
+| claude | `.claude.json`, `.claude/.credentials.json` |
+| codex | `.codex/auth.json` |
+| grok | `.grok/auth.json` |
+| agy | `.gemini/oauth_creds.json`, `.gemini/google_accounts.json` |
+
+A harness that cannot log in from a scratch home (for example one that keeps its login in the macOS keychain) can be run in the real home with `--real-home <harness>`. The runner then refuses to install hooks into the real home unless you also pass `--real-home-install`, and the record lists the harness under `real_home`. Codex still needs its hooks trusted by hand; do that once before the run.
+
+## Record schema (version 1)
+
+```json
+{
+  "schema": 1, "kind": "live",
+  "commit": "<full sha tested>", "version": "0.1.2", "dirty_tree": false,
+  "host": {"system": "Darwin", "machine": "arm64", "release": "..."},
+  "tools": {"another": "...", "git": "...", "claude": "...", "codex": "...", "grok": "...", "agy": "...", "herdr": "...", "cmux": "...", "tmux": "..."},
+  "real_home": [], "allowed_skips": [], "finished": "2026-12-11T12:00:00+0800",
+  "cells": {"claude/tmux": {"status": "pass", "reason": "recipient acknowledged"}}
+}
+```
+
+A passing reason is `recipient acknowledged` or `recipient replied with token`. `cells` holds all 16 `harness/terminal` keys and may hold the four `harness/wake` keys.
+
+## Owner override
+
+If the matrix cannot run and the owner decides to release anyway, the owner sets the repository variable `RELEASE_GATE_OVERRIDE` to `<tag> by <owner>: <reason>` (for example `v0.1.2 by jacob: hotfix for a data-loss bug`). It applies to that one tag, and the workflow prints a warning with the name and reason in the run log. Remove the variable afterwards.
+
+## Tests
+
+`python3 scripts/test_release_gate.py` checks the record checker with fixtures and the runner with fake harness and terminal binaries. CI runs it. It does not start a real harness.
