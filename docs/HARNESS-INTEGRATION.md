@@ -18,6 +18,20 @@ implemented here. [MCP architecture](https://modelcontextprotocol.io/docs/learn/
 [ACP overview](https://agentclientprotocol.com/get-started/introduction),
 [A2A overview](https://a2a-protocol.org/latest/topics/what-is-a2a/).
 
+## Install stock hook packs
+
+Run `another setup --dry-run` to preview the packs for harnesses on PATH, then
+`another setup` to install them. Codex users must review and trust the hooks
+in Codex `/hooks`. Antigravity CLI (`agy`) uses Another's own group in
+`~/.gemini/config/hooks.json` for registration and presence. Its
+pack has no automatic edit holds. Like the other native packs, it records the
+Herdr pane for a root actor with an active wake subscription.
+
+Setup prints the same agent instructions as `another instructions`. To add
+them to an instructions file, pass its path explicitly with
+`another setup --append-instructions AGENTS.md`. You can use another file
+such as `CLAUDE.md` or `GEMINI.md`. MCP is optional.
+
 ## Try the dedicated process interface
 
 On macOS or Linux, first [build the candidate in a disposable directory](../README.md#install-and-inspect).
@@ -115,8 +129,9 @@ the path to its local credential file, which is readable and writable only
 by the file owner (mode `0600`). Keep the file contents private. The
 credential acts for one actor on this node.
 
-Use the printed `ANOTHER_HOME` and `ANOTHER_CREDENTIAL` values for the agent
-CLI, `another heartbeat`, `another adapter call`, or `another leave`. The adapter
+Run `another instructions` for the short command guide. Use the printed
+`ANOTHER_HOME` and `ANOTHER_CREDENTIAL` values for the agent CLI,
+`another heartbeat`, `another adapter call`, or `another leave`. The adapter
 call accepts a single request on stdin in the JSON format below and prints
 the result. For example, send `{"major":1,"minor":0,"request_id":"check-1","operation":{"op":"inbox"}}`
 to fetch the actor's inbox. The same interface supports messages, status, holds
@@ -154,7 +169,7 @@ if the CLI returns `NO_ACTOR`.
 | Claude Code | `CLAUDE_CODE_SESSION_ID` | Documented for shell tools and hooks. [Environment reference](https://code.claude.com/docs/en/env-vars) |
 | Codex | `CODEX_THREAD_ID` | Passed to the shell runtime. Hook startup must have registered that thread. [Shell runtime source](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/runtimes/mod.rs) |
 | Grok | `GROK_SESSION_ID` | Documented for hooks. Shell-tool inheritance still needs a live check. [Hooks reference](https://docs.grok.com/build/features/hooks) |
-| Antigravity (agy) | `ANTIGRAVITY_CONVERSATION_ID` if provided by the harness or launcher | The hook payload documents `conversationId`. Shell-tool inheritance and the agy hook binding still need verification. [Hooks reference](https://antigravity.google/docs/hooks/) |
+| Antigravity (agy) | `ANTIGRAVITY_CONVERSATION_ID` if provided by the harness or launcher | The agy hook pack registers the actor from the session payload. Shell-tool inheritance and live behavior still need verification. [Hooks reference](https://antigravity.google/docs/hooks/) |
 | Cursor | Private record carried by the hook or joined credential | Shell-tool session lookup is unavailable. |
 
 The regular inbox returns recent messages, newest first. `another inbox --new`

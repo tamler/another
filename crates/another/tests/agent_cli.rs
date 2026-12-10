@@ -98,6 +98,10 @@ fn joined_actors_use_short_commands_and_incremental_mail() {
         serde_json::json!([])
     );
     assert!(execute(as_actor(&bob), &["heartbeat"]).status.success());
+    assert_eq!(
+        json(as_actor(&bob), &["instructions"]),
+        json(plain(), &["instructions"])
+    );
     let templates = execute(as_actor(&bob), &["send", "--template", "list"]);
     assert!(templates.status.success());
     assert!(String::from_utf8_lossy(&templates.stdout).contains("review"));

@@ -510,6 +510,16 @@ pub enum Command {
     /// Install, remove or run client hook packs.
     #[command(subcommand)]
     Hook(HookCmd),
+    /// Install hook packs for supported harnesses found on PATH.
+    Setup {
+        #[arg(long)]
+        dry_run: bool,
+        /// Append the agent instructions to this file.
+        #[arg(long, value_name = "FILE")]
+        append_instructions: Option<PathBuf>,
+    },
+    /// Print the short Another instructions for an agent.
+    Instructions,
     /// Materialize common lease expiry and process historical repair maintenance.
     Sweep,
     /// Show the most recent event-log records.
@@ -886,6 +896,7 @@ pub enum ClientSel {
     Codex,
     Grok,
     Cursor,
+    Agy,
     All,
 }
 
@@ -897,6 +908,7 @@ fn clients(sel: &[ClientSel]) -> Vec<Client> {
             ClientSel::Codex => &[Client::Codex],
             ClientSel::Grok => &[Client::Grok],
             ClientSel::Cursor => &[Client::Cursor],
+            ClientSel::Agy => &[Client::Agy],
             ClientSel::All => &Client::ALL,
         };
         for c in add {
@@ -1591,6 +1603,14 @@ fn client_shown(text: &str) -> String {
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let json = cli.json;
     let home = cli.home.as_deref();
+    if matches!(&cli.command, Command::Instructions) {
+        let text = crate::agent_instructions::TEXT;
+        return Ok(emit(
+            json,
+            &serde_json::json!({"instructions": text}),
+            |_| text.into(),
+        ));
+    }
     // The template listing needs no sender, recipient or database (FINDINGS-177 T1, T2).
     if matches!(&cli.command, Command::Send { template: Some(name), .. } if name == "list") {
         if json {
@@ -1804,6 +1824,45 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     };
     if let Command::Hook(cmd) = &cli.command {
         return hook_command(cmd, json, another_home, cli.unguarded_repair);
+    }
+    if let Command::Setup {
+        dry_run,
+        append_instructions,
+    } = &cli.command
+    {
+        let planned_append = append_instructions
+            .as_deref()
+            .map(|path| crate::agent_instructions::append(path, true))
+            .transpose()?;
+        let env = HookEnv::detect(another_home()?)?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut report = hooks::setup(&env, &path, *dry_run)?;
+        report
+            .notes
+            .push(match (append_instructions, planned_append) {
+                (_, Some(plan)) if *dry_run => plan,
+                (Some(path), _) => crate::agent_instructions::append(path, false)?,
+                (None, _) => {
+                    "Use --append-instructions FILE to add this to your agent instructions.".into()
+                }
+            });
+        #[derive(Serialize)]
+        struct SetupReport {
+            #[serde(flatten)]
+            hooks: hooks::HookReport,
+            instructions: &'static str,
+        }
+        let report = SetupReport {
+            hooks: report,
+            instructions: crate::agent_instructions::TEXT,
+        };
+        return Ok(emit(json, &report, |report| {
+            format!(
+                "{}\n{}",
+                output::hook_report(&report.hooks),
+                report.instructions
+            )
+        }));
     }
     if let Command::Daemon(cmd) = &cli.command {
         return daemon_command(cmd, json, another_home()?);
@@ -2078,6 +2137,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Serve { .. }
         | Command::Dashboard { .. }
         | Command::Hook(_)
+        | Command::Setup { .. }
+        | Command::Instructions
         | Command::Daemon(_)
         | Command::Board { .. }
         | Command::Needs { .. }

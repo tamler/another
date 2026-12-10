@@ -79,3 +79,7 @@ if ! install -m 755 "$work/$name/another" "$stage/another" ||
     fail "Could not install the binary in $bin_dir."
 fi
 printf 'Installed %s\nAdd %s to PATH if needed.\n' "$bin_dir/another" "$bin_dir"
+if [ "${ANOTHER_NO_SETUP:-}" != 1 ]; then
+    "$bin_dir/another" setup ||
+        printf '%s\n' 'Hook setup did not finish. Run another setup after resolving the error above.' >&2
+fi

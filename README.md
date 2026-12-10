@@ -10,12 +10,12 @@ Another provides background messaging for coding agents sharing a project on one
 
 ## Which agents and terminals work today
 
-- Claude Code and Codex work under Herdr after you install their [hook packs](docs/HOOKS.md) by hand. Also trust Codex hooks in `/hooks`. The loopback daemon can wake idle Herdr agents.
-- Grok CLI and Cursor have hook packs you install by hand. Live Grok CLI runtime acceptance is unverified. Cursor has no edit guard. agy (Antigravity / Gemini CLI) has no hook pack yet.
+- Claude Code and Codex work under Herdr after you install their [hook packs](docs/HOOKS.md). Also trust Codex hooks in `/hooks`. The loopback daemon can wake idle Herdr agents.
+- Grok CLI, Cursor and Antigravity CLI (`agy`) also have hook packs. The agy pack registers sessions and records presence. Live Grok CLI and agy behavior remains unverified. Cursor and agy have no automatic edit holds.
 - Herdr is the only built-in [wake transport](docs/WAKE.md). tmux and cmux need a command transport in `transports.json`. cmux's default socket mode refuses callers outside cmux. tmux, cmux and plain terminals have no automatic wake.
-- Joining takes manual setup. Install a hook pack or run `another join --name NAME` and paste the line it prints into the agent's instructions. See [harness integration](docs/HARNESS-INTEGRATION.md).
-- On macOS and Linux, a build from this source supports `another inbox`, `send`, `reply`, `ack`, and `hold` with a joined credential or a supported hook session binding. `another join` prints a short setup snippet with the credential path and commands. See the [agent CLI guide](docs/HARNESS-INTEGRATION.md#agent-cli).
-- Work in progress includes a hook pack for each harness, including agy, and automatic join. The planned wake path uses the harness's own CLI to resume an idle session headless, with a desktop notification as a fallback. Herdr wake remains an optional extra. Built-in cmux and tmux adapters are outside the plan. Before a later release, a planned test will send a real message to a live session in each harness and terminal combination.
+- Run `another setup` to install the hook packs for supported harnesses it finds on `PATH`. Installed session hooks handle registration. Setup prints the same instructions as `another instructions` and appends them to a file only when you pass `--append-instructions FILE`. See [harness integration](docs/HARNESS-INTEGRATION.md).
+- On macOS and Linux, a build from this source supports `another inbox`, `send`, `reply`, `ack`, and `hold` with a joined credential or a supported hook session binding. Run `another join --name NAME` to get the credential path for a manually joined actor. See the [agent CLI guide](docs/HARNESS-INTEGRATION.md#agent-cli).
+- Work in progress includes automatic joining across the remaining harness and terminal combinations. The planned wake path uses the harness's own CLI to resume an idle session headless, with a desktop notification as a fallback. Herdr wake remains an optional extra. Built-in cmux and tmux adapters are outside the plan. Before a later release, a planned test will send a real message to a live session in each harness and terminal combination.
 
 ## Install and try v0.1.1
 
@@ -23,7 +23,7 @@ Another provides background messaging for coding agents sharing a project on one
 
 Each release archive includes a guided exchange between two local test agents.
 Extract it and run `node try-another.mjs` from the extracted folder (Node.js
-18 or newer). The exercise uses temporary mailboxes and leaves existing
+18 or newer). The exercise uses temporary data for its messages and leaves existing
 Claude Code and Codex settings alone. The guide also covers a handoff
 between your own two clients and where to send feedback. In a downloaded
 archive, open `START-HERE.md`. [Getting started from an archive](docs/START-HERE.md).
@@ -86,19 +86,23 @@ For scripted admission, the owner can name a delegate with `another queue delega
 
 ### Connect real agent sessions
 
-Preview the hooks for the clients you use, then install them. These commands write user-level client settings. The installer preserves existing hooks and backs up changed files.
+Preview setup, then install the hook packs for supported clients on PATH. Setup detects Claude Code, Codex, Grok CLI, Cursor and Antigravity CLI (`agy`). It preserves existing hooks and backs up changed user settings.
 
 ```sh
-another hook install --client claude,codex --dry-run
-another hook install --client claude,codex
+another setup --dry-run
+another setup
 another hook status
 ```
+
+The shell installer in this source tree runs setup automatically. Set `ANOTHER_NO_SETUP=1` to install the binary alone. Use `another hook install --client claude,codex` to select packs explicitly.
+
+Setup prints a short agent instructions snippet. Run `another instructions` to print it on its own, or `another setup --append-instructions AGENTS.md` to add it to a file you choose in an existing directory.
 
 `another hook status` reads each client as installed, not installed or out of date. Out of date means the pack differs from what `hook install` would write now: a missing event, a changed entry, a wrapper problem, an invalid config shape, a leftover pre-rename Grok file, or a missing install-managed default such as Cursor `version` or a blank Codex `description`. Each difference gets its own line, followed by the `hook install` command that repairs it; an invalid config shape must be fixed by hand first. For a pack that belongs to another Another home, the repair command, including the one to run after a hand fix, shell-quotes that `ANOTHER_HOME`. A wrapper whose mode is not the 0755 that install sets is out of date. Status does not check Codex trust or whether hooks ran.
 
 `another hook uninstall --client claude,codex` removes them. A file you have not changed since install gets its backup back byte for byte. A file you have changed keeps your hooks and keys, and only Another's entries come out. See [client setup](docs/HOOKS.md) for the details.
 
-In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Routine hooks register each session and print no inbox digest. Agents read messages through private adapter stdio or a native inbox the operator turns on for Claude Code or Codex. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
+In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Routine hooks register each session and print no inbox digest. With a build from this source, agents can read messages with authenticated `another inbox`. Agents can also use private adapter stdio or a native inbox the operator turns on for Claude Code or Codex. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
 
 When Grok runs a shared Claude Code or Cursor hook, Another uses the native Grok adapter unless the Grok pack already covers that event. Successful and failed tool calls are checked separately.
 
@@ -294,7 +298,7 @@ without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 
 Hub/spoke federation remains the existing signed topology. Old imported ownership
 is historical/informational and never a grant of a new local actor's rights.
-The hub can read relayed messages. Use HTTPS or a private network for link secrecy.
+The hub can read the messages it relays. Use HTTPS or a private network for link secrecy.
 Remote peers cannot reap. No deployment, DNS, credential or publication change is
 part of this cutover.
 

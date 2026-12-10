@@ -2,6 +2,7 @@
 
 mod adapter_stdio;
 mod agent_cli;
+mod agent_instructions;
 pub mod alerts_cli;
 mod atomic_write;
 mod bin_path;

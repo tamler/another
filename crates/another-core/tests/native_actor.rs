@@ -4,6 +4,26 @@ use another_core::{
 use serde_json::json;
 
 #[test]
+fn agy_requires_a_nonblank_conversation_id_and_recognizes_session_end() {
+    let profile = NativeProfile::Agy;
+    for payload in [
+        json!({"conversationId":"  "}),
+        json!({"session_id":"legacy"}),
+    ] {
+        assert!(map_native_actor(profile, &payload, None).is_err());
+    }
+    let end = map_native_actor(
+        profile,
+        &json!({"conversationId":"agy-session","hookEventName":"SessionEnd"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(end.root_session, "agy-session");
+    assert!(end.session_end);
+    assert!(end.child_id.is_none());
+}
+
+#[test]
 fn stock_claude_root_without_child_indicators_is_a_root() {
     let root = map_native_actor(
         NativeProfile::Claude21330,

@@ -229,7 +229,7 @@ impl Session {
             .context("credential must be inside the Another home")?;
         let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"));
         let instruction = format!(
-            "You are {}. Use ANOTHER_HOME={} and ANOTHER_CREDENTIAL={} with another inbox, send, reply, ack, hold, and heartbeat.",
+            "You are {}. Use ANOTHER_HOME={} and ANOTHER_CREDENTIAL={} with the agent CLI. Run another instructions for the commands.",
             self.name, quote(home), quote(path),
         );
         Ok(json!({"actor": self.identity(), "credential_path": path, "instruction": instruction}))
