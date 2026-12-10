@@ -39,6 +39,10 @@ relative path instead of resolving it. `another adapter event` runs in its
 caller's folder and makes relative file targets absolute from there before
 admission; native hooks resolve from the hook payload's `cwd`.
 
+After a native hook admits an edit, it can warn about a matching live exclusive
+hold in another checkout of the same repository. The warning uses hook context
+and leaves the edit receipt and the lease unchanged.
+
 A file that is itself a link is one subject with its target (D55). An
 `edit_begin` target that is a link takes a lease on the link and one on its
 target; a file `checkout` of a link takes the target's lease. Either spelling

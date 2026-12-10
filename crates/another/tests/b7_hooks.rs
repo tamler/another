@@ -4,7 +4,9 @@ use std::sync::{
 };
 
 use another::hooks::{self, Client, HookEnv, HookEvent, HookInput};
-use another_core::{Clock, InboxQuery, Program, RegisterAgent, SendMessage, Store, SubjectKind};
+use another_core::{
+    AcquireHolds, Clock, InboxQuery, Program, RegisterAgent, SendMessage, Store, SubjectKind,
+};
 use serde_json::{json, Value};
 
 struct Fixture {
@@ -32,7 +34,9 @@ impl Fixture {
         }
     }
     fn event(&self, client: Client, event: HookEvent, mut payload: Value) -> String {
-        payload["cwd"] = json!(self.dir.path());
+        if payload["cwd"].is_null() {
+            payload["cwd"] = json!(self.dir.path());
+        }
         hooks::run(
             &self.store,
             &self.env,
@@ -130,6 +134,224 @@ impl Fixture {
             )
             .unwrap()
             .unread
+    }
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{:?}: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn repositories(f: &Fixture, kind: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let main = f.dir.path().join("main");
+    let sibling = f.dir.path().join("sibling");
+    std::fs::create_dir(&main).unwrap();
+    git(&main, &["init"]);
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    );
+    git(
+        &main,
+        &["remote", "add", "origin", "https://example.invalid/one.git"],
+    );
+    if kind == "worktree" {
+        git(&main, &["worktree", "add", "--detach", "../sibling"]);
+    } else {
+        git(f.dir.path(), &["clone", "main", "sibling"]);
+        let origin = if kind == "clone" {
+            "git@example.invalid:one.git"
+        } else {
+            "https://example.invalid/two.git"
+        };
+        git(&sibling, &["remote", "set-url", "origin", origin]);
+    }
+    (main, sibling)
+}
+
+fn checkout_edit(
+    f: &Fixture,
+    dir: &std::path::Path,
+    session: &str,
+    call: &str,
+) -> anyhow::Result<String> {
+    hooks::run(
+        &f.store,
+        &f.env,
+        HookEvent::PreEdit,
+        Client::Claude,
+        HookInput::parse(
+            &json!({"cwd":dir, "session_id":session, "tool_use_id":call,
+            "hook_event_name":"PreToolUse", "tool_name":"Write",
+            "tool_input":{"file_path":"file.md"}})
+            .to_string(),
+        ),
+    )
+}
+
+fn check_sibling_warning(kind: &str) {
+    let f = Fixture::new();
+    f.store.set_node_name("test-machine").unwrap();
+    let (main, sibling) = repositories(&f, kind);
+    assert!(checkout_edit(&f, &main, "holder", "first")
+        .unwrap()
+        .is_empty());
+    let holder = f.store.contract_actors().unwrap().remove(0);
+    let reply: Value =
+        serde_json::from_str(&checkout_edit(&f, &sibling, "editor", "second").unwrap()).unwrap();
+    let output = &reply["hookSpecificOutput"];
+    assert!(output["permissionDecision"].is_null(), "{reply}");
+    assert_eq!(output["hookEventName"], "PreToolUse");
+    let context = output["additionalContext"].as_str().unwrap();
+    assert!(context.contains("warning: \"file.md\""), "{context}");
+    assert!(context.contains(&holder.name), "{context}");
+    assert!(context.contains(&holder.actor_id), "{context}");
+    assert!(
+        context.contains(&format!(
+            "in checkout \"{}\"",
+            another_core::resolve_dir(&main)
+        )),
+        "{context}"
+    );
+    assert!(context.contains("on machine \"test-machine\""), "{context}");
+}
+
+#[test]
+fn same_checkout_exclusive_lease_still_blocks() {
+    let f = Fixture::new();
+    let (main, _) = repositories(&f, "worktree");
+    assert!(checkout_edit(&f, &main, "holder", "first")
+        .unwrap()
+        .is_empty());
+    assert!(checkout_edit(&f, &main, "holder", "own-edit")
+        .unwrap()
+        .is_empty());
+    let reply: Value =
+        serde_json::from_str(&checkout_edit(&f, &main, "editor", "second").unwrap()).unwrap();
+    assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(reply["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("subject held by actor"));
+}
+
+#[test]
+fn released_or_expired_sibling_lease_does_not_warn() {
+    for released in [true, false] {
+        let f = Fixture::new();
+        let (main, sibling) = repositories(&f, "worktree");
+        checkout_edit(&f, &main, "holder", "first").unwrap();
+        if released {
+            f.event(
+                Client::Claude,
+                HookEvent::SessionEnd,
+                json!({"session_id":"holder", "cwd":main, "reason":"other"}),
+            );
+        } else {
+            f.now.fetch_add(121_000, Ordering::SeqCst);
+        }
+        assert!(checkout_edit(&f, &sibling, "editor", "second")
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn different_repository_identity_does_not_warn() {
+    let f = Fixture::new();
+    let (main, sibling) = repositories(&f, "different");
+    checkout_edit(&f, &main, "holder", "first").unwrap();
+    assert!(checkout_edit(&f, &sibling, "editor", "second")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn sibling_lookup_failure_allows_edit() {
+    let f = Fixture::new();
+    let (main, sibling) = repositories(&f, "worktree");
+    checkout_edit(&f, &main, "holder", "first").unwrap();
+    rusqlite::Connection::open(f.store.db_path().unwrap())
+        .unwrap()
+        .execute_batch("DROP TABLE project_repos")
+        .unwrap();
+    assert!(checkout_edit(&f, &sibling, "editor", "second")
+        .unwrap()
+        .is_empty());
+    let reply: Value =
+        serde_json::from_str(&checkout_edit(&f, &sibling, "other-editor", "third").unwrap())
+            .unwrap();
+    assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+#[test]
+fn another_worktree_warns_without_blocking() {
+    check_sibling_warning("worktree");
+}
+
+#[test]
+fn another_clone_warns_without_blocking() {
+    check_sibling_warning("clone");
+}
+
+#[test]
+fn sibling_exclusive_glob_warns_and_shared_glob_stays_quiet() {
+    for exclusive in [true, false] {
+        let f = Fixture::new();
+        let (main, sibling) = repositories(&f, "worktree");
+        let store = f.store.clone().unguarded_repair();
+        let project = main.to_str().unwrap().to_string();
+        let agent = store
+            .register_agent(RegisterAgent {
+                name: "glob-holder".into(),
+                program: Program::Claude,
+                project: Some(project.clone()),
+                model: None,
+                description: None,
+            })
+            .unwrap();
+        let report = store
+            .acquire_holds(AcquireHolds {
+                agent: agent.address,
+                project,
+                paths: vec!["*.md".into(), "file.*".into()],
+                exclusive,
+                ttl_seconds: None,
+                reason: None,
+                repo_wide: false,
+            })
+            .unwrap();
+        assert_eq!(report.granted.len(), 2);
+        let reply = checkout_edit(&f, &sibling, "editor", "first").unwrap();
+        if exclusive {
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            let output = &reply["hookSpecificOutput"];
+            assert!(output["permissionDecision"].is_null());
+            let context = output["additionalContext"].as_str().unwrap();
+            assert_eq!(context.matches("glob-holder").count(), 1, "{context}");
+        } else {
+            assert!(reply.is_empty(), "{reply}");
+        }
     }
 }
 

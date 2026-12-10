@@ -7,16 +7,19 @@
 //! A hold belongs to a project and blocks only inside that project's checkout: the working
 //! directory it was taken in (see `repo.rs`, D92). Projects registered at different
 //! directories of one checkout share it, compared by paths from its top; worktrees, clones
-//! and nested checkouts of one repository are separate and never see each other's holds.
+//! and nested checkouts are separate. The edit hook can warn about holds in another
+//! checkout of the same repository.
 //! Registered directories that are both outside git and nest on disk are compared as paths
 //! from the outer folder, and still never cross a Git checkout boundary.
 //! What follows from that for a pattern that points into another checkout, and release by
 //! path, is in `checkout.rs`.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -78,6 +81,15 @@ pub struct HoldConflict {
     /// see: `held` then names nothing (empty strings) and this is the whole explanation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden: Option<String>,
+}
+
+/// A live hold on the same repository path in a different local checkout.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SiblingHoldWarning {
+    pub path: String,
+    pub holder: String,
+    pub checkout: String,
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -2175,6 +2187,143 @@ fn holds_by_id(conn: &Connection, ids: &[String]) -> Result<Vec<Hold>> {
 }
 
 impl Store {
+    /// Advisory only. Keep the read separate from admission and bound both lock waits
+    /// and the scan of historical leases. A failed lookup leaves admission alone.
+    pub fn sibling_hold_warnings(&self, targets: &[String]) -> Result<Vec<SiblingHoldWarning>> {
+        const BUDGET: Duration = Duration::from_millis(50);
+        const MAX_WARNINGS: usize = 10;
+        let deadline = Instant::now() + BUDGET;
+        let Some(db_path) = self.db_path() else {
+            return Ok(Vec::new());
+        };
+        let mut checkouts = Vec::new();
+        for target in targets {
+            if Instant::now() >= deadline {
+                return Ok(Vec::new());
+            }
+            let target = Path::new(target);
+            let Some((parent, file)) = target.parent().zip(target.file_name()) else {
+                continue;
+            };
+            let Some(link) = crate::repo::link_for(parent) else {
+                continue;
+            };
+            let file = file.to_string_lossy().into_owned();
+            let path = crate::repo::in_repo(&link.prefix, &file);
+            let fold = folds_case(Path::new(&link.checkout));
+            checkouts.push((link, file, path, fold));
+        }
+        if checkouts.is_empty() || Instant::now() >= deadline {
+            return Ok(Vec::new());
+        }
+        let mut db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::ZERO)?;
+        db.progress_handler(1000, Some(move || Instant::now() >= deadline))?;
+        let machine: String = db.query_row(
+            "SELECT display_name FROM nodes WHERE is_local = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        let machine = (!machine.is_empty() && machine != "local").then_some(machine);
+        let mut warnings = Vec::new();
+        let mut add_warning = |path: &str, holder, checkout| {
+            let warning = SiblingHoldWarning {
+                path: path.into(),
+                holder,
+                checkout,
+                machine: machine.clone(),
+            };
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+            warnings.len() == MAX_WARNINGS
+        };
+        let now = self.now();
+        let mut scoped = db.prepare(
+                "SELECT h.pattern, a.address, pr.repo_prefix, pr.checkout
+                 FROM project_repos pr
+                 JOIN holds h ON h.project_id = pr.project_id
+                 JOIN agents a ON a.agent_id = h.agent_id
+                 JOIN nodes n ON n.node_id = h.node_id
+                 WHERE pr.repo_key = ?1 AND pr.checkout != ?2 AND pr.checkout != ''
+                   AND n.is_local = 1 AND h.exclusive = 1
+                   AND h.released_at IS NULL AND h.expires_at > ?3
+                   AND NOT EXISTS (SELECT 1 FROM lease_projections lp WHERE lp.projection_id = h.hold_id)",
+        )?;
+        for (link, _, path, fold) in &checkouts {
+            let mut rows = scoped.query(params![
+                crate::repo::stored_key(&link.key),
+                link.checkout,
+                now
+            ])?;
+            while let Some(row) = rows.next()? {
+                if Instant::now() >= deadline {
+                    return Ok(Vec::new());
+                }
+                let pattern: String = row.get(0)?;
+                let prefix: String = row.get(2)?;
+                if known_to_reach(&in_checkout(&prefix, &pattern), path, *fold)
+                    && add_warning(path, row.get(1)?, row.get(3)?)
+                {
+                    return Ok(warnings);
+                }
+            }
+        }
+        // Native exact-file leases are keyed by absolute path and do not have a
+        // project row. Scan once and reuse repository links for files in the same directory.
+        let mut exact = db.prepare(
+            "SELECT r.subject_key, a.name, a.actor_id
+             FROM right_leases r
+             JOIN contract_actors a ON a.actor_id = r.owner_actor_id
+             JOIN session_scopes s ON s.scope_id = r.session_scope_id
+             WHERE r.subject_kind = 'file' AND r.released_at IS NULL AND r.expires_at > ?1
+               AND s.closed_at IS NULL AND s.epoch = r.session_epoch",
+        )?;
+        let mut rows = exact.query([now])?;
+        let mut links = HashMap::new();
+        while let Some(row) = rows.next()? {
+            if Instant::now() >= deadline {
+                return Ok(Vec::new());
+            }
+            let held: String = row.get(0)?;
+            let held = Path::new(&held);
+            let Some((parent, file)) = held.parent().zip(held.file_name()) else {
+                continue;
+            };
+            let file = file.to_string_lossy();
+            let same =
+                |a: &str, b: &str, fold| a == b || (fold && a.to_lowercase() == b.to_lowercase());
+            for (link, target_file, path, fold) in &checkouts {
+                if Instant::now() >= deadline {
+                    return Ok(Vec::new());
+                }
+                if !same(&file, target_file, *fold) {
+                    continue;
+                }
+                let Some(other) = links
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| crate::repo::link_for(parent))
+                else {
+                    continue;
+                };
+                if other.key == link.key
+                    && other.checkout != link.checkout
+                    && same(&other.prefix, &link.prefix, *fold)
+                {
+                    let name: String = row.get(1)?;
+                    let id: String = row.get(2)?;
+                    if add_warning(path, format!("{name} ({id})"), other.checkout.clone()) {
+                        return Ok(warnings);
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(Vec::new());
+        }
+        Ok(warnings)
+    }
+
     /// Unreleased holds with inconsistent ownership or missing agent/project/node rows.
     /// Returns the total and at most `limit` diagnostic lines. Reads only; no repair.
     pub fn inconsistent_holds(&self, limit: usize) -> Result<(usize, Vec<String>)> {

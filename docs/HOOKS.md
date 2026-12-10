@@ -93,12 +93,16 @@ independent lifetime.
 |---|---|
 | Session/child start | Register or resolve under private adapter authority; record attributed presence |
 | Prompt/read/search | Presence only; never renew or release files |
-| Structured edit Pre | Atomically checkout exact targets and store call references; conflict or unknown identity denies |
+| Structured edit Pre | Atomically check out exact targets and store call references. A conflict in this checkout or an unknown identity denies the edit. After admission, matching live exclusive holds in sibling checkouts of the same repository can add a warning. |
 | Repeat Pre | Reuse the live lease without moving its deadline; completed/expired calls are not execution authority |
 | Successful Post | Complete the correlated call and renew only its exact, still-live generations |
 | Permission denial, unknown failure, missing Post | No file renewal; the existing deadline remains |
 | Session end | Close the authenticated epoch and release its complete dependent scope tree immediately |
 | Late Post/failure | Record old outcome history without restoring released or expired rights |
+
+Sibling checkout warnings appear in the PreToolUse notice and include the
+holder, checkout and machine when known. The lookup is local and best effort.
+See [Holds and checkouts](HOLDS.md#holds-and-checkouts).
 
 ## Check it live
 
