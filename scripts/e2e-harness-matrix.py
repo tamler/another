@@ -24,19 +24,21 @@ HOOK_PATHS = {
     "agy": (".gemini/config/hooks.json", ".agents/hooks.json"),
 }
 PROTECTED_CONFIG = (".claude/settings.json", ".codex/config.toml", ".codex/hooks.json",
-                    ".grok/config.toml", ".grok/trusted_folders.toml", ".gemini/config/hooks.json")
+                    ".grok/config.toml", ".grok/trusted_folders.toml", ".gemini/config/hooks.json",
+                    ".gemini/antigravity-cli/settings.json")
 # Removed from each harness environment: config overrides, actor and session identity,
-# terminal session ids. The cmux and herdr control clients keep the caller's environment.
+# terminal session ids. The cmux control client keeps the caller's environment.
 SCRUB = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_ENTRYPOINT",
-         "ANTIGRAVITY_CONVERSATION_ID", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+         "ANTIGRAVITY_CONVERSATION_ID", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+         "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
          "ANOTHER_CREDENTIAL", "ANOTHER_AGENT", "ANOTHER_HOME", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID",
          "TMUX", "TMUX_PANE", "CMUX_SOCKET_PASSWORD"}
 SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GROK_", "GEMINI_", "ANOTHER_",
                   "ANTHROPIC_", "ANTIGRAVITY_")
 # The prompt never carries the token: the harness can only learn it from the delivered message.
 # Each call is a single CLI command so it can pass the native shell guard.
-PROMPT = ("Matrix check. Poll for a message from matrix-sender with up to 20 separate shell tool "
-          "calls to `{another} inbox`. Run each command by itself using the exact absolute executable "
+PROMPT = ("Matrix check. Poll for a message from matrix-sender with separate shell tool "
+          "calls to `{another} inbox`. {polling} Run each command by itself using the exact absolute executable "
           "path shown. When the message appears, acknowledge it with `{another} ack MESSAGE_ID` "
           "and reply to it with `{another} reply MESSAGE_ID --body TEXT`. "
           "TEXT must start with the token from the message and contain nothing else. Then stay idle.")
@@ -49,8 +51,43 @@ APPROVAL = {
     "agy": ["--dangerously-skip-permissions"],
 }
 CODEX_NOTE = "Project hooks are enabled with --dangerously-bypass-hook-trust for this session, including personal hooks."
+HERDR_FIRST_TURN_JOIN = {"claude": False, "codex": True, "grok": False, "agy": True}
+CLI_TIMEOUT = 60
+HERDR_TIMEOUT = 15
 VERSION_FLAG = {"tmux": "-V"}  # tmux rejects --version
 INTERRUPTS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+SCREEN_LINES = "40"
+SCREEN_BYTES = 4096
+TERMINAL_ESCAPE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f]).*?(?:\x07|\x1b\\|\x9c|\Z)"
+    r"|\x1b[ -/]*[@-~]", re.S)
+
+
+def screen_tail(text):
+    text = TERMINAL_ESCAPE.sub("", text)
+    text = re.sub(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f]", "", text)
+    # Keep the token families and credential fields covered by tester-feedback.mjs.
+    text = re.sub(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
+                  "<private-key>", text, flags=re.S)
+    text = re.sub(
+        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+        r"glpat-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|"
+        r"(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}|"
+        r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})", "<token>", text)
+    text = re.sub(r"\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}", r"\1 <token>", text, flags=re.I)
+    text = re.sub(r"""\b(authorization["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]*"?|'[^'\r\n]*'?|[^\r\n]+)""",
+                  r"\1<redacted>", text, flags=re.I)
+    text = re.sub(
+        r"""\b([\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|"""
+        r"""credential)[\w.-]*["']?[ \t]*[=:][ \t]*)(?:"(?:\\.|[^"\\\r\n])*"?|"""
+        r"""'(?:\\.|[^'\\\r\n])*'?|[^\s,;&"'{}\[\]]+)""",
+        r"\1<redacted>", text, flags=re.I)
+    text = re.sub(r"\b([a-z][a-z0-9+.-]*://)[^\s/@]+@", r"\1<redacted>@", text, flags=re.I)
+    text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}",
+                  "<email>", text)
+    tail = "\n".join(text.rstrip().splitlines()[-int(SCREEN_LINES):])
+    return tail.encode("utf-8")[-SCREEN_BYTES:].decode("utf-8", errors="ignore")
 
 
 def bin(name):
@@ -60,7 +97,7 @@ def bin(name):
 def run(argv, **kw):
     kw.setdefault("text", True)
     kw.setdefault("capture_output", True)
-    kw.setdefault("timeout", 60)
+    kw.setdefault("timeout", CLI_TIMEOUT)
     return subprocess.run(argv, **kw)
 
 
@@ -92,6 +129,24 @@ def config_checksums(home):
         except FileNotFoundError:
             checksums[path] = None
     return checksums
+
+
+def config_failure(home, before):
+    try:
+        after = config_checksums(home)
+    except OSError as e:
+        return f"user config verification failed: {e}"[:400]
+    changed = sorted(path for path in before.keys() | after.keys()
+                     if path not in before or path not in after or before[path] != after[path])
+    return "user config changed: " + ", ".join(changed) if changed else ""
+
+
+def agy_startup_issue(text):
+    if "Choose your color scheme" in text or "Terms of Service & Data Use" in text:
+        return "agy is waiting for first-run setup"
+    if "Login with Google" in text or ("OAuth" in text and "Welcome to Antigravity CLI!" in text):
+        return "agy is waiting for sign-in"
+    return ""
 
 
 def read_claude_state(path):
@@ -205,6 +260,7 @@ class Cell:
 
     def __init__(self, harness, terminal, args, base):
         self.h, self.t = harness, terminal
+        self.args = args
         self.tag = uuid.uuid4().hex[:8]
         # resolved: macOS /var is a symlink to /private/var and harnesses canonicalize cwd
         self.root = Path(tempfile.mkdtemp(prefix=f"matrix-{harness}-{terminal}-", dir=base)).resolve()
@@ -216,6 +272,8 @@ class Cell:
         self.env = None
         self.recipient = None
         self.sender = None  # (address, credential path), set by join_sender
+        self.herdr_task = None
+        self.read_screen = None
 
     def setup(self):
         for d in (self.home, self.ahome):
@@ -258,7 +316,7 @@ class Cell:
     def scratch_env(self):
         return dict(scrubbed_env(), HOME=str(self.home), ANOTHER_HOME=str(self.ahome))
 
-    def another(self, *a, check=True, timeout=60, stdin=None, credential=None):
+    def another(self, *a, check=True, timeout=CLI_TIMEOUT, stdin=None, credential=None):
         cred = ["--credential", str(credential)] if credential else []
         p = run([bin("another"), *cred, *a], env=self.env, cwd=self.proj, timeout=timeout, input=stdin)
         if check and p.returncode != 0:
@@ -294,7 +352,15 @@ class Cell:
         another_exe = shutil.which(bin("another"))
         if another_exe is None:
             raise RuntimeError("another is not installed")
-        prompt = PROMPT.format(another=shlex.quote(str(Path(another_exe).resolve())))
+        polling = "Make up to 20 inbox calls."
+        if self.t == "herdr" and HERDR_FIRST_TURN_JOIN[self.h]:
+            # Allow prompt return, the join wait and its last list call, and
+            # both the direct send and adapter fallback. Use only inbox calls
+            # while waiting because the native shell guard can refuse sleep.
+            window = self.args.timeout + HERDR_TIMEOUT + 3 * CLI_TIMEOUT
+            polling = (f"If the message is missing, keep retrying the inbox call for {window} seconds "
+                       "and check once more at the end. Stop polling as soon as the message arrives.")
+        prompt = PROMPT.format(another=shlex.quote(str(Path(another_exe).resolve())), polling=polling)
         if self.h == "agy":
             settings = json.dumps({"trustedWorkspaces": [str(self.proj)]})
             return [bin("agy"), *flags, "--settings", settings, "-i", prompt]
@@ -311,14 +377,16 @@ class Cell:
 
     def launch_plain(self, argv):
         argv = self.wrapped(argv)
-        pid, fd = pty.fork()
-        if pid == 0:
-            try:
-                os.chdir(self.proj)
-                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
-                os.execvpe(argv[0], argv, {**self.env, "TERM": "xterm-256color"})
-            finally:
-                os._exit(127)
+        with defer_interrupts():
+            pid, fd = pty.fork()
+            if pid == 0:
+                try:
+                    os.chdir(self.proj)
+                    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+                    os.execvpe(argv[0], argv, {**self.env, "TERM": "xterm-256color"})
+                finally:
+                    os._exit(127)
+            self.cleanups.extend((lambda: _kill(pid), lambda: _close(fd)))
         stop = threading.Event()
 
         def drain():
@@ -331,33 +399,42 @@ class Cell:
                 except OSError:
                     return
         t = threading.Thread(target=drain, daemon=True)
-        t.start()
-        self.cleanups.extend((lambda: _kill(pid), lambda: _close(fd), lambda: t.join(2), stop.set))
+        with defer_interrupts():
+            t.start()
+            self.cleanups.extend((lambda: t.join(2), stop.set))
 
     def launch_tmux(self, argv):
         sock = f"matrix-{self.tag}"
-        p = run([bin("tmux"), "-L", sock, "new-session", "-d", "-s", "m", "-c", str(self.proj),
-                 "-x", "200", "-y", "50", "--", *self.wrapped(argv)], env=self.env)
-        if p.returncode != 0:
-            raise RuntimeError(f"tmux start failed: {p.stderr.strip()}")
         def close_tmux():
             result = run([bin("tmux"), "-L", sock, "kill-server"], env=self.env, timeout=15)
             if "no server running" not in result.stderr and "No such file or directory" not in result.stderr:
                 return result
 
-        self.cleanups.append(close_tmux)
+        wrapped = self.wrapped(argv)
+        with defer_interrupts():
+            p = run([bin("tmux"), "-L", sock, "new-session", "-d", "-s", "m", "-c", str(self.proj),
+                     "-x", "200", "-y", "50", "--", *wrapped], env=self.env)
+            if p.returncode != 0:
+                raise RuntimeError(f"tmux start failed: {p.stderr.strip()}")
+            self.cleanups.append(close_tmux)
+        self.read_screen = lambda: run([bin("tmux"), "-L", sock, "capture-pane", "-pJ",
+                                        "-t", "=m:", "-S", f"-{SCREEN_LINES}"],
+                                       env=self.env, timeout=5, errors="replace")
 
     def launch_cmux(self, argv):
         # The cmux client keeps the caller's environment (socket and config discovery);
         # Only the workspace command gets the harness HOME and scratch ANOTHER_HOME.
         if not in_cmux():
             raise Skip("runner is not inside cmux; the cmux socket is cmuxOnly and is not changed")
-        p = run([bin("cmux"), "new-workspace", "--cwd", str(self.proj), "--command",
-                 shlex.join(self.wrapped(argv))])
-        ref = p.stdout.strip().split()[-1] if p.stdout.strip() else ""
-        if p.returncode != 0 or not ref:
-            raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()}")
-        self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
+        command = shlex.join(self.wrapped(argv))
+        with defer_interrupts():
+            p = run([bin("cmux"), "new-workspace", "--cwd", str(self.proj), "--command", command])
+            ref = p.stdout.strip().split()[-1] if p.stdout.strip() else ""
+            if p.returncode != 0 or not ref:
+                raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()}")
+            self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
+        self.read_screen = lambda: run([bin("cmux"), "read-screen", "--workspace", ref,
+                                        "--scrollback", "--lines", SCREEN_LINES], timeout=5, errors="replace")
 
     def shim(self, executable=None):
         """A PATH shim named like the harness. `herdr agent start --kind X -- ARGS` forwards ARGS
@@ -387,26 +464,109 @@ class Cell:
         return d
 
     def launch_herdr(self, argv):
-        # The herdr client keeps the caller's HOME so it finds its own config. The workspace
-        # shell gets the scratch HOME and a PATH whose first entry is the scrubbing shim.
+        session = f"another-matrix-{self.tag}"
+        # Keep the named session's Unix socket paths short even with a long TMPDIR.
+        with defer_interrupts():
+            scratch = tempfile.TemporaryDirectory(prefix="am-", dir="/tmp")
+            self.cleanups.append(scratch.cleanup)
+        config = Path(scratch.name) / "config.toml"
+        config.write_text('[terminal]\ndefault_shell = "/bin/sh"\nshell_mode = "non_login"\n'
+                          '[update]\nversion_check = false\nmanifest_check = false\n')
+        env = dict(self.env, HOME=scratch.name, HERDR_CONFIG_PATH=str(config), HERDR_DISABLE_SOUND="1",
+                   XDG_CONFIG_HOME=scratch.name, XDG_DATA_HOME=scratch.name,
+                   XDG_STATE_HOME=scratch.name, XDG_CACHE_HOME=scratch.name,
+                   XDG_RUNTIME_DIR=scratch.name)
+        for key in ("ENV", "BASH_ENV"):
+            env.pop(key, None)
+        exe = bin("herdr")
+        scoped = [exe, "--session", session]
+
+        def herdr(*args, timeout=HERDR_TIMEOUT, check=True):
+            result = run([*scoped, *args], env=env, timeout=timeout)
+            if check and result.returncode:
+                raise RuntimeError(f"herdr {' '.join(args[:2])} failed: {result.stderr.strip()}")
+            return result
+
+        def stop_server():
+            if server.poll() is not None:
+                return
+            try:
+                return run([exe, "session", "stop", session], env=env, timeout=15)
+            finally:
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait()
+
+        with defer_interrupts():
+            server = subprocess.Popen([*scoped, "server"], env=env, start_new_session=True,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL)
+            self.cleanups.append(lambda: run([exe, "session", "delete", session], env=env, timeout=15))
+            self.cleanups.append(stop_server)
+        end = time.monotonic() + 10
+        while True:
+            if server.poll() is not None:
+                raise RuntimeError(f"isolated herdr server exited with status {server.returncode}")
+            ready = herdr("workspace", "list", timeout=5, check=False)
+            if ready.returncode == 0:
+                break
+            if time.monotonic() >= end:
+                raise RuntimeError(f"isolated herdr server did not become ready: {ready.stderr.strip()}")
+            time.sleep(0.1)
+
         shim = self.shim()
         path = f"{shim}{os.pathsep}{os.environ.get('PATH', '')}"
-        p = run([bin("herdr"), "workspace", "create", "--cwd", str(self.proj), "--no-focus",
-                 "--env", f"HOME={self.home}", "--env", f"ANOTHER_HOME={self.ahome}",
-                 "--env", f"PATH={path}"])
-        if p.returncode != 0:
-            raise RuntimeError(f"herdr workspace create failed: {p.stderr.strip()}")
-        ws, pane = find_ids(p.stdout)
-        if ws:
-            self.cleanups.append(lambda: run([bin("herdr"), "workspace", "close", ws], timeout=15))
+        with defer_interrupts():
+            p = herdr("workspace", "create", "--cwd", str(self.proj), "--label", session, "--no-focus",
+                      "--env", f"HOME={self.home}", "--env", f"ANOTHER_HOME={self.ahome}",
+                      "--env", f"PATH={path}")
+            ws, pane = find_ids(p.stdout)
+            if ws:
+                self.cleanups.append(lambda: herdr("workspace", "close", ws))
         if not pane:
             raise RuntimeError("herdr did not report a pane id")
-        # Herdr forwards the flags and prompt from harness_argv as native arguments,
-        # including --settings and -i for agy.
-        q = run([bin("herdr"), "agent", "start", f"m-{self.tag}", "--kind", self.h, "--pane", pane,
-                 "--", *argv[1:]])
-        if q.returncode != 0:
-            raise RuntimeError(f"herdr agent start failed: {q.stderr.strip()}")
+        self.read_screen = lambda: run([*scoped, "pane", "read", pane,
+                                        "--source", "recent-unwrapped", "--lines", SCREEN_LINES],
+                                       env=env, timeout=5, errors="replace")
+        # The startup API waits for interactive readiness before we can submit a prompt.
+        name = f"m-{self.tag}"
+        flags = argv[1:-2] if self.h == "agy" else argv[1:-1]
+        if self.h == "codex":
+            flags += ["-c", "check_for_update_on_startup=false"]
+        start = herdr("agent", "start", name, "--kind", self.h, "--pane", pane, "--",
+                      *flags, timeout=45, check=False)
+        if start.returncode:
+            detail = (start.stderr or start.stdout).strip()
+            try:
+                payload = json.loads(detail)
+                code = payload.get("error", payload).get("code")
+            except (ValueError, AttributeError):
+                code = None
+            if self.h != "codex" or code != "agent_not_ready":
+                raise RuntimeError(f"herdr agent start failed: {detail}")
+            # Herdr retains the named agent after this error. Let it settle without
+            # sending input to a potentially genuine approval or onboarding dialog.
+            ready = herdr("agent", "wait", name, "--until", "idle", "--until", "done",
+                          "--timeout", "10000", check=False)
+            if ready.returncode:
+                raise RuntimeError(f"herdr agent start failed: {detail}")
+        if not (self.root / "shim-ran").exists():
+            # macOS path_helper can reorder PATH and bypass the scrubbing shim.
+            raise RuntimeError("herdr did not run the scrubbing shim (PATH was reordered); cell is not trustworthy")
+        if self.h == "agy":
+            issue = agy_startup_issue(self.failure_screen())
+            if issue:
+                raise RuntimeError(issue)
+        if HERDR_FIRST_TURN_JOIN[self.h]:
+            herdr("agent", "prompt", name, argv[-1])
+        else:
+            self.herdr_task = lambda: herdr("agent", "prompt", name, argv[-1])
 
     def find_recipient(self, timeout):
         """The harness's hook joins it. Wait until a new address shows up in this scratch home."""
@@ -455,6 +615,8 @@ class Cell:
     def send_and_wait(self, recipient, timeout):
         self.recipient = recipient
         self.send(recipient)
+        if self.herdr_task is not None:
+            self.herdr_task()
         end = time.time() + timeout
         while time.time() < end:
             verdict = self.judge()
@@ -484,6 +646,15 @@ class Cell:
         shutil.rmtree(self.root, ignore_errors=True)
         if failures:
             raise RuntimeError(", ".join(failures))
+
+    def failure_screen(self):
+        if self.read_screen is None:
+            return ""
+        try:
+            result = self.read_screen()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return screen_tail(result.stdout) if result.returncode == 0 else ""
 
 
 def in_cmux():
@@ -601,12 +772,8 @@ def run_cell(name, args, base):
             raise Skip("runner is not inside cmux; the cmux socket is cmuxOnly and is not changed")
         c.setup()
         c.join_sender()
-        with defer_interrupts():
-            c.launch()
+        c.launch()
         recipient = c.find_recipient(args.timeout)
-        if t == "herdr" and not (c.root / "shim-ran").exists():
-            # macOS path_helper can reorder PATH and run a harness that bypasses the scrubbing shim
-            raise RuntimeError("herdr did not run the scrubbing shim (PATH was reordered); cell is not trustworthy")
         reason = c.send_and_wait(recipient, args.timeout)
         r = {"status": "pass", "reason": reason}
     except Skip as e:
@@ -615,26 +782,29 @@ def run_cell(name, args, base):
         r = {"status": "fail", "reason": f"{type(e).__name__}: {e}"[:400]}
     finally:
         with defer_interrupts():
-            cleanup_note = None
+            config_note = config_failure(c.harness_home, before) if before is not None else ""
+            tail = c.failure_screen() if config_note or r.get("status") == "fail" else ""
             try:
                 c.close()
             except Exception as e:
-                cleanup_note = f"cleanup failed: {e}"[:400]
+                r["note"] = f"cleanup failed: {e}"[:400]
             if before is not None:
-                try:
-                    after = config_checksums(c.harness_home)
-                    changed = sorted(path for path in before.keys() | after.keys()
-                                     if path not in before or path not in after or before[path] != after[path])
-                    if changed:
-                        r = {"status": "fail", "reason": "user config changed: " + ", ".join(changed)}
-                except OSError as e:
-                    r = {"status": "fail", "reason": f"user config verification failed: {e}"[:400]}
-                if sys.exc_info()[0] is KeyboardInterrupt and r.get("status") == "fail":
-                    print(r["reason"], file=sys.stderr)
-            if cleanup_note:
-                r["note"] = cleanup_note
+                config_note = config_failure(c.harness_home, before) or config_note
+            if config_note:
+                if r.get("status") == "fail":
+                    r["reason"] += ". " + config_note
+                else:
+                    r.update(status="fail", reason=config_note)
+                if sys.exc_info()[0] is KeyboardInterrupt:
+                    print(config_note, file=sys.stderr)
+            if tail:
+                r["notes"] = {"screen_tail": tail}
+                if name == "agy/herdr" and "harness did not join" in r["reason"]:
+                    issue = agy_startup_issue(tail)
+                    if issue:
+                        r["reason"] += ". " + issue
     if h == "codex" and r["status"] != "skip":
-        r["notes"] = CODEX_NOTE
+        r.setdefault("notes", {})["codex"] = CODEX_NOTE
     return r
 
 

@@ -77,13 +77,21 @@ Codex requires the user to review/trust new or changed hooks in `/hooks`.
 Configuration presence is not execution evidence. Another cannot grant trust,
 and does not recommend `--dangerously-bypass-hook-trust`.
 
+In observed Codex CLI 0.175.0 runs, a freshly opened idle session became
+addressable in Another when its first turn started. You can send messages once
+the session joins. The live matrix submits the task first to start that turn.
+
 ## Antigravity CLI
 
 Start a fresh `agy` conversation and use `/hooks` to inspect the active
 entries. Another reads `conversationId` and the working directory from the
-hook input. It registers on `SessionStart`, records presence on
+hook input. It joins on `SessionStart`, records presence on
 `PreInvocation` and `Stop`, and closes the actor when it receives
 `SessionEnd`.
+In agy 1.5.28, a freshly opened idle session becomes addressable in Another
+when its first turn starts. You can send messages once the session joins.
+The live matrix submits the task first in Herdr. The plain, tmux and cmux cells
+pass the task as a launch argument, which starts the first turn immediately.
 It injects summaries of new messages as system messages at `SessionStart`
 and `PreInvocation`, including the next model call after a tool.
 `PostToolUse` has no context injection field. The pack leaves delivery after
@@ -202,7 +210,7 @@ These are IO budgets, not lease clocks.
 ## New messages through hooks
 
 Messages reach a running session through the harness's own hook output.
-Depending on the harness, delivery can happen at session start, at a prompt,
+Depending on the harness, delivery can happen during `SessionStart`, at a prompt,
 after a successful tool call or when the agent is about to stop.
 
 - **Only new messages.** A message is claimed once, by whichever channel (hook, wake)
@@ -242,10 +250,10 @@ wrap it in the harness's own reply format.
 | Harness | Events used | Messages go in as | Stop can continue | Status |
 |---|---|---|---|---|
 | Claude Code | SessionStart, UserPromptSubmit, PostToolUse, Stop | stdout text at start and prompt; `additionalContext` after a tool; `decision: block` at Stop | yes, `stop_hook_active` guard | envelope matches the existing pack; Stop block per Claude Code's public hook docs; not run live here |
-| Codex | SessionStart, UserPromptSubmit, PostToolUse, Stop | `hookSpecificOutput.additionalContext`; `decision: block` at Stop | yes, `stop_hook_active` guard | the field names are in the Codex 0.175 binary; needs `/hooks` trust; not run live here |
+| Codex | SessionStart, UserPromptSubmit, PostToolUse, Stop | `hookSpecificOutput.additionalContext`; `decision: block` at Stop | yes, `stop_hook_active` guard | Codex CLI 0.175.0 joined at the first turn in live Herdr runs. Requires `/hooks` trust. |
 | Grok CLI | SessionStart, UserPromptSubmit, PostToolUse, Stop | as Claude Code | yes, `stop_hook_active` (its docs say Claude's `decision` and `reason` work unchanged) | from Grok 1.0.104's own hook reference; not run live here |
 | Cursor | sessionStart, postToolUse | `additional_context` | no Stop in the pack | prompt hook claims nothing; not run live here |
-| agy | SessionStart, PreInvocation, Stop | `injectSteps` system messages at start and before model calls, `reason` at Stop | yes, on normal turn completion with `continuationActive: false` | agy 1.5.28 in Herdr acknowledged a PreInvocation message and repeated a Stop message on continuation |
+| agy | SessionStart, PreInvocation, Stop | `injectSteps` system messages at SessionStart and before model calls, `reason` at Stop | yes, on normal turn completion with `continuationActive: false` | agy 1.5.28 joins at the first turn. In Herdr it acknowledged a PreInvocation message and repeated a Stop message on continuation. |
 
 The agy pack returns `{}` at SessionStart and PreInvocation when no new
 summary is available. Stop can continue only with new messages, an explicit
