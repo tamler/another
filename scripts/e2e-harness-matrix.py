@@ -24,7 +24,8 @@ HOOK_PATHS = {
     "agy": (".gemini/config/hooks.json", ".agents/hooks.json"),
 }
 PROTECTED_CONFIG = (".claude/settings.json", ".codex/config.toml", ".codex/hooks.json",
-                    ".grok/config.toml", ".grok/trusted_folders.toml", ".gemini/config/hooks.json")
+                    ".grok/config.toml", ".grok/trusted_folders.toml", ".gemini/config/hooks.json",
+                    ".gemini/antigravity-cli/settings.json")
 # Removed from each harness environment: config overrides, actor and session identity,
 # terminal session ids. The cmux control client keeps the caller's environment.
 SCRUB = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_ENTRYPOINT",
@@ -49,8 +50,41 @@ APPROVAL = {
     "agy": ["--dangerously-skip-permissions"],
 }
 CODEX_NOTE = "Project hooks are enabled with --dangerously-bypass-hook-trust for this session, including personal hooks."
+CODEX_BOOTSTRAP = "Reply ready. Do not run any tools."
 VERSION_FLAG = {"tmux": "-V"}  # tmux rejects --version
 INTERRUPTS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+SCREEN_LINES = "40"
+SCREEN_BYTES = 4096
+TERMINAL_ESCAPE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f]).*?(?:\x07|\x1b\\|\x9c|\Z)"
+    r"|\x1b[ -/]*[@-~]", re.S)
+
+
+def screen_tail(text):
+    text = TERMINAL_ESCAPE.sub("", text)
+    text = re.sub(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f]", "", text)
+    # Keep the token families and credential fields covered by tester-feedback.mjs.
+    text = re.sub(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
+                  "<private-key>", text, flags=re.S)
+    text = re.sub(
+        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+        r"glpat-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|"
+        r"(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}|"
+        r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})", "<token>", text)
+    text = re.sub(r"\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]+", r"\1 <token>", text, flags=re.I)
+    text = re.sub(r"""\b(authorization["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]*"?|'[^'\r\n]*'?|[^\r\n]+)""",
+                  r"\1<redacted>", text, flags=re.I)
+    text = re.sub(
+        r"""\b([\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|"""
+        r"""credential)[\w.-]*["']?[ \t]*[=:][ \t]*)(?:"(?:\\.|[^"\\\r\n])*"?|"""
+        r"""'(?:\\.|[^'\\\r\n])*'?|[^\s,;&"'{}\[\]]+)""",
+        r"\1<redacted>", text, flags=re.I)
+    text = re.sub(r"\b([a-z][a-z0-9+.-]*://)[^\s/@]+@", r"\1<redacted>@", text, flags=re.I)
+    text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}",
+                  "<email>", text)
+    tail = "\n".join(text.rstrip().splitlines()[-int(SCREEN_LINES):])
+    return tail.encode("utf-8")[-SCREEN_BYTES:].decode("utf-8", errors="ignore")
 
 
 def bin(name):
@@ -92,6 +126,24 @@ def config_checksums(home):
         except FileNotFoundError:
             checksums[path] = None
     return checksums
+
+
+def config_failure(home, before):
+    try:
+        after = config_checksums(home)
+    except OSError as e:
+        return f"user config verification failed: {e}"[:400]
+    changed = sorted(path for path in before.keys() | after.keys()
+                     if path not in before or path not in after or before[path] != after[path])
+    return "user config changed: " + ", ".join(changed) if changed else ""
+
+
+def agy_startup_issue(text):
+    if "Choose your color scheme" in text or "Terms of Service & Data Use" in text:
+        return "agy is waiting for first-run setup"
+    if "Login with Google" in text or ("OAuth" in text and "Welcome to Antigravity CLI!" in text):
+        return "agy is waiting for sign-in"
+    return ""
 
 
 def read_claude_state(path):
@@ -217,6 +269,7 @@ class Cell:
         self.recipient = None
         self.sender = None  # (address, credential path), set by join_sender
         self.herdr_task = None
+        self.read_screen = None
 
     def setup(self):
         for d in (self.home, self.ahome):
@@ -337,6 +390,9 @@ class Cell:
 
     def launch_tmux(self, argv):
         sock = f"matrix-{self.tag}"
+        self.read_screen = lambda: run([bin("tmux"), "-L", sock, "capture-pane", "-pJ",
+                                        "-t", "=m:", "-S", f"-{SCREEN_LINES}"],
+                                       env=self.env, timeout=5, errors="replace")
         p = run([bin("tmux"), "-L", sock, "new-session", "-d", "-s", "m", "-c", str(self.proj),
                  "-x", "200", "-y", "50", "--", *self.wrapped(argv)], env=self.env)
         if p.returncode != 0:
@@ -359,6 +415,8 @@ class Cell:
         if p.returncode != 0 or not ref:
             raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()}")
         self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
+        self.read_screen = lambda: run([bin("cmux"), "read-screen", "--workspace", ref,
+                                        "--scrollback", "--lines", SCREEN_LINES], timeout=5, errors="replace")
 
     def shim(self, executable=None):
         """A PATH shim named like the harness. `herdr agent start --kind X -- ARGS` forwards ARGS
@@ -447,11 +505,42 @@ class Cell:
             self.cleanups.append(lambda: herdr("workspace", "close", ws))
         if not pane:
             raise RuntimeError("herdr did not report a pane id")
+        self.read_screen = lambda: run([*scoped, "pane", "read", pane,
+                                        "--source", "recent-unwrapped", "--lines", SCREEN_LINES],
+                                       env=env, timeout=5, errors="replace")
         # The startup API waits for interactive readiness. Submit the task only after
         # the actor has joined and the sender has queued its message.
         name = f"m-{self.tag}"
         flags = argv[1:-2] if self.h == "agy" else argv[1:-1]
-        herdr("agent", "start", name, "--kind", self.h, "--pane", pane, "--", *flags, timeout=45)
+        if self.h == "codex":
+            flags += ["-c", "check_for_update_on_startup=false"]
+        start = herdr("agent", "start", name, "--kind", self.h, "--pane", pane, "--",
+                      *flags, timeout=45, check=False)
+        if start.returncode:
+            detail = (start.stderr or start.stdout).strip()
+            try:
+                payload = json.loads(detail)
+                code = payload.get("error", payload).get("code")
+            except (ValueError, AttributeError):
+                code = None
+            if self.h != "codex" or code != "agent_not_ready":
+                raise RuntimeError(f"herdr agent start failed: {detail}")
+            # Herdr retains the named agent after this error. Let it settle without
+            # sending input to a potentially genuine approval or onboarding dialog.
+            ready = herdr("agent", "wait", name, "--until", "idle", "--until", "done",
+                          "--timeout", "10000", check=False)
+            if ready.returncode:
+                raise RuntimeError(f"herdr agent start failed: {detail}")
+        if not (self.root / "shim-ran").exists():
+            # macOS path_helper can reorder PATH and bypass the scrubbing shim.
+            raise RuntimeError("herdr did not run the scrubbing shim (PATH was reordered); cell is not trustworthy")
+        if self.h == "codex":
+            # The editor can be ready before Codex starts the thread and runs SessionStart.
+            herdr("agent", "prompt", name, CODEX_BOOTSTRAP)
+        elif self.h == "agy":
+            issue = agy_startup_issue(self.failure_screen())
+            if issue:
+                raise RuntimeError(issue)
         self.herdr_task = lambda: herdr("agent", "prompt", name, argv[-1])
 
     def find_recipient(self, timeout):
@@ -532,6 +621,15 @@ class Cell:
         shutil.rmtree(self.root, ignore_errors=True)
         if failures:
             raise RuntimeError(", ".join(failures))
+
+    def failure_screen(self):
+        if self.read_screen is None:
+            return ""
+        try:
+            result = self.read_screen()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return screen_tail(result.stdout) if result.returncode == 0 else ""
 
 
 def in_cmux():
@@ -652,9 +750,6 @@ def run_cell(name, args, base):
         with defer_interrupts():
             c.launch()
         recipient = c.find_recipient(args.timeout)
-        if t == "herdr" and not (c.root / "shim-ran").exists():
-            # macOS path_helper can reorder PATH and run a harness that bypasses the scrubbing shim
-            raise RuntimeError("herdr did not run the scrubbing shim (PATH was reordered); cell is not trustworthy")
         reason = c.send_and_wait(recipient, args.timeout)
         r = {"status": "pass", "reason": reason}
     except Skip as e:
@@ -663,26 +758,32 @@ def run_cell(name, args, base):
         r = {"status": "fail", "reason": f"{type(e).__name__}: {e}"[:400]}
     finally:
         with defer_interrupts():
-            cleanup_note = None
+            config_note = config_failure(c.harness_home, before) if before is not None else ""
+            tail = c.failure_screen() if config_note or r.get("status") == "fail" else ""
             try:
                 c.close()
             except Exception as e:
-                cleanup_note = f"cleanup failed: {e}"[:400]
+                r["note"] = f"cleanup failed: {e}"[:400]
             if before is not None:
-                try:
-                    after = config_checksums(c.harness_home)
-                    changed = sorted(path for path in before.keys() | after.keys()
-                                     if path not in before or path not in after or before[path] != after[path])
-                    if changed:
-                        r = {"status": "fail", "reason": "user config changed: " + ", ".join(changed)}
-                except OSError as e:
-                    r = {"status": "fail", "reason": f"user config verification failed: {e}"[:400]}
-                if sys.exc_info()[0] is KeyboardInterrupt and r.get("status") == "fail":
-                    print(r["reason"], file=sys.stderr)
-            if cleanup_note:
-                r["note"] = cleanup_note
+                config_note = config_failure(c.harness_home, before) or config_note
+            if config_note:
+                if r.get("status") == "fail":
+                    r["reason"] += ". " + config_note
+                else:
+                    r.update(status="fail", reason=config_note)
+                if sys.exc_info()[0] is KeyboardInterrupt:
+                    print(config_note, file=sys.stderr)
+            if tail:
+                r["notes"] = {"screen_tail": tail}
+                if name == "agy/herdr" and "harness did not join" in r["reason"]:
+                    issue = agy_startup_issue(tail)
+                    if issue:
+                        r["reason"] += ". " + issue
     if h == "codex" and r["status"] != "skip":
-        r["notes"] = CODEX_NOTE
+        if "notes" in r:
+            r["notes"]["codex"] = CODEX_NOTE
+        else:
+            r["notes"] = CODEX_NOTE
     return r
 
 
