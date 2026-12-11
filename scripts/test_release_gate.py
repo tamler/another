@@ -185,6 +185,7 @@ elif cmd in ("inbox", "threads"):
 FAKE_TMUX = """#!/bin/sh
 [ "$1" = --version ] && { echo "usage: tmux [-2CDlNuVv]" >&2; exit 1; }
 [ "$1" = -V ] && { echo "tmux 3.4"; exit 0; }
+[ "$3" = new-session ] && [ -n "$FAKE_TMUX_FAIL_START" ] && exit 1
 if [ "$3" = capture-pane ]; then
     [ "$5" = -t ] && [ "$6" = =m: ] || exit 1
     echo "TMUX capture" >> "$MATRIX_LOG"
@@ -208,7 +209,7 @@ if a == ["--version"]:
 if a[:2] in (["session", "stop"], ["session", "delete"]):
     assert os.environ["HOME"] == os.environ["XDG_CONFIG_HOME"]
     pathlib.Path(os.environ["MATRIX_LOG"]).open("a").write("HERDR " + json.dumps(a) + "\n")
-    if a[1] == "stop": pathlib.Path(os.environ["FAKE_HERDR_STOP"]).touch()
+    if a[1] == "stop": pathlib.Path(os.environ["FAKE_HERDR_STOP"] + "-" + a[2]).touch()
     sys.exit(0)
 name = a[a.index("--session") + 1]
 a = a[a.index("--session") + 2:]
@@ -221,12 +222,13 @@ def record():
     assert "HERDR_SESSION" not in os.environ
 if a == ["server"]:
     record()
-    pathlib.Path(os.environ["FAKE_HERDR_READY"]).touch()
-    stop = pathlib.Path(os.environ["FAKE_HERDR_STOP"])
+    pathlib.Path(os.environ["FAKE_HERDR_READY"] + "-" + name).touch()
+    stop = pathlib.Path(os.environ["FAKE_HERDR_STOP"] + "-" + name)
     while not stop.exists(): time.sleep(.02)
     sys.exit(0)
 record()
 if a[:2] == ["workspace", "list"]:
+    if os.environ.get("FAKE_HERDR_SLOW_READY"): time.sleep(30)
     print('{"workspaces":[{"workspace_id":"w-foreign","label":"other"}]}')
 elif a[:2] == ["workspace", "create"]:
     if os.environ.get("FAKE_HERDR_FAIL_CREATE"):
@@ -292,8 +294,7 @@ class Runner(unittest.TestCase):
         self.hv = str(hv)
         for n in ("GROK", "AGY"):
             self.env[f"ANOTHER_MATRIX_BIN_{n}"] = self.hv
-        for n in ("HERDR", "CMUX"):
-            self.env[f"ANOTHER_MATRIX_BIN_{n}"] = str(term)
+        self.env["ANOTHER_MATRIX_BIN_CMUX"] = str(term)
         fake_herdr = b / "fakeherdr"
         fake_herdr.write_text(FAKE_HERDR)
         fake_herdr.chmod(0o755)
@@ -367,6 +368,12 @@ class Runner(unittest.TestCase):
         self.assertNotIn("notes", rec["cells"]["claude/tmux"])
         self.assertFalse(self.log.exists() and "TMUX capture" in self.log.read_text())
 
+    def test_tmux_start_failure_does_not_capture_screen(self):
+        code, rec = self.go("--cell", "claude/tmux", FAKE_TMUX_FAIL_START="1")
+        self.assertEqual(code, 1, rec)
+        self.assertIn("tmux start failed", rec["cells"]["claude/tmux"]["reason"])
+        self.assertFalse(self.log.exists() and "TMUX capture" in self.log.read_text())
+
     def test_failed_cells_capture_only_the_owned_screen(self):
         for terminal in ("herdr", "tmux", "cmux"):
             with self.subTest(terminal=terminal):
@@ -394,6 +401,8 @@ class Runner(unittest.TestCase):
         self.assertLessEqual(len(tail.encode()), 4096)
         self.assertTrue(tail.endswith("Authorization: <redacted>"))
         self.assertEqual(matrix.screen_tail("\x1b]0;window-title\x07ghp_" + "a" * 30), "<token>")
+        self.assertEqual(matrix.screen_tail("Basic setup\nBearer aBcD1234"),
+                         "Basic setup\nBearer <token>")
 
     def test_reply_pass(self):
         code, rec = self.go("--cell", "claude/plain", FAKE_REPLY="1")
@@ -458,7 +467,7 @@ class Runner(unittest.TestCase):
                 self.assertEqual(matrix.config_checksums(home), before)
                 self.assertEqual(list(project.iterdir()), [])
                 if harness == "codex":
-                    self.assertIn("--dangerously-bypass-hook-trust", rec["cells"]["codex/plain"]["notes"])
+                    self.assertIn("--dangerously-bypass-hook-trust", rec["cells"]["codex/plain"]["notes"]["codex"])
 
     def test_clear_project_removes_read_only_subdirectories(self):
         root = Path(self.env["HOME"])
@@ -706,7 +715,7 @@ class Runner(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("NO_ACTOR", p.stdout)
 
-    def test_herdr_keeps_client_home_and_scratch_env(self):
+    def test_herdr_control_client_uses_private_home_and_environment(self):
         code, rec = self.go("--cell", "claude/herdr", FAKE_REPLY="1",
                             HERDR_SOCKET_PATH="/tmp/stale.sock", HERDR_SESSION="stale")
         self.assertEqual(rec["cells"]["claude/herdr"]["status"], "pass", rec)
@@ -737,7 +746,8 @@ class Runner(unittest.TestCase):
                              for op in operations))
         self.assertIn(["session", "stop", session], lines)
         self.assertIn(["session", "delete", session], lines)
-        self.assertTrue(Path(self.env["FAKE_HERDR_STOP"]).exists())
+        for marker in ("READY", "STOP"):
+            self.assertTrue(Path(f"{self.env[f'FAKE_HERDR_{marker}']}-{session}").exists())
 
     def test_agy_herdr_preserves_settings_and_starts_first_turn_before_send(self):
         code, rec = self.go("--cell", "agy/herdr", FAKE_REPLY="1", FAKE_HERDR_LAZY_JOIN="1")
@@ -815,15 +825,23 @@ class Runner(unittest.TestCase):
 
     def test_herdr_cleans_named_session_on_signal(self):
         ready = Path(self.env["FAKE_HERDR_READY"])
+        pattern = f"{ready.name}-another-matrix-*"
+
+        def checking_readiness():
+            return (any(ready.parent.glob(pattern)) and self.log.exists()
+                    and '"workspace", "list"' in self.log.read_text())
+
         with subprocess.Popen([sys.executable, matrix.__file__, "--cell", "claude/herdr",
                                "--out-dir", self.out],
-                              env=dict(self.env, FAKE_REPLY="0", TMPDIR=self.env["HOME"]),
+                              env=dict(self.env, FAKE_REPLY="0", FAKE_HERDR_SLOW_READY="1",
+                                       TMPDIR=self.env["HOME"]),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as runner:
             try:
                 end = time.monotonic() + 10
-                while not ready.exists() and runner.poll() is None and time.monotonic() < end:
+                while not checking_readiness() and runner.poll() is None and time.monotonic() < end:
                     time.sleep(.05)
-                self.assertTrue(ready.exists())
+                self.assertTrue(checking_readiness())
+                self.assertEqual(len(list(ready.parent.glob(pattern))), 1)
             finally:
                 if runner.poll() is None:
                     runner.send_signal(signal.SIGTERM)
@@ -831,6 +849,7 @@ class Runner(unittest.TestCase):
         lines = [json.loads(line[6:]) for line in self.log.read_text().splitlines()
                  if line.startswith("HERDR ")]
         session = next(row[0] for row in lines if row[0] != "session")
+        self.assertTrue(ready.with_name(f"{ready.name}-{session}").exists())
         self.assertIn(["session", "stop", session], lines)
         self.assertIn(["session", "delete", session], lines)
         self.assertFalse(any(row[1:3] == ["workspace", "close"] and row[3] != "w-owned"
@@ -867,7 +886,8 @@ class Runner(unittest.TestCase):
                 dump = ["sh", "-c", 'env']
                 scrubbed = ("CMUX_UNEXPECTED", "HERDR_UNEXPECTED", "ANOTHER_UNEXPECTED",
                             "CLAUDE_CODE_ENTRYPOINT", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
-                            "XDG_CONFIG_HOME", "TMUX", "ANTHROPIC_API_KEY",
+                            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+                            "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "TMUX", "ANTHROPIC_API_KEY",
                             "ANTHROPIC_BASE_URL", "ANTIGRAVITY_CONVERSATION_ID")
                 env = dict(self.env, **dict.fromkeys(scrubbed, "x"))
                 for argv in (c.wrapped(dump), [str(c.shim("sh") / "grok"), *dump[1:]]):
@@ -891,6 +911,14 @@ class Runner(unittest.TestCase):
             self.env[f"ANOTHER_MATRIX_BIN_{n}"] = self.hv
         code, rec = self.go(FAKE_REPLY="1", CMUX_SURFACE_ID="s1")
         self.assertEqual(code, 0, rec)
+        logs = [json.loads(line[6:]) for line in self.log.read_text().splitlines()
+                if line.startswith("HERDR ")]
+        sessions = {row[0] for row in logs if row[1:] == ["server"]}
+        self.assertEqual(len(sessions), len(matrix.HARNESSES))
+        for marker in ("READY", "STOP"):
+            path = Path(self.env[f"FAKE_HERDR_{marker}"])
+            self.assertEqual({p.name for p in path.parent.glob(f"{path.name}-*")},
+                             {f"{path.name}-{session}" for session in sessions})
         self.assertEqual(rec["tools"]["tmux"], "tmux 3.4")
         rec["dirty_tree"] = False
         rec["host"]["system"] = "Darwin"  # the runner here is Linux; the checker wants macOS

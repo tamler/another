@@ -29,7 +29,8 @@ PROTECTED_CONFIG = (".claude/settings.json", ".codex/config.toml", ".codex/hooks
 # Removed from each harness environment: config overrides, actor and session identity,
 # terminal session ids. The cmux control client keeps the caller's environment.
 SCRUB = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_ENTRYPOINT",
-         "ANTIGRAVITY_CONVERSATION_ID", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+         "ANTIGRAVITY_CONVERSATION_ID", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+         "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
          "ANOTHER_CREDENTIAL", "ANOTHER_AGENT", "ANOTHER_HOME", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID",
          "TMUX", "TMUX_PANE", "CMUX_SOCKET_PASSWORD"}
 SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GROK_", "GEMINI_", "ANOTHER_",
@@ -74,7 +75,7 @@ def screen_tail(text):
         r"glpat-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|"
         r"(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}|"
         r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})", "<token>", text)
-    text = re.sub(r"\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]+", r"\1 <token>", text, flags=re.I)
+    text = re.sub(r"\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}", r"\1 <token>", text, flags=re.I)
     text = re.sub(r"""\b(authorization["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]*"?|'[^'\r\n]*'?|[^\r\n]+)""",
                   r"\1<redacted>", text, flags=re.I)
     text = re.sub(
@@ -376,14 +377,16 @@ class Cell:
 
     def launch_plain(self, argv):
         argv = self.wrapped(argv)
-        pid, fd = pty.fork()
-        if pid == 0:
-            try:
-                os.chdir(self.proj)
-                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
-                os.execvpe(argv[0], argv, {**self.env, "TERM": "xterm-256color"})
-            finally:
-                os._exit(127)
+        with defer_interrupts():
+            pid, fd = pty.fork()
+            if pid == 0:
+                try:
+                    os.chdir(self.proj)
+                    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+                    os.execvpe(argv[0], argv, {**self.env, "TERM": "xterm-256color"})
+                finally:
+                    os._exit(127)
+            self.cleanups.extend((lambda: _kill(pid), lambda: _close(fd)))
         stop = threading.Event()
 
         def drain():
@@ -396,36 +399,40 @@ class Cell:
                 except OSError:
                     return
         t = threading.Thread(target=drain, daemon=True)
-        t.start()
-        self.cleanups.extend((lambda: _kill(pid), lambda: _close(fd), lambda: t.join(2), stop.set))
+        with defer_interrupts():
+            t.start()
+            self.cleanups.extend((lambda: t.join(2), stop.set))
 
     def launch_tmux(self, argv):
         sock = f"matrix-{self.tag}"
-        self.read_screen = lambda: run([bin("tmux"), "-L", sock, "capture-pane", "-pJ",
-                                        "-t", "=m:", "-S", f"-{SCREEN_LINES}"],
-                                       env=self.env, timeout=5, errors="replace")
-        p = run([bin("tmux"), "-L", sock, "new-session", "-d", "-s", "m", "-c", str(self.proj),
-                 "-x", "200", "-y", "50", "--", *self.wrapped(argv)], env=self.env)
-        if p.returncode != 0:
-            raise RuntimeError(f"tmux start failed: {p.stderr.strip()}")
         def close_tmux():
             result = run([bin("tmux"), "-L", sock, "kill-server"], env=self.env, timeout=15)
             if "no server running" not in result.stderr and "No such file or directory" not in result.stderr:
                 return result
 
-        self.cleanups.append(close_tmux)
+        wrapped = self.wrapped(argv)
+        with defer_interrupts():
+            p = run([bin("tmux"), "-L", sock, "new-session", "-d", "-s", "m", "-c", str(self.proj),
+                     "-x", "200", "-y", "50", "--", *wrapped], env=self.env)
+            if p.returncode != 0:
+                raise RuntimeError(f"tmux start failed: {p.stderr.strip()}")
+            self.cleanups.append(close_tmux)
+        self.read_screen = lambda: run([bin("tmux"), "-L", sock, "capture-pane", "-pJ",
+                                        "-t", "=m:", "-S", f"-{SCREEN_LINES}"],
+                                       env=self.env, timeout=5, errors="replace")
 
     def launch_cmux(self, argv):
         # The cmux client keeps the caller's environment (socket and config discovery);
         # Only the workspace command gets the harness HOME and scratch ANOTHER_HOME.
         if not in_cmux():
             raise Skip("runner is not inside cmux; the cmux socket is cmuxOnly and is not changed")
-        p = run([bin("cmux"), "new-workspace", "--cwd", str(self.proj), "--command",
-                 shlex.join(self.wrapped(argv))])
-        ref = p.stdout.strip().split()[-1] if p.stdout.strip() else ""
-        if p.returncode != 0 or not ref:
-            raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()}")
-        self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
+        command = shlex.join(self.wrapped(argv))
+        with defer_interrupts():
+            p = run([bin("cmux"), "new-workspace", "--cwd", str(self.proj), "--command", command])
+            ref = p.stdout.strip().split()[-1] if p.stdout.strip() else ""
+            if p.returncode != 0 or not ref:
+                raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()}")
+            self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
         self.read_screen = lambda: run([bin("cmux"), "read-screen", "--workspace", ref,
                                         "--scrollback", "--lines", SCREEN_LINES], timeout=5, errors="replace")
 
@@ -459,8 +466,9 @@ class Cell:
     def launch_herdr(self, argv):
         session = f"another-matrix-{self.tag}"
         # Keep the named session's Unix socket paths short even with a long TMPDIR.
-        scratch = tempfile.TemporaryDirectory(prefix="am-", dir="/tmp")
-        self.cleanups.append(scratch.cleanup)
+        with defer_interrupts():
+            scratch = tempfile.TemporaryDirectory(prefix="am-", dir="/tmp")
+            self.cleanups.append(scratch.cleanup)
         config = Path(scratch.name) / "config.toml"
         config.write_text('[terminal]\ndefault_shell = "/bin/sh"\nshell_mode = "non_login"\n'
                           '[update]\nversion_check = false\nmanifest_check = false\n')
@@ -479,12 +487,9 @@ class Cell:
                 raise RuntimeError(f"herdr {' '.join(args[:2])} failed: {result.stderr.strip()}")
             return result
 
-        server = subprocess.Popen([*scoped, "server"], env=env, start_new_session=True,
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL)
-        self.cleanups.append(lambda: run([exe, "session", "delete", session], env=env, timeout=15))
-
         def stop_server():
+            if server.poll() is not None:
+                return
             try:
                 return run([exe, "session", "stop", session], env=env, timeout=15)
             finally:
@@ -492,9 +497,18 @@ class Cell:
                     server.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     server.terminate()
-                    server.wait(timeout=5)
+                    try:
+                        server.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait()
 
-        self.cleanups.append(stop_server)
+        with defer_interrupts():
+            server = subprocess.Popen([*scoped, "server"], env=env, start_new_session=True,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL)
+            self.cleanups.append(lambda: run([exe, "session", "delete", session], env=env, timeout=15))
+            self.cleanups.append(stop_server)
         end = time.monotonic() + 10
         while True:
             if server.poll() is not None:
@@ -508,12 +522,13 @@ class Cell:
 
         shim = self.shim()
         path = f"{shim}{os.pathsep}{os.environ.get('PATH', '')}"
-        p = herdr("workspace", "create", "--cwd", str(self.proj), "--label", session, "--no-focus",
-                  "--env", f"HOME={self.home}", "--env", f"ANOTHER_HOME={self.ahome}",
-                  "--env", f"PATH={path}")
-        ws, pane = find_ids(p.stdout)
-        if ws:
-            self.cleanups.append(lambda: herdr("workspace", "close", ws))
+        with defer_interrupts():
+            p = herdr("workspace", "create", "--cwd", str(self.proj), "--label", session, "--no-focus",
+                      "--env", f"HOME={self.home}", "--env", f"ANOTHER_HOME={self.ahome}",
+                      "--env", f"PATH={path}")
+            ws, pane = find_ids(p.stdout)
+            if ws:
+                self.cleanups.append(lambda: herdr("workspace", "close", ws))
         if not pane:
             raise RuntimeError("herdr did not report a pane id")
         self.read_screen = lambda: run([*scoped, "pane", "read", pane,
@@ -757,8 +772,7 @@ def run_cell(name, args, base):
             raise Skip("runner is not inside cmux; the cmux socket is cmuxOnly and is not changed")
         c.setup()
         c.join_sender()
-        with defer_interrupts():
-            c.launch()
+        c.launch()
         recipient = c.find_recipient(args.timeout)
         reason = c.send_and_wait(recipient, args.timeout)
         r = {"status": "pass", "reason": reason}
@@ -790,10 +804,7 @@ def run_cell(name, args, base):
                     if issue:
                         r["reason"] += ". " + issue
     if h == "codex" and r["status"] != "skip":
-        if "notes" in r:
-            r["notes"]["codex"] = CODEX_NOTE
-        else:
-            r["notes"] = CODEX_NOTE
+        r.setdefault("notes", {})["codex"] = CODEX_NOTE
     return r
 
 

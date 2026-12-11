@@ -90,7 +90,7 @@ hook input. It joins on `SessionStart`, records presence on
 `SessionEnd`.
 In agy 1.5.28, a freshly opened idle session becomes addressable in Another
 when its first turn starts. You can send messages once the session joins.
-The live matrix submits the task first in Herdr. The plain and tmux cells
+The live matrix submits the task first in Herdr. The plain, tmux and cmux cells
 pass the task as a launch argument, which starts the first turn immediately.
 It injects summaries of new messages as system messages at `SessionStart`
 and `PreInvocation`, including the next model call after a tool.
