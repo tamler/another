@@ -353,6 +353,25 @@ class Runner(unittest.TestCase):
         self.assertEqual(c.proj, c.proj.resolve())
         c.close()
 
+    def test_scratch_claude_json_approves_trimmed_key_and_no_oauth(self):
+        args = matrix.argparse.Namespace(anthropic_key_file=str(self.keyfile))
+        c = matrix.Cell("claude", "tmux", args, self.tmp.name)
+        try:
+            c.prepare_claude()
+            self.assertEqual(c.key, DUMMY_KEY)  # trailing newline stripped
+            cfg = json.loads((c.home / ".claude.json").read_text())
+            self.assertIs(cfg["hasCompletedOnboarding"], True)
+            self.assertEqual(cfg["customApiKeyResponses"], {"approved": [DUMMY_KEY[-20:]], "rejected": []})
+            self.assertFalse((c.home / ".claude" / ".credentials.json").exists())
+            self.assertNotIn("oauthAccount", cfg)
+            self.assertEqual((c.root / "anthropic-key").read_text(), DUMMY_KEY)
+            argv = c.wrapped(["claude"])
+            self.assertNotIn(DUMMY_KEY, " ".join(argv))
+            self.assertIn("ANTHROPIC_API_KEY", (c.root / "run-claude.sh").read_text())
+            self.assertNotIn(DUMMY_KEY, (c.root / "run-claude.sh").read_text())
+        finally:
+            c.close()
+
     def test_failure_text_is_redacted_before_cut(self):
         c = matrix.Cell("claude", "plain", None, self.tmp.name)
         c.key = DUMMY_KEY
