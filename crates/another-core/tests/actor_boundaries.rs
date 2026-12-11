@@ -358,6 +358,70 @@ fn an_actor_borrows_another_actors_resource_through_the_contract() {
         .any(|l| l.agent == b.actor.name));
 }
 
+#[test]
+fn an_actor_cannot_adopt_a_lapsed_server_with_a_closed_port() {
+    use std::sync::atomic::Ordering;
+
+    let start = 1_800_000_000_000;
+    let (clock, time) = Clock::manual(start);
+    let store = Store::open_in_memory(clock).unwrap();
+    let participant = store.enroll_participant().unwrap();
+    let owner = store
+        .register_actor(&participant, "owner", "owner", None)
+        .unwrap();
+    let borrower = store
+        .register_actor(&participant, "borrower", "borrower", None)
+        .unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let registered = act(
+        &store,
+        &owner.proof,
+        "resource",
+        CompatibilityAction::RegisterResource {
+            name: "shared-server".into(),
+            kind: ResourceKind::DevServer,
+            endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+            ttl_seconds: Some(60),
+        },
+    )
+    .unwrap();
+    let resource_id = registered["projection"]["resource"]["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    time.store(start + 61_000, Ordering::SeqCst);
+    drop(listener);
+    let borrow = CompatibilityAction::Borrow {
+        resource_id: resource_id.clone(),
+        ttl_seconds: None,
+    };
+    let err = act(&store, &borrower.proof, "borrow", borrow).unwrap_err();
+    let Error::Conflict(message) = err else {
+        panic!("expected a conflict, got {err}");
+    };
+    #[cfg(not(windows))]
+    assert_eq!(
+        message,
+        "the server is not running; start a new one and register it"
+    );
+    #[cfg(windows)]
+    assert!(
+        matches!(
+            message.as_str(),
+            "the server is not running; start a new one and register it"
+                | "could not tell if the server is running; start a new one and register it"
+        ),
+        "unexpected borrow conflict: {message}"
+    );
+    let resource = store.resource(&ResourceRef::Id(resource_id)).unwrap();
+    assert_eq!(resource.status, "lapsed");
+    assert!(resource.leases.is_empty());
+    assert!(store.right_leases().unwrap().iter().all(|lease| {
+        lease.owner_actor_id != borrower.actor.actor_id
+            || lease.subject_kind != SubjectKind::Resource
+    }));
+}
+
 /// PR #296 review P2: the worker completes the creator's request through the contract;
 /// the completion notice is sent as the authenticated worker, not refused as a name.
 #[test]

@@ -15,7 +15,7 @@
 - [Install on macOS](https://toanother.one/docs/install/macos/): Command line tools, Rust, zsh and client PATH.
 - [Install on Linux](https://toanother.one/docs/install/linux/): C compiler, rustup, PATH and orphan-scan tools.
 - [Another on Windows](https://toanother.one/docs/install/windows/): Experimental native source install and WSL 2 instructions.
-- [FAQ](https://toanother.one/docs/faq/): Cost, privacy, clients, delivery timing, holds, removal.
+- [FAQ](https://toanother.one/docs/faq/): Cost, privacy, clients, delivery timing, holds, server leases when an agent exits, removal.
 - [Concepts](https://toanother.one/docs/concepts/): Glossary of agents, messages, requests, holds, leases and federation.
 - [Compare](https://toanother.one/compare/): Compare coordination and orchestration tools.
 - [Alternatives](https://toanother.one/compare/alternatives/): Simpler and larger options, and when not to use Another.

@@ -503,8 +503,9 @@ pub fn resources(rs: &[Resource]) -> String {
                 (None, _) => "-".to_string(),
             };
             format!(
-                "{:<8} {:<12} {:<26} {:<9} {:<28} {}{}  [{}]\n",
+                "{:<8} {:<8} {:<12} {:<26} {:<9} {:<28} {}{}  [{}]\n",
                 r.status,
+                r.liveness.map_or("", |liveness| liveness.as_str()),
                 r.kind.as_str(),
                 r.name,
                 r.mode.as_str(),
@@ -541,14 +542,21 @@ pub fn orphans(r: &crate::reap::OrphanReport) -> String {
         out.push_str("no orphans found\n");
     }
     for o in &r.orphans {
+        let liveness = o
+            .resource
+            .as_ref()
+            .and_then(|resource| resource.liveness)
+            .map(|verdict| format!("{}  ", verdict.as_str()))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "{:<22} {:<28} pid {:<7} port {:<6} age {}s  {}",
+            "{:<22} {:<28} pid {:<7} port {:<6} age {}s  {}{}",
             o.source,
             o.target,
             o.pid.map_or("-".into(), |p| p.to_string()),
             o.port.map_or("-".into(), |p| p.to_string()),
             o.age_seconds.map_or("?".into(), |a| a.to_string()),
+            liveness,
             o.command.as_deref().unwrap_or("")
         );
     }
