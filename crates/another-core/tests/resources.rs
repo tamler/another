@@ -69,12 +69,21 @@ fn server(pid: Option<u32>, port: Option<u16>) -> RegisterResource {
     }
 }
 
+fn pid_fixture() -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--list")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
 #[test]
 fn lapsed_local_server_with_dead_pid_is_listed_and_refuses_borrow() {
     let (store, clock) = setup();
-    // A value above the OS PID allocation range.
+    let mut child = pid_fixture();
+    assert!(child.wait().unwrap().success());
     let registered = store
-        .register_resource(server(Some(i32::MAX as u32), None))
+        .register_resource(server(Some(child.id()), None))
         .unwrap();
     clock.store(T0 + 61_000, Ordering::SeqCst);
     let events = store.events(1000).unwrap().len();
@@ -111,9 +120,9 @@ fn lapsed_local_server_with_live_pid_can_be_borrowed() {
 fn lapsed_local_server_follows_the_listening_port() {
     let (store, clock) = setup();
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    store
-        .register_resource(server(None, Some(listener.local_addr().unwrap().port())))
-        .unwrap();
+    let mut input = server(None, Some(listener.local_addr().unwrap().port()));
+    input.endpoint = Some("127.0.0.1".into());
+    store.register_resource(input).unwrap();
     clock.store(T0 + 61_000, Ordering::SeqCst);
     let list = || store.find_resources(ResourceFilter::default()).unwrap();
     assert_eq!(
@@ -183,8 +192,10 @@ fn bare_register_does_not_probe_a_resource_with_a_live_lease() {
 #[test]
 fn register_new_pid_reuses_lapsed_name() {
     let (store, clock) = setup();
+    let mut child = pid_fixture();
+    assert!(child.wait().unwrap().success());
     let old = store
-        .register_resource(server(Some(i32::MAX as u32), None))
+        .register_resource(server(Some(child.id()), None))
         .unwrap();
     clock.store(T0 + 61_000, Ordering::SeqCst);
     let mut replacement = server(Some(std::process::id()), None);

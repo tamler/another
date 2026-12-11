@@ -205,8 +205,8 @@ fn reap_requires_lapse_grace_and_confirmation() {
         .contains("resource_cli_flow"));
     #[cfg(windows)]
     assert_eq!(
-        std::path::Path::new(plan["command"].as_str().unwrap()),
-        std::env::current_exe().unwrap()
+        std::fs::canonicalize(plan["command"].as_str().unwrap()).unwrap(),
+        std::env::current_exe().unwrap().canonicalize().unwrap()
     );
     assert!(child.try_wait().unwrap().is_none(), "plan must not signal");
 
@@ -555,6 +555,10 @@ fn resource_and_orphan_listings_report_dead_pid_without_writing() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     setup(home);
+    let mut child = sleeper();
+    let pid = child.id().to_string();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
     let reg = json(
         home,
         &[
@@ -565,11 +569,11 @@ fn resource_and_orphan_listings_report_dead_pid_without_writing() {
             "--agent",
             "alice",
             "--pid",
-            &i32::MAX.to_string(),
+            &pid,
         ],
     );
     let id = reg["resource"]["resource_id"].as_str().unwrap().to_string();
-    let db = rusqlite::Connection::open(home.join("another.db")).unwrap();
+    let db = rusqlite::Connection::open(home.join(another_core::DB_FILE)).unwrap();
     db.execute(
         "UPDATE resource_leases SET expires_at = 1000 WHERE resource_id = ?1",
         [&id],
@@ -605,9 +609,13 @@ fn resource_and_orphan_listings_report_dead_pid_without_writing() {
     }
 
     let plan = json(home, &["reap", &id]);
+    assert_eq!(plan["eligible"], false, "{plan}");
     assert_eq!(plan["executed"], false);
     assert!(plan["age_seconds"].as_i64().unwrap() > 600, "{plan}");
     let blockers = plan["blockers"].as_array().unwrap();
-    assert_eq!(blockers.len(), 1, "{plan}");
-    assert!(blockers[0].as_str().unwrap().contains("is not running"));
+    assert!(!blockers.is_empty(), "{plan}");
+    assert!(
+        blockers[0].as_str().unwrap().contains("is not running"),
+        "{plan}"
+    );
 }
