@@ -324,43 +324,46 @@ def exercise(binary: Path, home: Path, project: Path, version: str) -> None:
     print("PASS: packaged binary --version")
 
     run(binary, home, project, "init")
+    # Mail goes through the agent CLI with a joined credential.
+    joined = {}
+    for label in ("alice", "bob"):
+        info = json.loads(run(binary, home, project, "--json", "join", "--name", label))
+        credential = info.get("credential_path")
+        if not credential or not Path(credential).is_file() or not info["actor"]["name"].startswith(label + "@"):
+            fail(f"join did not return a credential for {label}")
+        joined[label] = (info["actor"]["name"], credential)
+    alice_name, alice_cred = joined["alice"]
+    bob_name, bob_cred = joined["bob"]
+
+    def agent(credential: str, *args: str) -> dict[str, object]:
+        return json.loads(run(binary, home, project, "--json", "--credential", credential, *args))
+
+    sent = agent(alice_cred, "send", bob_name, "archive e2e", "verified archive")
+    message_id = sent.get("message_id")
+    if not message_id or sent.get("from") != alice_name or sent.get("to") != [bob_name]:
+        fail("authenticated send did not name its sender and recipient")
+    inbox = agent(bob_cred, "inbox", "--unread")
+    if not any(
+        item.get("id") == message_id and item.get("from") == alice_name
+        for item in inbox.get("messages", [])
+    ):
+        fail("bob did not receive the sent message")
+    if agent(alice_cred, "inbox", "--unread").get("messages"):
+        fail("alice's inbox holds mail she was not sent")
+    reply = agent(bob_cred, "reply", str(message_id), "verified reply")
+    if reply.get("reply_to") != message_id or reply.get("to") != [alice_name]:
+        fail("authenticated reply did not reach the sender")
+    if message_id not in agent(bob_cred, "ack", str(message_id)).get("updated", []):
+        fail("bob's acknowledgement was not recorded")
+    if agent(bob_cred, "inbox", "--unread").get("messages"):
+        fail("acknowledged mail is still unread")
+    back = agent(alice_cred, "inbox", "--unread")
+    if not any(i.get("id") == reply.get("message_id") for i in back.get("messages", [])):
+        fail("alice did not receive the reply")
+    print("PASS: init, joined actors, and authenticated send, inbox, reply and ack")
+
     alice = register_actor(binary, home, project, "alice")
     bob = register_actor(binary, home, project, "bob")
-    bob_name = bob["actor"]["name"]
-    sent = actor_event(
-        binary,
-        home,
-        project,
-        alice,
-        {
-            "operation": "compatibility",
-            "action": {
-                "action": "send",
-                "to": [bob_name],
-                "subject": "archive e2e",
-                "body": "verified archive",
-                "create_request": False,
-                "due_in_seconds": None,
-            },
-        },
-        "alice-send",
-    )
-    inbox = json.loads(
-        run(binary, home, project, "--json", "inbox", "--agent", str(bob_name), "--unread")
-    )
-    projection = sent.get("projection", {})
-    message_id = projection.get("message_id") if isinstance(projection, dict) else None
-    recipient = inbox.get("agent")
-    received = any(
-        item.get("message_id") == message_id
-        and item.get("from") == alice["actor"]["name"]
-        and item.get("role") == "to"
-        and recipient in item.get("to", [])
-        for item in inbox.get("messages", [])
-    )
-    if not message_id or recipient != bob_name or not received:
-        fail("bob did not receive the sent message as a direct recipient")
-    print("PASS: init, two privately enrolled actors, and authenticated mail delivery")
 
     target = project / "shared.txt"
     target.write_text("baseline\n", encoding="utf-8")
