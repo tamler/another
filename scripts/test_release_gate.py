@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Self-test: record checker with fixtures, runner with fake harness and terminal binaries."""
-import contextlib, importlib.util, io, json, os, stat, subprocess, sys, tempfile, unittest
+import contextlib, importlib.util, io, json, os, signal, stat, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 
@@ -114,6 +115,11 @@ elif cmd == "setup":
         print("No supported harnesses found on PATH.")
 elif cmd == "hook":
     open(os.environ["MATRIX_LOG"], "a").write("HOOKINSTALL " + " ".join(a) + "\n")
+    if opt("--client") == "agy":
+        from pathlib import Path
+        hooks = Path.home() / ".gemini/config/hooks.json"
+        hooks.parent.mkdir(parents=True, exist_ok=True)
+        hooks.write_text('{"hooks":{"SessionStart":[]}}')
 elif cmd == "join":
     addr = opt("--name") + "@ROOT"
     path = os.path.join(home, "joined-" + opt("--name") + ".json")
@@ -287,7 +293,8 @@ class Runner(unittest.TestCase):
         self.assertEqual(rec["cells"]["claude/plain"]["status"], "pass", rec)
         self.assertIn("HOOKINSTALL hook install --client claude", self.log.read_text())
 
-    def test_agy_login_copied_not_linked_and_missing_fails(self):
+    @patch.object(matrix.platform, "system", return_value="Linux")
+    def test_agy_login_copied_not_linked_and_missing_fails(self, _system):
         rel = ".gemini/antigravity-cli/antigravity-oauth-token"
         code, rec = self.go("--cell", "agy/plain", FAKE_REPLY="1")
         self.assertEqual(rec["cells"]["agy/plain"]["status"], "pass", rec)
@@ -297,8 +304,10 @@ class Runner(unittest.TestCase):
         os.environ.update(self.env)
         try:
             c.setup()
-        except RuntimeError:
-            pass  # the fake another may not matter here; the copy happens first
+            workspace_hooks = c.proj / ".agents/hooks.json"
+            installed = workspace_hooks.read_bytes()
+            c.install_hooks()
+            self.assertEqual(workspace_hooks.read_bytes(), installed)
         finally:
             os.environ.clear(); os.environ.update(old)
         f = c.home / rel
@@ -311,6 +320,69 @@ class Runner(unittest.TestCase):
         self.assertEqual(rec["cells"]["agy/plain"]["status"], "fail")
         self.assertIn("antigravity-oauth-token is missing", rec["cells"]["agy/plain"]["reason"])
 
+    def test_agy_keychain_workspace_hooks(self):
+        home = Path(self.env["HOME"])
+        live = home / matrix.AGY_HOOKS
+        live.parent.mkdir(parents=True)
+        original = b'{ "hooks": { "Stop": [] } }\r\n'
+        live.write_bytes(original)
+        (home / matrix.LOGIN_FILES["agy"][0]).unlink()
+        seen = home / "agy-seen"
+        fake = home / "fake-keychain-agy"
+        fake.write_text("#!/bin/sh\n"
+                        '[ "$1" = --version ] && { echo agy 1; exit 0; }\n'
+                        '[ "$HOME" = "$MATRIX_TEST_HOME" ] || exit 1\n'
+                        '[ "$ANOTHER_HOME" = "$(dirname "$PWD")/another" ] || exit 1\n'
+                        'test -f .agents/hooks.json || exit 1\n'
+                        'touch "$HOME/agy-seen"\n'
+                        '[ "$1" = --check-env ] && exit 0\n'
+                        'exec sleep 60\n')
+        fake.chmod(0o755)
+        self.env.update(ANOTHER_MATRIX_BIN_AGY=str(fake), MATRIX_TEST_HOME=str(home))
+        with patch.object(matrix.platform, "system", return_value="Darwin"):
+            for reply, expected in (("1", 0), ("0", 1)):
+                seen.unlink(missing_ok=True)
+                code, _ = self.go("--cell", "agy/plain", FAKE_REPLY=reply, FAKE_LIST_DELAY="1")
+                self.assertEqual(code, expected)
+                self.assertTrue(seen.is_file())
+                self.assertEqual(live.read_bytes(), original)
+
+            with patch.dict(os.environ, self.env):
+                c = matrix.Cell("agy", "herdr", None, self.tmp.name)
+                try:
+                    c.setup()
+                    launchers = {
+                        "wrapped": c.wrapped([str(fake), "--check-env"]),
+                        "shim": [str(c.shim() / "agy"), "--check-env"],
+                    }
+                    for launcher, argv in launchers.items():
+                        with self.subTest(launcher=launcher):
+                            seen.unlink(missing_ok=True)
+                            subprocess.run(argv, cwd=c.proj, env=c.env, check=True, timeout=5)
+                            self.assertTrue(seen.is_file())
+                            self.assertEqual(live.read_bytes(), original)
+                finally:
+                    c.close()
+
+        seen.unlink()
+        script = ("import runpy, platform; platform.system = lambda: 'Darwin'; "
+                  f"runpy.run_path({matrix.__file__!r}, run_name='__main__')")
+        env = dict(self.env, FAKE_REPLY="0", TMPDIR=str(home))
+        with subprocess.Popen([sys.executable, "-c", script, "--cell", "agy/plain",
+                               "--out-dir", self.out], env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as runner:
+            try:
+                end = time.monotonic() + 10
+                while not seen.exists() and runner.poll() is None and time.monotonic() < end:
+                    time.sleep(0.05)
+                self.assertTrue(seen.is_file())
+            finally:
+                if runner.poll() is None:
+                    runner.send_signal(signal.SIGINT)
+                self.assertNotEqual(runner.wait(timeout=10), 0)
+        self.assertEqual(live.read_bytes(), original)
+        self.assertEqual(list(home.glob("another-matrix-*")), [])
+
     def test_scratch_env_scrubs_caller_keys_and_launchers_run(self):
         leak = dict(ANTHROPIC_API_KEY="CALLERKEY", ANTIGRAVITY_CONVERSATION_ID="conv", ANTHROPIC_BASE_URL="u")
         dump = Path(self.tmp.name) / "dump"
@@ -322,20 +394,18 @@ class Runner(unittest.TestCase):
         os.environ.update(self.env); os.environ.update(leak)
         os.environ["ANOTHER_MATRIX_BIN_CLAUDE"] = str(h)
         try:
-            for key, expect in ((None, "K=\n"), (DUMMY_KEY, f"K={DUMMY_KEY}\n")):
+            for key in (None, DUMMY_KEY):
                 c = matrix.Cell("claude", "plain", None, self.tmp.name)
                 c.key = key
                 try:
                     for d in (c.home, c.ahome, c.proj):
                         d.mkdir(parents=True)
-                    if key:
-                        (c.root / "anthropic-key").write_text(key)
                     self.assertFalse(any(k in c.scratch_env() for k in leak))
                     for argv in (c.wrapped([str(h)]), [str(c.shim() / "claude")]):
                         dump.unlink(missing_ok=True)
                         subprocess.run(argv, env=dict(os.environ), check=True)
                         out = dump.read_text()
-                        self.assertIn(expect, out)
+                        self.assertIn("K=\n", out)
                         self.assertIn("C=\n", out)
                         self.assertIn("B=\n", out)
                         self.assertIn(f"H={c.home}", out)
@@ -353,7 +423,7 @@ class Runner(unittest.TestCase):
         self.assertEqual(c.proj, c.proj.resolve())
         c.close()
 
-    def test_scratch_claude_json_approves_trimmed_key_and_no_oauth(self):
+    def test_scratch_claude_trust_and_private_key_file(self):
         args = matrix.argparse.Namespace(anthropic_key_file=str(self.keyfile))
         c = matrix.Cell("claude", "tmux", args, self.tmp.name)
         try:
@@ -361,14 +431,13 @@ class Runner(unittest.TestCase):
             self.assertEqual(c.key, DUMMY_KEY)  # trailing newline stripped
             cfg = json.loads((c.home / ".claude.json").read_text())
             self.assertIs(cfg["hasCompletedOnboarding"], True)
-            self.assertEqual(cfg["customApiKeyResponses"], {"approved": [DUMMY_KEY[-20:]], "rejected": []})
+            self.assertNotIn(DUMMY_KEY[-20:], json.dumps(cfg))
             self.assertFalse((c.home / ".claude" / ".credentials.json").exists())
             self.assertNotIn("oauthAccount", cfg)
             self.assertEqual((c.root / "anthropic-key").read_text(), DUMMY_KEY)
             argv = c.wrapped(["claude"])
             self.assertNotIn(DUMMY_KEY, " ".join(argv))
-            self.assertIn("ANTHROPIC_API_KEY", (c.root / "run-claude.sh").read_text())
-            self.assertNotIn(DUMMY_KEY, (c.root / "run-claude.sh").read_text())
+            self.assertEqual((c.root / "anthropic-key").stat().st_mode & 0o777, 0o600)
         finally:
             c.close()
 
@@ -402,6 +471,12 @@ class Runner(unittest.TestCase):
         p = Path(self.tmp.name) / f"rec-{name}"
         p.write_text("#!/bin/sh\n[ \"$1\" = --version ] && { echo h 1; exit 0; }\n"
                      f"{{ echo \"ARGS=$*\"; echo \"KEY=$ANTHROPIC_API_KEY\"; echo \"HOME=$HOME\"; "
+                     'if [ -f "$HOME/.claude/settings.json" ]; then\n'
+                     "python3 -c 'import json, pathlib, shlex, stat, subprocess; "
+                     'cmd = json.loads((pathlib.Path.home() / ".claude/settings.json").read_text())["apiKeyHelper"]; '
+                     'assert stat.S_IMODE(pathlib.Path(shlex.split(cmd)[0]).stat().st_mode) == 0o700; '
+                     'print("HELPER=" + subprocess.check_output(cmd, shell=True, text=True))\'\n'
+                     "fi\n"
                      f"cat \"$HOME/.claude.json\" \"$HOME/.codex/config.toml\" 2>/dev/null; "
                      f"ls -a \"$HOME/.claude\" 2>/dev/null; }} > {rec}\nsleep 30\n")
         p.chmod(0o755)
@@ -420,8 +495,8 @@ class Runner(unittest.TestCase):
             self.assertEqual(cell["status"], "pass", rec)
             self.assertEqual(cell["auth"], "api-key")
             text = seen.read_text() if seen.exists() else ""
-            self.assertIn(f"KEY={DUMMY_KEY}", text)  # in the claude process environment only
-            self.assertIn(DUMMY_KEY[-20:], text)  # pre-approved in scratch .claude.json
+            self.assertIn("KEY=\n", text)
+            self.assertIn(f"HELPER={DUMMY_KEY}", text)
             self.assertIn("hasCompletedOnboarding", text)
             self.assertNotIn("REAL", text)
             self.assertNotIn(".credentials.json", text)
@@ -489,8 +564,9 @@ class Runner(unittest.TestCase):
     def test_wrapped_unsets_static_names(self):
         c = matrix.Cell("claude", "plain", None, self.tmp.name)
         w = c.wrapped(["x"])
-        for k in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "TMUX", "CMUX_SURFACE_ID", "CMUX_SOCKET_PATH"):
-            self.assertIn(k, w)
+        for k in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "TMUX", "CMUX_SURFACE_ID", "CMUX_SOCKET_PATH",
+                  "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"):
+            self.assertEqual(w[w.index(k) - 1], "-u")
         c.close()
 
     def test_tool_versions_and_roundtrip(self):
@@ -529,19 +605,23 @@ class Runner(unittest.TestCase):
     def test_harness_argv_carries_approval_flags(self):
         for h in matrix.HARNESSES:
             c = matrix.Cell.__new__(matrix.Cell); c.h = h
+            c.proj = Path(self.tmp.name) / "project"
             argv = c.harness_argv()
+            if h == "agy":
+                self.assertEqual(json.loads(argv[argv.index("--settings") + 1]),
+                                 {"trustedWorkspaces": [str(c.proj)]})
             self.assertTrue(set(matrix.APPROVAL[h]) <= set(argv), argv)
             self.assertEqual(argv[-1], matrix.PROMPT)
 
     def test_hook_install_always_for_own_harness(self):
         calls = []
-        c = matrix.Cell.__new__(matrix.Cell); c.h = "agy"
+        c = matrix.Cell.__new__(matrix.Cell); c.h = "grok"
         def fake(*a, **k):
             calls.append(a)
             return subprocess.CompletedProcess(a, 0, "", "")
         c.another = fake
         c.install_hooks()
-        self.assertEqual(calls, [("setup",), ("hook", "install", "--client", "agy")])
+        self.assertEqual(calls, [("setup",), ("hook", "install", "--client", "grok")])
 
     def test_dirty_ignores_old_record(self):
         with tempfile.TemporaryDirectory() as d:
