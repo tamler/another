@@ -26,7 +26,7 @@ HOOK_PATHS = {
 PROTECTED_CONFIG = (".claude/settings.json", ".codex/config.toml", ".codex/hooks.json",
                     ".grok/config.toml", ".grok/trusted_folders.toml", ".gemini/config/hooks.json")
 # Removed from each harness environment: config overrides, actor and session identity,
-# terminal session ids. The cmux and herdr control clients keep the caller's environment.
+# terminal session ids. The cmux control client keeps the caller's environment.
 SCRUB = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_ENTRYPOINT",
          "ANTIGRAVITY_CONVERSATION_ID", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
          "ANOTHER_CREDENTIAL", "ANOTHER_AGENT", "ANOTHER_HOME", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID",
@@ -216,6 +216,7 @@ class Cell:
         self.env = None
         self.recipient = None
         self.sender = None  # (address, credential path), set by join_sender
+        self.herdr_task = None
 
     def setup(self):
         for d in (self.home, self.ahome):
@@ -385,26 +386,71 @@ class Cell:
         return d
 
     def launch_herdr(self, argv):
-        # The herdr client keeps the caller's HOME so it finds its own config. The workspace
-        # shell gets the scratch HOME and a PATH whose first entry is the scrubbing shim.
+        session = f"another-matrix-{self.tag}"
+        # Keep the named session's Unix socket paths short even with a long TMPDIR.
+        scratch = tempfile.TemporaryDirectory(prefix="am-", dir="/tmp")
+        self.cleanups.append(scratch.cleanup)
+        config = Path(scratch.name) / "config.toml"
+        config.write_text('[terminal]\ndefault_shell = "/bin/sh"\nshell_mode = "non_login"\n'
+                          '[update]\nversion_check = false\nmanifest_check = false\n')
+        env = dict(self.env, HOME=scratch.name, HERDR_CONFIG_PATH=str(config), HERDR_DISABLE_SOUND="1",
+                   XDG_CONFIG_HOME=scratch.name, XDG_DATA_HOME=scratch.name,
+                   XDG_STATE_HOME=scratch.name, XDG_CACHE_HOME=scratch.name,
+                   XDG_RUNTIME_DIR=scratch.name)
+        for key in ("ENV", "BASH_ENV"):
+            env.pop(key, None)
+        exe = bin("herdr")
+        scoped = [exe, "--session", session]
+
+        def herdr(*args, timeout=15, check=True):
+            result = run([*scoped, *args], env=env, timeout=timeout)
+            if check and result.returncode:
+                raise RuntimeError(f"herdr {' '.join(args[:2])} failed: {result.stderr.strip()}")
+            return result
+
+        server = subprocess.Popen([*scoped, "server"], env=env, start_new_session=True,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+        self.cleanups.append(lambda: run([exe, "session", "delete", session], env=env, timeout=15))
+
+        def stop_server():
+            try:
+                return run([exe, "session", "stop", session], env=env, timeout=15)
+            finally:
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.terminate()
+                    server.wait(timeout=5)
+
+        self.cleanups.append(stop_server)
+        end = time.monotonic() + 10
+        while True:
+            if server.poll() is not None:
+                raise RuntimeError(f"isolated herdr server exited with status {server.returncode}")
+            ready = herdr("workspace", "list", timeout=5, check=False)
+            if ready.returncode == 0:
+                break
+            if time.monotonic() >= end:
+                raise RuntimeError(f"isolated herdr server did not become ready: {ready.stderr.strip()}")
+            time.sleep(0.1)
+
         shim = self.shim()
         path = f"{shim}{os.pathsep}{os.environ.get('PATH', '')}"
-        p = run([bin("herdr"), "workspace", "create", "--cwd", str(self.proj), "--no-focus",
-                 "--env", f"HOME={self.home}", "--env", f"ANOTHER_HOME={self.ahome}",
-                 "--env", f"PATH={path}"])
-        if p.returncode != 0:
-            raise RuntimeError(f"herdr workspace create failed: {p.stderr.strip()}")
+        p = herdr("workspace", "create", "--cwd", str(self.proj), "--label", session, "--no-focus",
+                  "--env", f"HOME={self.home}", "--env", f"ANOTHER_HOME={self.ahome}",
+                  "--env", f"PATH={path}")
         ws, pane = find_ids(p.stdout)
         if ws:
-            self.cleanups.append(lambda: run([bin("herdr"), "workspace", "close", ws], timeout=15))
+            self.cleanups.append(lambda: herdr("workspace", "close", ws))
         if not pane:
             raise RuntimeError("herdr did not report a pane id")
-        # Herdr forwards the flags and prompt from harness_argv as native arguments,
-        # including --settings and -i for agy.
-        q = run([bin("herdr"), "agent", "start", f"m-{self.tag}", "--kind", self.h, "--pane", pane,
-                 "--", *argv[1:]])
-        if q.returncode != 0:
-            raise RuntimeError(f"herdr agent start failed: {q.stderr.strip()}")
+        # The startup API waits for interactive readiness. Submit the task only after
+        # the actor has joined and the sender has queued its message.
+        name = f"m-{self.tag}"
+        flags = argv[1:-2] if self.h == "agy" else argv[1:-1]
+        herdr("agent", "start", name, "--kind", self.h, "--pane", pane, "--", *flags, timeout=45)
+        self.herdr_task = lambda: herdr("agent", "prompt", name, argv[-1])
 
     def find_recipient(self, timeout):
         """The harness's hook joins it. Wait until a new address shows up in this scratch home."""
@@ -453,6 +499,8 @@ class Cell:
     def send_and_wait(self, recipient, timeout):
         self.recipient = recipient
         self.send(recipient)
+        if self.herdr_task is not None:
+            self.herdr_task()
         end = time.time() + timeout
         while time.time() < end:
             verdict = self.judge()
