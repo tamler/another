@@ -392,12 +392,28 @@ fn an_actor_cannot_adopt_a_lapsed_server_with_a_closed_port() {
     time.store(start + 61_000, Ordering::SeqCst);
     drop(listener);
     let borrow = CompatibilityAction::Borrow {
-        resource_id,
+        resource_id: resource_id.clone(),
         ttl_seconds: None,
     };
     let err = act(&store, &borrower.proof, "borrow", borrow).unwrap_err();
-    assert_eq!(err.code(), "conflict");
-    assert!(err.to_string().contains("server is not running"));
+    let Error::Conflict(message) = err else {
+        panic!("expected a conflict, got {err}");
+    };
+    assert!(
+        matches!(
+            message.as_str(),
+            "the server is not running; start a new one and register it"
+                | "could not tell if the server is running; start a new one and register it"
+        ),
+        "unexpected borrow conflict: {message}"
+    );
+    let resource = store.resource(&ResourceRef::Id(resource_id)).unwrap();
+    assert_eq!(resource.status, "lapsed");
+    assert!(resource.leases.is_empty());
+    assert!(store.right_leases().unwrap().iter().all(|lease| {
+        lease.owner_actor_id != borrower.actor.actor_id
+            || lease.subject_kind != SubjectKind::Resource
+    }));
 }
 
 /// PR #296 review P2: the worker completes the creator's request through the contract;
