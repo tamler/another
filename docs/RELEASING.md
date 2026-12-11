@@ -36,20 +36,22 @@ Results are `pass`, `fail` or `skip` with a reason. The exit code is non-zero on
 
 ## Scratch homes and logins
 
-The runner never edits live harness config. Per cell it copies only these login files into the scratch `HOME` at the same relative path, always as a copy and never a link, and only if they exist. A missing agy login file fails the agy cell with that reason:
+The runner installs hooks with a scratch `HOME` and gives every cell its own project and `ANOTHER_HOME`. It copies only the login files listed below, when present, into the scratch `HOME` at the same relative path with mode 0600.
 
 | Harness | Copied |
 |---|---|
 | claude | nothing: claude cells use an Anthropic API key, see below |
 | codex | `.codex/auth.json` |
 | grok | `.grok/auth.json` |
-| agy | `.gemini/antigravity-cli/antigravity-oauth-token` (mode 600, required) |
+| agy | On macOS, nothing. Elsewhere, `.gemini/antigravity-cli/antigravity-oauth-token` is required. |
 
-There is no real-home mode, because it would mean writing hooks into live config. A harness that cannot log in from a scratch home (for example one that keeps its login in the macOS keychain) fails its cell; log it in with a file-based credential for the run instead. The runner removes inherited config and session variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `ANTHROPIC_*`, `ANTIGRAVITY_*`, `ANOTHER_*`, `HERDR_*`, `CMUX_*`, `TMUX`) from every scratch environment. Paths are resolved first, so the project trust entries match the real path on macOS (`/private/var/...`). The herdr and cmux control commands keep your own environment so they find their config and socket; the harness command itself always runs with the scratch `HOME` and `ANOTHER_HOME`.
+On macOS, only the agy process uses your normal `HOME` so agy can use your existing Keychain login. The runner moves the generated agy hook file into the scratch project's `.agents/hooks.json` and trusts that project for the session with `--settings`. This applies to agy on all platforms. The runner leaves the global hooks file untouched. agy still loads any global hooks normally and can write its usual session data in your normal home on macOS. The scratch-home login on other platforms may show agy's first-run setup.
 
-**Claude cells use an API key, never the subscription login.** The runner copies neither `.claude.json` nor `.claude/.credentials.json`. It reads the key from `--anthropic-key-file PATH` (default `~/.config/anthropic/key`) and puts `ANTHROPIC_API_KEY` only into that cell's scratch environment (through a 0700 launcher script in the scratch dir, so the key is in no command line). It pre-writes the scratch `~/.claude.json` with `hasCompletedOnboarding`, the project trust flag and `customApiKeyResponses.approved` holding the last 20 characters of the key, so Claude Code starts with that key without an approval prompt or onboarding. The key is never printed or logged, is redacted from captured failure output, and is not in the record; the record only says `"auth": "api-key"` on claude cells. If the key file is missing or empty, claude cells fail with that reason.
+The runner removes inherited config and session variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `ANTHROPIC_*`, `ANTIGRAVITY_*`, `ANOTHER_*`, `HERDR_*`, `CMUX_*`, `TMUX`). Paths are resolved first so project trust entries match the real path on macOS (`/private/var/...`). The Herdr and cmux control commands keep your environment to find their config and sockets.
 
-**Codex hook trust.** Codex does not trust hooks from a fresh home. The runner pre-writes the scratch `HOME/.codex/config.toml` (enables hooks, trusts the scratch project) and starts codex with `--dangerously-bypass-hook-trust`, which applies to that one invocation, whose home holds only the hooks generated for the run. The real `~/.codex` is never read or written. Each codex cell carries this in its record `notes`.
+**Claude cells use an Anthropic API key.** Supply it with `--anthropic-key-file PATH` (default `~/.config/anthropic/key`). The runner stores a mode-0600 copy inside the cell and configures `apiKeyHelper` in the scratch settings. The mode-0700 helper returns the key directly to Claude Code. The runner prepares fresh onboarding and trust state in the scratch `.claude.json` and removes staged files during cell cleanup. The key stays out of command arguments, environment variables and release records. The record carries `"auth": "api-key"`. A missing or empty key file fails the cell.
+
+**Codex hook trust.** The runner pre-writes the scratch `HOME/.codex/config.toml` to enable hooks and trust the scratch project, then starts Codex with `--dangerously-bypass-hook-trust` for that invocation. Each Codex cell records this in `notes`.
 
 The sender is a second joined actor (`another join --name matrix-sender`) that sends with `ANOTHER_CREDENTIAL=<path> another send`. Builds without the agent CLI (v0.1.1) fall back to `another --credential <path> adapter call`; that fallback is marked in the script and goes away once the agent CLI is in the minimum release. The agent CLI shows no one else's acknowledgement without that actor's credential, so the runner passes a cell only on a reply: a message from the recipient in the sender's own inbox whose body or preview carries the token. The prompt tells the harness to acknowledge and reply.
 
