@@ -829,6 +829,8 @@ fn missing_identity_and_unknown_shell_refuse_without_name_authority() {
 #[cfg(unix)]
 #[test]
 fn codex_shell_admits_only_direct_another_agent_cli_calls() {
+    use std::path::Path;
+
     let mut f = Fixture::new();
     f.env.exe = env!("CARGO_BIN_EXE_another").into();
     let bin = format!("'{}'", f.env.exe.display());
@@ -855,6 +857,12 @@ fn codex_shell_admits_only_direct_another_agent_cli_calls() {
     let home = f.env.another_home.display();
     let out = call(&format!("{bin} --home '{home}' inbox"));
     assert!(!out.contains("NO_CALL_CONTEXT"), "{out}");
+    let linked_home = f.dir.path().join("linked-home");
+    std::os::unix::fs::symlink(&f.env.another_home, &linked_home).unwrap();
+    let out = call(&format!("{bin} inbox --home '{}'", linked_home.display()));
+    assert!(!out.contains("NO_CALL_CONTEXT"), "{out}");
+    let other_home = f.dir.path().join("other-home");
+    std::fs::create_dir(&other_home).unwrap();
     f.now.fetch_add(121_000, Ordering::Relaxed);
     let out = call(&format!("{bin} inbox"));
     let context: Value = serde_json::from_str(&out).unwrap();
@@ -877,12 +885,21 @@ fn codex_shell_admits_only_direct_another_agent_cli_calls() {
         format!("{bin} hold renew --agent codex"),
         format!("{bin} ack MESSAGE_ID --unguarded-repair"),
         format!("{bin} inbox --dev-migrate"),
-        format!("{bin} --home '{home}-other' inbox"),
+        format!("{bin} --home linked-home inbox"),
+        format!("{bin} inbox --home '{}'", other_home.display()),
     ] {
         let out = call(&command);
         assert!(out.contains("NO_CALL_CONTEXT"), "{command}: {out}");
     }
-    for key in ["shell", "env", "environment"] {
+    for key in [
+        "shell",
+        "env",
+        "environment",
+        "cmd",
+        "script",
+        "args",
+        "argv",
+    ] {
         let mut input = json!({"command":format!("{bin} inbox")});
         input[key] = json!("/untrusted/shell");
         let out = f.event(
@@ -902,20 +919,24 @@ fn codex_shell_admits_only_direct_another_agent_cli_calls() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut hook = Command::new(&f.env.exe)
-        .args(["hook", "run", "pre-edit", "--client", "codex"])
-        .env("HOME", &f.env.home)
-        .env("ANOTHER_HOME", &f.env.another_home)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
     let payload = json!({"session_id":"codex-messages", "tool_name":"exec_command",
                          "cwd":f.dir.path(), "tool_input":{"command":format!("{bin} inbox")}});
-    write!(hook.stdin.take().unwrap(), "{payload}").unwrap();
-    let out = hook.wait_with_output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    assert!(out.stdout.is_empty(), "{out:?}");
+    for ambient_home in [&*f.env.another_home, &*other_home, Path::new("")] {
+        let mut hook = Command::new(&f.env.exe)
+            .arg("--home")
+            .arg(&f.env.another_home)
+            .args(["hook", "run", "pre-edit", "--client", "codex"])
+            .env("HOME", &f.env.home)
+            .env("ANOTHER_HOME", ambient_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(hook.stdin.take().unwrap(), "{payload}").unwrap();
+        let out = hook.wait_with_output().unwrap();
+        assert!(out.status.success(), "{ambient_home:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{ambient_home:?}: {out:?}");
+    }
 
     let inbox = Command::new(&f.env.exe)
         .args(["--json", "inbox"])

@@ -364,6 +364,9 @@ fn direct_agent_cli(input: &HookInput, env: &HookEnv) -> bool {
     if ["shell", "env", "environment"]
         .iter()
         .any(|key| !tool_input[*key].is_null())
+        || ["cmd", "script", "args", "argv"]
+            .iter()
+            .any(|key| tool_input.get(*key).is_some())
     {
         return false;
     }
@@ -382,21 +385,24 @@ fn direct_agent_cli(input: &HookInput, env: &HookEnv) -> bool {
         && path
             .canonicalize()
             .is_ok_and(|path| exe.canonicalize().is_ok_and(|exe| path == exe));
-    exact
-        && crate::cli::Cli::try_parse_from(words).is_ok_and(|cli| {
-            !cli.unguarded_repair
-                && !cli.dev_migrate
-                && cli.home.as_ref().is_none_or(|home| {
-                    home.is_absolute()
-                        && (home == &env.another_home
-                            || home.canonicalize().is_ok_and(|home| {
-                                env.another_home
-                                    .canonicalize()
-                                    .is_ok_and(|active| home == active)
-                            }))
-                })
-                && crate::agent_cli::handles(&cli.command)
-        })
+    if !exact {
+        return false;
+    }
+    let Ok(cli) = crate::cli::Cli::try_parse_from(words) else {
+        return false;
+    };
+    let home_matches = cli.home.as_ref().is_none_or(|home| {
+        home.is_absolute()
+            && home.canonicalize().is_ok_and(|home| {
+                env.another_home
+                    .canonicalize()
+                    .is_ok_and(|active| home == active)
+            })
+    });
+    home_matches
+        && !cli.unguarded_repair
+        && !cli.dev_migrate
+        && crate::agent_cli::handles(&cli.command)
 }
 
 fn tool_context(event: HookEvent, text: String) -> String {

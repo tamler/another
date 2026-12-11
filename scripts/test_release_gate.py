@@ -331,6 +331,25 @@ class Runner(unittest.TestCase):
                 if harness == "codex":
                     self.assertIn("--dangerously-bypass-hook-trust", rec["cells"]["codex/plain"]["notes"])
 
+    def test_clear_project_removes_read_only_subdirectories(self):
+        root = Path(self.env["HOME"])
+        with patch.object(matrix.Path, "home", return_value=root):
+            cell = matrix.Cell("codex", "plain", None, root)
+        directory = cell.proj / "parent"
+        nested = directory / "nested"
+        nested.mkdir(parents=True)
+        (nested / "file").touch()
+        (directory / "empty").mkdir()
+        outside = root / "outside"
+        outside.mkdir()
+        (outside / "keep").touch()
+        (nested / "outside").symlink_to(outside, target_is_directory=True)
+        nested.chmod(0o555)
+        directory.chmod(0o555)
+        cell.clear_project()
+        self.assertEqual(list(cell.proj.iterdir()), [])
+        self.assertTrue((outside / "keep").is_file())
+
     def test_config_checksum_detects_edit_and_new_hook(self):
         home = Path(self.env["HOME"])
         config = home / ".codex/config.toml"

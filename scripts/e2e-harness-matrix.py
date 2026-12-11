@@ -9,6 +9,7 @@ ANOTHER, CLAUDE, CODEX, GROK, AGY, HERDR, TMUX, CMUX, GIT), see bin().
 """
 import argparse, hashlib, json, os, platform, pty, re, shlex, shutil, signal, subprocess
 import fcntl, select, struct, sys, termios, tempfile, threading, time, uuid
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -240,9 +241,17 @@ class Cell:
             update_claude_trust(self.harness_home / ".claude.json", self.proj)
 
     def clear_project(self):
+        def retry_removal(remove, name, error):
+            if not isinstance(error[1], PermissionError) or remove not in (os.unlink, os.rmdir):
+                raise error[1]
+            # Removing a child requires write permission on its containing directory.
+            parent = Path(name).parent
+            parent.chmod(parent.stat().st_mode | stat.S_IWUSR)
+            remove(name)
+
         for path in self.proj.iterdir():
             if not path.is_symlink() and path.is_dir():
-                shutil.rmtree(path)
+                shutil.rmtree(path, onerror=retry_removal)
             else:
                 path.unlink()
 

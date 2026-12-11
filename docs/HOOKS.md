@@ -230,8 +230,9 @@ On macOS and Linux, native pre-tool hooks admit direct shell calls to the
 same Another executable for the agent CLI's `inbox`, `send`, `reply`,
 `ack`, `hold` and `heartbeat` commands. The CLI still authenticates the
 actor. Run each as a separate shell call with the executable's absolute path
-and literal arguments. If you pass `--home`, use the active Another home's
-absolute path. The hook cannot verify how a shell resolves a bare `another`
+and literal arguments. If you pass `--home`, use an absolute path that resolves
+to the active Another home. The hook checks `--home` only when it appears in
+the command. The hook cannot verify how a shell resolves a bare `another`
 name. Shell loops, chaining, expansions, redirection and wrappers still
 require authenticated shell call context.
 
