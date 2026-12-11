@@ -1174,6 +1174,11 @@ impl Store {
             if actor.closed_at.is_none() {
                 close_scope(tx, &actor, "owner-remove")?;
             }
+            // A revoked actor keeps no wake row, not even an ended `resume` one.
+            tx.execute(
+                "DELETE FROM transport_sessions WHERE agent_id = ?1",
+                [&actor.actor_id],
+            )?;
             let changed = tx.execute(
                 "UPDATE contract_actors SET retired_at = ?2 WHERE actor_id = ?1 AND retired_at IS NULL",
                 params![actor.actor_id, tx.now],
@@ -1217,7 +1222,8 @@ fn close_scope(tx: &Tx<'_>, actor: &ActorView, native_event_id: &str) -> Result<
         for (owner, name) in owners {
             release_compatibility_tx(tx, &owner, &name)?;
             tx.execute(
-                "DELETE FROM transport_sessions WHERE agent_id = ?1",
+                "DELETE FROM transport_sessions WHERE agent_id = ?1
+                 AND NOT (transport = 'resume' AND target = 'ended')",
                 [&owner],
             )?;
         }
@@ -1390,7 +1396,8 @@ fn release_compatibility_tx(tx: &Tx<'_>, owner: &str, name: &str) -> Result<()> 
         [owner],
     )?;
     tx.execute(
-        "DELETE FROM transport_sessions WHERE agent_id = ?1",
+        "DELETE FROM transport_sessions WHERE agent_id = ?1
+                 AND NOT (transport = 'resume' AND target = 'ended')",
         [owner],
     )?;
     tx.execute(
