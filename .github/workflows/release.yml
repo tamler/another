@@ -207,9 +207,27 @@ jobs:
       - name: Verify, extract, and exercise the packaged binary
         run: python scripts/e2e-release-archive.py ${{ matrix.target }} dist
 
+  release-gate:
+    name: live matrix record
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The tag must point at a commit that only adds release-gate/<version>-<sha>.json for
+      # its passing parent. The owner can override for one tag by setting the repository
+      # variable RELEASE_GATE_OVERRIDE to "<tag> by <owner>: <reason>"; that is logged.
+      - name: Check the committed live matrix record
+        env:
+          OVERRIDE: ${{ vars.RELEASE_GATE_OVERRIDE }}
+        run: python3 scripts/release_gate.py "$GITHUB_REF_NAME" --override="$OVERRIDE"
+
   publish:
     name: publish GitHub Release
-    needs: [build, archive-consumption]
+    needs: [build, archive-consumption, release-gate]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10

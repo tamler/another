@@ -41,6 +41,7 @@ def run(binary: Path, home: Path, cwd: Path, *args: str, expected: int = 0) -> s
     env["ANOTHER_HOME"] = str(home)
     env.pop("ANOTHER_AGENT", None)
     env.pop("ANOTHER_LOG", None)
+    env.pop("ANOTHER_CREDENTIAL", None)
     result = subprocess.run(
         [str(binary), *args], cwd=cwd, env=env, text=True, capture_output=True
     )
@@ -67,6 +68,7 @@ def contract_event(
     env["ANOTHER_HOME"] = str(home)
     env.pop("ANOTHER_AGENT", None)
     env.pop("ANOTHER_LOG", None)
+    env.pop("ANOTHER_CREDENTIAL", None)
     envelope = {
         "major": 1,
         "minor": 0,
@@ -317,6 +319,95 @@ def extract_verified(archive: Path, target: str, filename: str, destination: Pat
     return binary_path
 
 
+def use_contract_mail() -> bool:
+    """Windows has no joined-credential agent CLI (join needs Unix owner-only files), so
+    its mail check uses the cross-platform actor contract. Set
+    ANOTHER_ARCHIVE_E2E_CONTRACT_MAIL=1 to force that branch on Unix (test hook)."""
+    return os.name == "nt" or os.environ.get("ANOTHER_ARCHIVE_E2E_CONTRACT_MAIL") == "1"
+
+
+def contract_mail(binary: Path, home: Path, project: Path) -> tuple[dict[str, object], dict[str, object]]:
+    alice = register_actor(binary, home, project, "alice")
+    bob = register_actor(binary, home, project, "bob")
+    alice_name = alice["actor"]["name"]
+    bob_name = bob["actor"]["name"]
+
+    def compat(actor: dict[str, object], prefix: str, action: dict[str, object]) -> dict[str, object]:
+        result = actor_event(binary, home, project, actor, {"operation": "compatibility", "action": action}, prefix)
+        projection = result.get("projection", {})
+        return projection if isinstance(projection, dict) else {}
+
+    def inbox(actor: dict[str, object], prefix: str) -> dict[str, object]:
+        return actor_event(binary, home, project, actor, {"operation": "inbox"}, prefix)
+
+    sent = compat(alice, "alice-send", {
+        "action": "send", "to": [bob_name], "subject": "archive e2e",
+        "body": "verified archive", "create_request": False, "due_in_seconds": None,
+    })
+    message_id = sent.get("message_id")
+    if not message_id:
+        fail("authenticated send returned no message id")
+    got = inbox(bob, "bob-inbox").get("message")
+    if not isinstance(got, dict) or got.get("message_id") != message_id or got.get("from") != alice_name:
+        fail("bob did not receive the sent message")
+    if inbox(alice, "alice-inbox").get("message"):
+        fail("alice's inbox holds mail she was not sent")
+    reply = compat(bob, "bob-reply", {"action": "reply", "message_id": message_id, "body": "verified reply"})
+    reply_id = reply.get("message_id")
+    if not reply_id or reply.get("reply_to") != message_id or reply.get("to") != [alice_name]:
+        fail("authenticated reply did not reach the sender")
+    ack = compat(bob, "bob-ack", {"action": "acknowledge", "message_id": message_id})
+    if message_id not in ack.get("updated", []):
+        fail("bob's acknowledgement was not recorded")
+    if inbox(bob, "bob-inbox-after").get("message"):
+        fail("acknowledged mail is still unread")
+    back = inbox(alice, "alice-inbox-after").get("message")
+    if not isinstance(back, dict) or back.get("message_id") != reply_id:
+        fail("alice did not receive the reply")
+    print("PASS: init, registered actors, and authenticated send, inbox, reply and ack (contract)")
+    return alice, bob
+
+
+def agent_cli_mail(binary: Path, home: Path, project: Path) -> None:
+    # Mail goes through the agent CLI with a joined credential (Unix only).
+    joined = {}
+    for label in ("alice", "bob"):
+        info = json.loads(run(binary, home, project, "--json", "join", "--name", label))
+        credential = info.get("credential_path")
+        if not credential or not Path(credential).is_file() or not info["actor"]["name"].startswith(label + "@"):
+            fail(f"join did not return a credential for {label}")
+        joined[label] = (info["actor"]["name"], credential)
+    alice_name, alice_cred = joined["alice"]
+    bob_name, bob_cred = joined["bob"]
+
+    def agent(credential: str, *args: str) -> dict[str, object]:
+        return json.loads(run(binary, home, project, "--json", "--credential", credential, *args))
+
+    sent = agent(alice_cred, "send", bob_name, "archive e2e", "verified archive")
+    message_id = sent.get("message_id")
+    if not message_id or sent.get("from") != alice_name or sent.get("to") != [bob_name]:
+        fail("authenticated send did not name its sender and recipient")
+    inbox = agent(bob_cred, "inbox", "--unread")
+    if not any(
+        item.get("id") == message_id and item.get("from") == alice_name
+        for item in inbox.get("messages", [])
+    ):
+        fail("bob did not receive the sent message")
+    if agent(alice_cred, "inbox", "--unread").get("messages"):
+        fail("alice's inbox holds mail she was not sent")
+    reply = agent(bob_cred, "reply", str(message_id), "verified reply")
+    if reply.get("reply_to") != message_id or reply.get("to") != [alice_name]:
+        fail("authenticated reply did not reach the sender")
+    if message_id not in agent(bob_cred, "ack", str(message_id)).get("updated", []):
+        fail("bob's acknowledgement was not recorded")
+    if agent(bob_cred, "inbox", "--unread").get("messages"):
+        fail("acknowledged mail is still unread")
+    back = agent(alice_cred, "inbox", "--unread")
+    if not any(i.get("id") == reply.get("message_id") for i in back.get("messages", [])):
+        fail("alice did not receive the reply")
+    print("PASS: init, joined actors, and authenticated send, inbox, reply and ack")
+
+
 def exercise(binary: Path, home: Path, project: Path, version: str) -> None:
     output = run(binary, home, project, "--version")
     if output.strip() != f"another {version}":
@@ -324,43 +415,12 @@ def exercise(binary: Path, home: Path, project: Path, version: str) -> None:
     print("PASS: packaged binary --version")
 
     run(binary, home, project, "init")
-    alice = register_actor(binary, home, project, "alice")
-    bob = register_actor(binary, home, project, "bob")
-    bob_name = bob["actor"]["name"]
-    sent = actor_event(
-        binary,
-        home,
-        project,
-        alice,
-        {
-            "operation": "compatibility",
-            "action": {
-                "action": "send",
-                "to": [bob_name],
-                "subject": "archive e2e",
-                "body": "verified archive",
-                "create_request": False,
-                "due_in_seconds": None,
-            },
-        },
-        "alice-send",
-    )
-    inbox = json.loads(
-        run(binary, home, project, "--json", "inbox", "--agent", str(bob_name), "--unread")
-    )
-    projection = sent.get("projection", {})
-    message_id = projection.get("message_id") if isinstance(projection, dict) else None
-    recipient = inbox.get("agent")
-    received = any(
-        item.get("message_id") == message_id
-        and item.get("from") == alice["actor"]["name"]
-        and item.get("role") == "to"
-        and recipient in item.get("to", [])
-        for item in inbox.get("messages", [])
-    )
-    if not message_id or recipient != bob_name or not received:
-        fail("bob did not receive the sent message as a direct recipient")
-    print("PASS: init, two privately enrolled actors, and authenticated mail delivery")
+    if use_contract_mail():
+        alice, bob = contract_mail(binary, home, project)
+    else:
+        agent_cli_mail(binary, home, project)
+        alice = register_actor(binary, home, project, "alice")
+        bob = register_actor(binary, home, project, "bob")
 
     target = project / "shared.txt"
     target.write_text("baseline\n", encoding="utf-8")
