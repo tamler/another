@@ -27,14 +27,51 @@ pub(crate) fn probe(resource: &Resource, deadline: Instant) -> ResourceLiveness 
         return verdict;
     };
     let deadline = deadline.min(Instant::now() + PROBE_TIMEOUT);
-    let mut refused = false;
-    let mut uncertain = false;
-    for addr in [Some(primary), fallback].into_iter().flatten() {
+    probe_addresses(primary, fallback, deadline, |addr, timeout| {
+        TcpStream::connect_timeout(&addr, timeout).map(drop)
+    })
+}
+
+fn probe_addresses(
+    primary: SocketAddr,
+    fallback: Option<SocketAddr>,
+    deadline: Instant,
+    connect: impl Fn(SocketAddr, Duration) -> std::io::Result<()> + Copy + Send + 'static,
+) -> ResourceLiveness {
+    let attempt = move |addr| {
         let timeout = deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
-            return ResourceLiveness::Unknown;
+            Err(ErrorKind::TimedOut.into())
+        } else {
+            connect(addr, timeout)
         }
-        match TcpStream::connect_timeout(&addr, timeout) {
+    };
+    let Some(fallback) = fallback else {
+        return tcp_verdict([attempt(primary)]);
+    };
+
+    // Let either family succeed immediately. Both workers use the original deadline,
+    // and a missing result (including a failed spawn) leaves that address unverified.
+    let (send, receive) = std::sync::mpsc::sync_channel(2);
+    for addr in [primary, fallback] {
+        let send = send.clone();
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _ = send.send(attempt(addr));
+        });
+    }
+    drop(send);
+    tcp_verdict((0..2).map(|_| {
+        receive
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+    }))
+}
+
+fn tcp_verdict(results: impl IntoIterator<Item = std::io::Result<()>>) -> ResourceLiveness {
+    let mut refused = false;
+    let mut uncertain = false;
+    for result in results {
+        match result {
             Ok(_) => return ResourceLiveness::Alive,
             Err(err) => match err.kind() {
                 ErrorKind::ConnectionRefused => refused = true,
@@ -150,6 +187,60 @@ fn process_running(_pid: u32) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::{LeaseMode, ResourceKind};
+
+    #[test]
+    fn ipv6_listener_is_found_even_if_ipv4_times_out() {
+        let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
+        let fallback = SocketAddr::from((Ipv6Addr::LOCALHOST, 8080));
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let result = probe_addresses(primary, Some(fallback), deadline, |addr, timeout| {
+            if addr.is_ipv4() {
+                std::thread::sleep(timeout);
+                Err(ErrorKind::TimedOut.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, ResourceLiveness::Alive);
+    }
+
+    #[test]
+    fn ipv4_listener_is_found_even_if_ipv6_times_out() {
+        let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
+        let fallback = SocketAddr::from((Ipv6Addr::LOCALHOST, 8080));
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let result = probe_addresses(primary, Some(fallback), deadline, |addr, timeout| {
+            if addr.is_ipv6() {
+                std::thread::sleep(timeout);
+                Err(ErrorKind::TimedOut.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, ResourceLiveness::Alive);
+    }
+
+    #[test]
+    fn dual_loopback_timeout_cannot_be_treated_as_dead() {
+        let primary = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
+        let fallback = SocketAddr::from((Ipv6Addr::LOCALHOST, 8080));
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let result = probe_addresses(primary, Some(fallback), deadline, |addr, _| {
+            Err(if addr.is_ipv4() {
+                ErrorKind::ConnectionRefused
+            } else {
+                ErrorKind::TimedOut
+            }
+            .into())
+        });
+        assert_eq!(result, ResourceLiveness::Unknown);
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let result = probe_addresses(primary, Some(fallback), deadline, |_, _| {
+            Err(ErrorKind::ConnectionRefused.into())
+        });
+        assert_eq!(result, ResourceLiveness::Dead);
+    }
 
     #[test]
     fn local_tcp_probe_has_no_target_for_non_loopback_endpoints() {

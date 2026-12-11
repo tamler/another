@@ -144,7 +144,21 @@ fn lapsed_local_server_follows_the_listening_port() {
 }
 
 #[test]
-fn lapsed_local_server_can_be_found_on_ipv6_loopback() {
+fn port_only_server_can_be_found_on_ipv6_loopback() {
+    assert_ipv6_only_server_can_be_adopted(None);
+}
+
+#[test]
+fn localhost_server_can_be_found_on_ipv6_loopback() {
+    assert_ipv6_only_server_can_be_adopted(Some("http://localhost"));
+}
+
+#[test]
+fn bare_ipv6_loopback_endpoint_can_be_found() {
+    assert_ipv6_only_server_can_be_adopted(Some("::1"));
+}
+
+fn assert_ipv6_only_server_can_be_adopted(endpoint: Option<&str>) {
     let listener = match std::net::TcpListener::bind(("::1", 0)) {
         Ok(listener) => listener,
         Err(error) => {
@@ -154,25 +168,18 @@ fn lapsed_local_server_can_be_found_on_ipv6_loopback() {
     };
     let port = listener.local_addr().unwrap().port();
     let (store, clock) = setup();
-    for (index, endpoint) in [Some("::1"), Some("http://localhost"), None]
-        .into_iter()
-        .enumerate()
-    {
-        let mut input = server(None, Some(port));
-        input.name = format!("ipv6-server-{index}");
-        input.endpoint = endpoint.map(str::to_owned);
-        store.register_resource(input).unwrap();
-    }
+    let mut input = server(None, Some(port));
+    input.endpoint = endpoint.map(str::to_owned);
+    let registered = store.register_resource(input).unwrap();
     clock.store(T0 + 61_000, Ordering::SeqCst);
     let resources = store.find_resources(ResourceFilter::default()).unwrap();
-    assert_eq!(resources.len(), 3);
-    for resource in resources {
-        assert_eq!(
-            resource.liveness,
-            Some(ResourceLiveness::Alive),
-            "{resource:?}"
-        );
-    }
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0].status, "lapsed");
+    assert_eq!(resources[0].liveness, Some(ResourceLiveness::Alive));
+    let target = ResourceRef::Id(registered.resource.resource_id);
+    let borrowed = store.borrow_resource("bob", &target, None).unwrap();
+    assert_eq!(borrowed.outcome, "adopted");
+    assert_eq!(borrowed.resource.liveness, Some(ResourceLiveness::Alive));
 }
 
 #[test]
