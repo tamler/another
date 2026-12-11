@@ -317,7 +317,7 @@ class Cell:
             try:
                 os.chdir(self.proj)
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
-                os.execvpe(argv[0], argv, {"TERM": "xterm-256color", **self.env})
+                os.execvpe(argv[0], argv, {**self.env, "TERM": "xterm-256color"})
             finally:
                 os._exit(127)
         stop = threading.Event()
@@ -378,7 +378,9 @@ class Cell:
                   f"for v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do\n"
                   f"  case $v in {pats}) unset \"$v\";; esac\ndone\n"
                   f"HOME={shlex.quote(str(self.harness_home))}; ANOTHER_HOME={shlex.quote(str(self.ahome))}\n"
-                  f"export HOME ANOTHER_HOME\n{trust}: > {shlex.quote(str(self.root / 'shim-ran'))}\n"
+                  f"export HOME ANOTHER_HOME\n{trust}"
+                  'case "${TERM:-}" in ""|dumb) export TERM=xterm-256color;; esac\n'
+                  f": > {shlex.quote(str(self.root / 'shim-ran'))}\n"
                   f"exec {shlex.quote(real)} \"$@\"\n")
         f = d / self.h
         f.write_text(script)

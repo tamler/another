@@ -10,6 +10,31 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
+async fn resource_find_reports_local_liveness() {
+    let store = Store::open_in_memory(Clock::System).unwrap();
+    let client = in_process(store.clone()).await;
+    call_ok(
+        &client,
+        "register_agent",
+        json!({ "name": "owner", "program": "codex" }),
+    )
+    .await;
+    call_ok(
+        &client,
+        "resource_register",
+        json!({
+            "agent": "owner", "name": "worker", "kind": "long_job", "pid": std::process::id()
+        }),
+    )
+    .await;
+    let events = store.events(100).unwrap().len();
+    let found = call_ok(&client, "resource_find", json!({})).await;
+    assert_eq!(found["resources"][0]["liveness"], "alive");
+    assert_eq!(store.events(100).unwrap().len(), events);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn heartbeat_rejects_start_and_end_without_releasing_holds() {
     let dir = tempfile::tempdir().unwrap();
     let project_path = dir.path().join("app");

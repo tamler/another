@@ -1,9 +1,14 @@
 use another_core::*;
 
 fn setup() -> (Store, ResourceRef, String) {
-    let store = Store::open_in_memory(Clock::System)
-        .unwrap()
-        .unguarded_repair();
+    let (store, id) = register(Clock::System);
+    let target = ResourceRef::Id(id.clone());
+    store.release_resource("alice", &target, false).unwrap();
+    (store, target, id)
+}
+
+fn register(clock: Clock) -> (Store, String) {
+    let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
     for name in ["alice", "bob"] {
         store
             .register_agent(RegisterAgent {
@@ -22,7 +27,7 @@ fn setup() -> (Store, ResourceRef, String) {
             name: "guard-test".into(),
             endpoint: None,
             port: None,
-            pid: Some(4242),
+            pid: Some(std::process::id()),
             project: None,
             purpose: None,
             mode: LeaseMode::Shared,
@@ -30,10 +35,41 @@ fn setup() -> (Store, ResourceRef, String) {
             metadata: None,
         })
         .unwrap();
-    let id = outcome.resource.resource_id;
-    let target = ResourceRef::Id(id.clone());
-    store.release_resource("alice", &target, false).unwrap();
-    (store, target, id)
+    (store, outcome.resource.resource_id)
+}
+
+#[test]
+fn expired_unswept_resource_can_be_reaped_or_recorded() {
+    use std::sync::atomic::Ordering;
+
+    for guarded in [true, false] {
+        let start = 1_800_000_000_000;
+        let (clock, time) = Clock::manual(start);
+        let (store, id) = register(clock);
+        let pid = std::process::id();
+        time.store(
+            start + (DEFAULT_LEASE_TTL_SECONDS + 601) * 1000,
+            Ordering::SeqCst,
+        );
+        assert_eq!(
+            store.resource(&ResourceRef::Id(id.clone())).unwrap().status,
+            "lapsed"
+        );
+        assert!(store.lapsed_for_ms(&id).unwrap().is_none());
+        if guarded {
+            assert!(store
+                .guarded_reap(Some(&id), pid, 600, "test", || Ok(true))
+                .unwrap());
+        } else {
+            store
+                .record_reap("human", Some(&id), Some(pid), "test")
+                .unwrap();
+        }
+        assert_eq!(
+            store.resource(&ResourceRef::Id(id)).unwrap().status,
+            "released"
+        );
+    }
 }
 
 #[test]
@@ -41,7 +77,7 @@ fn record_reap_never_releases_a_new_live_lease() {
     let (store, target, id) = setup();
     store.borrow_resource("bob", &target, None).unwrap();
     assert!(store
-        .record_reap("human", Some(&id), Some(4242), "test")
+        .record_reap("human", Some(&id), Some(std::process::id()), "test")
         .is_err());
     assert_eq!(store.resource(&target).unwrap().status, "live");
 }
@@ -51,7 +87,7 @@ fn guarded_reap_refuses_live_lease_without_calling_stop() {
     let (store, target, id) = setup();
     store.borrow_resource("bob", &target, None).unwrap();
     let mut called = false;
-    let result = store.guarded_reap(Some(&id), 4242, 0, "test", || {
+    let result = store.guarded_reap(Some(&id), std::process::id(), 0, "test", || {
         called = true;
         Ok(true)
     });
@@ -133,7 +169,7 @@ fn guarded_reap_serializes_borrow_until_after_release() {
 fn callback_error_reports_unknown_outcome_and_keeps_resource_lapsed() {
     let (store, target, id) = setup();
     let error = store
-        .guarded_reap(Some(&id), 4242, 0, "test", || {
+        .guarded_reap(Some(&id), std::process::id(), 0, "test", || {
             Err(Error::Invalid("injected stop failure".into()))
         })
         .unwrap_err();
@@ -144,6 +180,7 @@ fn callback_error_reports_unknown_outcome_and_keeps_resource_lapsed() {
 #[test]
 fn guarded_reap_refuses_any_other_active_resource_with_same_pid() {
     let (store, _, id) = setup();
+    let pid = std::process::id();
     store
         .register_resource(RegisterResource {
             agent: "bob".into(),
@@ -151,7 +188,7 @@ fn guarded_reap_refuses_any_other_active_resource_with_same_pid() {
             name: "other".into(),
             endpoint: None,
             port: None,
-            pid: Some(4242),
+            pid: Some(pid),
             project: None,
             purpose: None,
             mode: LeaseMode::Shared,
@@ -161,14 +198,14 @@ fn guarded_reap_refuses_any_other_active_resource_with_same_pid() {
         .unwrap();
     let mut called = false;
     assert!(store
-        .guarded_reap(Some(&id), 4242, 0, "test", || {
+        .guarded_reap(Some(&id), pid, 0, "test", || {
             called = true;
             Ok(true)
         })
         .is_err());
     assert!(!called);
     assert!(store
-        .guarded_reap(None, 4242, 0, "test", || Ok(true))
+        .guarded_reap(None, pid, 0, "test", || Ok(true))
         .is_err());
 }
 
@@ -233,8 +270,7 @@ fn guarded_reap_serializes_new_pid_alias_registration() {
 }
 
 /// A resource whose pid predates the v20 upgrade carries `pid_unverified` (#336 review
-/// P1-2): no confirmed reap stops it. Adopting it again without a pid keeps the mark; an
-/// adoption that supplies a pid states the process afresh and clears it.
+/// P1-2): no confirmed reap stops it. Registering with a fresh pid clears the mark.
 #[test]
 fn guarded_reap_refuses_an_unverified_pid_until_an_adoption_supplies_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -249,24 +285,22 @@ fn guarded_reap_refuses_an_unverified_pid_until_an_adoption_supplies_one() {
         })
         .unwrap();
     let register = |pid: Option<u32>| {
-        store
-            .register_resource(RegisterResource {
-                agent: "alice".into(),
-                kind: ResourceKind::DevServer,
-                name: "migrated".into(),
-                endpoint: None,
-                port: None,
-                pid,
-                project: None,
-                purpose: None,
-                mode: LeaseMode::Shared,
-                ttl_seconds: None,
-                metadata: None,
-            })
-            .unwrap()
-            .resource
+        store.register_resource(RegisterResource {
+            agent: "alice".into(),
+            kind: ResourceKind::DevServer,
+            name: "migrated".into(),
+            endpoint: None,
+            port: None,
+            pid,
+            project: None,
+            purpose: None,
+            mode: LeaseMode::Shared,
+            ttl_seconds: None,
+            metadata: None,
+        })
     };
-    let id = register(Some(4242)).resource_id;
+    let old_pid = std::process::id();
+    let id = register(Some(old_pid)).unwrap().resource.resource_id;
     let target = ResourceRef::Id(id.clone());
     store.release_resource("alice", &target, false).unwrap();
     rusqlite::Connection::open(store.db_path().unwrap())
@@ -286,14 +320,21 @@ fn guarded_reap_refuses_an_unverified_pid_until_an_adoption_supplies_one() {
     };
 
     assert!(store.resource_pid_unverified(&id).unwrap());
-    assert_eq!(try_reap(4242), (false, false));
+    assert_eq!(try_reap(old_pid), (false, false));
+    assert_eq!(
+        store.find_resources(ResourceFilter::default()).unwrap()[0].liveness,
+        Some(ResourceLiveness::Unknown)
+    );
+    let err = store.borrow_resource("alice", &target, None).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("could not tell if the server is running"));
 
-    register(None);
-    store.release_resource("alice", &target, false).unwrap();
+    assert_eq!(register(None).unwrap_err().code(), "conflict");
     assert!(store.resource_pid_unverified(&id).unwrap());
-    assert_eq!(try_reap(4242), (false, false));
+    assert_eq!(try_reap(old_pid), (false, false));
 
-    register(Some(4343));
+    register(Some(4343)).unwrap();
     store.release_resource("alice", &target, false).unwrap();
     assert!(!store.resource_pid_unverified(&id).unwrap());
     assert_eq!(try_reap(4343), (true, true));

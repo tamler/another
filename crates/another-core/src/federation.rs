@@ -1059,29 +1059,38 @@ pub(crate) fn reachable_with_timeout(
     port: Option<u16>,
     timeout: std::time::Duration,
 ) -> bool {
-    use std::net::{IpAddr, SocketAddr, TcpStream};
+    endpoint
+        .and_then(|endpoint| resource_socket_addr(endpoint, port))
+        .is_some_and(|addr| std::net::TcpStream::connect_timeout(&addr, timeout).is_ok())
+}
+
+pub(crate) fn resource_socket_addr(
+    endpoint: &str,
+    port: Option<u16>,
+) -> Option<std::net::SocketAddr> {
+    let (host, port) = resource_host_port(endpoint, port);
+    Some(std::net::SocketAddr::new(host.parse().ok()?, port?))
+}
+
+pub(crate) fn resource_host_port(endpoint: &str, port: Option<u16>) -> (&str, Option<u16>) {
     let host = endpoint
-        .map(|e| e.split_once("://").map_or(e, |(_, rest)| rest))
-        .map(|e| e.split('/').next().unwrap_or_default().to_string());
-    let (host, port) = match host {
-        Some(h) if h.starts_with('[') => {
-            let (addr, rest) = h.split_once(']').unwrap_or((&h, ""));
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest);
+    let host = host.split('/').next().unwrap_or_default();
+    match host {
+        h if h.starts_with('[') => {
+            let (addr, rest) = h.split_once(']').unwrap_or((h, ""));
             let p = rest.trim_start_matches(':').parse().ok().or(port);
-            (addr.trim_start_matches('[').to_string(), p)
+            (addr.trim_start_matches('['), p)
         }
-        Some(h) => match h.rsplit_once(':') {
+        h if h.parse::<std::net::IpAddr>().is_ok() => (h, port),
+        h => match h.rsplit_once(':') {
             Some((host, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
-                (host.to_string(), p.parse().ok().or(port))
+                (host, p.parse().ok().or(port))
             }
             _ => (h, port),
         },
-        None => return false,
-    };
-    let Some(port) = port else { return false };
-    let Ok(ip) = host.parse::<IpAddr>() else {
-        return false;
-    };
-    TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout).is_ok()
+    }
 }
 
 fn verify_wire(conn: &Connection, ev: &WireEvent) -> Result<()> {
