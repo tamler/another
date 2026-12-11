@@ -15,9 +15,8 @@ HARNESSES = ("claude", "codex", "grok", "agy")
 TERMINALS = ("herdr", "cmux", "tmux", "plain")
 CELLS = tuple(f"{h}/{t}" for h in HARNESSES for t in TERMINALS)
 WAKE_CELLS = tuple(f"{h}/wake" for h in HARNESSES)
-# Files a harness login needs, copied (never linked) into the scratch HOME. Anything not
-# listed here is not copied. There is no real-home mode: a harness that cannot log in from a
-# scratch HOME (for example a keychain login) fails its cell instead of touching live config.
+# File-based logins copied into scratch HOME. macOS agy uses the caller's Keychain.
+AGY_HOOKS = ".gemini/config/hooks.json"
 LOGIN_FILES = {
     "claude": [],  # API key only, see prepare_claude: no .claude.json, no .credentials.json
     "codex": [".codex/auth.json"],
@@ -26,7 +25,8 @@ LOGIN_FILES = {
 }
 # Removed from every scratch environment: config overrides, actor and session identity,
 # terminal session ids. The cmux and herdr control clients keep the caller's environment.
-SCRUB = {"ANTHROPIC_API_KEY", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+SCRUB = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_ENTRYPOINT",
+         "ANTIGRAVITY_CONVERSATION_ID", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
          "ANOTHER_CREDENTIAL", "ANOTHER_AGENT", "ANOTHER_HOME", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID",
          "TMUX", "TMUX_PANE", "CMUX_SOCKET_PASSWORD"}
 SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GROK_", "GEMINI_", "ANOTHER_",
@@ -42,8 +42,7 @@ PROMPT = ("Matrix check. Use your shell tool to run `another inbox` every 5 seco
           "with `another ack MESSAGE_ID` and reply to it with `another reply MESSAGE_ID --body TEXT`. "
           "TEXT must start with the token from the message and contain nothing else. Then stay idle.")
 # Per-harness flags that make the scratch run non-interactive: no tool approval prompts and a
-# sandbox that lets the harness write ANOTHER_HOME. Used only with a scratch HOME and a scratch
-# ANOTHER_HOME, never against a live config. Verified against each tool's --help.
+# sandbox that lets the harness write ANOTHER_HOME. Verified against each tool's --help.
 APPROVAL = {
     "claude": ["--permission-mode", "bypassPermissions"],
     "codex": ["--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"],
@@ -88,6 +87,8 @@ class Cell:
         # resolved: macOS /var is a symlink to /private/var and harnesses canonicalize cwd
         self.root = Path(tempfile.mkdtemp(prefix=f"matrix-{harness}-{terminal}-", dir=base)).resolve()
         self.home = self.root / "home"
+        self.agy_keychain = harness == "agy" and platform.system() == "Darwin"
+        self.harness_home = Path.home() if self.agy_keychain else self.home
         self.ahome = self.root / "another"
         self.proj = self.root / "proj"
         self.cleanups = []
@@ -100,7 +101,7 @@ class Cell:
         for d in (self.home, self.ahome, self.proj):
             d.mkdir(parents=True)
         src = Path(os.path.expanduser("~"))
-        for rel in LOGIN_FILES[self.h]:
+        for rel in (() if self.agy_keychain else LOGIN_FILES[self.h]):
             if (src / rel).is_file():
                 (self.home / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src / rel, self.home / rel)  # a copy, never a link
@@ -128,11 +129,7 @@ class Cell:
         return env
 
     def prepare_claude(self):
-        """API key login only. The key is read here, from --anthropic-key-file, and lives only in a
-        0600 file in this cell's scratch dir plus the scratch environment of the claude process.
-        The scratch ~/.claude.json pre-approves that key (last 20 characters, the form Claude Code
-        stores in customApiKeyResponses.approved), skips onboarding and trusts the scratch project,
-        so no interactive prompt appears."""
+        """Stage the API key for Claude Code's credential helper and trust the scratch project."""
         kf = Path(os.path.expanduser(self.args.anthropic_key_file))
         try:
             key = kf.read_text().strip()
@@ -148,7 +145,6 @@ class Cell:
         (self.home / ".claude").mkdir(parents=True, exist_ok=True)
         (self.home / ".claude.json").write_text(json.dumps({
             "hasCompletedOnboarding": True,
-            "customApiKeyResponses": {"approved": [key[-20:]], "rejected": []},
             "projects": {str(self.proj): {"hasTrustDialogAccepted": True}},
         }))
 
@@ -166,17 +162,6 @@ class Cell:
     def redact(self, text):
         return text.replace(self.key, "[redacted]") if self.key and text else text
 
-    def key_launcher(self, argv):
-        """argv prefixed with a 0700 scratch script that exports the key, so the key is in no
-        argv, tmux server or terminal daemon environment."""
-        if not self.key:
-            return argv
-        f = self.root / "run-claude.sh"
-        f.write_text(f"#!/bin/sh\nANTHROPIC_API_KEY=$(cat {shlex.quote(str(self.root / 'anthropic-key'))})\n"
-                     'export ANTHROPIC_API_KEY\nexec "$@"\n')
-        f.chmod(0o700)
-        return [str(f), *argv]
-
     def another(self, *a, check=True, timeout=60, stdin=None, credential=None):
         cred = ["--credential", str(credential)] if credential else []
         p = run([bin("another"), *cred, *a], env=self.env, cwd=self.proj, timeout=timeout, input=stdin)
@@ -185,15 +170,18 @@ class Cell:
         return p
 
     def install_hooks(self):
-        # Always the scratch HOME and scratch ANOTHER_HOME: the runner never writes hooks
-        # into a real home. A harness that cannot log in from a scratch HOME fails its cell.
+        # Install with scratch HOME even when agy itself needs the caller's Keychain.
         self.another("setup", check=False)
         # setup only covers harnesses found on PATH, so a replaced or off-PATH binary would get no
         # hooks: always install this cell's own pack too (idempotent).
         p = self.another("hook", "install", "--client", self.h, check=False)
         if p.returncode != 0:
             raise RuntimeError(f"hook install failed for {self.h}: {(p.stderr or p.stdout).strip()}")
-        if self.h == "claude":
+        if self.h == "agy":
+            workspace_hooks = self.proj / ".agents" / "hooks.json"
+            workspace_hooks.parent.mkdir(exist_ok=True)
+            (self.home / AGY_HOOKS).replace(workspace_hooks)
+        elif self.h == "claude":
             # bypassPermissions shows a one-time accept dialog that would stall an unattended cell.
             # Scratch HOME only: the real ~/.claude/settings.json is never touched.
             sf = self.home / ".claude" / "settings.json"
@@ -202,6 +190,10 @@ class Cell:
             except (OSError, ValueError):
                 cfg = {}
             cfg["skipDangerousModePermissionPrompt"] = True
+            helper = self.root / "claude-api-key"
+            helper.write_text(f"#!/bin/sh\nexec cat {shlex.quote(str(self.root / 'anthropic-key'))}\n")
+            helper.chmod(0o700)
+            cfg["apiKeyHelper"] = shlex.quote(str(helper))
             sf.parent.mkdir(parents=True, exist_ok=True)
             sf.write_text(json.dumps(cfg, indent=2) + "\n")
 
@@ -212,16 +204,17 @@ class Cell:
     def harness_argv(self):
         flags = APPROVAL[self.h]
         if self.h == "agy":
-            return [bin("agy"), *flags, "-i", PROMPT]
+            settings = json.dumps({"trustedWorkspaces": [str(self.proj)]})
+            return [bin("agy"), *flags, "--settings", settings, "-i", PROMPT]
         return [bin(self.h), *flags, PROMPT]
 
     def wrapped(self, argv):
-        """Run argv in the scratch environment even when a terminal daemon spawns it."""
+        """Set the harness HOME and scratch ANOTHER_HOME even when a terminal daemon spawns argv."""
         # Always the static names too: a terminal daemon may inject them although the runner has none.
         names = SCRUB | {k for k in os.environ if k.startswith(SCRUB_PREFIXES)} | {
             "CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID", "CMUX_TAB_ID", "CMUX_SOCKET_PATH"}
         unset = [x for k in sorted(names) for x in ("-u", k)]
-        return ["env", *unset, f"HOME={self.home}", f"ANOTHER_HOME={self.ahome}", *self.key_launcher(argv)]
+        return ["env", *unset, f"HOME={self.harness_home}", f"ANOTHER_HOME={self.ahome}", *argv]
 
     def launch_plain(self, argv):
         pid, fd = pty.fork()
@@ -229,7 +222,7 @@ class Cell:
             try:
                 os.chdir(self.proj)
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
-                os.execvpe(argv[0], argv, {"TERM": "xterm-256color", **self.env, **({"ANTHROPIC_API_KEY": self.key} if self.key else {})})
+                os.execvpe(argv[0], argv, {"TERM": "xterm-256color", **self.env, "HOME": str(self.harness_home)})
             finally:
                 os._exit(127)
         stop = threading.Event()
@@ -257,7 +250,7 @@ class Cell:
 
     def launch_cmux(self, argv):
         # The cmux client keeps the caller's environment (socket and config discovery);
-        # only the workspace command gets the scratch HOME and ANOTHER_HOME.
+        # Only the workspace command gets the harness HOME and scratch ANOTHER_HOME.
         if not in_cmux():
             raise Skip("runner is not inside cmux; the cmux socket is cmuxOnly and is not changed")
         p = run([bin("cmux"), "new-workspace", "--cwd", str(self.proj), "--command",
@@ -267,17 +260,11 @@ class Cell:
             raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()}")
         self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
 
-    def shim_key(self):
-        if not self.key:
-            return ""
-        return (f"ANTHROPIC_API_KEY=$(cat {shlex.quote(str(self.root / 'anthropic-key'))})\n"
-                "export ANTHROPIC_API_KEY\n")
-
     def shim(self):
         """A PATH shim named like the harness. `herdr agent start --kind X -- ARGS` forwards ARGS
         to the X executable as native arguments, so scrubbing has to happen in the executable
         itself: the shim unsets inherited config, session and terminal variables, sets the
-        scratch HOME and ANOTHER_HOME, then runs the real harness."""
+        harness HOME and scratch ANOTHER_HOME, then runs the real harness."""
         d = self.root / "shim"
         d.mkdir(exist_ok=True)
         real = shutil.which(bin(self.h)) or bin(self.h)
@@ -286,8 +273,8 @@ class Cell:
         script = (f"#!/bin/sh\nunset {static}\n"
                   f"for v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do\n"
                   f"  case $v in {pats}) unset \"$v\";; esac\ndone\n"
-                  f"HOME={shlex.quote(str(self.home))}; ANOTHER_HOME={shlex.quote(str(self.ahome))}\n"
-                  f"export HOME ANOTHER_HOME\n: > {shlex.quote(str(self.root / 'shim-ran'))}\n{self.shim_key()}exec {shlex.quote(real)} \"$@\"\n")
+                  f"HOME={shlex.quote(str(self.harness_home))}; ANOTHER_HOME={shlex.quote(str(self.ahome))}\n"
+                  f"export HOME ANOTHER_HOME\n: > {shlex.quote(str(self.root / 'shim-ran'))}\nexec {shlex.quote(real)} \"$@\"\n")
         f = d / self.h
         f.write_text(script)
         f.chmod(0o755)
@@ -308,10 +295,8 @@ class Cell:
             self.cleanups.append(lambda: run([bin("herdr"), "workspace", "close", ws], timeout=15))
         if not pane:
             raise RuntimeError("herdr did not report a pane id")
-        # Everything after -- is native arguments for the harness: the prompt, after any flags
-        # harness_argv adds: the approval flag in APPROVAL (claude --permission-mode bypassPermissions,
-        # codex --dangerously-bypass-approvals-and-sandbox, grok --always-approve, agy
-        # --dangerously-skip-permissions), plus codex --dangerously-bypass-hook-trust and agy -i.
+        # Herdr forwards the flags and prompt from harness_argv as native arguments,
+        # including --settings and -i for agy.
         q = run([bin("herdr"), "agent", "start", f"m-{self.tag}", "--kind", self.h, "--pane", pane,
                  "--", *argv[1:]])
         if q.returncode != 0:
