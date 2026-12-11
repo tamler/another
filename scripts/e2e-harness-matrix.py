@@ -7,23 +7,25 @@ interactive harness. Refuses to run unless ANOTHER_MATRIX_LIVE=1. See docs/RELEA
 Binaries can be replaced for the CI self-test with ANOTHER_MATRIX_BIN_<NAME> (NAME is
 ANOTHER, CLAUDE, CODEX, GROK, AGY, HERDR, TMUX, CMUX, GIT), see bin().
 """
-import argparse, json, os, platform, pty, re, shlex, shutil, signal, subprocess
+import argparse, hashlib, json, os, platform, pty, re, shlex, shutil, signal, subprocess
 import fcntl, select, struct, sys, termios, tempfile, threading, time, uuid
+import stat
+from contextlib import contextmanager
 from pathlib import Path
 
 HARNESSES = ("claude", "codex", "grok", "agy")
 TERMINALS = ("herdr", "cmux", "tmux", "plain")
 CELLS = tuple(f"{h}/{t}" for h in HARNESSES for t in TERMINALS)
 WAKE_CELLS = tuple(f"{h}/wake" for h in HARNESSES)
-# File-based logins copied into scratch HOME. macOS agy uses the caller's Keychain.
-AGY_HOOKS = ".gemini/config/hooks.json"
-LOGIN_FILES = {
-    "claude": [],  # API key only, see prepare_claude: no .claude.json, no .credentials.json
-    "codex": [".codex/auth.json"],
-    "grok": [".grok/auth.json"],
-    "agy": [".gemini/antigravity-cli/antigravity-oauth-token"],  # required: missing fails the cell
+HOOK_PATHS = {
+    "claude": (".claude/settings.json", ".claude/settings.json"),
+    "codex": (".codex/hooks.json", ".codex/hooks.json"),
+    "grok": (".grok/hooks/another.json", ".grok/hooks/another.json"),
+    "agy": (".gemini/config/hooks.json", ".agents/hooks.json"),
 }
-# Removed from every scratch environment: config overrides, actor and session identity,
+PROTECTED_CONFIG = (".claude/settings.json", ".codex/config.toml", ".codex/hooks.json",
+                    ".grok/config.toml", ".grok/trusted_folders.toml", ".gemini/config/hooks.json")
+# Removed from each harness environment: config overrides, actor and session identity,
 # terminal session ids. The cmux and herdr control clients keep the caller's environment.
 SCRUB = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_ENTRYPOINT",
          "ANTIGRAVITY_CONVERSATION_ID", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
@@ -32,14 +34,11 @@ SCRUB = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
 SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GROK_", "GEMINI_", "ANOTHER_",
                   "ANTHROPIC_", "ANTIGRAVITY_")
 # The prompt never carries the token: the harness can only learn it from the delivered message.
-# It keeps turn 1 busy with a bounded shell poll loop, so the harness is mid-turn (not idle at its
-# prompt) when the runner sends. Hooks fire during that turn (PostToolUse injects mail, Stop
-# continues while mail waits), and the loop itself reads the inbox, so the message arrives
-# whichever of the two sees it first. Nothing is ever typed into the terminal.
-PROMPT = ("Matrix check. Use your shell tool to run `another inbox` every 5 seconds (for example "
-          "`for i in $(seq 1 40); do another inbox; sleep 5; done`) until a message from "
-          "matrix-sender appears, stopping the loop as soon as it does. Then acknowledge that message "
-          "with `another ack MESSAGE_ID` and reply to it with `another reply MESSAGE_ID --body TEXT`. "
+# Each call is a single CLI command so it can pass the native shell guard.
+PROMPT = ("Matrix check. Poll for a message from matrix-sender with up to 20 separate shell tool "
+          "calls to `{another} inbox`. Run each command by itself using the exact absolute executable "
+          "path shown. When the message appears, acknowledge it with `{another} ack MESSAGE_ID` "
+          "and reply to it with `{another} reply MESSAGE_ID --body TEXT`. "
           "TEXT must start with the token from the message and contain nothing else. Then stay idle.")
 # Per-harness flags that make the scratch run non-interactive: no tool approval prompts and a
 # sandbox that lets the harness write ANOTHER_HOME. Verified against each tool's --help.
@@ -49,9 +48,9 @@ APPROVAL = {
     "grok": ["--always-approve"],
     "agy": ["--dangerously-skip-permissions"],
 }
-CODEX_NOTE = ("scratch HOME/.codex only: config.toml enables hooks and trusts the scratch project; hooks "
-              "generated for this run trusted with --dangerously-bypass-hook-trust")
+CODEX_NOTE = "Project hooks are enabled with --dangerously-bypass-hook-trust for this session, including personal hooks."
 VERSION_FLAG = {"tmux": "-V"}  # tmux rejects --version
+INTERRUPTS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 
 
 def bin(name):
@@ -67,7 +66,8 @@ def run(argv, **kw):
 
 def version_of(name):
     try:
-        p = run([bin(name), VERSION_FLAG.get(name, "--version")], timeout=15)
+        env = scrubbed_env() if name in HARNESSES else None
+        p = run([bin(name), VERSION_FLAG.get(name, "--version")], timeout=15, env=env)
         out = (p.stdout or p.stderr).strip().splitlines()
         return out[0] if p.returncode == 0 and out else None
     except (OSError, subprocess.SubprocessError):
@@ -78,89 +78,185 @@ class Skip(Exception):
     pass
 
 
+def scrubbed_env():
+    return {k: v for k, v in os.environ.items() if k not in SCRUB and not k.startswith(SCRUB_PREFIXES)}
+
+
+def config_checksums(home):
+    paths = set(PROTECTED_CONFIG)
+    paths.update(str(p.relative_to(home)) for p in (home / ".grok/hooks").glob("**/*.json"))
+    checksums = {}
+    for path in sorted(paths):
+        try:
+            checksums[path] = hashlib.sha256((home / path).read_bytes()).digest()
+        except FileNotFoundError:
+            checksums[path] = None
+    return checksums
+
+
+def read_claude_state(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise RuntimeError("Claude trust requires a regular ~/.claude.json")
+    try:
+        with path.open("rb") as state:
+            return state.read(), os.fstat(state.fileno()).st_mode & 0o777
+    except FileNotFoundError:
+        return None, 0o600
+
+
+def claude_trust_edit(original, project):
+    """Find the trust value or insertion point without serializing existing keys."""
+    text = original.decode("utf-8") if original is not None else "{}\n"
+    decode = json.JSONDecoder().raw_decode
+    whitespace = re.compile(r"[ \t\r\n]*")
+
+    def skip(pos):
+        return whitespace.match(text, pos).end()
+
+    def edit(start, keys):
+        if text[start:start + 1] != "{":
+            raise ValueError
+        first = pos = skip(start + 1)
+        member = None
+        end = start + 1
+        colon = ": "
+        while text[pos] != "}":
+            key, key_end = decode(text, pos)
+            value_start = skip(skip(key_end) + 1)
+            value, end = decode(text, value_start)
+            colon = text[key_end:value_start]
+            if key == keys[0]:
+                member = value, value_start, end
+            pos = skip(end)
+            if text[pos] != ",":
+                break
+            pos = skip(pos + 1)
+
+        if member is not None:
+            value, value_start, value_end = member
+            if len(keys) > 1:
+                return edit(value_start, keys[1:])
+            if value is True:
+                return None
+            return text[:value_start] + "true" + text[value_end:]
+
+        value = True
+        for key in reversed(keys[1:]):
+            value = {key: value}
+        entry = json.dumps(keys[0], ensure_ascii=False) + colon + json.dumps(value, ensure_ascii=False)
+        prefix = ("," if end > start + 1 else "") + text[start + 1:first]
+        return text[:end] + prefix + entry + text[end:]
+
+    json.loads(text)
+    updated = edit(skip(0), ("projects", str(project), "hasTrustDialogAccepted"))
+    return updated.encode("utf-8") if updated is not None else None
+
+
+def update_claude_trust(path, project):
+    """Merge the one trust key into the latest Claude state before replacing it."""
+    for _ in range(10):
+        original, mode = read_claude_state(path)
+        try:
+            edited = claude_trust_edit(original, project)
+        except ValueError:
+            raise RuntimeError("Claude trust requires valid project state in ~/.claude.json") from None
+        if edited is None:
+            return
+        if replace_claude_state(path, original, mode, edited):
+            return
+    raise RuntimeError("Claude state changed repeatedly while granting matrix project trust")
+
+
+def replace_claude_state(path, original, mode, edited):
+    fd, temp = tempfile.mkstemp(prefix=".another-matrix-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            os.fchmod(out.fileno(), mode)
+            out.write(edited)
+        if read_claude_state(path) != (original, mode):
+            return False
+        os.replace(temp, path)
+        return True
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+@contextmanager
+def defer_interrupts():
+    """Complete process registration or cleanup before honoring a signal."""
+    pending = None
+
+    def defer(signum, _frame):
+        nonlocal pending
+        pending = signum
+
+    previous = {sig: signal.signal(sig, defer) for sig in INTERRUPTS}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if pending is not None:
+            signal.raise_signal(pending)
+
+
 class Cell:
     """One live session. Owns its scratch dirs and every process it starts."""
 
     def __init__(self, harness, terminal, args, base):
-        self.h, self.t, self.args = harness, terminal, args
+        self.h, self.t = harness, terminal
         self.tag = uuid.uuid4().hex[:8]
         # resolved: macOS /var is a symlink to /private/var and harnesses canonicalize cwd
         self.root = Path(tempfile.mkdtemp(prefix=f"matrix-{harness}-{terminal}-", dir=base)).resolve()
         self.home = self.root / "home"
-        self.agy_keychain = harness == "agy" and platform.system() == "Darwin"
-        self.harness_home = Path.home() if self.agy_keychain else self.home
+        self.harness_home = Path.home()
         self.ahome = self.root / "another"
-        self.proj = self.root / "proj"
+        self.proj = self.harness_home / "another-matrix" / "projects" / harness
         self.cleanups = []
         self.env = None
-        self.key = None  # Anthropic API key (claude cells only); never logged or put in argv
         self.recipient = None
-        self.sender = None  # (address, credential path), set by send_and_wait
+        self.sender = None  # (address, credential path), set by join_sender
 
     def setup(self):
-        for d in (self.home, self.ahome, self.proj):
+        for d in (self.home, self.ahome):
             d.mkdir(parents=True)
-        src = Path(os.path.expanduser("~"))
-        for rel in (() if self.agy_keychain else LOGIN_FILES[self.h]):
-            if (src / rel).is_file():
-                (self.home / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src / rel, self.home / rel)  # a copy, never a link
-                (self.home / rel).chmod(0o600)
-            elif self.h == "agy":
-                raise RuntimeError(f"agy login file ~/{rel} is missing; log in with agy first")
-        if self.h == "claude":
-            self.prepare_claude()
-        elif self.h == "codex":
-            self.prepare_codex()
-        # Scratch HOME and ANOTHER_HOME, with every inherited config, session and terminal
-        # variable removed so nothing can point a scratch install at a live config.
+        for d in (self.proj.parent.parent, self.proj.parent, self.proj):
+            if d.is_symlink():
+                raise RuntimeError(f"matrix project path is a symlink: {d}")
+            d.mkdir(mode=0o700, exist_ok=True)
+        self.proj = self.proj.resolve()
+        lock = os.open(self.proj, os.O_RDONLY)
+        self.cleanups.append(lambda: os.close(lock))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.cleanups.append(self.clear_project)
+        self.clear_project()
+        # Only the installer and runner-side Another commands use the scratch HOME.
         self.env = self.scratch_env()
-        for argv in (["init", "-q"], ["-c", "user.name=m", "-c", "user.email=m@x", "commit", "-q",
-                                      "--allow-empty", "-m", "init"]):
-            p = run([bin("git"), *argv], cwd=self.proj, env=self.env)
-            if p.returncode != 0:
-                raise RuntimeError(f"git {argv[-1]} failed: {p.stderr.strip()}")
+        p = run([bin("git"), "init", "-q"], cwd=self.proj, env=self.env)
+        if p.returncode != 0:
+            raise RuntimeError(f"git init failed: {p.stderr.strip()}")
         self.another("init")
         self.install_hooks()
+        if self.h == "claude":
+            update_claude_trust(self.harness_home / ".claude.json", self.proj)
+
+    def clear_project(self):
+        def retry_removal(remove, name, error):
+            if not isinstance(error[1], PermissionError) or remove not in (os.unlink, os.rmdir):
+                raise error[1]
+            # Removing a child requires write permission on its containing directory.
+            parent = Path(name).parent
+            parent.chmod(parent.stat().st_mode | stat.S_IWUSR)
+            remove(name)
+
+        for path in self.proj.iterdir():
+            if not path.is_symlink() and path.is_dir():
+                shutil.rmtree(path, onerror=retry_removal)
+            else:
+                path.unlink()
 
     def scratch_env(self):
-        env = {k: v for k, v in os.environ.items() if k not in SCRUB and not k.startswith(SCRUB_PREFIXES)}
-        env.update(HOME=str(self.home), ANOTHER_HOME=str(self.ahome))
-        return env
-
-    def prepare_claude(self):
-        """Stage the API key for Claude Code's credential helper and trust the scratch project."""
-        kf = Path(os.path.expanduser(self.args.anthropic_key_file))
-        try:
-            key = kf.read_text().strip()
-        except OSError:
-            raise RuntimeError(f"Anthropic API key file {self.args.anthropic_key_file} is missing or unreadable")
-        if not key:
-            raise RuntimeError(f"Anthropic API key file {self.args.anthropic_key_file} is empty")
-        self.key = key
-        secret = self.root / "anthropic-key"
-        fd = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(key)
-        (self.home / ".claude").mkdir(parents=True, exist_ok=True)
-        (self.home / ".claude.json").write_text(json.dumps({
-            "hasCompletedOnboarding": True,
-            "projects": {str(self.proj): {"hasTrustDialogAccepted": True}},
-        }))
-
-    def prepare_codex(self):
-        """Scratch CODEX home (HOME/.codex) only; the real ~/.codex is never read or written.
-        config.toml enables hooks and trusts the scratch project. The hooks generated for this run
-        are trusted by launching with --dangerously-bypass-hook-trust, which codex scopes to that one
-        invocation and, here, to hooks that exist only in this scratch home."""
-        d = self.home / ".codex"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "config.toml").write_text(
-            "[features]\nhooks = true\n\n"
-            f"[projects.{json.dumps(str(self.proj))}]\ntrust_level = \"trusted\"\n")
-
-    def redact(self, text):
-        return text.replace(self.key, "[redacted]") if self.key and text else text
+        return dict(scrubbed_env(), HOME=str(self.home), ANOTHER_HOME=str(self.ahome))
 
     def another(self, *a, check=True, timeout=60, stdin=None, credential=None):
         cred = ["--credential", str(credential)] if credential else []
@@ -170,59 +266,57 @@ class Cell:
         return p
 
     def install_hooks(self):
-        # Install with scratch HOME even when agy itself needs the caller's Keychain.
-        self.another("setup", check=False)
-        # setup only covers harnesses found on PATH, so a replaced or off-PATH binary would get no
-        # hooks: always install this cell's own pack too (idempotent).
-        p = self.another("hook", "install", "--client", self.h, check=False)
-        if p.returncode != 0:
-            raise RuntimeError(f"hook install failed for {self.h}: {(p.stderr or p.stdout).strip()}")
-        if self.h == "agy":
-            workspace_hooks = self.proj / ".agents" / "hooks.json"
-            workspace_hooks.parent.mkdir(exist_ok=True)
-            (self.home / AGY_HOOKS).replace(workspace_hooks)
-        elif self.h == "claude":
-            # bypassPermissions shows a one-time accept dialog that would stall an unattended cell.
-            # Scratch HOME only: the real ~/.claude/settings.json is never touched.
-            sf = self.home / ".claude" / "settings.json"
-            try:
-                cfg = json.loads(sf.read_text())
-            except (OSError, ValueError):
-                cfg = {}
-            cfg["skipDangerousModePermissionPrompt"] = True
-            helper = self.root / "claude-api-key"
-            helper.write_text(f"#!/bin/sh\nexec cat {shlex.quote(str(self.root / 'anthropic-key'))}\n")
-            helper.chmod(0o700)
-            cfg["apiKeyHelper"] = shlex.quote(str(helper))
-            sf.parent.mkdir(parents=True, exist_ok=True)
-            sf.write_text(json.dumps(cfg, indent=2) + "\n")
+        self.another("hook", "install", "--client", self.h)
+        installed, project = HOOK_PATHS[self.h]
+        workspace_hooks = self.proj / project
+        for d in reversed(workspace_hooks.relative_to(self.proj).parents[:-1]):
+            target = self.proj / d
+            if target.is_symlink():
+                raise RuntimeError(f"matrix hooks directory is a symlink: {target}")
+            target.mkdir(exist_ok=True)
+        fd, temp = tempfile.mkstemp(prefix=".another-hooks-", dir=workspace_hooks.parent)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write((self.home / installed).read_bytes())
+            os.replace(temp, workspace_hooks)
+        finally:
+            Path(temp).unlink(missing_ok=True)
+        if self.h == "claude":
+            (self.root / "claude-settings.json").write_text(
+                json.dumps({"skipDangerousModePermissionPrompt": True}) + "\n")
 
     # terminals: each returns after the harness was started; registers its own cleanup
     def launch(self):
         getattr(self, f"launch_{self.t}")(self.harness_argv())
 
     def harness_argv(self):
-        flags = APPROVAL[self.h]
+        flags = list(APPROVAL[self.h])
+        another_exe = shutil.which(bin("another"))
+        if another_exe is None:
+            raise RuntimeError("another is not installed")
+        prompt = PROMPT.format(another=shlex.quote(str(Path(another_exe).resolve())))
         if self.h == "agy":
             settings = json.dumps({"trustedWorkspaces": [str(self.proj)]})
-            return [bin("agy"), *flags, "--settings", settings, "-i", PROMPT]
-        return [bin(self.h), *flags, PROMPT]
+            return [bin("agy"), *flags, "--settings", settings, "-i", prompt]
+        if self.h == "claude":
+            flags += ["--settings", str(self.root / "claude-settings.json")]
+        elif self.h == "codex":
+            project = json.dumps(str(self.proj), ensure_ascii=False)
+            flags += ["-c", "features.hooks=true", "-c", f'projects={{{project}={{trust_level="trusted"}}}}']
+        return [bin(self.h), *flags, prompt]
 
     def wrapped(self, argv):
-        """Set the harness HOME and scratch ANOTHER_HOME even when a terminal daemon spawns argv."""
-        # Always the static names too: a terminal daemon may inject them although the runner has none.
-        names = SCRUB | {k for k in os.environ if k.startswith(SCRUB_PREFIXES)} | {
-            "CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID", "CMUX_TAB_ID", "CMUX_SOCKET_PATH"}
-        unset = [x for k in sorted(names) for x in ("-u", k)]
-        return ["env", *unset, f"HOME={self.harness_home}", f"ANOTHER_HOME={self.ahome}", *argv]
+        """Scrub the environment at the point the terminal daemon starts the harness."""
+        return [str(self.shim(argv[0]) / self.h), *argv[1:]]
 
     def launch_plain(self, argv):
+        argv = self.wrapped(argv)
         pid, fd = pty.fork()
         if pid == 0:
             try:
                 os.chdir(self.proj)
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
-                os.execvpe(argv[0], argv, {"TERM": "xterm-256color", **self.env, "HOME": str(self.harness_home)})
+                os.execvpe(argv[0], argv, {"TERM": "xterm-256color", **self.env})
             finally:
                 os._exit(127)
         stop = threading.Event()
@@ -238,7 +332,7 @@ class Cell:
                     return
         t = threading.Thread(target=drain, daemon=True)
         t.start()
-        self.cleanups.append(lambda: (stop.set(), _kill(pid), t.join(2), _close(fd)))
+        self.cleanups.extend((lambda: _kill(pid), lambda: _close(fd), lambda: t.join(2), stop.set))
 
     def launch_tmux(self, argv):
         sock = f"matrix-{self.tag}"
@@ -246,7 +340,12 @@ class Cell:
                  "-x", "200", "-y", "50", "--", *self.wrapped(argv)], env=self.env)
         if p.returncode != 0:
             raise RuntimeError(f"tmux start failed: {p.stderr.strip()}")
-        self.cleanups.append(lambda: run([bin("tmux"), "-L", sock, "kill-server"], env=self.env, timeout=15))
+        def close_tmux():
+            result = run([bin("tmux"), "-L", sock, "kill-server"], env=self.env, timeout=15)
+            if "no server running" not in result.stderr and "No such file or directory" not in result.stderr:
+                return result
+
+        self.cleanups.append(close_tmux)
 
     def launch_cmux(self, argv):
         # The cmux client keeps the caller's environment (socket and config discovery);
@@ -260,21 +359,26 @@ class Cell:
             raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()}")
         self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
 
-    def shim(self):
+    def shim(self, executable=None):
         """A PATH shim named like the harness. `herdr agent start --kind X -- ARGS` forwards ARGS
         to the X executable as native arguments, so scrubbing has to happen in the executable
         itself: the shim unsets inherited config, session and terminal variables, sets the
         harness HOME and scratch ANOTHER_HOME, then runs the real harness."""
         d = self.root / "shim"
         d.mkdir(exist_ok=True)
-        real = shutil.which(bin(self.h)) or bin(self.h)
+        executable = executable or bin(self.h)
+        real = shutil.which(executable) or executable
         static = " ".join(sorted(SCRUB | {"CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID", "CMUX_TAB_ID", "CMUX_SOCKET_PATH"}))
         pats = "|".join(p + "*" for p in SCRUB_PREFIXES)
+        # Grok's --trust persists a grant. GROK_FOLDER_TRUST=0 is scoped to this
+        # process and exposes project hooks to the scratch checkout without a grant.
+        trust = "export GROK_FOLDER_TRUST=0\n" if self.h == "grok" else ""
         script = (f"#!/bin/sh\nunset {static}\n"
                   f"for v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do\n"
                   f"  case $v in {pats}) unset \"$v\";; esac\ndone\n"
                   f"HOME={shlex.quote(str(self.harness_home))}; ANOTHER_HOME={shlex.quote(str(self.ahome))}\n"
-                  f"export HOME ANOTHER_HOME\n: > {shlex.quote(str(self.root / 'shim-ran'))}\nexec {shlex.quote(real)} \"$@\"\n")
+                  f"export HOME ANOTHER_HOME\n{trust}: > {shlex.quote(str(self.root / 'shim-ran'))}\n"
+                  f"exec {shlex.quote(real)} \"$@\"\n")
         f = d / self.h
         f.write_text(script)
         f.chmod(0o755)
@@ -311,7 +415,7 @@ class Cell:
                 for addr in agent_addresses(p.stdout):
                     if not addr.startswith("matrix-sender@"):
                         return addr
-            time.sleep(2)
+            time.sleep(0.2)
         raise TimeoutError("harness did not join within the timeout")
 
     def join_sender(self):
@@ -347,7 +451,6 @@ class Cell:
         return mid
 
     def send_and_wait(self, recipient, timeout):
-        self.join_sender()
         self.recipient = recipient
         self.send(recipient)
         end = time.time() + timeout
@@ -368,12 +471,17 @@ class Cell:
         return judge(back.stdout if back.returncode == 0 else "", self.tag, self.recipient)
 
     def close(self):
+        failures = []
         for fn in reversed(self.cleanups):
             try:
-                fn()
-            except Exception:
-                pass
+                result = fn()
+                if isinstance(result, subprocess.CompletedProcess) and result.returncode:
+                    failures.append("terminal cleanup failed")
+            except Exception as e:
+                failures.append(str(e))
         shutil.rmtree(self.root, ignore_errors=True)
+        if failures:
+            raise RuntimeError(", ".join(failures))
 
 
 def in_cmux():
@@ -381,20 +489,24 @@ def in_cmux():
 
 
 def _kill(pid):
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
         try:
-            os.killpg(pid, sig)
-        except OSError:
-            pass
-        end = time.time() + 2
-        while time.time() < end:
-            try:
-                done, _ = os.waitpid(pid, os.WNOHANG)
-            except OSError:
-                return
-            if done:
-                return
-            time.sleep(0.1)
+            done, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if done:
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    os.waitpid(pid, 0)
 
 
 def _close(fd):
@@ -475,7 +587,10 @@ def judge(sender_inbox, token, recipient):
 def run_cell(name, args, base):
     h, t = name.split("/")
     c = Cell(h, t, args, base)
+    before = None
+    r = {}
     try:
+        before = config_checksums(c.harness_home)
         if not shutil.which(bin(h)):
             raise Skip(f"{h} is not installed")
         if t != "plain" and not shutil.which(bin(t)):
@@ -483,7 +598,9 @@ def run_cell(name, args, base):
         if t == "cmux" and not in_cmux():
             raise Skip("runner is not inside cmux; the cmux socket is cmuxOnly and is not changed")
         c.setup()
-        c.launch()
+        c.join_sender()
+        with defer_interrupts():
+            c.launch()
         recipient = c.find_recipient(args.timeout)
         if t == "herdr" and not (c.root / "shim-ran").exists():
             # macOS path_helper can reorder PATH and run a harness that bypasses the scrubbing shim
@@ -493,11 +610,27 @@ def run_cell(name, args, base):
     except Skip as e:
         r = {"status": "skip", "reason": str(e)}
     except Exception as e:
-        r = {"status": "fail", "reason": c.redact(f"{type(e).__name__}: {e}")[:400]}
+        r = {"status": "fail", "reason": f"{type(e).__name__}: {e}"[:400]}
     finally:
-        c.close()
-    if h == "claude" and r["status"] != "skip":
-        r["auth"] = "api-key"
+        with defer_interrupts():
+            cleanup_note = None
+            try:
+                c.close()
+            except Exception as e:
+                cleanup_note = f"cleanup failed: {e}"[:400]
+            if before is not None:
+                try:
+                    after = config_checksums(c.harness_home)
+                    changed = sorted(path for path in before.keys() | after.keys()
+                                     if path not in before or path not in after or before[path] != after[path])
+                    if changed:
+                        r = {"status": "fail", "reason": "user config changed: " + ", ".join(changed)}
+                except OSError as e:
+                    r = {"status": "fail", "reason": f"user config verification failed: {e}"[:400]}
+                if sys.exc_info()[0] is KeyboardInterrupt and r.get("status") == "fail":
+                    print(r["reason"], file=sys.stderr)
+            if cleanup_note:
+                r["note"] = cleanup_note
     if h == "codex" and r["status"] != "skip":
         r["notes"] = CODEX_NOTE
     return r
@@ -506,7 +639,6 @@ def run_cell(name, args, base):
 def run_wake(name, args, base):
     """Idle-wake case. STUB: always a skip until the resume driver is wired (see docs/RELEASING.md)."""
     h = name.split("/")[0]
-    c = None  # the stub makes no scratch cell, so it needs no credentials
     try:
         if not shutil.which(bin(h)):
             raise Skip(f"{h} is not installed")
@@ -518,10 +650,7 @@ def run_wake(name, args, base):
         return {"status": "skip", "reason": str(e)}
     except Exception as e:
         text = f"{type(e).__name__}: {e}"
-        return {"status": "fail", "reason": (c.redact(text) if c else text)[:400]}
-    finally:
-        if c:
-            c.close()
+        return {"status": "fail", "reason": text[:400]}
 
 
 def git_out(*a):
@@ -541,8 +670,6 @@ def main(argv=None):
     ap.add_argument("--cell", action="append", help="run only this cell (repeatable), e.g. claude/tmux")
     ap.add_argument("--allow-skip", action="append", default=[], metavar="CELL",
                     help="a skip in this cell does not fail the run (repeatable; 'harness/terminal')")
-    ap.add_argument("--anthropic-key-file", default="~/.config/anthropic/key", metavar="PATH",
-                    help="Anthropic API key for claude cells (never the subscription login)")
     ap.add_argument("--timeout", type=int, default=240, help="seconds to join and to be acknowledged")
     ap.add_argument("--out-dir", help="default: <repo>/release-gate")
     ap.add_argument("--version")
@@ -566,6 +693,13 @@ def main(argv=None):
     version = args.version or cargo_version(root)
     base = str(Path(tempfile.mkdtemp(prefix="another-matrix-")).resolve())
     results = {}
+    def interrupt(signum, _frame):
+        # Let cleanup finish if the caller sends a second signal while unwinding.
+        for sig in INTERRUPTS:
+            signal.signal(sig, signal.SIG_IGN)
+        raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    previous = {sig: signal.signal(sig, interrupt) for sig in INTERRUPTS}
     try:
         for name in cells:
             runner = run_wake if name.endswith("/wake") else run_cell
@@ -576,6 +710,8 @@ def main(argv=None):
             print(f"{name}: {results[name]['status']} ({results[name]['reason']})", flush=True)
     finally:
         shutil.rmtree(base, ignore_errors=True)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     tools = {t: version_of(t) or "" for t in ("another", "git", *HARNESSES, "herdr", "cmux", "tmux")}
     record = {
         "schema": 1, "kind": "live", "commit": sha, "version": version, "dirty_tree": dirty,
@@ -598,4 +734,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
