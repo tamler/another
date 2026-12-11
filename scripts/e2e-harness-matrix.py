@@ -309,7 +309,9 @@ class Cell:
         if not pane:
             raise RuntimeError("herdr did not report a pane id")
         # Everything after -- is native arguments for the harness: the prompt, after any flags
-        # harness_argv adds (codex --dangerously-bypass-hook-trust, agy -i).
+        # harness_argv adds: the approval flag in APPROVAL (claude --permission-mode bypassPermissions,
+        # codex --dangerously-bypass-approvals-and-sandbox, grok --always-approve, agy
+        # --dangerously-skip-permissions), plus codex --dangerously-bypass-hook-trust and agy -i.
         q = run([bin("herdr"), "agent", "start", f"m-{self.tag}", "--kind", self.h, "--pane", pane,
                  "--", *argv[1:]])
         if q.returncode != 0:
