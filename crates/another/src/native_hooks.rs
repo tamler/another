@@ -320,7 +320,7 @@ fn shell(tool: &str) -> bool {
 }
 
 /// Parse only standalone literal words. Do not hand shell syntax to a shell parser:
-/// quoting is supported for paths and mail bodies, while expansion is always refused.
+/// quoting is supported for paths and message bodies, while expansion is always refused.
 #[cfg(unix)]
 fn literal_shell_words(mut command: &str) -> Option<Vec<&str>> {
     let space = |c| matches!(c, ' ' | '\t');
@@ -357,7 +357,7 @@ fn literal_shell_words(mut command: &str) -> Option<Vec<&str>> {
 }
 
 #[cfg(unix)]
-fn direct_agent_cli(input: &HookInput, exe: &Path) -> bool {
+fn direct_agent_cli(input: &HookInput, env: &HookEnv) -> bool {
     let Some(tool_input) = input.tool_input.as_ref() else {
         return false;
     };
@@ -374,6 +374,7 @@ fn direct_agent_cli(input: &HookInput, exe: &Path) -> bool {
         return false;
     };
     let path = Path::new(program);
+    let exe = &env.exe;
     // A shell's startup can change PATH or define aliases and functions that the
     // hook cannot inspect. Require the actual executable path in the tool call.
     let exact = path.is_absolute()
@@ -383,8 +384,28 @@ fn direct_agent_cli(input: &HookInput, exe: &Path) -> bool {
             .is_ok_and(|path| exe.canonicalize().is_ok_and(|exe| path == exe));
     exact
         && crate::cli::Cli::try_parse_from(words).is_ok_and(|cli| {
-            !cli.unguarded_repair && !cli.dev_migrate && crate::agent_cli::handles(&cli.command)
+            !cli.unguarded_repair
+                && !cli.dev_migrate
+                && cli.home.as_ref().is_none_or(|home| {
+                    home.is_absolute()
+                        && (home == &env.another_home
+                            || home.canonicalize().is_ok_and(|home| {
+                                env.another_home
+                                    .canonicalize()
+                                    .is_ok_and(|active| home == active)
+                            }))
+                })
+                && crate::agent_cli::handles(&cli.command)
         })
+}
+
+fn tool_context(event: HookEvent, text: String) -> String {
+    let name = if event == HookEvent::PreEdit {
+        "PreToolUse"
+    } else {
+        "PostToolUse"
+    };
+    json!({"hookSpecificOutput":{"hookEventName":name,"additionalContext":text}}).to_string()
 }
 
 /// The harness's Stop event: block the stop once for new mail so the agent carries on
@@ -710,8 +731,10 @@ pub fn event(
         if shell(tool) {
             #[cfg(unix)]
             {
-                if direct_agent_cli(input, &env.exe) {
-                    return Ok(String::new());
+                if direct_agent_cli(input, env) {
+                    return Ok(reminder
+                        .map(|text| tool_context(event, text))
+                        .unwrap_or_default());
                 }
                 if input
                     .tool_input
@@ -833,8 +856,11 @@ pub fn event(
     Ok(match (client, reminder) {
         (Client::Cursor, _) if event == HookEvent::Prompt => json!({"continue":true}).to_string(),
         (Client::Cursor, Some(text)) => json!({"additional_context":text}).to_string(),
-        (_, Some(text)) if setup_event.is_some() => json!({"hookSpecificOutput":{"hookEventName":setup_event,"additionalContext":text}}).to_string(),
-        (_, Some(text)) if event.is_tool_event() => json!({"hookSpecificOutput":{"hookEventName":if event == HookEvent::PreEdit {"PreToolUse"} else {"PostToolUse"},"additionalContext":text}}).to_string(),
+        (_, Some(text)) if setup_event.is_some() => {
+            json!({"hookSpecificOutput":{"hookEventName":setup_event,"additionalContext":text}})
+                .to_string()
+        }
+        (_, Some(text)) if event.is_tool_event() => tool_context(event, text),
         (_, Some(text)) => text,
         _ => String::new(),
     })

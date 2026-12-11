@@ -836,7 +836,7 @@ fn codex_shell_admits_only_direct_another_agent_cli_calls() {
         f.event(
             Client::Codex,
             HookEvent::PreEdit,
-            json!({"session_id":"codex-mail", "tool_name":"exec_command",
+            json!({"session_id":"codex-messages", "tool_name":"exec_command",
                    "tool_input":{"command":command}}),
         )
     };
@@ -852,6 +852,18 @@ fn codex_shell_admits_only_direct_another_agent_cli_calls() {
         let out = call(&format!("{bin} {args}"));
         assert!(!out.contains("NO_CALL_CONTEXT"), "{args}: {out}");
     }
+    let home = f.env.another_home.display();
+    let out = call(&format!("{bin} --home '{home}' inbox"));
+    assert!(!out.contains("NO_CALL_CONTEXT"), "{out}");
+    f.now.fetch_add(121_000, Ordering::Relaxed);
+    let out = call(&format!("{bin} inbox"));
+    let context: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(context["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert!(context["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("You were inactive"));
+    assert!(call(&format!("{bin} inbox")).is_empty());
     for command in [
         "another inbox".to_string(),
         "another-evil inbox".to_string(),
@@ -865,17 +877,21 @@ fn codex_shell_admits_only_direct_another_agent_cli_calls() {
         format!("{bin} hold renew --agent codex"),
         format!("{bin} ack MESSAGE_ID --unguarded-repair"),
         format!("{bin} inbox --dev-migrate"),
+        format!("{bin} --home '{home}-other' inbox"),
     ] {
         let out = call(&command);
         assert!(out.contains("NO_CALL_CONTEXT"), "{command}: {out}");
     }
-    let out = f.event(
-        Client::Codex,
-        HookEvent::PreEdit,
-        json!({"session_id":"codex-mail", "tool_name":"exec_command",
-               "tool_input":{"command":"another inbox", "shell":"/untrusted/shell"}}),
-    );
-    assert!(out.contains("NO_CALL_CONTEXT"), "{out}");
+    for key in ["shell", "env", "environment"] {
+        let mut input = json!({"command":format!("{bin} inbox")});
+        input[key] = json!("/untrusted/shell");
+        let out = f.event(
+            Client::Codex,
+            HookEvent::PreEdit,
+            json!({"session_id":"codex-messages", "tool_name":"exec_command", "tool_input":input}),
+        );
+        assert!(out.contains("NO_CALL_CONTEXT"), "{key}: {out}");
+    }
     assert!(!f
         .store
         .right_leases()
@@ -894,7 +910,7 @@ fn codex_shell_admits_only_direct_another_agent_cli_calls() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let payload = json!({"session_id":"codex-mail", "tool_name":"exec_command",
+    let payload = json!({"session_id":"codex-messages", "tool_name":"exec_command",
                          "cwd":f.dir.path(), "tool_input":{"command":format!("{bin} inbox")}});
     write!(hook.stdin.take().unwrap(), "{payload}").unwrap();
     let out = hook.wait_with_output().unwrap();
@@ -910,7 +926,7 @@ fn codex_shell_admits_only_direct_another_agent_cli_calls() {
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("GROK_SESSION_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-        .env("CODEX_THREAD_ID", "codex-mail")
+        .env("CODEX_THREAD_ID", "codex-messages")
         .current_dir(f.dir.path())
         .output()
         .unwrap();

@@ -25,7 +25,7 @@ The first prompt gives the harness the absolute path to the installed Another ex
 
 ## What the runner does
 
-For each of 16 cells (claude, codex, grok, agy, each in herdr, cmux, tmux and plain) the runner locks the harness's dedicated Git project and makes a scratch `ANOTHER_HOME`. It generates only the selected harness's pack with `another hook install --client <name>` in an installer-only scratch home, then writes the current hook file into the project. It starts the harness interactively in that terminal, waits for the session to join, sends one message with a unique token from a second joined actor, and passes only if the session replies with the token before `--timeout` (default 240 seconds). Cleanup closes the session and removes its socket, hook file and scratch directories. The project stays in place for the next run.
+For each of 16 cells (claude, codex, grok, agy, each in herdr, cmux, tmux and plain), the runner locks the harness's dedicated project directory and deletes its contents before initializing a fresh Git project and scratch `ANOTHER_HOME`. Keep personal files outside these directories. The runner generates the selected harness's pack with `another hook install --client <name>` in an installer-only scratch home and writes the current hook file into the project. It starts the harness interactively, waits for the session to join, sends one message with a unique token from a second joined actor, and passes only if the session replies with the token before `--timeout` (default 240 seconds). Cleanup closes the session and removes its socket, scratch directories and project contents, including `.git`. The empty project directory stays in place for the next run.
 
 - herdr: `herdr workspace create` starts a scratch workspace, then `herdr agent start --kind <harness> -- <args>` forwards the startup flags and prompt as native harness arguments. The PATH shim clears inherited config and session variables and starts the harness with the caller's `HOME` and scratch `ANOTHER_HOME`. If the harness joins without the shim marker, the cell fails. macOS `path_helper` can reorder PATH.
 - tmux: a private `-L` socket, killed at the end.
@@ -34,7 +34,7 @@ For each of 16 cells (claude, codex, grok, agy, each in herdr, cmux, tmux and pl
 
 The idle-wake cases (`<harness>/wake`) are a stub today: the runner always records a skip for them without creating a scratch cell or needing credentials, whether or not the build has the headless resume wake, because the driver is not wired yet. A skip in a wake cell does not fail the run or block a release. Do not read a wake skip as a pass.
 
-Results are `pass`, `fail` or `skip` with a reason. The exit code is non-zero on any fail, and on any skip outside the wake cells unless you name it with `--allow-skip harness/terminal`. A record that allows skips cannot gate a release: `release_gate.py` needs all 16 cells to pass.
+Results are `pass`, `fail` or `skip` with a reason. Terminal cleanup problems appear in a separate note. The exit code is non-zero on any fail, and on any skip outside the wake cells unless you name it with `--allow-skip harness/terminal`. A record that allows skips cannot gate a release: `release_gate.py` needs all 16 cells to pass.
 
 ## Homes and logins
 
@@ -43,11 +43,11 @@ Log in to each harness before the run. Sessions can read your personal settings 
 | Harness | Project hooks and trust |
 |---|---|
 | Claude | `.claude/settings.json` supplies hooks. A session-only `--settings` file supplies the bypass-permissions confirmation setting. The stable project gets a persistent trust entry. |
-| Codex | `.codex/hooks.json` supplies hooks. Two `-c` overrides enable hooks and trust the dedicated project. `--dangerously-bypass-hook-trust` applies to the invocation, including personal hooks. |
+| Codex | `.codex/hooks.json` supplies hooks. Two `-c` overrides enable hooks and trust the dedicated project with an inline TOML table such as `projects={"/path/to/project"={trust_level="trusted"}}`. `--dangerously-bypass-hook-trust` applies to the invocation, including personal hooks. |
 | Grok | `.grok/hooks/another.json` supplies hooks. The launcher sets `GROK_FOLDER_TRUST=0` for the process in the scratch checkout. Grok's `--trust` would persist a grant. |
 | agy | `.agents/hooks.json` supplies hooks. Session-only `--settings` trusts the workspace. |
 
-Claude's interactive trust prompt reads `~/.claude.json`. The runner sets only the `hasTrustDialogAccepted` key for the dedicated Claude project and leaves the grant in place. It rereads and merges if the file changes while preparing the atomic replacement. Already trusted projects leave the file untouched. The runner adds no other user-level settings.
+The owner chose stable per-harness project paths and a persistent trust grant for the dedicated Claude project. Claude's interactive trust prompt reads `~/.claude.json`. The runner inserts or updates the project's `hasTrustDialogAccepted` entry and preserves the surrounding file bytes. It rereads the state immediately before the atomic rename and retries the edit if the state changed. An existing grant leaves the file and its modification time untouched.
 
 Before and after each interactive cell, the runner checksums `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.codex/hooks.json`, `~/.grok/config.toml`, `~/.grok/trusted_folders.toml`, Grok's user hook JSON files, and `~/.gemini/config/hooks.json`. A changed, added or removed file fails the cell.
 

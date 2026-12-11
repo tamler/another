@@ -177,6 +177,10 @@ elif cmd in ("inbox", "threads"):
 FAKE_TMUX = """#!/bin/sh
 [ "$1" = --version ] && { echo "usage: tmux [-2CDlNuVv]" >&2; exit 1; }
 [ "$1" = -V ] && { echo "tmux 3.4"; exit 0; }
+if [ "$3" = kill-server ] && [ -n "$FAKE_TMUX_CLEANUP_ERROR" ]; then
+    echo "$FAKE_TMUX_CLEANUP_ERROR" >&2
+    exit 1
+fi
 exit 0
 """
 
@@ -184,7 +188,7 @@ exit 0
 class Runner(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        b = Path(self.tmp.name)
+        b = Path(self.tmp.name).resolve()
         self.env = dict(os.environ, ANOTHER_MATRIX_LIVE="1", HOME=str(b))
         for name, body in (("another", FAKE_ANOTHER), ("claude", "#!/bin/sh\n[ \"$1\" = --version ] && { echo claude 1; exit 0; }\nsleep 30\n"),
                            ("tmux", FAKE_TMUX)):
@@ -292,6 +296,11 @@ class Runner(unittest.TestCase):
         before = matrix.config_checksums(home)
         for harness, (_, hook_path) in matrix.HOOK_PATHS.items():
             with self.subTest(harness=harness):
+                project = home / "another-matrix/projects" / harness
+                (project / ".git").mkdir(parents=True)
+                (project / ".git/stale").touch()
+                (project / "stale").touch()
+                (project / "outside").symlink_to(home)
                 seen = home / f"{harness}-seen"
                 fake = home / f"fake-{harness}"
                 fake.write_text(
@@ -303,7 +312,10 @@ class Runner(unittest.TestCase):
                     '[ -z "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN$CLAUDE_CODE_OAUTH_TOKEN'
                     '$CLAUDE_CODE_ENTRYPOINT$ANOTHER_CUSTOM$CMUX_CUSTOM$HERDR_CUSTOM" ] || exit 4\n'
                     f'test -f {hook_path} || exit 5\n'
-                    f'touch "{seen}"\n'
+                    '[ ! -e .git/stale ] && [ ! -e stale ] && [ ! -L outside ] || exit 7\n'
+                    + ('case " $* " in *" --dangerously-bypass-hook-trust "*) ;; *) exit 8;; esac\n'
+                       if harness == "codex" else "")
+                    + f'touch "{seen}"\n'
                     'exec sleep 30\n')
                 fake.chmod(0o755)
                 self.env.update({f"ANOTHER_MATRIX_BIN_{harness.upper()}": str(fake)})
@@ -315,6 +327,9 @@ class Runner(unittest.TestCase):
                 self.assertEqual(code, 0, rec)
                 self.assertTrue(seen.is_file())
                 self.assertEqual(matrix.config_checksums(home), before)
+                self.assertEqual(list(project.iterdir()), [])
+                if harness == "codex":
+                    self.assertIn("--dangerously-bypass-hook-trust", rec["cells"]["codex/plain"]["notes"])
 
     def test_config_checksum_detects_edit_and_new_hook(self):
         home = Path(self.env["HOME"])
@@ -331,8 +346,83 @@ class Runner(unittest.TestCase):
         self.env["ANOTHER_MATRIX_BIN_CODEX"] = str(fake)
         code, rec = self.go("--cell", "codex/plain", FAKE_REPLY="1", FAKE_LIST_DELAY="1")
         self.assertEqual(code, 1)
-        self.assertEqual(rec["cells"]["codex/plain"], {
-            "status": "fail", "reason": "user config changed: .codex/config.toml, .grok/hooks/new.json"})
+        cell = rec["cells"]["codex/plain"]
+        self.assertEqual(cell["status"], "fail")
+        self.assertEqual(cell["reason"], "user config changed: .codex/config.toml, .grok/hooks/new.json")
+
+    def test_agy_keychain_workspace_hooks(self):
+        home = Path(self.env["HOME"])
+        installed, workspace = matrix.HOOK_PATHS["agy"]
+        live = home / installed
+        live.parent.mkdir(parents=True)
+        original = b'{ "hooks": { "Stop": [] } }\r\n'
+        live.write_bytes(original)
+        seen = home / "agy-hook-bytes"
+        fake = home / "fake-keychain-agy"
+        fake.write_text(
+            '#!/bin/sh\n'
+            '[ "$1" = --version ] && exit 0\n'
+            '[ "$HOME" = "$MATRIX_TEST_HOME" ] || exit 2\n'
+            'case "$ANOTHER_HOME" in */matrix-*/another) ;; *) exit 3;; esac\n'
+            f'cat {workspace} > "{seen}" || exit 5\n'
+            '[ "$1" = --check-env ] && exit 0\n'
+            'exec sleep 30\n')
+        fake.chmod(0o755)
+        self.env.update(ANOTHER_MATRIX_BIN_AGY=str(fake), MATRIX_TEST_HOME=str(home))
+        previous = None
+        for reply, expected in (("1", 0), ("0", 1)):
+            seen.unlink(missing_ok=True)
+            code, _ = self.go("--cell", "agy/plain", FAKE_REPLY=reply, FAKE_LIST_DELAY="1")
+            self.assertEqual(code, expected)
+            current = seen.read_bytes()
+            self.assertTrue(current)
+            if previous is not None:
+                self.assertEqual(current, previous)
+            previous = current
+            self.assertEqual(live.read_bytes(), original)
+
+        with patch.dict(os.environ, self.env):
+            cell = matrix.Cell("agy", "herdr", None, self.tmp.name)
+            try:
+                cell.setup()
+                for argv in (cell.wrapped([str(fake), "--check-env"]),
+                             [str(cell.shim() / "agy"), "--check-env"]):
+                    seen.unlink(missing_ok=True)
+                    subprocess.run(argv, cwd=cell.proj, env=cell.env, check=True, timeout=5)
+                    self.assertEqual(seen.read_bytes(), previous)
+                    self.assertEqual(live.read_bytes(), original)
+            finally:
+                cell.close()
+
+        seen.unlink()
+        with subprocess.Popen([sys.executable, matrix.__file__, "--cell", "agy/plain", "--out-dir", self.out],
+                              env=dict(self.env, FAKE_REPLY="0", TMPDIR=str(home)),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as runner:
+            try:
+                end = time.monotonic() + 10
+                while not seen.exists() and runner.poll() is None and time.monotonic() < end:
+                    time.sleep(0.05)
+                self.assertTrue(seen.is_file())
+            finally:
+                if runner.poll() is None:
+                    runner.send_signal(signal.SIGINT)
+                self.assertEqual(runner.wait(timeout=15), 130)
+        self.assertEqual(live.read_bytes(), original)
+        self.assertEqual(list(home.glob("another-matrix-*")), [])
+
+    def test_tmux_cleanup_preserves_cell_result(self):
+        for reply, error in (("1", "no server running on matrix socket"),
+                             ("1", "transport error"), ("0", "transport error")):
+            with self.subTest(reply=reply, error=error):
+                code, rec = self.go("--cell", "claude/tmux", FAKE_REPLY=reply, FAKE_TMUX_CLEANUP_ERROR=error)
+                cell = rec["cells"]["claude/tmux"]
+                self.assertEqual(code, 0 if reply == "1" else 1, cell)
+                self.assertEqual(cell["status"], "pass" if reply == "1" else "fail")
+                self.assertNotIn("cleanup", cell["reason"])
+                if error == "transport error":
+                    self.assertIn("cleanup failed", cell["note"])
+                else:
+                    self.assertNotIn("note", cell)
 
     def test_claude_trust_preserves_state_on_pass_failure_and_signal(self):
         home = Path(self.env["HOME"])
@@ -413,6 +503,34 @@ class Runner(unittest.TestCase):
             replace.assert_not_called()
         self.assertEqual(path.read_bytes(), original)
 
+    def test_claude_trust_changes_only_target_bytes(self):
+        path = Path(self.env["HOME"]) / ".claude.json"
+        project = Path("/a.project/é")
+        for indent, newline, trailing, old in (
+            (b"\t", b"\r\n", b"\r\n", b""),
+            (b"    ", b"\n", b"", b"false"),
+        ):
+            with self.subTest(indent=indent, newline=newline):
+                prefix = (
+                    b"{" + newline + indent + br'"escaped\/path" : "\u00e9",' + newline
+                    + indent + b'"projects": {' + newline + indent * 2
+                    + json.dumps(str(project), ensure_ascii=False).encode() + b" : {" + newline
+                    + indent * 3 + '"history": "漢字"'.encode()
+                )
+                suffix = (newline + indent * 2 + b"}" + newline + indent + b"}," + newline
+                          + indent + b'"number" : 1.000e+00' + newline + b"}" + trailing)
+                member = b"," + newline + indent * 3 + b'"hasTrustDialogAccepted": '
+                if old:
+                    prefix += member
+                    member = b""
+                path.write_bytes(prefix + old + suffix)
+                matrix.update_claude_trust(path, project)
+                self.assertEqual(path.read_bytes(), prefix + member + b"true" + suffix)
+                mtime = path.stat().st_mtime_ns
+                matrix.update_claude_trust(path, project)
+                self.assertEqual(path.read_bytes(), prefix + member + b"true" + suffix)
+                self.assertEqual(path.stat().st_mtime_ns, mtime)
+
     def test_claude_trust_leaves_malformed_state_untouched(self):
         home = Path(self.env["HOME"])
         path = home / ".claude.json"
@@ -444,7 +562,7 @@ class Runner(unittest.TestCase):
         code, rec = self.go("--cell", "claude/herdr", FAKE_REPLY="1")
         self.assertEqual(rec["cells"]["claude/herdr"]["status"], "pass", rec)
         lines = [l for l in self.log.read_text().splitlines() if not l.startswith("HOOKINSTALL")]
-        self.assertTrue(all(l.startswith(f"HOME={self.tmp.name} ") for l in lines), lines)
+        self.assertTrue(all(l.startswith(f'HOME={self.env["HOME"]} ') for l in lines), lines)
         self.assertTrue(any("workspace create" in l and "--env HOME=" in l and "/home" in l for l in lines))
         self.assertTrue(any("agent start" in l and "--kind claude" in l and " -- --permission-mode bypassPermissions --settings " in l for l in lines), lines)
         self.assertFalse(any("agent start" in l and " env " in l for l in lines))
@@ -462,8 +580,9 @@ class Runner(unittest.TestCase):
     def test_prompt_has_no_token(self):
         self.assertNotIn("{token}", matrix.PROMPT)
         c = matrix.Cell("claude", "plain", None, self.tmp.name)
-        self.assertNotIn(c.tag, " ".join(c.harness_argv()))
-        c.close()
+        self.addCleanup(c.close)
+        with patch.dict(os.environ, self.env):
+            self.assertNotIn(c.tag, " ".join(c.harness_argv()))
 
     def test_v011_fallback_pass(self):
         code, rec = self.go("--cell", "claude/plain", FAKE_REPLY="1", FAKE_V011="1")
@@ -479,15 +598,18 @@ class Runner(unittest.TestCase):
             c = matrix.Cell("grok", "tmux", None, self.tmp.name)
             try:
                 dump = ["sh", "-c", 'env']
-                env = dict(self.env, CMUX_UNEXPECTED="x", HERDR_UNEXPECTED="x",
-                           ANOTHER_UNEXPECTED="x", CLAUDE_CODE_ENTRYPOINT="x", CODEX_HOME="/live")
-                p = subprocess.run(c.wrapped(dump), env=env, capture_output=True, text=True, check=True)
-                self.assertIn(f"HOME={self.tmp.name}\n", p.stdout)
-                self.assertIn(f"ANOTHER_HOME={c.ahome}\n", p.stdout)
-                self.assertIn("GROK_FOLDER_TRUST=0\n", p.stdout)
-                for name in ("CMUX_UNEXPECTED", "HERDR_UNEXPECTED", "ANOTHER_UNEXPECTED",
-                             "CLAUDE_CODE_ENTRYPOINT", "CODEX_HOME"):
-                    self.assertNotIn(f"{name}=", p.stdout)
+                scrubbed = ("CMUX_UNEXPECTED", "HERDR_UNEXPECTED", "ANOTHER_UNEXPECTED",
+                            "CLAUDE_CODE_ENTRYPOINT", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+                            "XDG_CONFIG_HOME", "TMUX", "ANTHROPIC_API_KEY",
+                            "ANTHROPIC_BASE_URL", "ANTIGRAVITY_CONVERSATION_ID")
+                env = dict(self.env, **dict.fromkeys(scrubbed, "x"))
+                for argv in (c.wrapped(dump), [str(c.shim("sh") / "grok"), *dump[1:]]):
+                    p = subprocess.run(argv, env=env, capture_output=True, text=True, check=True)
+                    self.assertIn(f'HOME={self.env["HOME"]}\n', p.stdout)
+                    self.assertIn(f"ANOTHER_HOME={c.ahome}\n", p.stdout)
+                    self.assertIn("GROK_FOLDER_TRUST=0\n", p.stdout)
+                    for name in scrubbed:
+                        self.assertNotIn(f"{name}=", p.stdout)
             finally:
                 c.close()
 
@@ -528,9 +650,10 @@ class Runner(unittest.TestCase):
     def test_harness_argv_carries_approval_flags(self):
         for h in matrix.HARNESSES:
             c = matrix.Cell.__new__(matrix.Cell); c.h = h
-            c.proj = Path(self.tmp.name) / "project"
+            c.proj = Path(self.env["HOME"]) / "project.with.dot"
             c.root = Path(self.tmp.name) / "cell"
-            argv = c.harness_argv()
+            with patch.dict(os.environ, self.env):
+                argv = c.harness_argv()
             if h == "agy":
                 self.assertEqual(json.loads(argv[argv.index("--settings") + 1]),
                                  {"trustedWorkspaces": [str(c.proj)]})
@@ -538,7 +661,8 @@ class Runner(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--settings") + 1], str(c.root / "claude-settings.json"))
             if h == "codex":
                 self.assertIn("features.hooks=true", argv)
-                self.assertIn(f'projects."{c.proj}".trust_level="trusted"', argv)
+                self.assertIn(["-c", f'projects={{"{c.proj}"={{trust_level="trusted"}}}}'],
+                              [argv[i:i+2] for i in range(len(argv) - 1)])
             self.assertTrue(set(matrix.APPROVAL[h]) <= set(argv), argv)
             self.assertIn("exact absolute executable path", argv[-1])
             self.assertNotIn("{another}", argv[-1])

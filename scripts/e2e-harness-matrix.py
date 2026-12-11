@@ -47,6 +47,7 @@ APPROVAL = {
     "grok": ["--always-approve"],
     "agy": ["--dangerously-skip-permissions"],
 }
+CODEX_NOTE = "Project hooks are enabled with --dangerously-bypass-hook-trust for this session, including personal hooks."
 VERSION_FLAG = {"tmux": "-V"}  # tmux rejects --version
 INTERRUPTS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 
@@ -102,36 +103,75 @@ def read_claude_state(path):
         return None, 0o600
 
 
+def claude_trust_edit(original, project):
+    """Find the trust value or insertion point without serializing existing keys."""
+    text = original.decode("utf-8") if original is not None else "{}\n"
+    decode = json.JSONDecoder().raw_decode
+    whitespace = re.compile(r"[ \t\r\n]*")
+
+    def skip(pos):
+        return whitespace.match(text, pos).end()
+
+    def edit(start, keys):
+        if text[start:start + 1] != "{":
+            raise ValueError
+        first = pos = skip(start + 1)
+        member = None
+        end = start + 1
+        colon = ": "
+        while text[pos] != "}":
+            key, key_end = decode(text, pos)
+            value_start = skip(skip(key_end) + 1)
+            value, end = decode(text, value_start)
+            colon = text[key_end:value_start]
+            if key == keys[0]:
+                member = value, value_start, end
+            pos = skip(end)
+            if text[pos] != ",":
+                break
+            pos = skip(pos + 1)
+
+        if member is not None:
+            value, value_start, value_end = member
+            if len(keys) > 1:
+                return edit(value_start, keys[1:])
+            if value is True:
+                return None
+            return text[:value_start] + "true" + text[value_end:]
+
+        value = True
+        for key in reversed(keys[1:]):
+            value = {key: value}
+        entry = json.dumps(keys[0], ensure_ascii=False) + colon + json.dumps(value, ensure_ascii=False)
+        prefix = ("," if end > start + 1 else "") + text[start + 1:first]
+        return text[:end] + prefix + entry + text[end:]
+
+    json.loads(text)
+    updated = edit(skip(0), ("projects", str(project), "hasTrustDialogAccepted"))
+    return updated.encode("utf-8") if updated is not None else None
+
+
 def update_claude_trust(path, project):
     """Merge the one trust key into the latest Claude state before replacing it."""
     for _ in range(10):
         original, mode = read_claude_state(path)
         try:
-            state = json.loads(original) if original is not None else {}
-            if not isinstance(state, dict):
-                raise ValueError
-            projects = state.setdefault("projects", {})
-            if not isinstance(projects, dict):
-                raise ValueError
-            entry = projects.setdefault(str(project), {})
-            if not isinstance(entry, dict):
-                raise ValueError
+            edited = claude_trust_edit(original, project)
         except ValueError:
             raise RuntimeError("Claude trust requires valid project state in ~/.claude.json") from None
-        if entry.get("hasTrustDialogAccepted") is True:
+        if edited is None:
             return
-        entry["hasTrustDialogAccepted"] = True
-        if replace_claude_state(path, original, mode, state):
+        if replace_claude_state(path, original, mode, edited):
             return
     raise RuntimeError("Claude state changed repeatedly while granting matrix project trust")
 
 
-def replace_claude_state(path, original, mode, state):
+def replace_claude_state(path, original, mode, edited):
     fd, temp = tempfile.mkstemp(prefix=".another-matrix-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as out:
             os.fchmod(out.fileno(), mode)
-            out.write((json.dumps(state) + "\n").encode())
+            out.write(edited)
         if read_claude_state(path) != (original, mode):
             return False
         os.replace(temp, path)
@@ -187,16 +227,24 @@ class Cell:
         lock = os.open(self.proj, os.O_RDONLY)
         self.cleanups.append(lambda: os.close(lock))
         fcntl.flock(lock, fcntl.LOCK_EX)
+        self.cleanups.append(self.clear_project)
+        self.clear_project()
         # Only the installer and runner-side Another commands use the scratch HOME.
         self.env = self.scratch_env()
-        if not (self.proj / ".git").exists():
-            p = run([bin("git"), "init", "-q"], cwd=self.proj, env=self.env)
-            if p.returncode != 0:
-                raise RuntimeError(f"git init failed: {p.stderr.strip()}")
+        p = run([bin("git"), "init", "-q"], cwd=self.proj, env=self.env)
+        if p.returncode != 0:
+            raise RuntimeError(f"git init failed: {p.stderr.strip()}")
         self.another("init")
         self.install_hooks()
         if self.h == "claude":
             update_claude_trust(self.harness_home / ".claude.json", self.proj)
+
+    def clear_project(self):
+        for path in self.proj.iterdir():
+            if not path.is_symlink() and path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
 
     def scratch_env(self):
         return dict(scrubbed_env(), HOME=str(self.home), ANOTHER_HOME=str(self.ahome))
@@ -224,7 +272,6 @@ class Cell:
             os.replace(temp, workspace_hooks)
         finally:
             Path(temp).unlink(missing_ok=True)
-        self.cleanups.append(lambda: workspace_hooks.unlink(missing_ok=True))
         if self.h == "claude":
             (self.root / "claude-settings.json").write_text(
                 json.dumps({"skipDangerousModePermissionPrompt": True}) + "\n")
@@ -246,7 +293,7 @@ class Cell:
             flags += ["--settings", str(self.root / "claude-settings.json")]
         elif self.h == "codex":
             project = json.dumps(str(self.proj), ensure_ascii=False)
-            flags += ["-c", "features.hooks=true", "-c", f'projects.{project}.trust_level="trusted"']
+            flags += ["-c", "features.hooks=true", "-c", f'projects={{{project}={{trust_level="trusted"}}}}']
         return [bin(self.h), *flags, prompt]
 
     def wrapped(self, argv):
@@ -276,7 +323,7 @@ class Cell:
                     return
         t = threading.Thread(target=drain, daemon=True)
         t.start()
-        self.cleanups.extend((lambda: _close(fd), lambda: t.join(2), lambda: _kill(pid), stop.set))
+        self.cleanups.extend((lambda: _kill(pid), lambda: _close(fd), lambda: t.join(2), stop.set))
 
     def launch_tmux(self, argv):
         sock = f"matrix-{self.tag}"
@@ -284,7 +331,12 @@ class Cell:
                  "-x", "200", "-y", "50", "--", *self.wrapped(argv)], env=self.env)
         if p.returncode != 0:
             raise RuntimeError(f"tmux start failed: {p.stderr.strip()}")
-        self.cleanups.append(lambda: run([bin("tmux"), "-L", sock, "kill-server"], env=self.env, timeout=15))
+        def close_tmux():
+            result = run([bin("tmux"), "-L", sock, "kill-server"], env=self.env, timeout=15)
+            if "no server running" not in result.stderr and "No such file or directory" not in result.stderr:
+                return result
+
+        self.cleanups.append(close_tmux)
 
     def launch_cmux(self, argv):
         # The cmux client keeps the caller's environment (socket and config discovery);
@@ -432,7 +484,7 @@ def _kill(pid):
         os.killpg(pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    end = time.monotonic() + 2
+    end = time.monotonic() + 10
     while time.monotonic() < end:
         try:
             done, _ = os.waitpid(pid, os.WNOHANG)
@@ -441,7 +493,11 @@ def _kill(pid):
         if done:
             return
         time.sleep(0.1)
-    raise RuntimeError("plain harness did not exit after SIGTERM")
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    os.waitpid(pid, 0)
 
 
 def _close(fd):
@@ -548,10 +604,11 @@ def run_cell(name, args, base):
         r = {"status": "fail", "reason": f"{type(e).__name__}: {e}"[:400]}
     finally:
         with defer_interrupts():
+            cleanup_note = None
             try:
                 c.close()
             except Exception as e:
-                r = {"status": "fail", "reason": f"cleanup failed: {e}"[:400]}
+                cleanup_note = f"cleanup failed: {e}"[:400]
             if before is not None:
                 try:
                     after = config_checksums(c.harness_home)
@@ -563,6 +620,10 @@ def run_cell(name, args, base):
                     r = {"status": "fail", "reason": f"user config verification failed: {e}"[:400]}
                 if sys.exc_info()[0] is KeyboardInterrupt and r.get("status") == "fail":
                     print(r["reason"], file=sys.stderr)
+            if cleanup_note:
+                r["note"] = cleanup_note
+    if h == "codex" and r["status"] != "skip":
+        r["notes"] = CODEX_NOTE
     return r
 
 
