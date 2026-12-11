@@ -399,6 +399,12 @@ fn an_actor_cannot_adopt_a_lapsed_server_with_a_closed_port() {
     let Error::Conflict(message) = err else {
         panic!("expected a conflict, got {err}");
     };
+    #[cfg(not(windows))]
+    assert_eq!(
+        message,
+        "the server is not running; start a new one and register it"
+    );
+    #[cfg(windows)]
     assert!(
         matches!(
             message.as_str(),

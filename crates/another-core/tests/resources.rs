@@ -131,6 +131,9 @@ fn lapsed_local_server_follows_the_listening_port() {
     );
     drop(listener);
     let closed = list();
+    #[cfg(not(windows))]
+    assert_eq!(closed[0].liveness, Some(ResourceLiveness::Dead));
+    #[cfg(windows)]
     assert!(
         matches!(
             closed[0].liveness,

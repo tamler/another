@@ -58,6 +58,10 @@ different questions.
 - `unknown` means the check could not establish liveness, including when the
   only PID is unverified, there is no location, or the listing runs out of probe time.
 
+On Windows, a closed loopback port can take longer than the 100 ms TCP probe
+to refuse the connection. If the probe times out, the result is `unknown`
+and adoption is still refused.
+
 JSON and MCP `resource_find` use the same values. The field is null when the
 check does not apply. Foreign resources continue to use `reachable`. Listings
 check at most eight probeable resources across local and foreign records, with
