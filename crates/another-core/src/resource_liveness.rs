@@ -6,43 +6,70 @@ use crate::{Resource, ResourceLiveness};
 
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 
+pub(crate) fn can_probe(resource: &Resource) -> bool {
+    recorded_pid(resource).is_some() || local_addr(resource).is_some()
+}
+
+fn recorded_pid(resource: &Resource) -> Option<u32> {
+    resource.pid.filter(|_| !resource.pid_unverified)
+}
+
 pub(crate) fn probe(resource: &Resource, deadline: Instant) -> ResourceLiveness {
     let mut verdict = ResourceLiveness::Unknown;
-    if let Some(pid) = resource.pid.filter(|_| !resource.pid_unverified) {
+    if let Some(pid) = recorded_pid(resource) {
         match process_running(pid) {
             Some(true) => return ResourceLiveness::Alive,
             Some(false) => verdict = ResourceLiveness::Dead,
             None => {}
         }
     }
-    let Some(addr) = local_addr(resource) else {
+    let Some((primary, fallback)) = local_addr(resource) else {
         return verdict;
     };
-    let timeout = deadline
-        .saturating_duration_since(Instant::now())
-        .min(PROBE_TIMEOUT);
-    if timeout.is_zero() {
-        return ResourceLiveness::Unknown;
+    let deadline = deadline.min(Instant::now() + PROBE_TIMEOUT);
+    let mut refused = false;
+    let mut uncertain = false;
+    for addr in [Some(primary), fallback].into_iter().flatten() {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return ResourceLiveness::Unknown;
+        }
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(_) => return ResourceLiveness::Alive,
+            Err(err) => match err.kind() {
+                ErrorKind::ConnectionRefused => refused = true,
+                // A disabled loopback address family cannot have a listener.
+                ErrorKind::AddrNotAvailable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::Unsupported => {}
+                _ => uncertain = true,
+            },
+        }
     }
-    match TcpStream::connect_timeout(&addr, timeout) {
-        Ok(_) => ResourceLiveness::Alive,
-        Err(err) if err.kind() == ErrorKind::ConnectionRefused => ResourceLiveness::Dead,
-        Err(_) => ResourceLiveness::Unknown,
+    if refused && !uncertain {
+        ResourceLiveness::Dead
+    } else {
+        ResourceLiveness::Unknown
     }
 }
 
-fn local_addr(resource: &Resource) -> Option<SocketAddr> {
-    let endpoint = resource.endpoint.as_deref().unwrap_or("127.0.0.1");
-    let mut addr = crate::federation::resource_socket_addr(endpoint, resource.port, true)?;
-    if let Some(port) = resource.port {
-        addr.set_port(port);
+fn local_addr(resource: &Resource) -> Option<(SocketAddr, Option<SocketAddr>)> {
+    let endpoint = resource.endpoint.as_deref().unwrap_or("localhost");
+    let (host, parsed_port) = crate::federation::resource_host_port(endpoint, resource.port);
+    let port = resource.port.or(parsed_port).filter(|&port| port != 0)?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some((
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+            Some(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port)),
+        ));
     }
-    addr.set_ip(match addr.ip() {
+    let ip = match host.parse::<IpAddr>().ok()? {
         IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
         IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
         ip => ip,
-    });
-    (addr.port() != 0).then_some(addr)
+    };
+    ip.is_loopback()
+        .then_some((SocketAddr::new(ip, port), None))
 }
 
 #[cfg(target_os = "linux")]
@@ -117,4 +144,49 @@ fn process_running(pid: u32) -> Option<bool> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn process_running(_pid: u32) -> Option<bool> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LeaseMode, ResourceKind};
+
+    #[test]
+    fn local_tcp_probe_has_no_target_for_non_loopback_endpoints() {
+        let mut resource = Resource {
+            resource_id: String::new(),
+            node_id: String::new(),
+            kind: ResourceKind::DevServer,
+            name: String::new(),
+            endpoint: None,
+            port: Some(8080),
+            pid: None,
+            pid_unverified: false,
+            project: None,
+            purpose: None,
+            mode: LeaseMode::Shared,
+            owner: None,
+            leases: Vec::new(),
+            refcount: 0,
+            status: "lapsed".into(),
+            lapsed_since: None,
+            metadata: serde_json::Value::Null,
+            created_at: String::new(),
+            node: None,
+            reachable: None,
+            liveness: None,
+        };
+        for endpoint in [
+            "http://192.0.2.1:8080",
+            "http://[2001:db8::1]:8080",
+            "http://[::ffff:192.0.2.1]:8080",
+            "http://server.example:8080",
+        ] {
+            resource.endpoint = Some(endpoint.into());
+            assert!(
+                local_addr(&resource).is_none(),
+                "probe target for {endpoint}"
+            );
+        }
+    }
 }

@@ -1060,39 +1060,37 @@ pub(crate) fn reachable_with_timeout(
     timeout: std::time::Duration,
 ) -> bool {
     endpoint
-        .and_then(|endpoint| resource_socket_addr(endpoint, port, false))
+        .and_then(|endpoint| resource_socket_addr(endpoint, port))
         .is_some_and(|addr| std::net::TcpStream::connect_timeout(&addr, timeout).is_ok())
 }
 
 pub(crate) fn resource_socket_addr(
     endpoint: &str,
     port: Option<u16>,
-    local: bool,
 ) -> Option<std::net::SocketAddr> {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    let (host, port) = resource_host_port(endpoint, port);
+    Some(std::net::SocketAddr::new(host.parse().ok()?, port?))
+}
+
+pub(crate) fn resource_host_port(endpoint: &str, port: Option<u16>) -> (&str, Option<u16>) {
     let host = endpoint
         .split_once("://")
         .map_or(endpoint, |(_, rest)| rest);
     let host = host.split('/').next().unwrap_or_default();
-    let (host, port) = match host {
+    match host {
         h if h.starts_with('[') => {
             let (addr, rest) = h.split_once(']').unwrap_or((h, ""));
             let p = rest.trim_start_matches(':').parse().ok().or(port);
             (addr.trim_start_matches('['), p)
         }
+        h if h.parse::<std::net::IpAddr>().is_ok() => (h, port),
         h => match h.rsplit_once(':') {
             Some((host, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
                 (host, p.parse().ok().or(port))
             }
             _ => (h, port),
         },
-    };
-    let ip = if local && host.eq_ignore_ascii_case("localhost") {
-        Ipv4Addr::LOCALHOST.into()
-    } else {
-        host.parse::<IpAddr>().ok()?
-    };
-    Some(SocketAddr::new(ip, port?))
+    }
 }
 
 fn verify_wire(conn: &Connection, ev: &WireEvent) -> Result<()> {

@@ -175,8 +175,16 @@ fn reap_requires_lapse_grace_and_confirmation() {
     assert!(!refused.status.success());
     assert!(child.try_wait().unwrap().is_none(), "still running");
 
-    json(home, &["release", &id, "--agent", "alice"]);
-    // Lapsed but inside the grace period: blocked.
+    let db = rusqlite::Connection::open(home.join(another_core::DB_FILE)).unwrap();
+    let set_expiry = |age_seconds: i64| {
+        db.execute(
+            "UPDATE resource_leases SET expires_at = ?1 WHERE resource_id = ?2",
+            rusqlite::params![another_core::now_ms() - age_seconds * 1000, id],
+        )
+        .unwrap();
+    };
+    set_expiry(1);
+    // Lapsed but inside the grace period: blocked without sweeping the lease.
     let plan = json(home, &["reap", &id]);
     assert_eq!(plan["eligible"], false);
     assert!(plan["blockers"]
@@ -185,8 +193,9 @@ fn reap_requires_lapse_grace_and_confirmation() {
         .iter()
         .any(|b| b.as_str().unwrap().contains("grace period is 600s")));
 
-    // Eligible, but without --confirm nothing happens.
-    let plan = json(home, &["reap", &id, "--grace", "0"]);
+    // Move the unswept lease past grace. The plan still leaves it untouched.
+    set_expiry(601);
+    let plan = json(home, &["reap", &id]);
     assert_eq!(plan["eligible"], true, "{plan}");
     assert_eq!(plan["executed"], false);
     #[cfg(not(windows))]
@@ -201,7 +210,16 @@ fn reap_requires_lapse_grace_and_confirmation() {
     );
     assert!(child.try_wait().unwrap().is_none(), "plan must not signal");
 
-    let done = json(home, &["reap", &id, "--grace", "0", "--confirm"]);
+    assert_eq!(
+        db.query_row(
+            "SELECT lapsed_at FROM resources WHERE resource_id = ?1",
+            [&id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .unwrap(),
+        None
+    );
+    let done = json(home, &["reap", &id, "--confirm"]);
     assert_eq!(done["executed"], true);
     let status = child.wait().unwrap();
     assert!(!status.success(), "confirmed stop must terminate the child");
@@ -500,6 +518,35 @@ fn scan_finds_unregistered_listeners() {
     );
     assert!(!ours(&json(home, &["orphans"])));
     drop(listener);
+}
+
+#[test]
+fn orphan_age_is_zero_when_the_clock_moves_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    setup(home);
+    let reg = json(
+        home,
+        &[
+            "resource",
+            "register",
+            "long_job",
+            "clock-test",
+            "--agent",
+            "alice",
+        ],
+    );
+    let id = reg["resource"]["resource_id"].as_str().unwrap();
+    json(home, &["release", id, "--agent", "alice"]);
+    rusqlite::Connection::open(home.join(another_core::DB_FILE))
+        .unwrap()
+        .execute(
+            "UPDATE resources SET lapsed_at = ?1 WHERE resource_id = ?2",
+            rusqlite::params![another_core::now_ms() + 60_000, id],
+        )
+        .unwrap();
+    let orphans = json(home, &["orphans", "--no-scan"]);
+    assert_eq!(orphans["orphans"][0]["age_seconds"], 0);
 }
 
 /// Orphans and the reap plan account for the lease deadline before the next sweep.

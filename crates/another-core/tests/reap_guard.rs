@@ -1,9 +1,14 @@
 use another_core::*;
 
 fn setup() -> (Store, ResourceRef, String) {
-    let store = Store::open_in_memory(Clock::System)
-        .unwrap()
-        .unguarded_repair();
+    let (store, id) = register(Clock::System);
+    let target = ResourceRef::Id(id.clone());
+    store.release_resource("alice", &target, false).unwrap();
+    (store, target, id)
+}
+
+fn register(clock: Clock) -> (Store, String) {
+    let store = Store::open_in_memory(clock).unwrap().unguarded_repair();
     for name in ["alice", "bob"] {
         store
             .register_agent(RegisterAgent {
@@ -30,10 +35,41 @@ fn setup() -> (Store, ResourceRef, String) {
             metadata: None,
         })
         .unwrap();
-    let id = outcome.resource.resource_id;
-    let target = ResourceRef::Id(id.clone());
-    store.release_resource("alice", &target, false).unwrap();
-    (store, target, id)
+    (store, outcome.resource.resource_id)
+}
+
+#[test]
+fn expired_unswept_resource_can_be_reaped_or_recorded() {
+    use std::sync::atomic::Ordering;
+
+    for guarded in [true, false] {
+        let start = 1_800_000_000_000;
+        let (clock, time) = Clock::manual(start);
+        let (store, id) = register(clock);
+        let pid = std::process::id();
+        time.store(
+            start + (DEFAULT_LEASE_TTL_SECONDS + 601) * 1000,
+            Ordering::SeqCst,
+        );
+        assert_eq!(
+            store.resource(&ResourceRef::Id(id.clone())).unwrap().status,
+            "lapsed"
+        );
+        assert!(store.lapsed_for_ms(&id).unwrap().is_none());
+        if guarded {
+            assert!(store
+                .guarded_reap(Some(&id), pid, 600, "test", || Ok(true))
+                .unwrap());
+        } else {
+            store
+                .record_reap("human", Some(&id), Some(pid), "test")
+                .unwrap();
+        }
+        assert_eq!(
+            store.resource(&ResourceRef::Id(id)).unwrap().status,
+            "released"
+        );
+    }
 }
 
 #[test]

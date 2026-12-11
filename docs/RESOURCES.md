@@ -60,9 +60,11 @@ different questions.
 
 JSON and MCP `resource_find` use the same values. The field is null when the
 check does not apply. Foreign resources continue to use `reachable`. Listings
-check at most eight resources across local and foreign records, with a
-500 ms shared budget. TCP checks use loopback for a port without an endpoint
-and accept IP literals or the local name `localhost` without a DNS lookup.
+check at most eight probeable resources across local and foreign records, with
+a 500 ms shared budget. Local TCP checks connect only to loopback. A port
+without an endpoint or with `localhost` is checked on IPv4, then IPv6 if needed.
+Wildcard addresses use loopback in the same address family. Other hostnames
+and non-loopback addresses are skipped, leaving only the PID check if available.
 Listings observe expired leases without changing the database. If the home has
 no database yet, run `another init` first. Doctor uses the last recorded lease
 state and skips the liveness checks.

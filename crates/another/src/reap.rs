@@ -92,7 +92,7 @@ pub fn orphans_unswept(store: &Store) -> another_core::Result<OrphanReport> {
 
 fn lapse_age(store: &Store, resource: &Resource) -> Option<i64> {
     let since = another_core::parse_ts(resource.lapsed_since.as_deref()?)?;
-    Some((store.now() - since) / 1000)
+    Some(store.now().saturating_sub(since).max(0) / 1000)
 }
 
 fn orphans_among(store: &Store, registered: Vec<Resource>, scan_listeners: bool) -> OrphanReport {

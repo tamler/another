@@ -250,6 +250,9 @@ pub fn derive_port(text: &str) -> Option<u16> {
         .split('/')
         .next()
         .unwrap_or_default();
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
     host.rsplit([':', '@'])
         .next()
         .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
@@ -422,18 +425,28 @@ fn hydrate(conn: &Connection, row: Row0, now: i64, observe_expiry: bool) -> Resu
     res.lapsed_since = if res.status == "lapsed" {
         let mut lapse = row.lapsed_at;
         if lapse.is_none() && observe_expiry && res.node.is_none() {
-            lapse = conn.query_row(
-                "SELECT max(expires_at) FROM resource_leases
-                 WHERE resource_id = ?1 AND released_at IS NULL AND expires_at <= ?2",
-                params![res.resource_id, now],
-                |r| r.get(0),
-            )?;
+            lapse = latest_resource_lease_end(conn, &res.resource_id)?;
         }
         fmt_opt(lapse)
     } else {
         None
     };
     Ok(res)
+}
+
+// Once the last lease is gone, use its actual end to start the reap grace period.
+// A projected row may only have been marked released when a later write noticed expiry.
+fn latest_resource_lease_end(conn: &Connection, resource_id: &str) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT max(min(coalesce(l.expires_at, r.expires_at),
+                        coalesce(l.released_at, r.released_at, l.expires_at, r.expires_at)))
+         FROM resource_leases r
+         LEFT JOIN lease_projections p ON p.projection_id = r.lease_id
+         LEFT JOIN right_leases l ON l.lease_id = p.lease_id
+         WHERE r.resource_id = ?1",
+        [resource_id],
+        |r| r.get(0),
+    )?)
 }
 
 fn load_resource(conn: &Connection, resource_id: &str) -> Result<Row0> {
@@ -555,13 +568,14 @@ fn foreign_nodes_for(tx: &Tx<'_>, lease_ids: &[&String]) -> Result<Vec<String>> 
 
 /// After leases end: promote the oldest borrower if the owner is gone, and stamp
 /// `lapsed_at` when nothing is left.
-fn settle(tx: &Tx<'_>, resource_id: &str, actor: &str, when: i64) -> Result<Option<String>> {
+fn settle(tx: &Tx<'_>, resource_id: &str, actor: &str) -> Result<Option<String>> {
     if resource_node(tx, resource_id)? != tx.node_id {
         // Ownership of another node's resource is decided there.
         return Ok(None);
     }
     let leases = live_leases(tx, resource_id, tx.now, false)?;
     if leases.is_empty() {
+        let when = latest_resource_lease_end(tx, resource_id)?.unwrap_or(tx.now);
         tx.execute(
             "UPDATE resources SET lapsed_at = coalesce(lapsed_at, ?2) WHERE resource_id = ?1",
             params![resource_id, when],
@@ -593,7 +607,7 @@ pub(crate) fn settle_contract_projections(tx: &Tx<'_>) -> Result<()> {
         .query_map([tx.now], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
-        settle(tx, &id, "system", tx.now)?;
+        settle(tx, &id, "system")?;
     }
     Ok(())
 }
@@ -636,7 +650,7 @@ fn outcome(tx: &Tx<'_>, resource_id: &str, agent_id: &str, what: &str) -> Result
 /// named in `resource_nodes` so it receives the event even without `read_feed`.
 pub(crate) fn expire_leases_tx(tx: &Tx<'_>) -> Result<usize> {
     let mut stmt = tx.prepare(
-        "SELECT l.lease_id, l.resource_id, l.agent_id, l.expires_at, l.node_id
+        "SELECT l.lease_id, l.resource_id, l.agent_id, l.node_id
          FROM resource_leases l
          WHERE l.released_at IS NULL AND l.expires_at <= ?2
            AND (l.node_id = ?1 OR EXISTS (SELECT 1 FROM resources r
@@ -648,12 +662,11 @@ pub(crate) fn expire_leases_tx(tx: &Tx<'_>) -> Result<usize> {
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
+                r.get::<_, String>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (lease_id, resource_id, agent_id, expires_at, lease_node) in &expired {
+    for (lease_id, resource_id, agent_id, lease_node) in &expired {
         let mut payload =
             json!({ "lease_id": lease_id, "resource_id": resource_id, "agent_id": agent_id });
         if *lease_node != tx.node_id {
@@ -665,7 +678,7 @@ pub(crate) fn expire_leases_tx(tx: &Tx<'_>) -> Result<usize> {
              WHERE lease_id = ?1",
             [lease_id],
         )?;
-        settle(tx, resource_id, "system", *expires_at)?;
+        settle(tx, resource_id, "system")?;
     }
     Ok(expired.len())
 }
@@ -699,7 +712,7 @@ pub(crate) fn release_node_leases_tx(tx: &Tx<'_>, node: &str, reason: &str) -> R
             "UPDATE resource_leases SET released_at = ?2, release_reason = ?3 WHERE lease_id = ?1",
             params![lease_id, tx.now, reason],
         )?;
-        settle(tx, resource_id, "system", tx.now)?;
+        settle(tx, resource_id, "system")?;
     }
     Ok(leases.len())
 }
@@ -765,7 +778,7 @@ pub(crate) fn session_leases_tx(
                  WHERE lease_id = ?1",
                 params![lease_id, tx.now],
             )?;
-            settle(tx, resource_id, &agent.address, tx.now)?;
+            settle(tx, resource_id, &agent.address)?;
         }
     } else {
         for (lease_id, _, ttl) in &leases {
@@ -793,14 +806,21 @@ fn probe_resources(
         let remaining = deadline.saturating_duration_since(Instant::now());
         let can_probe = probed < RESOURCE_PROBE_LIMIT && !remaining.is_zero();
         if resource.node.is_none() {
-            resource.liveness = Some(if can_probe && resource.has_liveness_hint() {
-                probed += 1;
-                local_probe(resource, deadline)
-            } else {
-                ResourceLiveness::Unknown
-            });
+            resource.liveness = Some(
+                if can_probe && crate::resource_liveness::can_probe(resource) {
+                    probed += 1;
+                    local_probe(resource, deadline)
+                } else {
+                    ResourceLiveness::Unknown
+                },
+            );
         } else if resource.status == "live" {
-            resource.reachable = Some(if can_probe {
+            let has_target = can_probe
+                && resource.endpoint.as_deref().is_some_and(|endpoint| {
+                    crate::federation::resource_socket_addr(endpoint, resource.port)
+                        .is_some_and(|addr| addr.port() != 0)
+                });
+            resource.reachable = Some(if has_target {
                 probed += 1;
                 foreign_probe(
                     resource.endpoint.as_deref(),
@@ -868,7 +888,24 @@ impl Store {
             None
         } else {
             let mut candidate = self.read(|conn| match resolve(conn, self.node_id(), &target) {
-                Ok(id) => get_resource(conn, &id, self.now()).map(Some),
+                Ok(id) => {
+                    let now = self.now();
+                    let resource = hydrate(conn, load_resource(conn, &id)?, now, true)?;
+                    let mut has_live_lease = resource.refcount > 0;
+                    // Guarded admission discards legacy leases, so only an actor lease
+                    // can rule out adoption for that caller.
+                    if has_live_lease && matches!(self.caller(), crate::store::Caller::Actor(_)) {
+                        has_live_lease = conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM resource_leases l
+                             JOIN contract_actors a ON a.actor_id = l.agent_id
+                             WHERE l.resource_id = ?1 AND l.released_at IS NULL
+                               AND l.expires_at > ?2)",
+                            params![id, now],
+                            |row| row.get(0),
+                        )?;
+                    }
+                    Ok((!has_live_lease).then_some(resource))
+                }
                 Err(Error::NotFound(_)) => Ok(None),
                 Err(err) => Err(err),
             })?;
@@ -1296,7 +1333,7 @@ impl Store {
                  WHERE lease_id = ?1",
                 params![lease_id, tx.now],
             )?;
-            let promoted = settle(tx, &rid, &me.address, tx.now)?;
+            let promoted = settle(tx, &rid, &me.address)?;
             touch(tx, &me.id)?;
             let what = if promoted.is_some() {
                 "transferred"
@@ -1451,6 +1488,7 @@ impl Store {
         detail: &str,
     ) -> Result<()> {
         self.write(|tx| {
+            crate::holds::sweep_tx(tx)?;
             if let Some(rid) = resource_id {
                 let resource = get_resource(tx, rid, tx.now)?;
                 if resource_node(tx, rid)? != tx.node_id
@@ -1500,6 +1538,7 @@ impl Store {
         }
         let stop_started = std::cell::Cell::new(false);
         let result = self.write(|tx| {
+            crate::holds::sweep_tx(tx)?;
             let aliases: i64 = tx.query_row(
                 "SELECT count(*) FROM resources WHERE node_id=?1 AND pid=?2 AND released_at IS NULL AND (?3 IS NULL OR resource_id != ?3)",
                 params![tx.node_id, pid, resource_id], |row| row.get(0),
@@ -1545,6 +1584,7 @@ mod tests {
         assert_eq!(derive_port("tcp:0.0.0.0:5432"), Some(5432));
         assert_eq!(derive_port("http://127.0.0.1:5173/app"), Some(5173));
         assert_eq!(derive_port("http://[::1]:3000"), Some(3000));
+        assert_eq!(derive_port("::1"), None);
         assert_eq!(derive_port("metal:0"), None);
         assert_eq!(derive_port("train-job"), None);
     }
@@ -1582,6 +1622,7 @@ mod tests {
             .collect::<Vec<_>>();
         for resource in resources.iter_mut().step_by(2) {
             resource.node = None;
+            resource.endpoint = Some("http://127.0.0.1:80".into());
         }
         let mut local_calls = 0;
         let mut foreign_calls = 0;
@@ -1606,6 +1647,70 @@ mod tests {
             .iter()
             .all(|resource| resource.reachable == Some(false)
                 || resource.liveness == Some(ResourceLiveness::Unknown)));
+    }
+
+    #[test]
+    fn unprobeable_locations_do_not_use_listing_slots() {
+        let mut resources = (0..RESOURCE_PROBE_LIMIT + 1)
+            .map(foreign_resource)
+            .collect::<Vec<_>>();
+        for resource in &mut resources[..RESOURCE_PROBE_LIMIT] {
+            resource.node = None;
+            resource.pid = Some(std::process::id());
+            resource.pid_unverified = true;
+        }
+        let mut foreign_calls = 0;
+        probe_resources(
+            &mut resources,
+            |_, _| ResourceLiveness::Alive,
+            |_, _, _| {
+                foreign_calls += 1;
+                true
+            },
+        );
+        assert_eq!(foreign_calls, 1);
+        assert!(resources[..RESOURCE_PROBE_LIMIT]
+            .iter()
+            .all(|resource| resource.liveness == Some(ResourceLiveness::Unknown)));
+    }
+
+    #[test]
+    fn projected_resource_expiry_sets_reap_grace_at_the_lease_deadline() {
+        use std::sync::atomic::Ordering;
+
+        let start = 1_800_000_000_000;
+        let (clock, time) = crate::Clock::manual(start);
+        let store = Store::open_in_memory(clock).unwrap();
+        let participant = store.enroll_participant().unwrap();
+        let actor = store
+            .register_actor(&participant, "owner", "owner", None)
+            .unwrap();
+        let pid = std::process::id();
+        let resource = store
+            .with_actor(&actor.proof)
+            .register_resource(RegisterResource {
+                agent: actor.actor.actor_id,
+                kind: ResourceKind::DevServer,
+                name: "projected-server".into(),
+                endpoint: None,
+                port: None,
+                pid: Some(pid),
+                project: None,
+                purpose: None,
+                mode: LeaseMode::Shared,
+                ttl_seconds: Some(60),
+                metadata: None,
+            })
+            .unwrap()
+            .resource;
+        time.store(start + 661_000, Ordering::SeqCst);
+        assert!(store
+            .lapsed_for_ms(&resource.resource_id)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .guarded_reap(Some(&resource.resource_id), pid, 600, "test", || Ok(true))
+            .unwrap());
     }
 
     #[test]

@@ -128,6 +128,59 @@ fn lapsed_local_server_follows_the_listening_port() {
 }
 
 #[test]
+fn lapsed_local_server_can_be_found_on_ipv6_loopback() {
+    let listener = match std::net::TcpListener::bind(("::1", 0)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("IPv6 loopback is unavailable: {error}");
+            return;
+        }
+    };
+    let port = listener.local_addr().unwrap().port();
+    let (store, clock) = setup();
+    for (index, endpoint) in [Some("::1"), Some("http://localhost"), None]
+        .into_iter()
+        .enumerate()
+    {
+        let mut input = server(None, Some(port));
+        input.name = format!("ipv6-server-{index}");
+        input.endpoint = endpoint.map(str::to_owned);
+        store.register_resource(input).unwrap();
+    }
+    clock.store(T0 + 61_000, Ordering::SeqCst);
+    let resources = store.find_resources(ResourceFilter::default()).unwrap();
+    assert_eq!(resources.len(), 3);
+    for resource in resources {
+        assert_eq!(
+            resource.liveness,
+            Some(ResourceLiveness::Alive),
+            "{resource:?}"
+        );
+    }
+}
+
+#[test]
+fn bare_register_does_not_probe_a_resource_with_a_live_lease() {
+    let (store, _) = setup();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    store
+        .register_resource(server(None, Some(listener.local_addr().unwrap().port())))
+        .unwrap();
+    assert_eq!(
+        store
+            .register_resource(server(None, None))
+            .unwrap_err()
+            .code(),
+        "conflict"
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn register_new_pid_reuses_lapsed_name() {
     let (store, clock) = setup();
     let old = store
