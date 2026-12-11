@@ -9,6 +9,8 @@ use another_core::{
     map_native_actor, EditOutcome, NativeProfile, ParticipantProof, RegisteredActor, Store,
 };
 use anyhow::{bail, Context, Result};
+#[cfg(unix)]
+use clap::Parser;
 use serde_json::{json, Value};
 
 use crate::hooks::{Client, HookEnv, HookEvent, HookInput};
@@ -315,6 +317,101 @@ fn shell(tool: &str) -> bool {
             | "functions.exec_command"
             | "mcp__exec_command"
     )
+}
+
+/// Parse only standalone literal words. Do not hand shell syntax to a shell parser:
+/// quoting is supported for paths and message bodies, while expansion is always refused.
+#[cfg(unix)]
+fn literal_shell_words(mut command: &str) -> Option<Vec<&str>> {
+    let space = |c| matches!(c, ' ' | '\t');
+    let mut words = Vec::new();
+    loop {
+        command = command.trim_start_matches(space);
+        let Some(first) = command.chars().next() else {
+            return Some(words);
+        };
+        let (word, rest) = if matches!(first, '\'' | '"') {
+            command[1..].split_once(first)?
+        } else {
+            let end = command.find(space).unwrap_or(command.len());
+            let (word, rest) = command.split_at(end);
+            if !word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./:@%+=,-".contains(&b))
+            {
+                return None;
+            }
+            (word, rest)
+        };
+        if !rest.is_empty() && !rest.starts_with(space) {
+            return None;
+        }
+        if word.chars().any(|c| {
+            c.is_control() || matches!(c, '$' | '`' | '\\' | ';' | '&' | '|' | '<' | '>' | '!')
+        }) {
+            return None;
+        }
+        words.push(word);
+        command = rest;
+    }
+}
+
+#[cfg(unix)]
+fn direct_agent_cli(input: &HookInput, env: &HookEnv) -> bool {
+    let Some(tool_input) = input.tool_input.as_ref() else {
+        return false;
+    };
+    if ["shell", "env", "environment"]
+        .iter()
+        .any(|key| !tool_input[*key].is_null())
+        || ["cmd", "script", "args", "argv"]
+            .iter()
+            .any(|key| tool_input.get(*key).is_some())
+    {
+        return false;
+    }
+    let Some(words) = tool_input["command"].as_str().and_then(literal_shell_words) else {
+        return false;
+    };
+    let [program, ..] = words.as_slice() else {
+        return false;
+    };
+    let path = Path::new(program);
+    let exe = &env.exe;
+    // A shell's startup can change PATH or define aliases and functions that the
+    // hook cannot inspect. Require the actual executable path in the tool call.
+    let exact = path.is_absolute()
+        && (path == exe || path.file_name().is_some_and(|name| name == "another"))
+        && path
+            .canonicalize()
+            .is_ok_and(|path| exe.canonicalize().is_ok_and(|exe| path == exe));
+    if !exact {
+        return false;
+    }
+    let Ok(cli) = crate::cli::Cli::try_parse_from(words) else {
+        return false;
+    };
+    let home_matches = cli.home.as_ref().is_none_or(|home| {
+        home.is_absolute()
+            && home.canonicalize().is_ok_and(|home| {
+                env.another_home
+                    .canonicalize()
+                    .is_ok_and(|active| home == active)
+            })
+    });
+    home_matches
+        && !cli.unguarded_repair
+        && !cli.dev_migrate
+        && crate::agent_cli::handles(&cli.command)
+}
+
+fn tool_context(event: HookEvent, text: String) -> String {
+    let name = if event == HookEvent::PreEdit {
+        "PreToolUse"
+    } else {
+        "PostToolUse"
+    };
+    json!({"hookSpecificOutput":{"hookEventName":name,"additionalContext":text}}).to_string()
 }
 
 /// The harness's Stop event: block the stop once for new mail so the agent carries on
@@ -638,6 +735,29 @@ pub fn event(
             .as_deref()
             .context("NO_CALL_CONTEXT: missing native tool")?;
         if shell(tool) {
+            #[cfg(unix)]
+            {
+                if direct_agent_cli(input, env) {
+                    return Ok(reminder
+                        .map(|text| tool_context(event, text))
+                        .unwrap_or_default());
+                }
+                if input
+                    .tool_input
+                    .as_ref()
+                    .and_then(|value| value["command"].as_str())
+                    .and_then(literal_shell_words)
+                    .is_some_and(|words| words.first() == Some(&"another"))
+                {
+                    return Ok(deny(
+                        client,
+                        &format!(
+                            "NO_CALL_CONTEXT: run one Another agent CLI command with literal arguments using {}",
+                            env.exe.display()
+                        ),
+                    ));
+                }
+            }
             return Ok(deny(client, "NO_CALL_CONTEXT: guarded shell execution needs an authenticated exact-target call declaration; no native shell carriage is implemented"));
         }
         // Only a tool whose whole write set `edit_paths` is known to parse is admitted
@@ -742,8 +862,11 @@ pub fn event(
     Ok(match (client, reminder) {
         (Client::Cursor, _) if event == HookEvent::Prompt => json!({"continue":true}).to_string(),
         (Client::Cursor, Some(text)) => json!({"additional_context":text}).to_string(),
-        (_, Some(text)) if setup_event.is_some() => json!({"hookSpecificOutput":{"hookEventName":setup_event,"additionalContext":text}}).to_string(),
-        (_, Some(text)) if event.is_tool_event() => json!({"hookSpecificOutput":{"hookEventName":if event == HookEvent::PreEdit {"PreToolUse"} else {"PostToolUse"},"additionalContext":text}}).to_string(),
+        (_, Some(text)) if setup_event.is_some() => {
+            json!({"hookSpecificOutput":{"hookEventName":setup_event,"additionalContext":text}})
+                .to_string()
+        }
+        (_, Some(text)) if event.is_tool_event() => tool_context(event, text),
         (_, Some(text)) => text,
         _ => String::new(),
     })

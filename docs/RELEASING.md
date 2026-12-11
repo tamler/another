@@ -19,41 +19,39 @@ A release is a tag `vX.Y.Z`. Before you tag, the live harness matrix must pass o
 
 Cells run with nobody at the keyboard, so each harness starts with its non-interactive approval flag, taken from its `--help`: `claude --permission-mode bypassPermissions`, `codex --dangerously-bypass-approvals-and-sandbox` (with `--dangerously-bypass-hook-trust`), `grok --always-approve`, `agy --dangerously-skip-permissions`. Without them the harness would stop at a tool prompt, or Codex's sandbox would block writes to `ANOTHER_HOME`. Keep these flags out of live configs.
 
-Every cell uses a scratch `ANOTHER_HOME` and a scratch project. All harnesses use a scratch `HOME` except agy on macOS, which uses the caller's normal `HOME` for Keychain login and can read personal settings and global hooks. The runner installs agy's matrix hooks in the scratch project's `.agents/hooks.json` and trusts that project for the session with `--settings`. The runner selects the harness `HOME` automatically with no CLI override.
+Every cell uses a scratch `ANOTHER_HOME`. The harness process uses the caller's normal `HOME` for its existing login and a dedicated project at `~/another-matrix/projects/<harness>`.
 
-The first prompt keeps turn 1 busy: the harness polls `another inbox` in a bounded shell loop, so it is mid-turn, not idle at its prompt, when the runner sends. Hooks fire during that turn and the loop reads the inbox too, so the message gets through by either path. The runner never types into the terminal. The reply must start with the token because `another inbox` previews only 120 characters.
+The first prompt gives the harness the absolute path to the installed Another executable and asks it to poll the inbox with separate shell calls while the runner sends. The native guard admits these direct agent CLI calls, so Codex can read, acknowledge and reply with its authenticated session. The runner never types into the terminal. The reply must start with the token because `another inbox` previews only 120 characters. Hook delivery alone cannot pass a cell. See [native hook delivery](HOOKS.md#new-messages-through-hooks).
 
 ## What the runner does
 
-For each of 16 cells (claude, codex, grok, agy, each in herdr, cmux, tmux and plain) it makes a scratch git project, a scratch `ANOTHER_HOME` and a scratch `HOME`, installs hooks with `another setup` (then always `another hook install --client <name>`, so a harness that is off `PATH` still gets its pack), starts the harness interactively in that terminal, waits for the session to join, sends one message with a unique token from a second joined actor, and passes only if the session replies with the token before `--timeout` (default 240 seconds). Then it closes every session, socket and temp dir.
+For each of 16 cells (claude, codex, grok, agy, each in herdr, cmux, tmux and plain), the runner locks the harness's dedicated project directory and deletes its contents before initializing a fresh Git project and scratch `ANOTHER_HOME`. Keep personal files outside these directories. The runner generates the selected harness's pack with `another hook install --client <name>` in an installer-only scratch home and writes the current hook file into the project. It starts the harness interactively, waits for the session to join, sends one message with a unique token from a second joined actor, and passes only if the session replies with the token before `--timeout` (default 240 seconds). Cleanup closes the session and removes its socket, scratch directories and project contents, including `.git`. The empty project directory stays in place for the next run.
 
-- herdr: `herdr workspace create` (scratch `HOME`, scratch `ANOTHER_HOME` and a PATH shim) then `herdr agent start --kind <harness> -- <args>` (the harness approval flag, any extra flags, then the prompt). The extra flags are `--dangerously-bypass-hook-trust` for codex and `--settings` with workspace trust followed by `-i` for agy. Herdr forwards what follows `--` as native harness arguments. The shim sits first on PATH, clears inherited config and session variables, sets the harness `HOME` and scratch `ANOTHER_HOME`, and runs the real harness. The shim leaves a marker file. If the harness joined without it (macOS `path_helper` can reorder PATH), the cell fails.
+- herdr: `herdr workspace create` starts a scratch workspace, then `herdr agent start --kind <harness> -- <args>` forwards the startup flags and prompt as native harness arguments. The PATH shim clears inherited config and session variables and starts the harness with the caller's `HOME` and scratch `ANOTHER_HOME`. If the harness joins without the shim marker, the cell fails. macOS `path_helper` can reorder PATH.
 - tmux: a private `-L` socket, killed at the end.
 - plain: a pty.
 - cmux: only when the runner itself runs inside cmux. The cmux socket is cmuxOnly and the runner never changes that setting. Outside cmux the cell is a skip with that reason.
 
 The idle-wake cases (`<harness>/wake`) are a stub today: the runner always records a skip for them without creating a scratch cell or needing credentials, whether or not the build has the headless resume wake, because the driver is not wired yet. A skip in a wake cell does not fail the run or block a release. Do not read a wake skip as a pass.
 
-Results are `pass`, `fail` or `skip` with a reason. The exit code is non-zero on any fail, and on any skip outside the wake cells unless you name it with `--allow-skip harness/terminal`. A record that allows skips cannot gate a release: `release_gate.py` needs all 16 cells to pass.
+Results are `pass`, `fail` or `skip` with a reason. Terminal cleanup problems appear in a separate note. The exit code is non-zero on any fail, and on any skip outside the wake cells unless you name it with `--allow-skip harness/terminal`. A record that allows skips cannot gate a release: `release_gate.py` needs all 16 cells to pass.
 
-## Scratch homes and logins
+## Homes and logins
 
-The runner installs hooks with a scratch `HOME` and gives every cell its own project and `ANOTHER_HOME`. It copies only the login files listed below, when present, into the scratch `HOME` at the same relative path with mode 0600.
+Log in to each harness before the run. Sessions can read your personal settings and run your global hooks. A run uses a few short real turns of your existing subscriptions per cell. Harnesses can write their normal history and session state. On macOS Claude and agy can use their existing Keychain logins.
 
-| Harness | Copied |
+| Harness | Project hooks and trust |
 |---|---|
-| claude | nothing: claude cells use an Anthropic API key, see below |
-| codex | `.codex/auth.json` |
-| grok | `.grok/auth.json` |
-| agy | On macOS, nothing. Elsewhere, `.gemini/antigravity-cli/antigravity-oauth-token` is required. |
+| Claude | `.claude/settings.json` supplies hooks. A session-only `--settings` file supplies the bypass-permissions confirmation setting. The stable project gets a persistent trust entry. |
+| Codex | `.codex/hooks.json` supplies hooks. Two `-c` overrides enable hooks and trust the dedicated project with an inline TOML table such as `projects={"/path/to/project"={trust_level="trusted"}}`. `--dangerously-bypass-hook-trust` applies to the invocation, including personal hooks. |
+| Grok | `.grok/hooks/another.json` supplies hooks. The launcher sets `GROK_FOLDER_TRUST=0` for the process in the scratch checkout. Grok's `--trust` would persist a grant. |
+| agy | `.agents/hooks.json` supplies hooks. Session-only `--settings` trusts the workspace. |
 
-On macOS, only the agy process uses your normal `HOME` so agy can use your existing Keychain login. The runner moves the generated agy hook file into the scratch project's `.agents/hooks.json` and trusts that project for the session with `--settings`. This applies to agy on all platforms. The runner leaves the global hooks file untouched. agy still loads any global hooks normally and can write its usual session data in your normal home on macOS. The scratch-home login on other platforms may show agy's first-run setup.
+The owner chose stable per-harness project paths and a persistent trust grant for the dedicated Claude project. Claude's interactive trust prompt reads `~/.claude.json`. The runner inserts or updates the project's `hasTrustDialogAccepted` entry and preserves the surrounding file bytes. It rereads the state immediately before the atomic rename and retries the edit if the state changed. An existing grant leaves the file and its modification time untouched.
 
-The runner removes inherited config and session variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `ANTHROPIC_*`, `ANTIGRAVITY_*`, `ANOTHER_*`, `HERDR_*`, `CMUX_*`, `TMUX`). Paths are resolved first so project trust entries match the real path on macOS (`/private/var/...`). The Herdr and cmux control commands keep your environment to find their config and sockets.
+Before and after each interactive cell, the runner checksums `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.codex/hooks.json`, `~/.grok/config.toml`, `~/.grok/trusted_folders.toml`, Grok's user hook JSON files, and `~/.gemini/config/hooks.json`. A changed, added or removed file fails the cell.
 
-**Claude cells use an Anthropic API key.** Supply it with `--anthropic-key-file PATH` (default `~/.config/anthropic/key`). The runner stores a mode-0600 copy inside the cell and configures `apiKeyHelper` in the scratch settings. The mode-0700 helper returns the key directly to Claude Code. The runner prepares fresh onboarding and trust state in the scratch `.claude.json` and removes staged files during cell cleanup. The key stays out of command arguments, environment variables and release records. The record carries `"auth": "api-key"`. A missing or empty key file fails the cell.
-
-**Codex hook trust.** The runner pre-writes the scratch `HOME/.codex/config.toml` to enable hooks and trust the scratch project, then starts Codex with `--dangerously-bypass-hook-trust` for that invocation. Each Codex cell records this in `notes`.
+The harness launcher removes inherited config, authentication and session variables, including `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_*_HOME` config and data paths, `ANTHROPIC_*`, `CLAUDE_CODE_*`, `ANTIGRAVITY_*`, `ANOTHER_*`, `HERDR_*`, `CMUX_*` and `TMUX`. It then sets `ANOTHER_HOME` to the cell directory. The runner supplies no API key and stages no login files. It resolves project paths before setting trust to match canonical paths on macOS. The Herdr and cmux control commands use the caller's environment for discovery.
 
 The sender is a second joined actor (`another join --name matrix-sender`) that sends with `ANOTHER_CREDENTIAL=<path> another send`. Builds without the agent CLI (v0.1.1) fall back to `another --credential <path> adapter call`; that fallback is marked in the script and goes away once the agent CLI is in the minimum release. The agent CLI shows no one else's acknowledgement without that actor's credential, so the runner passes a cell only on a reply: a message from the recipient in the sender's own inbox whose body or preview carries the token. The prompt tells the harness to acknowledge and reply.
 
@@ -66,7 +64,7 @@ The sender is a second joined actor (`another join --name matrix-sender`) that s
   "host": {"system": "Darwin", "machine": "arm64", "release": "..."},
   "tools": {"another": "...", "git": "...", "claude": "...", "codex": "...", "grok": "...", "agy": "...", "herdr": "...", "cmux": "...", "tmux": "..."},
   "allowed_skips": [], "finished": "2026-12-11T12:00:00+0800",
-  "cells": {"claude/tmux": {"status": "pass", "reason": "recipient replied with token", "auth": "api-key"}, "claude/plain": {"status": "pass", "reason": "recipient replied with token", "auth": "api-key"}}
+  "cells": {"claude/tmux": {"status": "pass", "reason": "recipient replied with token"}, "claude/plain": {"status": "pass", "reason": "recipient replied with token"}}
 }
 ```
 

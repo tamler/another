@@ -26,7 +26,7 @@ use crate::output;
 )]
 pub struct Cli {
     /// Data directory (default: $ANOTHER_HOME, else ~/.another).
-    #[arg(long, global = true, env = "ANOTHER_HOME", hide_env_values = true)]
+    #[arg(long, global = true)]
     pub home: Option<PathBuf>,
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
@@ -1102,7 +1102,12 @@ pub fn with_cli_stack(f: fn() -> ExitCode) -> ExitCode {
 /// The CLI: parse the command line and run it. The binary calls it through
 /// [`with_cli_stack`].
 pub fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if cli.home.is_none() {
+        cli.home = std::env::var_os("ANOTHER_HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from);
+    }
     let log_file = match &cli.command {
         Command::Serve { log_file, .. } => log_file.as_deref(),
         _ => None,

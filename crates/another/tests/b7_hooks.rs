@@ -826,6 +826,135 @@ fn missing_identity_and_unknown_shell_refuse_without_name_authority() {
         .any(|l| l.subject_kind == SubjectKind::File));
 }
 
+#[cfg(unix)]
+#[test]
+fn codex_shell_admits_only_direct_another_agent_cli_calls() {
+    use std::path::Path;
+
+    let mut f = Fixture::new();
+    f.env.exe = env!("CARGO_BIN_EXE_another").into();
+    let bin = format!("'{}'", f.env.exe.display());
+    let call = |command: &str| {
+        f.event(
+            Client::Codex,
+            HookEvent::PreEdit,
+            json!({"session_id":"codex-messages", "tool_name":"exec_command",
+                   "tool_input":{"command":command}}),
+        )
+    };
+    for args in [
+        "inbox",
+        "send peer subject 'message body'",
+        "reply MESSAGE_ID --body 'message body'",
+        "ack MESSAGE_ID",
+        "hold 'src/file [1].rs'",
+        "hold release src/file.rs",
+        "heartbeat",
+    ] {
+        let out = call(&format!("{bin} {args}"));
+        assert!(!out.contains("NO_CALL_CONTEXT"), "{args}: {out}");
+    }
+    let home = f.env.another_home.display();
+    let out = call(&format!("{bin} --home '{home}' inbox"));
+    assert!(!out.contains("NO_CALL_CONTEXT"), "{out}");
+    let linked_home = f.dir.path().join("linked-home");
+    std::os::unix::fs::symlink(&f.env.another_home, &linked_home).unwrap();
+    let out = call(&format!("{bin} inbox --home '{}'", linked_home.display()));
+    assert!(!out.contains("NO_CALL_CONTEXT"), "{out}");
+    let other_home = f.dir.path().join("other-home");
+    std::fs::create_dir(&other_home).unwrap();
+    f.now.fetch_add(121_000, Ordering::Relaxed);
+    let out = call(&format!("{bin} inbox"));
+    let context: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(context["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert!(context["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("You were inactive"));
+    assert!(call(&format!("{bin} inbox")).is_empty());
+    for command in [
+        "another inbox".to_string(),
+        "another-evil inbox".to_string(),
+        format!("{bin} inbox; rm file"),
+        format!("{bin} inbox $(echo x)"),
+        format!("{bin} inbox > file"),
+        format!("{bin} inbox\nrm file"),
+        format!("env {bin} inbox"),
+        format!("sh -c \"{bin} inbox\""),
+        format!("{bin} setup"),
+        format!("{bin} hold renew --agent codex"),
+        format!("{bin} ack MESSAGE_ID --unguarded-repair"),
+        format!("{bin} inbox --dev-migrate"),
+        format!("{bin} --home linked-home inbox"),
+        format!("{bin} inbox --home '{}'", other_home.display()),
+    ] {
+        let out = call(&command);
+        assert!(out.contains("NO_CALL_CONTEXT"), "{command}: {out}");
+    }
+    for key in [
+        "shell",
+        "env",
+        "environment",
+        "cmd",
+        "script",
+        "args",
+        "argv",
+    ] {
+        let mut input = json!({"command":format!("{bin} inbox")});
+        input[key] = json!("/untrusted/shell");
+        let out = f.event(
+            Client::Codex,
+            HookEvent::PreEdit,
+            json!({"session_id":"codex-messages", "tool_name":"exec_command", "tool_input":input}),
+        );
+        assert!(out.contains("NO_CALL_CONTEXT"), "{key}: {out}");
+    }
+    assert!(!f
+        .store
+        .right_leases()
+        .unwrap()
+        .iter()
+        .any(|lease| lease.subject_kind == SubjectKind::File));
+
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let payload = json!({"session_id":"codex-messages", "tool_name":"exec_command",
+                         "cwd":f.dir.path(), "tool_input":{"command":format!("{bin} inbox")}});
+    for ambient_home in [&*f.env.another_home, &*other_home, Path::new("")] {
+        let mut hook = Command::new(&f.env.exe)
+            .arg("--home")
+            .arg(&f.env.another_home)
+            .args(["hook", "run", "pre-edit", "--client", "codex"])
+            .env("HOME", &f.env.home)
+            .env("ANOTHER_HOME", ambient_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(hook.stdin.take().unwrap(), "{payload}").unwrap();
+        let out = hook.wait_with_output().unwrap();
+        assert!(out.status.success(), "{ambient_home:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{ambient_home:?}: {out:?}");
+    }
+
+    let inbox = Command::new(&f.env.exe)
+        .args(["--json", "inbox"])
+        .env("HOME", &f.env.home)
+        .env("ANOTHER_HOME", &f.env.another_home)
+        .env_remove("ANOTHER_CREDENTIAL")
+        .env_remove("ANOTHER_AGENT")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("GROK_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env("CODEX_THREAD_ID", "codex-messages")
+        .current_dir(f.dir.path())
+        .output()
+        .unwrap();
+    assert!(inbox.status.success(), "{inbox:?}");
+    assert!(serde_json::from_slice::<Value>(&inbox.stdout).unwrap()["messages"].is_array());
+}
+
 /// PR #296 review P2: a tool Another does not know is refused even when it carries a
 /// familiar path key, because its other fields may name more targets.
 #[test]
