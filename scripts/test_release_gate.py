@@ -242,6 +242,18 @@ class Runner(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(rec["cells"]["claude/plain"], {"status": "pass", "reason": "recipient replied with token"})
 
+    def test_plain_sets_term_for_its_pty(self):
+        fake = Path(self.env["ANOTHER_MATRIX_BIN_CLAUDE"])
+        fake.write_text('#!/bin/sh\n[ "$1" = --version ] && exit 0\n'
+                        'printf "%s\\n" "$TERM" > "$HOME/child-term"\n')
+        seen = Path(self.env["HOME"]) / "child-term"
+        for term in ("dumb", "vt100"):
+            with self.subTest(term=term):
+                seen.unlink(missing_ok=True)
+                code, rec = self.go("--cell", "claude/plain", FAKE_REPLY="1", FAKE_LIST_DELAY="1", TERM=term)
+                self.assertEqual(code, 0, rec)
+                self.assertEqual(seen.read_text(), "xterm-256color\n")
+
     def test_fail_on_no_ack(self):
         code, rec = self.go("--cell", "claude/plain", "--timeout", "4")
         self.assertEqual(code, 1)
