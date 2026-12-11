@@ -123,7 +123,11 @@ elif cmd == "join":
     db["actors"][path] = addr; save()
     print(json.dumps({"actor": {"id": "ID", "name": addr}, "credential_path": path}))
 elif cmd == "agent" and a[1] == "list":
-    rows = [{"name": "ULID" + str(i), "address": x} for i, x in enumerate([SESSION, *db["actors"].values()])]
+    sessions = [SESSION]
+    if os.environ.get("FAKE_HERDR_LAZY_JOIN"):
+        from pathlib import Path
+        sessions = [SESSION] if Path(home, "first-turn").exists() else []
+    rows = [{"name": "ULID" + str(i), "address": x} for i, x in enumerate([*sessions, *db["actors"].values()])]
     import time; time.sleep(float(os.environ.get("FAKE_LIST_DELAY", "0")))
     print(json.dumps(rows))
 elif cmd == "send":
@@ -133,6 +137,8 @@ elif cmd == "send":
     if not envcred or envcred not in db["actors"]:
         fail("NO_ACTOR", "names and --agent are not authority")
     to, subject, body = a[1:4]
+    if os.environ.get("FAKE_HERDR_LAZY_JOIN"):
+        assert to == SESSION
     mid = "M%d" % (len(db["mail"]) + 1)
     db["mail"].append({"message_id": mid, "from": db["actors"][envcred], "to": [to],
                        "subject": subject, "body": body, "acked_at": None})
@@ -248,6 +254,13 @@ elif a[:2] == ["pane", "read"]:
 elif a[:2] == ["agent", "wait"]:
     assert a[3:] == ["--until", "idle", "--until", "done", "--timeout", "10000"]
     sys.exit(0 if os.environ.get("FAKE_HERDR_SETTLES") else 1)
+elif a[:2] == ["agent", "prompt"] and os.environ.get("FAKE_HERDR_LAZY_JOIN"):
+    assert "Matrix check." in a[-1]
+    marker = pathlib.Path(os.environ["ANOTHER_HOME"], "first-turn")
+    assert not marker.exists()
+    db = json.loads(marker.with_name("state.json").read_text())
+    assert not db["mail"]
+    marker.touch()
 '''
 
 
@@ -726,8 +739,8 @@ class Runner(unittest.TestCase):
         self.assertIn(["session", "delete", session], lines)
         self.assertTrue(Path(self.env["FAKE_HERDR_STOP"]).exists())
 
-    def test_agy_herdr_preserves_settings_and_defers_prompt(self):
-        code, rec = self.go("--cell", "agy/herdr", FAKE_REPLY="1")
+    def test_agy_herdr_preserves_settings_and_starts_first_turn_before_send(self):
+        code, rec = self.go("--cell", "agy/herdr", FAKE_REPLY="1", FAKE_HERDR_LAZY_JOIN="1")
         self.assertEqual(rec["cells"]["agy/herdr"]["status"], "pass", rec)
         lines = [json.loads(line[6:]) for line in self.log.read_text().splitlines()
                  if line.startswith("HERDR ")]
@@ -744,20 +757,24 @@ class Runner(unittest.TestCase):
         self.assertFalse(any("Matrix check." in value for value in start))
         prompt = next(op for op in operations if op[:2] == ["agent", "prompt"])
         self.assertIn("Matrix check.", prompt[-1])
+        self.assertIn("keep retrying the inbox call for 203 seconds", prompt[-1])
+        self.assertIn("check once more at the end", prompt[-1])
+        self.assertNotIn("sleep", prompt[-1])
         self.assertNotIn(lines[0][0].rsplit("-", 1)[1], prompt[-1])
+        self.assertEqual(sum(op[:2] == ["agent", "prompt"] for op in operations), 1)
 
-    def test_codex_herdr_waits_out_transient_block_and_bootstraps_before_mail(self):
+    def test_codex_herdr_waits_out_transient_block_and_starts_first_turn_before_send(self):
         code, rec = self.go("--cell", "codex/herdr", FAKE_REPLY="1", FAKE_HERDR_BLOCKED="1",
-                            FAKE_HERDR_SETTLES="1", ANOTHER_MATRIX_BIN_CODEX=self.hv)
+                            FAKE_HERDR_SETTLES="1", FAKE_HERDR_LAZY_JOIN="1",
+                            ANOTHER_MATRIX_BIN_CODEX=self.hv)
         self.assertEqual((code, rec["cells"]["codex/herdr"]["status"]), (0, "pass"), rec)
         log = self.log.read_text().splitlines()
         start = next(i for i, line in enumerate(log) if '"agent", "start"' in line)
         self.assertIn("check_for_update_on_startup=false", log[start])
         wait = next(i for i, line in enumerate(log) if '"agent", "wait"' in line)
-        bootstrap = next(i for i, line in enumerate(log) if matrix.CODEX_BOOTSTRAP in line)
         task = next(i for i, line in enumerate(log) if "Matrix check." in line)
-        self.assertEqual(sorted([start, wait, bootstrap, log.index("ANOTHER SEND"), task]),
-                         [start, wait, bootstrap, log.index("ANOTHER SEND"), task])
+        self.assertEqual(sorted([start, wait, task, log.index("ANOTHER SEND")]),
+                         [start, wait, task, log.index("ANOTHER SEND")])
 
     def test_codex_herdr_preserves_persistent_block(self):
         code, rec = self.go("--cell", "codex/herdr", FAKE_REPLY="1", FAKE_HERDR_BLOCKED="1",
@@ -768,7 +785,7 @@ class Runner(unittest.TestCase):
         self.assertEqual(cell["notes"]["screen_tail"], "Startup approval required")
         self.assertNotIn('"agent", "prompt"', self.log.read_text())
 
-    def test_codex_herdr_requires_shim_before_bootstrap(self):
+    def test_codex_herdr_requires_shim_before_first_prompt(self):
         code, rec = self.go("--cell", "codex/herdr", FAKE_HERDR_BYPASS_SHIM="1",
                             ANOTHER_MATRIX_BIN_CODEX=self.hv)
         self.assertEqual(code, 1)
@@ -899,7 +916,7 @@ class Runner(unittest.TestCase):
 
     def test_harness_argv_carries_approval_flags(self):
         for h in matrix.HARNESSES:
-            c = matrix.Cell.__new__(matrix.Cell); c.h = h
+            c = matrix.Cell(h, "plain", None, self.tmp.name)
             c.proj = Path(self.env["HOME"]) / "project.with.dot"
             c.root = Path(self.tmp.name) / "cell"
             with patch.dict(os.environ, self.env):

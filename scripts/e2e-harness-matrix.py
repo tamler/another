@@ -36,8 +36,8 @@ SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GR
                   "ANTHROPIC_", "ANTIGRAVITY_")
 # The prompt never carries the token: the harness can only learn it from the delivered message.
 # Each call is a single CLI command so it can pass the native shell guard.
-PROMPT = ("Matrix check. Poll for a message from matrix-sender with up to 20 separate shell tool "
-          "calls to `{another} inbox`. Run each command by itself using the exact absolute executable "
+PROMPT = ("Matrix check. Poll for a message from matrix-sender with separate shell tool "
+          "calls to `{another} inbox`. {polling} Run each command by itself using the exact absolute executable "
           "path shown. When the message appears, acknowledge it with `{another} ack MESSAGE_ID` "
           "and reply to it with `{another} reply MESSAGE_ID --body TEXT`. "
           "TEXT must start with the token from the message and contain nothing else. Then stay idle.")
@@ -50,7 +50,9 @@ APPROVAL = {
     "agy": ["--dangerously-skip-permissions"],
 }
 CODEX_NOTE = "Project hooks are enabled with --dangerously-bypass-hook-trust for this session, including personal hooks."
-CODEX_BOOTSTRAP = "Reply ready. Do not run any tools."
+HERDR_FIRST_TURN_JOIN = {"claude": False, "codex": True, "grok": False, "agy": True}
+CLI_TIMEOUT = 60
+HERDR_TIMEOUT = 15
 VERSION_FLAG = {"tmux": "-V"}  # tmux rejects --version
 INTERRUPTS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 SCREEN_LINES = "40"
@@ -94,7 +96,7 @@ def bin(name):
 def run(argv, **kw):
     kw.setdefault("text", True)
     kw.setdefault("capture_output", True)
-    kw.setdefault("timeout", 60)
+    kw.setdefault("timeout", CLI_TIMEOUT)
     return subprocess.run(argv, **kw)
 
 
@@ -257,6 +259,7 @@ class Cell:
 
     def __init__(self, harness, terminal, args, base):
         self.h, self.t = harness, terminal
+        self.args = args
         self.tag = uuid.uuid4().hex[:8]
         # resolved: macOS /var is a symlink to /private/var and harnesses canonicalize cwd
         self.root = Path(tempfile.mkdtemp(prefix=f"matrix-{harness}-{terminal}-", dir=base)).resolve()
@@ -312,7 +315,7 @@ class Cell:
     def scratch_env(self):
         return dict(scrubbed_env(), HOME=str(self.home), ANOTHER_HOME=str(self.ahome))
 
-    def another(self, *a, check=True, timeout=60, stdin=None, credential=None):
+    def another(self, *a, check=True, timeout=CLI_TIMEOUT, stdin=None, credential=None):
         cred = ["--credential", str(credential)] if credential else []
         p = run([bin("another"), *cred, *a], env=self.env, cwd=self.proj, timeout=timeout, input=stdin)
         if check and p.returncode != 0:
@@ -348,7 +351,15 @@ class Cell:
         another_exe = shutil.which(bin("another"))
         if another_exe is None:
             raise RuntimeError("another is not installed")
-        prompt = PROMPT.format(another=shlex.quote(str(Path(another_exe).resolve())))
+        polling = "Make up to 20 inbox calls."
+        if self.t == "herdr" and HERDR_FIRST_TURN_JOIN[self.h]:
+            # Allow prompt return, the join wait and its last list call, and
+            # both the direct send and adapter fallback. Use only inbox calls
+            # while waiting because the native shell guard can refuse sleep.
+            window = self.args.timeout + HERDR_TIMEOUT + 3 * CLI_TIMEOUT
+            polling = (f"If the message is missing, keep retrying the inbox call for {window} seconds "
+                       "and check once more at the end. Stop polling as soon as the message arrives.")
+        prompt = PROMPT.format(another=shlex.quote(str(Path(another_exe).resolve())), polling=polling)
         if self.h == "agy":
             settings = json.dumps({"trustedWorkspaces": [str(self.proj)]})
             return [bin("agy"), *flags, "--settings", settings, "-i", prompt]
@@ -462,7 +473,7 @@ class Cell:
         exe = bin("herdr")
         scoped = [exe, "--session", session]
 
-        def herdr(*args, timeout=15, check=True):
+        def herdr(*args, timeout=HERDR_TIMEOUT, check=True):
             result = run([*scoped, *args], env=env, timeout=timeout)
             if check and result.returncode:
                 raise RuntimeError(f"herdr {' '.join(args[:2])} failed: {result.stderr.strip()}")
@@ -508,8 +519,7 @@ class Cell:
         self.read_screen = lambda: run([*scoped, "pane", "read", pane,
                                         "--source", "recent-unwrapped", "--lines", SCREEN_LINES],
                                        env=env, timeout=5, errors="replace")
-        # The startup API waits for interactive readiness. Submit the task only after
-        # the actor has joined and the sender has queued its message.
+        # The startup API waits for interactive readiness before we can submit a prompt.
         name = f"m-{self.tag}"
         flags = argv[1:-2] if self.h == "agy" else argv[1:-1]
         if self.h == "codex":
@@ -534,14 +544,14 @@ class Cell:
         if not (self.root / "shim-ran").exists():
             # macOS path_helper can reorder PATH and bypass the scrubbing shim.
             raise RuntimeError("herdr did not run the scrubbing shim (PATH was reordered); cell is not trustworthy")
-        if self.h == "codex":
-            # The editor can be ready before Codex starts the thread and runs SessionStart.
-            herdr("agent", "prompt", name, CODEX_BOOTSTRAP)
-        elif self.h == "agy":
+        if self.h == "agy":
             issue = agy_startup_issue(self.failure_screen())
             if issue:
                 raise RuntimeError(issue)
-        self.herdr_task = lambda: herdr("agent", "prompt", name, argv[-1])
+        if HERDR_FIRST_TURN_JOIN[self.h]:
+            herdr("agent", "prompt", name, argv[-1])
+        else:
+            self.herdr_task = lambda: herdr("agent", "prompt", name, argv[-1])
 
     def find_recipient(self, timeout):
         """The harness's hook joins it. Wait until a new address shows up in this scratch home."""
