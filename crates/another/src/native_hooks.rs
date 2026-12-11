@@ -369,6 +369,10 @@ pub fn event(
             .get("event_id")
             .and_then(Value::as_str)
             .unwrap_or("native-session-end");
+        if let Some(session) = input.session_id.as_deref() {
+            // Outside a pane the session keeps a resume row, marked ended (docs/WAKE.md).
+            let _ = store.end_actor_resume_session(proof, session);
+        }
         store.end_actor_session(proof, id)?;
         return Ok(if client == Client::Agy {
             "{}".into()
@@ -492,7 +496,7 @@ pub fn event(
     let session_callback = matches!(event, HookEvent::SessionStart | HookEvent::Prompt)
         && !(client == Client::Cursor && event == HookEvent::Prompt);
     if session_callback {
-        let capture = std::env::var_os("HERDR_PANE_ID").is_some()
+        let capture = registered.actor.parent_actor_id.is_none()
             && another_core::alerts::load_subscriptions(&env.another_home).is_ok_and(|subs| {
                 subs.iter().any(|sub| {
                     !sub.paused
@@ -502,18 +506,24 @@ pub fn event(
                             .contains(&another_core::alerts::AlertChannel::Wake)
                 })
             });
-        if registered.actor.parent_actor_id.is_none() && capture {
-            if let (Some(session), Some(cwd), Ok(target)) = (
-                input.session_id.as_deref(),
-                input.cwd.as_deref(),
-                std::env::var("HERDR_PANE_ID"),
-            ) {
+        if capture {
+            // In a Herdr pane the row is the pane; anywhere else it is a resume row with
+            // the evidence of the session's process (headless resume or one notification).
+            let place = match std::env::var("HERDR_PANE_ID") {
+                Ok(pane) if !pane.trim().is_empty() => ("herdr", pane),
+                _ => (
+                    crate::transport::resume::NAME,
+                    crate::transport::resume::live_target(),
+                ),
+            };
+            if let (Some(session), Some(cwd)) = (input.session_id.as_deref(), input.cwd.as_deref())
+            {
                 let cwd = another_core::resolve_dir(cwd);
                 if let Err(error) = store.stamp_actor_transport_session(
                     proof,
                     session,
-                    "herdr",
-                    &target,
+                    place.0,
+                    &place.1,
                     client.as_str(),
                     &cwd,
                 ) {

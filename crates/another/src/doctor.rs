@@ -927,7 +927,7 @@ fn transports(home: &Path, store: Option<&Store>) -> Check {
         return check(
             "transports",
             Level::Info,
-            "herdr only (no transports.json, so no command transport)",
+            "herdr and the built-in resume (no transports.json, so no command transport)",
         );
     }
     let names: Vec<&str> = config.transports.iter().map(|t| t.name.as_str()).collect();
