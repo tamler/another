@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::hooks::{Client, HookEnv, HookEvent, HookInput};
+use crate::mail_delivery::{self, Moment};
 
 fn profile(client: Client) -> NativeProfile {
     match client {
@@ -348,13 +349,17 @@ pub fn event(
     client: Client,
     input: &HookInput,
 ) -> Result<String> {
+    if client == Client::Agy && event == HookEvent::PostTool {
+        // PostToolUse has no injection envelope. Leave messages for PreInvocation.
+        return Ok("{}".into());
+    }
     if client == Client::Agy
         && !matches!(
             event,
             HookEvent::SessionStart | HookEvent::Prompt | HookEvent::Idle | HookEvent::SessionEnd
         )
     {
-        bail!("agy only supports lifecycle hooks");
+        bail!("unsupported agy hook event");
     }
     let (registered, native_outcome) = actor(store, env, client, event, input)?;
     let proof = &registered.proof;
@@ -364,6 +369,10 @@ pub fn event(
             .get("event_id")
             .and_then(Value::as_str)
             .unwrap_or("native-session-end");
+        if let Some(session) = input.session_id.as_deref() {
+            // Outside a pane the session keeps a resume row, marked ended (docs/WAKE.md).
+            let _ = store.end_actor_resume_session(proof, session);
+        }
         store.end_actor_session(proof, id)?;
         return Ok(if client == Client::Agy {
             "{}".into()
@@ -371,7 +380,6 @@ pub fn event(
             String::new()
         });
     }
-    // agy's Stop reply stays main's `decision: stop`; its block contract is unverified.
     if event == HookEvent::Idle && client != Client::Agy {
         return Ok(idle(store, client, &registered, input));
     }
@@ -488,7 +496,7 @@ pub fn event(
     let session_callback = matches!(event, HookEvent::SessionStart | HookEvent::Prompt)
         && !(client == Client::Cursor && event == HookEvent::Prompt);
     if session_callback {
-        let capture = std::env::var_os("HERDR_PANE_ID").is_some()
+        let capture = registered.actor.parent_actor_id.is_none()
             && another_core::alerts::load_subscriptions(&env.another_home).is_ok_and(|subs| {
                 subs.iter().any(|sub| {
                     !sub.paused
@@ -498,18 +506,24 @@ pub fn event(
                             .contains(&another_core::alerts::AlertChannel::Wake)
                 })
             });
-        if registered.actor.parent_actor_id.is_none() && capture {
-            if let (Some(session), Some(cwd), Ok(target)) = (
-                input.session_id.as_deref(),
-                input.cwd.as_deref(),
-                std::env::var("HERDR_PANE_ID"),
-            ) {
+        if capture {
+            // In a Herdr pane the row is the pane; anywhere else it is a resume row with
+            // the evidence of the session's process (headless resume or one notification).
+            let place = match std::env::var("HERDR_PANE_ID") {
+                Ok(pane) if !pane.trim().is_empty() => ("herdr", pane),
+                _ => (
+                    crate::transport::resume::NAME,
+                    crate::transport::resume::live_target(),
+                ),
+            };
+            if let (Some(session), Some(cwd)) = (input.session_id.as_deref(), input.cwd.as_deref())
+            {
                 let cwd = another_core::resolve_dir(cwd);
                 if let Err(error) = store.stamp_actor_transport_session(
                     proof,
                     session,
-                    "herdr",
-                    &target,
+                    place.0,
+                    &place.1,
                     client.as_str(),
                     &cwd,
                 ) {
@@ -519,10 +533,29 @@ pub fn event(
         }
     }
     if client == Client::Agy {
-        return Ok(if event == HookEvent::Idle {
-            json!({"decision":"stop"}).to_string()
-        } else {
-            "{}".into()
+        let moment = match event {
+            HookEvent::SessionStart => Some(Moment::SessionStart),
+            HookEvent::Prompt => Some(Moment::Prompt),
+            HookEvent::Idle
+                if input.raw["hookEventName"] == "Stop"
+                    && input.raw["terminationReason"] == "NO_TOOL_CALL"
+                    && (input.raw["error"].is_null() || input.raw["error"] == "")
+                    && input.raw["continuationActive"].as_bool() == Some(false) =>
+            {
+                Some(Moment::Stop)
+            }
+            _ => None,
+        };
+        let text = moment
+            .filter(|_| {
+                registered.actor.parent_actor_id.is_none() && registered.actor.closed_at.is_none()
+            })
+            .and_then(|moment| mail_delivery::take(store, proof, moment, client.as_str()));
+        return Ok(match event {
+            HookEvent::Idle => mail_delivery::agy_stop(text.as_deref()),
+            _ => text
+                .as_deref()
+                .map_or_else(|| "{}".into(), mail_delivery::agy_inject),
         });
     }
     if session_callback {

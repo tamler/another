@@ -2144,7 +2144,7 @@ pub fn run_hook(
                 }
             }
             match (event, client) {
-                (HookEvent::Idle, Client::Agy) => json!({"decision":"stop"}).to_string(),
+                (HookEvent::Idle, Client::Agy) => crate::mail_delivery::agy_stop(None),
                 (_, Client::Agy) => "{}".into(),
                 (HookEvent::PreEdit, _) => crate::native_hooks::deny(client, PRE_EDIT_CHECK_DENY),
                 (HookEvent::Prompt, Client::Cursor) => json!({ "continue": true }).to_string(),

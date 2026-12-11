@@ -667,6 +667,17 @@ pub enum WakeCmd {
     },
     /// List stored wake targets.
     List,
+    /// Allow (or with --off, forbid) waking this agent's idle sessions by headless resume.
+    /// Off unless you switch it on: a resumed turn runs with the harness's own permissions.
+    /// The owner's alone: needs a terminal and a typed yes.
+    Resume {
+        /// The agent name (never taken from $ANOTHER_AGENT: an agent cannot allow itself).
+        #[arg(long, short = 'a')]
+        agent: String,
+        /// Switch it off again.
+        #[arg(long)]
+        off: bool,
+    },
     /// Drop automatically captured targets whose agent has left (session ended, or not
     /// seen for a day) and session rows that have aged out. Asks no transport. Targets
     /// set by hand are kept.
@@ -2084,6 +2095,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         store
     };
     let requires_actor = match &cli.command {
+        // The owner's switch for headless resume: a terminal and a typed yes, below.
+        Command::Wake {
+            cmd: Some(WakeCmd::Resume { .. }),
+            ..
+        } => false,
         Command::Send { .. }
         | Command::Reply { .. }
         | Command::Ack { .. }
@@ -2886,6 +2902,29 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             })
         }
         Command::Wake {
+            cmd: Some(WakeCmd::Resume { agent, off }),
+            ..
+        } => {
+            let agent = agent.trim().to_string();
+            if agent.is_empty() || agent.chars().any(char::is_control) {
+                anyhow::bail!("the agent name is empty or has control characters");
+            }
+            crate::queue_cli::owner_terminal()?;
+            crate::queue_cli::owner_confirm(&format!(
+                "{} headless resume of {agent}'s idle sessions (a model turn with the harness's own permissions)",
+                if off { "Forbid" } else { "Allow" }
+            ))?;
+            crate::wake::set_resume_enabled(&store, &agent, !off)?;
+            let report = serde_json::json!({ "agent": agent, "resume": !off });
+            emit(json, &report, |_| {
+                if off {
+                    format!("headless resume off for {agent}")
+                } else {
+                    format!("headless resume on for {agent}")
+                }
+            })
+        }
+        Command::Wake {
             cmd: Some(WakeCmd::Clear { agent }),
             ..
         } => {
@@ -3111,6 +3150,9 @@ fn sync_ack(store: &Store, event_id: &str, owner: bool) -> anyhow::Result<ExitCo
 
 fn known_transport(store: &Store, via: &str) -> anyhow::Result<another_core::WakeVia> {
     let config = crate::transport::config_for(store);
+    if via == "resume" {
+        anyhow::bail!("{}", config.why_missing(via));
+    }
     if via != "rex" {
         let name: another_core::WakeVia = via.parse()?;
         if config.provides(via) {

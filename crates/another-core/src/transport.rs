@@ -108,6 +108,12 @@ impl Tri {
     }
 }
 
+/// The rows a recorded wake belongs to. A `resume` wake with a session id is matched by that
+/// session alone (its target is evidence that changes while the wake runs).
+const RECORD_ROWS: &str = "s.agent_id = ?1 AND (
+    (?2 = 'resume' AND ?4 IS NOT NULL AND s.session_id = ?4)
+    OR (s.transport = ?2 AND s.target = ?3 AND (?4 IS NULL OR s.session_id = ?4)))";
+
 /// How a wake call ended. This is the only definition of a failed wake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -717,6 +723,18 @@ impl Store {
                     )?;
                 }
                 Some((old_transport, old_target)) => {
+                    if old_transport == "resume" && (old_transport != transport || old_target != target)
+                    {
+                        // A resume row's target is its liveness evidence: a session that
+                        // runs again replaces what an earlier run left, and one seen in a
+                        // pane now (a transport configured since) moves there.
+                        tx.execute(
+                            "UPDATE transport_sessions SET transport = ?3, target = ?4,
+                               state = NULL, detail = NULL, state_since = NULL, matched = 0
+                             WHERE agent_id = ?1 AND session_id = ?2",
+                            params![me.id, session_id, transport, target],
+                        )?;
+                    }
                     if session_id.is_empty() && (old_transport != transport || old_target != target)
                     {
                         // Another place: what was observed there says nothing about here.
@@ -764,6 +782,88 @@ impl Store {
                 )?
             };
             Ok(n > 0)
+        })
+    }
+
+    /// The session-end hook of a session outside any pane: keep its `resume` row, marked
+    /// `ended`, so mail that arrives later can resume the conversation headless. False when
+    /// there is no such row (the caller then deletes as before).
+    pub fn end_resume_session(&self, agent: &str, session_id: &str) -> Result<bool> {
+        if session_id.is_empty() {
+            return Ok(false);
+        }
+        self.write(|tx| {
+            let me = crate::identity::resolve_delivery_agent(tx, tx.node_id, agent)?;
+            let n = tx.execute(
+                "UPDATE transport_sessions SET target = 'ended', hook_seen_at = ?3
+                 WHERE agent_id = ?1 AND session_id = ?2 AND transport = 'resume'",
+                params![me.id, session_id, tx.now],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// A native actor's session ended outside any pane: keep its resume row, marked ended.
+    pub fn end_actor_resume_session(
+        &self,
+        proof: &crate::ActorProof,
+        session_id: &str,
+    ) -> Result<bool> {
+        if session_id.is_empty() {
+            return Ok(false);
+        }
+        self.write(|tx| {
+            let actor = crate::actor_leases::actor_for_read(tx, proof, tx.now)?;
+            let n = tx.execute(
+                "UPDATE transport_sessions SET target = 'ended', hook_seen_at = ?3
+                 WHERE agent_id = ?1 AND session_id = ?2 AND transport = 'resume'",
+                params![actor.actor_id, session_id, tx.now],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// A headless resume of an ended session is running as process `pid`: record it as the
+    /// row's liveness evidence, so no second resume starts beside it and a session that
+    /// never runs a hook is resumable again once the process is gone. Only a row still at the
+    /// target the wake observed changes: a hook of the resumed session may already have stamped its own evidence.
+    pub fn mark_resume_child(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        prior_target: &str,
+        pid: u32,
+    ) -> Result<bool> {
+        self.write(|tx| {
+            let n = tx.execute(
+                "UPDATE transport_sessions SET target = ?3
+                 WHERE agent_id = ?1 AND session_id = ?2 AND transport = 'resume'
+                   AND target = ?4",
+                params![agent_id, session_id, format!("pids:{pid}"), prior_target],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Whether every one of these messages was sent on this node by an agent of this node.
+    /// A message that came from a peer never counts.
+    pub fn messages_all_local(&self, message_ids: &[String]) -> Result<bool> {
+        self.read(|conn| {
+            for id in message_ids {
+                let local: Option<bool> = conn
+                    .query_row(
+                        "SELECT m.node_id = ?2 AND a.node_id = ?2
+                         FROM messages m JOIN agents a ON a.agent_id = m.sender_id
+                         WHERE m.message_id = ?1",
+                        params![id, self.node_id()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if local != Some(true) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         })
     }
 
@@ -888,8 +988,17 @@ impl Store {
         claim: Option<&[String]>,
         weak: bool,
         (gap_ms, slow_gap_ms): (i64, i64),
+        seen: (&str, &str),
     ) -> Result<Reservation> {
-        self.reserve_wake(agent, session_id, claim, weak, (gap_ms, slow_gap_ms), None)
+        self.reserve_wake(
+            agent,
+            session_id,
+            claim,
+            weak,
+            (gap_ms, slow_gap_ms),
+            None,
+            Some(seen),
+        )
     }
 
     /// Reserve an alert wake for the same transport session just observed idle.
@@ -906,9 +1015,11 @@ impl Store {
             weak,
             gaps,
             Some(observed),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reserve_wake(
         &self,
         agent: &str,
@@ -917,6 +1028,7 @@ impl Store {
         weak: bool,
         (gap_ms, slow_gap_ms): (i64, i64),
         alert: Option<&TransportSession>,
+        seen: Option<(&str, &str)>,
     ) -> Result<Reservation> {
         self.write(|tx| {
             let me = if alert.is_some() {
@@ -931,6 +1043,11 @@ impl Store {
             else {
                 return Ok(Reservation::Refused("its session row is gone"));
             };
+            // The (transport, target) the caller saw must still be the row's: a hook of a
+            // reopened session may have changed it since.
+            if seen.is_some_and(|(t, g)| row.transport != t || row.target != g) {
+                return Ok(Reservation::Refused("its session row changed"));
+            }
             if let Some(observed) = alert {
                 if row.agent_id != observed.agent_id
                     || row.target != observed.target
@@ -938,10 +1055,12 @@ impl Store {
                 {
                     return Ok(Reservation::Refused("its session row changed"));
                 }
+                // A closed scope stays closed: a resumed child would run its hooks and
+                // agent CLI against it and fail, so a closed actor is never resumed.
                 let actor_live: Option<bool> = tx
                     .query_row(
-                        "SELECT a.retired_at IS NULL AND a.parent_actor_id IS NULL
-                            AND s.closed_at IS NULL AND s.opened_at <= ?2
+                        "SELECT a.retired_at IS NULL AND s.closed_at IS NULL
+                            AND a.parent_actor_id IS NULL AND s.opened_at <= ?2
                      FROM contract_actors a JOIN session_scopes s ON s.scope_id = a.session_scope_id
                      WHERE a.actor_id = ?1",
                         params![me.id, row.hook_seen_at],
@@ -1023,12 +1142,18 @@ impl Store {
             if wake.kind == WakeKind::Mail && outcome.releases_claim() {
                 crate::stats::release_announcement_tx(tx, &me.id, &wake.message_ids)?;
             }
+            // Ended resume sessions of one agent share the target `ended`: the session id
+            // keeps one session's wake from being written to its siblings.
+            let only = wake.session_id.as_deref().filter(|id| !id.is_empty());
+            // A resumed session may stamp its own target during the watch window: a resume
+            // wake belongs to its session, wherever the row's target has moved.
+            let by_session = only.is_some() && wake.transport == "resume";
             let mut rows = load(
                 tx,
-                "s.agent_id = ?1 AND s.transport = ?2 AND s.target = ?3",
-                &[&me.id, &wake.transport, &wake.target],
+                RECORD_ROWS,
+                &[&me.id, &wake.transport, &wake.target, &only],
             )?;
-            if rows.is_empty() && wake.kind == WakeKind::Mail {
+            if rows.is_empty() && wake.kind == WakeKind::Mail && !by_session {
                 let bare = load(tx, "s.agent_id = ?1 AND s.session_id = ''", &[&me.id])?;
                 match bare.first() {
                     Some(row) if row.hook_made() => {}
@@ -1049,8 +1174,8 @@ impl Store {
                 }
                 rows = load(
                     tx,
-                    "s.agent_id = ?1 AND s.transport = ?2 AND s.target = ?3",
-                    &[&me.id, &wake.transport, &wake.target],
+                    RECORD_ROWS,
+                    &[&me.id, &wake.transport, &wake.target, &only],
                 )?;
             }
             for row in rows.iter_mut() {

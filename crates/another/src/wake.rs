@@ -28,6 +28,7 @@ use serde::Serialize;
 
 use crate::transport::command::COMMAND_CONFIRMS_GONE;
 use crate::transport::herdr::{HerdrTransport, HERDR_CONFIRMS_GONE, HERDR_WAKES_WEAK_MATCH};
+use crate::transport::resume::{self, Notifier, ResumeTransport};
 use crate::transport::{Config, ListResult, State, Transport, WakeResult};
 
 /// Shown where a wake line may still sit in the agent's input box.
@@ -253,7 +254,7 @@ fn pick_row<'a>(
         working |= state == Some("working");
         let skip = if let Some(via) = via.filter(|v| *v != row.transport) {
             Some(format!("is a {} session, not {via}", row.transport))
-        } else if row.transport != "herdr" {
+        } else if row.transport != "herdr" && row.transport != resume::NAME {
             // A command transport's `status` reports no session id, no program and no
             // directory, so nothing can say who is in the pane just before the wake.
             Some(format!(
@@ -346,7 +347,14 @@ fn wake_row(
     let reservation = if trigger == "alert" {
         store.reserve_alert_wake(row, weak, gaps)?
     } else {
-        store.reserve_transport_wake(&row.agent, &row.session_id, claim, weak, gaps)?
+        store.reserve_transport_wake(
+            &row.agent,
+            &row.session_id,
+            claim,
+            weak,
+            gaps,
+            (&row.transport, &row.target),
+        )?
     };
     let claimed = match reservation {
         Reservation::Reserved(claimed) => claimed,
@@ -354,6 +362,15 @@ fn wake_row(
         Reservation::Refused(why) => return Ok(Step::Refused(format!("{} {why}", row.target))),
     };
     let result = transport.wake(&row.target, line, cancel);
+    if matches!(
+        result.outcome,
+        WakeOutcome::Started | WakeOutcome::Unconfirmed
+    ) {
+        if let Some(pid) = transport.started_pid() {
+            // The run is the session's process now: no second resume beside it.
+            let _ = store.mark_resume_child(&row.agent_id, &row.session_id, &row.target, pid);
+        }
+    }
     let recorded = record(store, row, &result, claimed, trigger);
     Ok(Step::Woke { result, recorded })
 }
@@ -366,35 +383,222 @@ fn refusal(row: &TransportSession, reason: &str) -> String {
     }
 }
 
+/// An ended session is not resumed before this long after it ended: the owner may be
+/// resuming it by hand in a new terminal, and that terminal's first hook (which records the
+/// live process) may not have run yet.
+pub const RESUME_ENDED_GRACE_MS: i64 = 120_000;
+/// At most one headless resume per agent in this long, whatever the mail or alerts.
+pub const RESUME_MIN_GAP_MS: i64 = 10 * 60_000;
+/// The file in the home that lists the agents whose sessions may be resumed headless.
+const RESUME_OPT_IN: &str = "resume-wake.json";
+
+fn resume_opt_in_path(store: &Store) -> Option<std::path::PathBuf> {
+    store
+        .db_path()
+        .and_then(|db| db.parent())
+        .map(|home| home.join(RESUME_OPT_IN))
+}
+
+fn resume_agents(store: &Store) -> Vec<String> {
+    resume_agents_checked(store).unwrap_or_default()
+}
+
+/// The opted-in agents; a missing file is empty, an unreadable or corrupt one an error.
+fn resume_agents_checked(store: &Store) -> Result<Vec<String>> {
+    let Some(path) = resume_opt_in_path(store) else {
+        return Ok(Vec::new());
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(t) => serde_json::from_str(&t).map_err(|e| {
+            anyhow::anyhow!(
+                "{} is not valid ({e}); fix or remove it first",
+                path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(anyhow::anyhow!("cannot read {}: {e}", path.display())),
+    }
+}
+
+/// Whether the owner allowed headless resume for this agent. Off unless switched on.
+pub fn resume_enabled(store: &Store, agent: &str) -> bool {
+    resume_agents(store).iter().any(|a| a == agent)
+}
+
+/// Switch headless resume on or off for one agent (`another wake resume`).
+pub fn set_resume_enabled(store: &Store, agent: &str, on: bool) -> Result<()> {
+    let path = resume_opt_in_path(store)
+        .ok_or_else(|| anyhow::anyhow!("this store has no home to keep the setting in"))?;
+    let agent = agent.trim();
+    if agent.is_empty() || agent.chars().any(char::is_control) {
+        anyhow::bail!("the agent name is empty or has control characters");
+    }
+    let _ = std::fs::remove_file(path.with_extension(format!("json.{}.tmp", std::process::id())));
+    let mut agents = resume_agents_checked(store)?;
+    agents.retain(|a| a != agent);
+    if on {
+        agents.push(agent.to_string());
+    }
+    agents.sort();
+    // Write a private temp file, then rename: no window with loose permissions and no
+    // half-written list.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(serde_json::to_string_pretty(&agents)?.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// What may be done for a resume row now.
+pub(crate) enum ResumeGate {
+    /// Resume it headless.
+    Go,
+    /// Nothing now, and no notification (it may be resumed by hand).
+    Wait(String),
+    /// Never resume it for this reason; the owner gets one notification instead.
+    Notify(String),
+}
+
+/// Every condition for a headless resume: the harness has one, the owner opted this agent
+/// in, the session's process is gone for good, and the agent is inside its rate limit.
+/// (Who sent the mail is checked by the caller: only this node's own senders count.)
+pub(crate) fn resume_gate(
+    store: &Store,
+    agent: &str,
+    row: &TransportSession,
+    all: &[TransportSession],
+) -> ResumeGate {
+    let client = row.hook_client.as_deref().unwrap_or_default();
+    if !resume::can_resume(client) {
+        return ResumeGate::Notify(format!("{client} has no headless resume"));
+    }
+    if !resume_enabled(store, agent) {
+        return ResumeGate::Notify(
+            "headless resume is off for this agent (another wake resume)".into(),
+        );
+    }
+    if let Err(why) = resume::process_gone(&row.target) {
+        return ResumeGate::Notify(why);
+    }
+    let now = store.now();
+    if row.target == resume::ENDED
+        && row
+            .hook_seen_at
+            .is_some_and(|at| now - at < RESUME_ENDED_GRACE_MS)
+    {
+        return ResumeGate::Wait(
+            "the session ended a moment ago; it may be resumed by hand".into(),
+        );
+    }
+    let last = all
+        .iter()
+        .filter(|r| r.agent == agent && r.transport == resume::NAME)
+        .filter_map(|r| r.last_wake_at)
+        .max();
+    if last.is_some_and(|at| now - at < RESUME_MIN_GAP_MS) {
+        return ResumeGate::Notify("this agent was resumed a moment ago (rate limit)".into());
+    }
+    ResumeGate::Go
+}
+
+/// Names and ids of participating (contract) actors.
+fn participating(store: &Store) -> std::collections::HashSet<String> {
+    store
+        .contract_actors()
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|a| [a.name, a.actor_id])
+        .collect()
+}
+
 /// Deliver a native alert through the same idle-session and identity checks as mail.
+/// A Herdr row is woken through Herdr. An alert never starts a headless resume: for an
+/// agent that has only a session outside any pane (a `resume` row), the owner gets one
+/// desktop notification per agent in a while, and the alert counts as delivered by it.
 pub(crate) fn wake_alert(store: &Store, agent: &str, line: &str) -> Tri {
-    let Ok(rows) = store.transport_sessions() else {
+    wake_alert_with(store, agent, line, &Notifier::default())
+}
+
+/// `wake_alert` with the notifier given (tests use a fake one).
+pub fn wake_alert_with(store: &Store, agent: &str, line: &str, notifier: &Notifier) -> Tri {
+    let Ok(all) = store.transport_sessions() else {
         return Tri::No;
     };
-    let Ok(row) = pick_row(
+    let rows: Vec<TransportSession> = all
+        .iter()
+        .filter(|r| r.transport != resume::NAME)
+        .cloned()
+        .collect();
+    if let Ok(row) = pick_row(
         &rows,
         agent,
         None,
         HERDR_WAKES_WEAK_MATCH,
         store.now(),
         |_| None,
-    ) else {
-        return Tri::No;
-    };
-    match wake_row(
-        store,
-        &HerdrTransport::from_env(),
-        row,
-        &rows,
-        line,
-        None,
-        HERDR_WAKES_WEAK_MATCH,
-        "alert",
-        None,
     ) {
-        Ok(Step::Woke { result, .. }) => result.delivered(),
-        _ => Tri::No,
+        return match wake_row(
+            store,
+            &HerdrTransport::from_env(),
+            row,
+            &rows,
+            line,
+            None,
+            HERDR_WAKES_WEAK_MATCH,
+            "alert",
+            None,
+        ) {
+            Ok(Step::Woke { result, .. }) => result.delivered(),
+            _ => Tri::No,
+        };
     }
+    // A session in a pane that is busy or not seen idle is not replaced by a resume row.
+    let has_pane_row = rows
+        .iter()
+        .any(|r| r.agent == agent && r.hook_made() && r.state.as_deref() != Some("gone"));
+    let has_resume_row = all
+        .iter()
+        .any(|r| r.agent == agent && r.transport == resume::NAME);
+    if has_pane_row || !has_resume_row {
+        return Tri::No;
+    }
+    static LAST: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
+    let now = store.now();
+    let slot = format!(
+        "{}\0{agent}",
+        store
+            .db_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    );
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last
+            .iter()
+            .any(|(a, at)| *a == slot && now - at < NOTIFY_GAP_MS)
+        {
+            // Already told in this window: not a failure to retry.
+            return Tri::Yes;
+        }
+        last.retain(|(a, _)| *a != slot);
+        last.push((slot, now));
+    }
+    notifier.send(&format!("Another: alert for {agent}"), line, None);
+    Tri::Yes
 }
 
 fn record(
@@ -455,7 +659,7 @@ pub fn wake(store: &Store, agent: &str, opts: &WakeOptions) -> Result<WakePlan> 
     let rows = store.transport_sessions()?;
     let mut mine: Vec<&TransportSession> = rows
         .iter()
-        .filter(|r| r.agent == address && r.hook_made())
+        .filter(|r| r.agent == address && r.hook_made() && r.transport != resume::NAME)
         .collect();
     mine.sort_by_key(|r| std::cmp::Reverse(r.hook_seen_at));
     let row_via = |r: &TransportSession| r.transport.parse::<WakeVia>().ok();
@@ -780,7 +984,7 @@ pub fn wake_all(store: &Store, opts: &WakeOptions) -> Result<Vec<WakePlan>> {
     let mut agents: Vec<String> = store
         .transport_sessions()?
         .into_iter()
-        .filter(|r| r.hook_made())
+        .filter(|r| r.hook_made() && r.transport != resume::NAME)
         .map(|r| r.agent)
         .chain(store.wake_targets()?.into_iter().map(|t| t.agent))
         .collect();
@@ -818,7 +1022,9 @@ fn wake_one_of_all(
     };
     let line = another_core::single_line(&line, MAX_WAKE_CHARS);
     plan.message = Some(line.clone());
-    let rows = store.transport_sessions()?;
+    // Resume rows belong to the daemon's pass; a manual wake is a Herdr or command wake.
+    let mut rows = store.transport_sessions()?;
+    rows.retain(|r| r.transport != resume::NAME);
     let wake_weak = opts.wake_weak.unwrap_or(HERDR_WAKES_WEAK_MATCH);
     let via = opts.via.as_ref().map(WakeVia::as_str);
     let row = match pick_row(&rows, agent, via, wake_weak, store.now(), |_| None) {
@@ -901,7 +1107,14 @@ pub fn stamp_session(
     client: &str,
     dir: &Path,
 ) {
-    let Some((transport, target)) = current_target(&crate::transport::config_for(store)) else {
+    // Outside every pane, a session with an id is still reachable by headless resume (or,
+    // where its harness cannot, by a notification): record the evidence of its process.
+    let found = current_target(&crate::transport::config_for(store)).or_else(|| {
+        session_id
+            .filter(|id| !id.is_empty())
+            .map(|_| (resume::NAME.to_string(), resume::live_target()))
+    });
+    let Some((transport, target)) = found else {
         return;
     };
     let cwd = another_core::resolve_dir(dir);
@@ -928,10 +1141,18 @@ pub fn stamp_session(
 /// target set by hand is never touched.
 pub fn release_session(store: &Store, agent: &str, session_id: Option<&str>) {
     let here = current_target(&crate::transport::config_for(store));
+    // A session outside every pane keeps its row, marked ended: later mail may resume the
+    // conversation headless. Any other row of the session is deleted.
+    let kept = here.is_none()
+        && store
+            .end_resume_session(agent, session_id.unwrap_or_default())
+            .unwrap_or(false);
     let place = here
         .as_ref()
         .map(|(via, target)| (via.as_str(), target.as_str()));
-    let _ = store.end_transport_session(agent, session_id.unwrap_or_default(), place);
+    if !kept {
+        let _ = store.end_transport_session(agent, session_id.unwrap_or_default(), place);
+    }
     let Ok(Some(captured)) = store.wake_target(agent) else {
         return;
     };
@@ -1131,7 +1352,18 @@ pub struct Waker {
     last_sweep: Option<i64>,
     /// The config refusal last reported, so it is reported once per change.
     config_error: Option<String>,
+    /// Newest message id and time of the last notification per agent.
+    notified: HashMap<String, (String, i64)>,
+    /// How a desktop notification is sent.
+    pub notifier: Notifier,
+    /// Run this instead of the harness's own program for a headless resume (tests).
+    pub resume_program: Option<std::path::PathBuf>,
+    /// How long a started headless resume is watched for an early failure.
+    pub resume_window: Option<Duration>,
 }
+
+/// One notification per agent at most this often, and once per message batch.
+const NOTIFY_GAP_MS: i64 = 5 * 60_000;
 
 impl Default for Waker {
     fn default() -> Waker {
@@ -1164,6 +1396,10 @@ impl Waker {
             last_action: HashMap::new(),
             last_sweep: None,
             config_error: None,
+            notified: HashMap::new(),
+            notifier: Notifier::default(),
+            resume_program: None,
+            resume_window: None,
         }
     }
 
@@ -1279,6 +1515,10 @@ impl Waker {
             .collect();
         agents.sort();
         agents.dedup();
+        // Participating actors are on the alert path only: message wake refuses them, so
+        // they get neither a reservation nor a message notification here.
+        let actors = participating(store);
+        agents.retain(|a| !actors.contains(a));
         for agent in agents {
             if self.cancel.load(Ordering::SeqCst) || (!due_at_start && self.sweep_due(store)) {
                 break;
@@ -1302,7 +1542,15 @@ impl Waker {
             {
                 continue;
             }
-            let (action, target, detail) = self.pass(store, &agent, &waiting)?;
+            // One agent's failure never stops the pass for the others.
+            let (action, target, detail) = match self.pass(store, &agent, &waiting) {
+                Ok(done) => done,
+                Err(e) => {
+                    tracing::warn!(%agent, "wake pass failed: {e}");
+                    self.next_check.insert(agent.clone(), now + REFUSED_MS);
+                    continue;
+                }
+            };
             // A wake call is always reported; a pass that made none only when it changed.
             let woke = WakeOutcome::parse(&action).is_some();
             if woke || self.last_action.get(&agent) != Some(&action) {
@@ -1316,6 +1564,93 @@ impl Waker {
             }
         }
         Ok(events)
+    }
+
+    /// The pass for a session outside any pane. Gone process: resume it headless, through
+    /// the same identity check, reservation and recording as a pane wake. Live or unknown
+    /// process, or a harness with no resume: one notification per message batch.
+    fn pass_resume(
+        &mut self,
+        store: &Store,
+        agent: &str,
+        waiting: &Waiting,
+        row: &TransportSession,
+        rows: &[TransportSession],
+    ) -> Result<(String, String, String)> {
+        let now = store.now();
+        let target = row.target.clone();
+        let Some(line) = default_message(store, agent)?.0 else {
+            return Ok(("skipped".into(), target, "nothing unread".into()));
+        };
+        let client = row.hook_client.clone().unwrap_or_default();
+        let cwd = row.hook_cwd.clone().unwrap_or_default();
+        let mut rt = ResumeTransport::new(&client, &row.session_id, &cwd)
+            .with_home(store.db_path().and_then(|p| p.parent()));
+        rt.program = self.resume_program.clone();
+        if let Some(window) = self.resume_window {
+            rt.window = window;
+        }
+        let why_not = match resume_gate(store, agent, row, rows) {
+            ResumeGate::Go => match store.messages_all_local(&waiting.message_ids) {
+                Ok(true) => None,
+                _ => Some("mail from another node never starts a headless turn".to_string()),
+            },
+            ResumeGate::Wait(why) => return Ok(("skipped".into(), target, why)),
+            ResumeGate::Notify(why) => Some(why),
+        };
+        if let Some(why) = why_not {
+            let newest = waiting.message_ids[0].clone();
+            let quiet = self
+                .notified
+                .get(agent)
+                .is_some_and(|(id, at)| *id == newest || now - at < NOTIFY_GAP_MS);
+            if quiet {
+                return Ok(("skipped".into(), target, format!("already notified; {why}")));
+            }
+            self.notified.insert(agent.to_string(), (newest, now));
+            let shown = self.notifier.send(
+                &format!("Another: mail for {agent}"),
+                &line,
+                Some(&self.cancel),
+            );
+            let detail = format!(
+                "{why}; {}",
+                if shown {
+                    "notified"
+                } else {
+                    "notification not shown"
+                }
+            );
+            return Ok(("notified".into(), target, detail));
+        }
+        let step = wake_row(
+            store,
+            &rt,
+            row,
+            rows,
+            &line,
+            Some(&waiting.message_ids),
+            self.wake_weak,
+            "daemon",
+            Some(&self.cancel),
+        )?;
+        Ok(match step {
+            Step::Refused(why) => {
+                self.refused.insert(key(row), now + REFUSED_MS);
+                ("skipped".into(), target, why)
+            }
+            Step::AlreadyAnnounced => (
+                "skipped".into(),
+                target,
+                "already announced by a hook".into(),
+            ),
+            Step::Woke { result, recorded } => {
+                if !recorded {
+                    self.unrecorded.insert(key(row));
+                }
+                (result.outcome.as_str().into(), target, result.detail)
+            }
+        })
     }
 
     /// Steps 1 to 4 for one agent: (action, target, detail).
@@ -1336,7 +1671,22 @@ impl Waker {
                 None
             }
         };
-        let row = match pick_row(&rows, agent, None, self.wake_weak, now, held) {
+        let pane_rows: Vec<TransportSession> = rows
+            .iter()
+            .filter(|r| r.transport != resume::NAME)
+            .cloned()
+            .collect();
+        let has_pane_row = pane_rows
+            .iter()
+            .any(|r| r.agent == agent && r.hook_made() && r.state.as_deref() != Some("gone"));
+        let picked = match pick_row(&pane_rows, agent, None, self.wake_weak, now, held) {
+            Ok(row) => Ok(row),
+            // A session in a pane that is busy or not seen idle is not replaced by an
+            // old resume row of the same agent.
+            Err(e) if has_pane_row => Err(e),
+            Err(_) => pick_row(&rows, agent, Some(resume::NAME), self.wake_weak, now, held),
+        };
+        let row = match picked {
             Ok(row) => row,
             Err((why, working)) => {
                 // A working sibling gets the mail from its post-tool hook.
@@ -1349,6 +1699,9 @@ impl Waker {
             }
         };
         let target = row.target.clone();
+        if row.transport == resume::NAME {
+            return self.pass_resume(store, agent, waiting, row, &rows);
+        }
         let Some(transport) = self.transport(&row.transport) else {
             return Ok(("skipped".into(), target, "no such transport".into()));
         };

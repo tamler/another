@@ -462,7 +462,10 @@ fn agy_hooks_register_capture_and_close() {
         )
         .unwrap();
     env.hook("prompt", "agy", &start, &[("CMUX_SURFACE_ID", "surface:1")]);
-    assert!(store.transport_sessions().unwrap().is_empty());
+    // Outside Herdr a subscribed session gets a resume row, never a terminal one.
+    let sessions = store.transport_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].transport, "resume");
     let prompt = env.hook(
         "prompt",
         "agy",

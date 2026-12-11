@@ -815,13 +815,13 @@ fn a_tool_hook_stamps_only_its_own_session() {
     assert!(!fx.home.join("hooks").join("escape.beat").exists());
     assert!(!fx.root.join("home").join("escape.beat").exists());
 
-    // The end hook deletes that session's row only; a hook outside Herdr makes none.
+    // The end hook deletes that session's row only; a hook outside Herdr makes a `resume` row.
     hook("session-end", "s1", "w1:p1");
     assert!(!fx.has_row(agent, "s1"));
     assert!(fx.has_row(agent, "s2"));
     let outside = json!({ "session_id": "s9", "cwd": repo });
     fx.hook("session-start", "claude", &outside, &[]);
-    assert!(!fx.has_row(agent, "s9"));
+    assert!(fx.has_row(agent, "s9"));
     // Herdr sessions are rows now, not automatic wake targets.
     assert_eq!(fx.json(&["wake", "list"]).as_array().unwrap().len(), 0);
 }

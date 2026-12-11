@@ -59,7 +59,7 @@ A **transport** is a tool that runs agent sessions. Another talks to every trans
 
 Another never reads pane output and never sends keys. That stays inside the transport.
 
-This build has two kinds of transport. **Herdr** is built in. A **command transport** is one you describe in a config file, as the commands to run for the same three operations: that is how tmux, cmux or any other tool with a CLI is used (see [Command transports](#command-transports)). There is no built-in tmux or cmux adapter any more. The name `rex` is reserved for a transport that is not in this build.
+This build has three kinds of transport. **Herdr** is built in, and so is **resume** (headless resume or a notification, see [Resume wake and notification fallback](#resume-wake-and-notification-fallback)). A **command transport** is one you describe in a config file, as the commands to run for the same three operations: that is how tmux, cmux or any other tool with a CLI is used (see [Command transports](#command-transports)). There is no built-in tmux or cmux adapter any more. The name `rex` is reserved for a transport that is not in this build.
 
 ## What a wake can end as
 
@@ -92,6 +92,46 @@ A wake that was delivered but did not start work is a recorded failure, and it i
 | `no_answer` | The transport could not be asked: program missing, server down, timeout, unreadable output. |
 
 `gone` and `no_answer` are never merged: a transport that cannot be asked says nothing about whether a session is still there. `stuck` is not a state a transport reports. Another shows it for a session whose last wake did not start work.
+
+## Resume wake and notification fallback
+
+A session that runs outside every pane (no Herdr, no configured transport) is still reachable. Its hook records a `resume` row: the session id, the harness, the directory, and as the target the liveness evidence of its interactive process. While it runs the target is `pids:<a>,<b>,...`, the hook's ancestor processes. The session-end hook keeps the row and sets the target to `ended`. This transport is part of the build and needs no `transports.json` entry. The name `resume` is reserved: a `transports.json` entry with that name is refused.
+
+Headless resume is off by default and opt-in per agent. A resumed turn runs with the harness's own default permissions and spends model quota with nobody watching, so the owner turns it on, per agent, with `another wake resume --agent NAME` (owner only: it needs a terminal and a typed yes, and `--off` turns it back off; the choice is kept in `resume-wake.json` in the home). Until then such a session only gets the desktop notification. Headless resume applies only to new-message wakes of a local, opted-in agent whose session scope is open and whose process is gone. Alerts never start a resume. Three more rules apply to every headless resume:
+
+- Local only. A message starts a resume only when the message and its sender belong to this node; a message whose sender or record belongs to another node (a federated peer) never does (it gets the notification at most). A peer that connects to this node's own service with a token acts as a local agent, so its messages count as local.
+- Rate limit. At most one headless resume per agent every 10 minutes, whatever arrives; the rest get the notification.
+- Hands off a session the owner may be resuming. An `ended` row is resumed only 2 minutes after it ended, and once a resume runs, its process is the row's liveness evidence (a hook of the resumed session replaces it), so a second resume never starts beside a running one. The resumed process sees `ANOTHER_RESUME_PARENT` (the daemon's pid), and its hooks leave the daemon out of the process chain they record. It does not inherit the daemon's pane or session identity: every `HERDR_*`, `TMUX*`, `CMUX_*` and `ANOTHER_*` variable (so also `ANOTHER_AGENT` and `ANOTHER_CREDENTIAL`), and the harness session ids `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `GROK_SESSION_ID`, are removed. The one exception is `ANOTHER_HOME`: it is set to the home of the store that started the resume (`--home` included), whatever the daemon's own environment holds, so the child's hooks and CLI calls use that home.
+
+When the daemon finds unannounced messages for such a session, it decides from that evidence only:
+
+| Evidence | What happens |
+|---|---|
+| `ended`, or every recorded ancestor process is dead | The conversation is resumed headless through the harness's own CLI, in the session's directory, with the one safe wake line as a single argument. No shell, no terminal. |
+| Any ancestor alive, no evidence, or a harness with no resume flag (Cursor) | No resume. One desktop notification instead. |
+
+Resume commands, from each tool's `--help` output. The Claude Code and Codex flags are in their public docs as well. The Grok CLI and agy flags come from `--help` only and have not been run live against a real session: treat them as unverified until a live run confirms them.
+
+Commands:
+
+| Harness | Command |
+|---|---|
+| Claude Code | `claude --resume <session> -p <line>` |
+| Codex | `codex exec resume <session> <line>` |
+| Grok CLI | `grok --resume <session> -p <line>` |
+| agy | `agy --conversation <session> -p <line>` |
+
+Resuming a conversation headless while its TUI is open can write to the same transcript from two processes. This build has not run that experiment (no model calls were spent), so it never does it: a live or unknown process only gets a notification. The check is conservative on purpose. A terminal multiplexer or login shell that outlives the harness keeps the row "live" until its session-end hook runs. PID reuse also reads as alive. Both fail toward a notification, never toward a second writer.
+
+The resume goes through the same identity check, row reservation, announcement claim and outcome record as a pane wake. Outcomes: `started` (the process was still running after 3 seconds), `unconfirmed` (it exited 0 at once), `refused_blocked` (a process turned out to be alive), `undelivered` (it could not start, exited non-zero, the directory is gone, or the id or line reads like an option). A resumed run is headless and asks no one: tools it needs must already be allowed in the harness's own settings, and the wake line summarizes the messages that triggered it (those messages are already marked announced); hooks of the resumed session deliver any messages that arrive later.
+
+Notifications use `osascript` on macOS and `notify-send` on Linux, with the text as an argument. Elsewhere, or if the program is missing, the daemon logs it. A message batch gets one, and at most one per agent every 5 minutes. An alert for an agent that has such a session gets one desktop notification too (same limit), and counts as delivered by it; an alert never starts a resume, whatever its source (closed-actor notices and federated or `queue.*` events included). A notification claims nothing: the next hook still delivers the messages.
+
+The resume wake is the daemon's; `another wake` and `wake --all` ignore `resume` rows.
+
+Participating actors (sessions joined through native hooks, the normal case) get the same row when they subscribe to the `wake` alert channel and run outside Herdr: the native hook records it at session start, and the session-end hook marks it `ended`. The message wake pass skips them, so they are never resumed headless: their alerts get the desktop notification, and hooks deliver messages in-session. Without a `wake` subscription the actor gets no row and no notification. `another transport status` shows resume rows as never observed on purpose, and does not call a home with only resume rows a stopped daemon.
+
+Revoking a joined actor (`another remove-joined`) deletes all its wake rows, ended resume rows included, and a retired actor is never resumed. After a headless resume the row holds the child's process id, so a later message wake can resume the session again once that process is gone and the rate limit allows. `another wake resume` refuses an empty or control-character name and a corrupt `resume-wake.json`, and writes the file privately.
 
 ## The Herdr transport
 
@@ -197,7 +237,7 @@ Other marks: `weak match`; `transport not configured` for a row whose transport 
 | Field | Values |
 |---|---|
 | `origin` | Where the row's target came from. `hook`: a hook of the session recorded it. The other three are for a row that only holds the outcome of a wake by hand: `hand_set` (a target stored with `another wake set`), `captured` (a pane that a hook of an earlier build stored as the agent's wake target), `given` (`--target`, or the agent's bare name). |
-| `transport_configured` | `false` when nothing provides the row's transport now: not `herdr`, and not in `transports.json`. |
+| `transport_configured` | `false` when nothing provides the row's transport now: not `herdr`, not `resume`, and not in `transports.json`. |
 
 The report itself has `config_error`, set when `transports.json` was refused.
 
