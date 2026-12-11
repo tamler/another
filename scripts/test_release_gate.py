@@ -334,7 +334,9 @@ class Runner(unittest.TestCase):
                         '[ "$HOME" = "$MATRIX_TEST_HOME" ] || exit 1\n'
                         '[ "$ANOTHER_HOME" = "$(dirname "$PWD")/another" ] || exit 1\n'
                         'test -f .agents/hooks.json || exit 1\n'
-                        'touch "$HOME/agy-seen"\nexec sleep 60\n')
+                        'touch "$HOME/agy-seen"\n'
+                        '[ "$1" = --check-env ] && exit 0\n'
+                        'exec sleep 60\n')
         fake.chmod(0o755)
         self.env.update(ANOTHER_MATRIX_BIN_AGY=str(fake), MATRIX_TEST_HOME=str(home))
         with patch.object(matrix.platform, "system", return_value="Darwin"):
@@ -344,6 +346,23 @@ class Runner(unittest.TestCase):
                 self.assertEqual(code, expected)
                 self.assertTrue(seen.is_file())
                 self.assertEqual(live.read_bytes(), original)
+
+            with patch.dict(os.environ, self.env):
+                c = matrix.Cell("agy", "herdr", None, self.tmp.name)
+                try:
+                    c.setup()
+                    launchers = {
+                        "wrapped": c.wrapped([str(fake), "--check-env"]),
+                        "shim": [str(c.shim() / "agy"), "--check-env"],
+                    }
+                    for launcher, argv in launchers.items():
+                        with self.subTest(launcher=launcher):
+                            seen.unlink(missing_ok=True)
+                            subprocess.run(argv, cwd=c.proj, env=c.env, check=True, timeout=5)
+                            self.assertTrue(seen.is_file())
+                            self.assertEqual(live.read_bytes(), original)
+                finally:
+                    c.close()
 
         seen.unlink()
         script = ("import runpy, platform; platform.system = lambda: 'Darwin'; "

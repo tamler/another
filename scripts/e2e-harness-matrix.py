@@ -209,7 +209,7 @@ class Cell:
         return [bin(self.h), *flags, PROMPT]
 
     def wrapped(self, argv):
-        """Run argv in the scratch environment even when a terminal daemon spawns it."""
+        """Set the harness HOME and scratch ANOTHER_HOME even when a terminal daemon spawns argv."""
         # Always the static names too: a terminal daemon may inject them although the runner has none.
         names = SCRUB | {k for k in os.environ if k.startswith(SCRUB_PREFIXES)} | {
             "CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID", "CMUX_TAB_ID", "CMUX_SOCKET_PATH"}
@@ -295,10 +295,8 @@ class Cell:
             self.cleanups.append(lambda: run([bin("herdr"), "workspace", "close", ws], timeout=15))
         if not pane:
             raise RuntimeError("herdr did not report a pane id")
-        # Everything after -- is native arguments for the harness: the prompt, after any flags
-        # harness_argv adds: the approval flag in APPROVAL (claude --permission-mode bypassPermissions,
-        # codex --dangerously-bypass-approvals-and-sandbox, grok --always-approve, agy
-        # --dangerously-skip-permissions), plus codex --dangerously-bypass-hook-trust and agy -i.
+        # Herdr forwards the flags and prompt from harness_argv as native arguments,
+        # including --settings and -i for agy.
         q = run([bin("herdr"), "agent", "start", f"m-{self.tag}", "--kind", self.h, "--pane", pane,
                  "--", *argv[1:]])
         if q.returncode != 0:
