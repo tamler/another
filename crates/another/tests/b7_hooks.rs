@@ -826,6 +826,98 @@ fn missing_identity_and_unknown_shell_refuse_without_name_authority() {
         .any(|l| l.subject_kind == SubjectKind::File));
 }
 
+#[cfg(unix)]
+#[test]
+fn codex_shell_admits_only_direct_another_agent_cli_calls() {
+    let mut f = Fixture::new();
+    f.env.exe = env!("CARGO_BIN_EXE_another").into();
+    let bin = format!("'{}'", f.env.exe.display());
+    let call = |command: &str| {
+        f.event(
+            Client::Codex,
+            HookEvent::PreEdit,
+            json!({"session_id":"codex-mail", "tool_name":"exec_command",
+                   "tool_input":{"command":command}}),
+        )
+    };
+    for args in [
+        "inbox",
+        "send peer subject 'message body'",
+        "reply MESSAGE_ID --body 'message body'",
+        "ack MESSAGE_ID",
+        "hold 'src/file [1].rs'",
+        "hold release src/file.rs",
+        "heartbeat",
+    ] {
+        let out = call(&format!("{bin} {args}"));
+        assert!(!out.contains("NO_CALL_CONTEXT"), "{args}: {out}");
+    }
+    for command in [
+        "another inbox".to_string(),
+        "another-evil inbox".to_string(),
+        format!("{bin} inbox; rm file"),
+        format!("{bin} inbox $(echo x)"),
+        format!("{bin} inbox > file"),
+        format!("{bin} inbox\nrm file"),
+        format!("env {bin} inbox"),
+        format!("sh -c \"{bin} inbox\""),
+        format!("{bin} setup"),
+        format!("{bin} hold renew --agent codex"),
+        format!("{bin} ack MESSAGE_ID --unguarded-repair"),
+        format!("{bin} inbox --dev-migrate"),
+    ] {
+        let out = call(&command);
+        assert!(out.contains("NO_CALL_CONTEXT"), "{command}: {out}");
+    }
+    let out = f.event(
+        Client::Codex,
+        HookEvent::PreEdit,
+        json!({"session_id":"codex-mail", "tool_name":"exec_command",
+               "tool_input":{"command":"another inbox", "shell":"/untrusted/shell"}}),
+    );
+    assert!(out.contains("NO_CALL_CONTEXT"), "{out}");
+    assert!(!f
+        .store
+        .right_leases()
+        .unwrap()
+        .iter()
+        .any(|lease| lease.subject_kind == SubjectKind::File));
+
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut hook = Command::new(&f.env.exe)
+        .args(["hook", "run", "pre-edit", "--client", "codex"])
+        .env("HOME", &f.env.home)
+        .env("ANOTHER_HOME", &f.env.another_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = json!({"session_id":"codex-mail", "tool_name":"exec_command",
+                         "cwd":f.dir.path(), "tool_input":{"command":format!("{bin} inbox")}});
+    write!(hook.stdin.take().unwrap(), "{payload}").unwrap();
+    let out = hook.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+
+    let inbox = Command::new(&f.env.exe)
+        .args(["--json", "inbox"])
+        .env("HOME", &f.env.home)
+        .env("ANOTHER_HOME", &f.env.another_home)
+        .env_remove("ANOTHER_CREDENTIAL")
+        .env_remove("ANOTHER_AGENT")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("GROK_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env("CODEX_THREAD_ID", "codex-mail")
+        .current_dir(f.dir.path())
+        .output()
+        .unwrap();
+    assert!(inbox.status.success(), "{inbox:?}");
+    assert!(serde_json::from_slice::<Value>(&inbox.stdout).unwrap()["messages"].is_array());
+}
+
 /// PR #296 review P2: a tool Another does not know is refused even when it carries a
 /// familiar path key, because its other fields may name more targets.
 #[test]

@@ -226,6 +226,15 @@ after a successful tool call or when the agent is about to stop.
   and its prompt hook can only answer `continue`, so Cursor gets messages at session
   start and after tool calls.
 
+On macOS and Linux, native pre-tool hooks admit direct shell calls to the
+same Another executable for the agent CLI's `inbox`, `send`, `reply`,
+`ack`, `hold` and `heartbeat` commands. The CLI still authenticates the
+actor. Run each as a separate shell call with the executable's absolute path
+and literal arguments. The hook cannot verify how a shell resolves a bare
+`another` name. Shell
+loops, chaining, expansions, redirection and wrappers still require
+authenticated shell call context.
+
 Hooks that deliver messages share the same text format (`mail_delivery.rs`) and
 wrap it in the harness's own reply format.
 

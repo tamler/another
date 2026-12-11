@@ -16,23 +16,29 @@ use crate::cli::{body_arg, terminal_safe, Cli, Command, HoldCmd, EXIT_CONFLICT};
 
 const MAX_MAIL: u32 = 10;
 
-pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
-    match &cli.command {
+pub(crate) fn handles(command: &Command) -> bool {
+    matches!(
+        command,
         Command::Inbox { .. }
-        | Command::Send { .. }
-        | Command::Reply { .. }
-        | Command::Ack { .. }
-        | Command::Hold {
-            command: None | Some(HoldCmd::Release { .. }),
-            ..
-        } => {}
-        Command::Heartbeat {
-            start: false,
-            end: false,
-            keep: false,
-            ..
-        } => {}
-        _ => return Ok(None),
+            | Command::Send { .. }
+            | Command::Reply { .. }
+            | Command::Ack { .. }
+            | Command::Hold {
+                command: None | Some(HoldCmd::Release { .. }),
+                ..
+            }
+            | Command::Heartbeat {
+                start: false,
+                end: false,
+                keep: false,
+                ..
+            }
+    )
+}
+
+pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
+    if !handles(&cli.command) {
+        return Ok(None);
     }
     let home = cli
         .home
