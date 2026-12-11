@@ -369,10 +369,10 @@ class Runner(unittest.TestCase):
     def test_herdr_keeps_client_home_and_scratch_env(self):
         code, rec = self.go("--cell", "claude/herdr", FAKE_REPLY="1")
         self.assertEqual(rec["cells"]["claude/herdr"]["status"], "pass", rec)
-        lines = self.log.read_text().splitlines()
+        lines = [l for l in self.log.read_text().splitlines() if not l.startswith("HOOKINSTALL")]
         self.assertTrue(all(l.startswith(f"HOME={self.tmp.name} ") for l in lines), lines)
         self.assertTrue(any("workspace create" in l and "--env HOME=" in l and "/home" in l for l in lines))
-        self.assertTrue(any("agent start" in l and "--kind claude" in l and " -- Matrix check" in l for l in lines), lines)
+        self.assertTrue(any("agent start" in l and "--kind claude" in l and " -- --permission-mode bypassPermissions Matrix check" in l for l in lines), lines)
         self.assertFalse(any("agent start" in l and " env " in l for l in lines))
         self.assertTrue(any("workspace create" in l and "--env PATH=" in l and "/shim:" in l for l in lines))
         self.assertTrue(any("workspace close w1" in l for l in lines))
@@ -493,6 +493,46 @@ class Runner(unittest.TestCase):
     def test_wake_skip_does_not_fail_run(self):
         code, rec = self.go("--cell", "claude/wake")
         self.assertEqual((code, rec["cells"]["claude/wake"]["status"]), (0, "skip"))
+
+    def test_wake_skip_needs_no_credentials(self):
+        code, rec = self.go("--cell", "claude/wake", "--anthropic-key-file", "/nonexistent/key")
+        self.assertEqual((code, rec["cells"]["claude/wake"]["status"]), (0, "skip"))
+
+    def test_unattended_flags_and_idle_safe_prompt(self):
+        want = {"claude": "bypassPermissions", "codex": "--dangerously-bypass-approvals-and-sandbox",
+                "grok": "--always-approve", "agy": "--dangerously-skip-permissions"}
+        for h, flag in want.items():
+            self.assertIn(flag, matrix.APPROVAL[h])
+        self.assertIn("sleep 5", matrix.PROMPT)
+        self.assertIn("start with the token", matrix.PROMPT)
+        self.assertNotIn(" -a ", matrix.PROMPT)
+
+    def test_harness_argv_carries_approval_flags(self):
+        for h in matrix.HARNESSES:
+            c = matrix.Cell.__new__(matrix.Cell); c.h = h
+            argv = c.harness_argv()
+            self.assertTrue(set(matrix.APPROVAL[h]) <= set(argv), argv)
+            self.assertEqual(argv[-1], matrix.PROMPT)
+
+    def test_hook_install_always_for_own_harness(self):
+        calls = []
+        c = matrix.Cell.__new__(matrix.Cell); c.h = "agy"
+        def fake(*a, **k):
+            calls.append(a)
+            return subprocess.CompletedProcess(a, 0, "", "")
+        c.another = fake
+        c.install_hooks()
+        self.assertEqual(calls, [("setup",), ("hook", "install", "--client", "agy")])
+
+    def test_dirty_ignores_old_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            def g(*a):
+                return subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@x", *a],
+                                      capture_output=True, text=True, check=True).stdout
+            g("init", "-q"); Path(d, "f").write_text("x"); g("add", "f"); g("commit", "-qm", "x")
+            Path(d, "release-gate").mkdir(); Path(d, "release-gate", "1-2.json").write_text("{}")
+            self.assertEqual(g("status", "--porcelain", "--", ".", ":(exclude)release-gate"), "")
+        self.assertIn(":(exclude)release-gate", Path(matrix.__file__).read_text())
 
     def test_no_real_home_mode(self):
         with self.assertRaises(SystemExit):

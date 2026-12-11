@@ -8,7 +8,7 @@ Binaries can be replaced for the CI self-test with ANOTHER_MATRIX_BIN_<NAME> (NA
 ANOTHER, CLAUDE, CODEX, GROK, AGY, HERDR, TMUX, CMUX, GIT), see bin().
 """
 import argparse, json, os, platform, pty, re, shlex, shutil, signal, subprocess
-import select, sys, tempfile, threading, time, uuid
+import fcntl, select, struct, sys, termios, tempfile, threading, time, uuid
 from pathlib import Path
 
 HARNESSES = ("claude", "codex", "grok", "agy")
@@ -32,9 +32,24 @@ SCRUB = {"ANTHROPIC_API_KEY", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_HOME", "CLAU
 SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GROK_", "GEMINI_", "ANOTHER_",
                   "ANTHROPIC_", "ANTIGRAVITY_")
 # The prompt never carries the token: the harness can only learn it from the delivered message.
-PROMPT = ("Matrix check. When Another shows you a message from matrix-sender, acknowledge it "
-          "with the Another CLI your hooks describe and reply to the sender with the token "
-          "from that message in the body. Then stay idle.")
+# It keeps turn 1 busy with a bounded shell poll loop, so the harness is mid-turn (not idle at its
+# prompt) when the runner sends. Hooks fire during that turn (PostToolUse injects mail, Stop
+# continues while mail waits), and the loop itself reads the inbox, so the message arrives
+# whichever of the two sees it first. Nothing is ever typed into the terminal.
+PROMPT = ("Matrix check. Use your shell tool to run `another inbox` every 5 seconds (for example "
+          "`for i in $(seq 1 40); do another inbox; sleep 5; done`) until a message from "
+          "matrix-sender appears, stopping the loop as soon as it does. Then acknowledge that message "
+          "with `another ack MESSAGE_ID` and reply to it with `another reply MESSAGE_ID --body TEXT`. "
+          "TEXT must start with the token from the message and contain nothing else. Then stay idle.")
+# Per-harness flags that make the scratch run non-interactive: no tool approval prompts and a
+# sandbox that lets the harness write ANOTHER_HOME. Used only with a scratch HOME and a scratch
+# ANOTHER_HOME, never against a live config. Verified against each tool's --help.
+APPROVAL = {
+    "claude": ["--permission-mode", "bypassPermissions"],
+    "codex": ["--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"],
+    "grok": ["--always-approve"],
+    "agy": ["--dangerously-skip-permissions"],
+}
 CODEX_NOTE = ("scratch HOME/.codex only: config.toml enables hooks and trusts the scratch project; hooks "
               "generated for this run trusted with --dangerously-bypass-hook-trust")
 VERSION_FLAG = {"tmux": "-V"}  # tmux rejects --version
@@ -172,24 +187,33 @@ class Cell:
     def install_hooks(self):
         # Always the scratch HOME and scratch ANOTHER_HOME: the runner never writes hooks
         # into a real home. A harness that cannot log in from a scratch HOME fails its cell.
-        p = self.another("setup", check=False)
-        # setup exits 0 with this text when the harness is not on PATH (a replaced binary)
-        if p.returncode != 0 or "no supported harnesses" in (p.stdout + p.stderr).lower():
-            p = self.another("hook", "install", "--client", self.h, check=False)
+        self.another("setup", check=False)
+        # setup only covers harnesses found on PATH, so a replaced or off-PATH binary would get no
+        # hooks: always install this cell's own pack too (idempotent).
+        p = self.another("hook", "install", "--client", self.h, check=False)
         if p.returncode != 0:
             raise RuntimeError(f"hook install failed for {self.h}: {(p.stderr or p.stdout).strip()}")
+        if self.h == "claude":
+            # bypassPermissions shows a one-time accept dialog that would stall an unattended cell.
+            # Scratch HOME only: the real ~/.claude/settings.json is never touched.
+            sf = self.home / ".claude" / "settings.json"
+            try:
+                cfg = json.loads(sf.read_text())
+            except (OSError, ValueError):
+                cfg = {}
+            cfg["skipDangerousModePermissionPrompt"] = True
+            sf.parent.mkdir(parents=True, exist_ok=True)
+            sf.write_text(json.dumps(cfg, indent=2) + "\n")
 
     # terminals: each returns after the harness was started; registers its own cleanup
     def launch(self):
         getattr(self, f"launch_{self.t}")(self.harness_argv())
 
     def harness_argv(self):
-        prompt = PROMPT
+        flags = APPROVAL[self.h]
         if self.h == "agy":
-            return [bin("agy"), "-i", prompt]
-        if self.h == "codex":
-            return [bin("codex"), "--dangerously-bypass-hook-trust", prompt]
-        return [bin(self.h), prompt]
+            return [bin("agy"), *flags, "-i", PROMPT]
+        return [bin(self.h), *flags, PROMPT]
 
     def wrapped(self, argv):
         """Run argv in the scratch environment even when a terminal daemon spawns it."""
@@ -204,7 +228,8 @@ class Cell:
         if pid == 0:
             try:
                 os.chdir(self.proj)
-                os.execvpe(argv[0], argv, {**self.env, **({"ANTHROPIC_API_KEY": self.key} if self.key else {})})
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+                os.execvpe(argv[0], argv, {"TERM": "xterm-256color", **self.env, **({"ANTHROPIC_API_KEY": self.key} if self.key else {})})
             finally:
                 os._exit(127)
         stop = threading.Event()
@@ -494,15 +519,13 @@ def run_cell(name, args, base):
 def run_wake(name, args, base):
     """Idle-wake case. STUB: always a skip until the resume driver is wired (see docs/RELEASING.md)."""
     h = name.split("/")[0]
-    c = None
+    c = None  # the stub makes no scratch cell, so it needs no credentials
     try:
         if not shutil.which(bin(h)):
             raise Skip(f"{h} is not installed")
         p = run([bin("another"), "wake", "--help"], timeout=15)
         if p.returncode != 0 or "resume" not in (p.stdout + p.stderr).lower():
             raise Skip("this build has no headless resume wake (aac-wake)")
-        c = Cell(h, "plain", args, base)
-        c.setup()
         raise Skip("resume wake driver not wired for this harness yet")
     except Skip as e:
         return {"status": "skip", "reason": str(e)}
@@ -552,7 +575,7 @@ def main(argv=None):
         return 2
     root = Path(__file__).resolve().parent.parent
     sha = git_out("-C", str(root), "rev-parse", "HEAD")
-    dirty = bool(git_out("-C", str(root), "status", "--porcelain"))
+    dirty = bool(git_out("-C", str(root), "status", "--porcelain", "--", ".", ":(exclude)release-gate"))
     version = args.version or cargo_version(root)
     base = str(Path(tempfile.mkdtemp(prefix="another-matrix-")).resolve())
     results = {}

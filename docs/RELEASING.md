@@ -15,16 +15,22 @@ A release is a tag `vX.Y.Z`. Before you tag, the live harness matrix must pass o
 3. Commit the record `release-gate/<version>-<first 12 of TESTED>.json` on top of `TESTED`. That commit must change nothing else.
 4. Tag that receipt commit `vX.Y.Z` and push the tag. `release.yml` runs `scripts/release_gate.py`, which checks the tag points to a commit whose only change is its parent's record, and that the record passes. A missing or failing record stops the publish.
 
+## Unattended runs and scratch homes only
+
+Cells run with nobody at the keyboard, so each harness starts with its non-interactive approval flag, taken from its `--help`: `claude --permission-mode bypassPermissions`, `codex --dangerously-bypass-approvals-and-sandbox` (with `--dangerously-bypass-hook-trust`), `grok --always-approve`, `agy --dangerously-skip-permissions`. Without them the harness would stop at a tool prompt, or Codex's sandbox would block writes to `ANOTHER_HOME`. These flags are used only inside a scratch `HOME` with a scratch `ANOTHER_HOME` and a scratch project. The runner has no real-home mode, and you must never add these flags to a live config.
+
+The first prompt keeps turn 1 busy: the harness polls `another inbox` in a bounded shell loop, so it is mid-turn, not idle at its prompt, when the runner sends. Hooks fire during that turn and the loop reads the inbox too, so the message gets through by either path. The runner never types into the terminal. The reply must start with the token because `another inbox` previews only 120 characters.
+
 ## What the runner does
 
-For each of 16 cells (claude, codex, grok, agy, each in herdr, cmux, tmux and plain) it makes a scratch git project, a scratch `ANOTHER_HOME` and a scratch `HOME`, installs hooks with `another setup` (falling back to `another hook install --client <name>` when setup fails or finds no supported harness), starts the harness interactively in that terminal, waits for the session to join, sends one message with a unique token from a second joined actor, and passes only if the session replies with the token before `--timeout` (default 240 seconds). Then it closes every session, socket and temp dir.
+For each of 16 cells (claude, codex, grok, agy, each in herdr, cmux, tmux and plain) it makes a scratch git project, a scratch `ANOTHER_HOME` and a scratch `HOME`, installs hooks with `another setup` (then always `another hook install --client <name>`, so a harness that is off `PATH` still gets its pack), starts the harness interactively in that terminal, waits for the session to join, sends one message with a unique token from a second joined actor, and passes only if the session replies with the token before `--timeout` (default 240 seconds). Then it closes every session, socket and temp dir.
 
 - herdr: `herdr workspace create` (scratch `HOME`, `ANOTHER_HOME` and a PATH shim) then `herdr agent start --kind <harness> -- <args>` (the prompt, after `--dangerously-bypass-hook-trust` for codex or `-i` for agy). Herdr forwards what follows `--` to the harness as native arguments, so a small shim named like the harness sits first on PATH, clears inherited config and session variables, sets the scratch homes and runs the real harness. The shim leaves a marker file; if the harness joined without it (macOS `path_helper` can reorder PATH), the cell fails.
 - tmux: a private `-L` socket, killed at the end.
 - plain: a pty.
 - cmux: only when the runner itself runs inside cmux. The cmux socket is cmuxOnly and the runner never changes that setting. Outside cmux the cell is a skip with that reason.
 
-The idle-wake cases (`<harness>/wake`) are a stub today: the runner always records a skip for them, whether or not the build has the headless resume wake, because the driver is not wired yet. A skip in a wake cell does not fail the run or block a release. Do not read a wake skip as a pass.
+The idle-wake cases (`<harness>/wake`) are a stub today: the runner always records a skip for them without creating a scratch cell or needing credentials, whether or not the build has the headless resume wake, because the driver is not wired yet. A skip in a wake cell does not fail the run or block a release. Do not read a wake skip as a pass.
 
 Results are `pass`, `fail` or `skip` with a reason. The exit code is non-zero on any fail, and on any skip outside the wake cells unless you name it with `--allow-skip harness/terminal`. A record that allows skips cannot gate a release: `release_gate.py` needs all 16 cells to pass.
 
