@@ -28,6 +28,7 @@ mod oauth;
 mod queue;
 mod repo;
 mod requests;
+mod resource_liveness;
 mod resources;
 mod stats;
 mod store;
@@ -114,7 +115,7 @@ pub use requests::{
 };
 pub use resources::{
     derive_port, Lease, LeaseMode, LeaseOutcome, RegisterResource, Resource, ResourceFilter,
-    ResourceKind, ResourceRef, DEFAULT_LEASE_TTL_SECONDS, MAX_LEASE_TTL_SECONDS,
+    ResourceKind, ResourceLiveness, ResourceRef, DEFAULT_LEASE_TTL_SECONDS, MAX_LEASE_TTL_SECONDS,
     MAX_RESOURCE_ENDPOINT_BYTES, MAX_RESOURCE_METADATA_BYTES, MAX_RESOURCE_PURPOSE_BYTES,
     MIN_LEASE_TTL_SECONDS,
 };

@@ -2995,11 +2995,13 @@ fn the_steps_for_a_skipped_first_registration_restore_all_but_the_mail() {
     );
     let (event_id, _) = grow_last_registration(&s, 9 * MIB);
     run_json(&s, &project, &hold);
+    let own_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let own_port = own_listener.local_addr().unwrap().port().to_string();
     run_json(
         &s,
         &elsewhere,
         &[
-            "resource", "register", "port", "ownsvc", "--agent", "wordy", "--port", "6301",
+            "resource", "register", "port", "ownsvc", "--agent", "wordy", "--port", &own_port,
         ],
     );
     let first_borrow = run_json(

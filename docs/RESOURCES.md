@@ -21,15 +21,21 @@ Names and `--agent` are selectors, not authority.
 Presence, a session heartbeat, working on another file or a live process cannot
 renew resource responsibility. Explicit renewal affirms an exact owned subject.
 At expiry, rights cease without waiting for a sweep or physical process exit.
-An expired resource can be checked out after the ordinary conflict check; orphan
-or recovery status is not another lock.
+Borrowing a lapsed local resource takes ownership when its process or port is
+alive. If the server is dead, start a new one and register it. A registration
+that supplies a PID, port or endpoint can reuse the lapsed name for the
+replacement. A bare registration reuses the previous location and checks it
+the same way borrowing does.
 
 ## Session end
 
 Authenticated session end releases every owner/borrower lease of that session
 and its dependent children immediately, along with file, presence, queue/request
 and reservation subjects. There is no `--keep` exception or dormant countdown.
-A server may physically continue running, but that does not preserve ownership.
+Another releases the leases and leaves the server running. Once the last lease
+ends, the server shows as lapsed in the resource and orphan lists. Another
+agent can take over a running server. A dead server stays listed for reference
+and cannot be borrowed.
 A genuinely independent session needs explicit scoped registration/evidence;
 a background label or different native id is not proof of independence.
 
@@ -42,9 +48,36 @@ another doctor
 another adapter status
 ```
 
-Status distinguishes presence, lease freshness, released/expired responsibility
-and the physical process. Read-only projections must not renew, wake or send mail.
-Actual probe and IO budgets are diagnostics, not ownership clocks.
+Resource listings and the registered entries in the orphan list report
+`liveness` for local live and lapsed resources. Lease status and liveness answer
+different questions.
+
+- `alive` means the recorded process is running or the TCP port accepts connections.
+- `dead` means the recorded process is gone or all applicable loopback addresses
+  refused the connection, with no positive result.
+- `unknown` means the check could not establish liveness, including when the
+  only PID is unverified, there is no location, or the listing runs out of probe time.
+
+On Windows, a closed loopback port can take longer than the 100 ms TCP probe
+to refuse the connection. If the probe times out, the result is `unknown`
+and adoption is still refused.
+
+JSON and MCP `resource_find` use the same values. The field is null when the
+check does not apply. Foreign resources continue to use `reachable`. Listings
+check at most eight probeable resources across local and foreign records, with
+a 500 ms shared budget. Local TCP checks connect only to loopback. For a port
+without an endpoint or with `localhost`, the IPv4 and IPv6 probes run in
+parallel within the same 100 ms budget.
+Wildcard addresses use loopback in the same address family. Other hostnames
+and non-loopback addresses are skipped, leaving only the PID check if available.
+Listings observe expired leases without changing the database. If the home has
+no database yet, run `another init` first. Doctor uses the last recorded lease
+state and skips the liveness checks.
+
+A lapsed resource with no PID, port or endpoint can still be borrowed. The
+result reports `unknown` because there is no process or listener to check.
+When a location is recorded and the result is unknown, borrowing refuses
+adoption. Start a replacement and register its location.
 
 Resource kind/name/id, endpoint, port, PID, purpose, sharing mode and metadata
 remain resource facts. A shared resource can have an owner and borrowers; an
@@ -60,10 +93,9 @@ adopt a new local actor's rights.
 
 ## Physical cleanup
 
-Only a human may approve reaping, and never remotely. The existing
-`reap.rs DEFAULT_GRACE_SECONDS = 600` is physical cleanup policy only. It cannot
-extend a lease, postpone session release or block checkout after expiry.
-Do not infer that a lease stops filesystem IO or a server process.
+Only a human may approve reaping on the owning machine with
+`another reap <target> --confirm`. The default 600-second grace period is
+for physical cleanup. It leaves lease expiry and session release unchanged.
 
 The historical register/borrow/release/MCP catalogue requires explicit
 `--unguarded-repair` and remains outside guarded participation. It prints that

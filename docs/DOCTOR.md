@@ -38,7 +38,7 @@ info  listeners 3 unregistered (lsof): port 5173 node, port 8000 python3, port 1
 | `alerts` | `alerts/subscriptions.json` and the delivery log ([ALERTS.md](ALERTS.md)). No row in a home without alerting | the file does not parse or holds an invalid entry: nothing is delivered until it loads | a subscription is failing now: no delivery since its current run of failures began |
 | `alert secrets` | Each webhook subscription's URL and secret file | a URL is not https (or http to loopback), or a secret file is missing, not a regular file, too short or too long, or readable by group or others (the mode is given, never the contents) | never |
 | `alert outbox` | The outbox in `alerts/alerts.db`, read-only | never | a delivery has waited 15 minutes or more (is the daemon running?), or 100 or more are waiting |
-| `resources` | This node's registered resources with no live lease ([RESOURCES.md](RESOURCES.md#orphans)), read without a sweep | never | any is lapsed: the count, and up to five by kind, name and how long |
+| `resources` | This node's registered resources with no live lease ([RESOURCES.md](RESOURCES.md#inspecting-resources)), read without a sweep | never | any is lapsed: the count, and up to five by kind, name and how long |
 | `listeners` | Listening TCP sockets that no registered resource accounts for, found by the scan `another orphans` runs | never | never. Any found is `info`: the count, and up to five by port and program name. A scan that did not run is `info` too |
 
 The last two rows are [the orphan scan](#the-orphan-scan).
@@ -77,10 +77,10 @@ Press Ctrl-C to stop it; it has changed nothing.
 
 ## The orphan scan
 
-The `resources` and `listeners` rows are the scan behind `another orphans` ([RESOURCES.md](RESOURCES.md#orphans)), run without the sweep that command starts with. They show what is left over; `another orphans` gives the full list, with ids, pids and command lines. Doctor names no command that stops or releases anything.
+The `resources` and `listeners` rows show the last recorded lease state and a local scan of listeners. `another orphans` also accounts for leases that have expired since the last sweep and checks resource liveness. It gives the full list, with IDs, PIDs and command lines. Doctor names no command that stops or releases anything. See [Inspecting resources](RESOURCES.md#inspecting-resources).
 
 - **`resources`** counts this node's registered resources with no live lease and names up to five, with how long each has been lapsed. A resource another node owns is not listed; it is dealt with on that node.
-  - Doctor reads what the last sweep recorded. This node's lease that ran out since then still counts as live until a sweep expires it, so its resource is not listed yet. `another serve` sweeps every 30 seconds, and `another sweep`, `another resources`, `another orphans`, `another inbox`, `another requests` and `another activity` each sweep when run. The hook packs read the inbox at each turn, so in a home with active agents the gap is short.
+  - Doctor reads what the last sweep recorded. This node's lease that ran out since then still counts as live until a sweep expires it, so its resource is not listed yet. `another serve` sweeps every 30 seconds, and `another sweep`, `another inbox`, `another requests` and `another activity` each sweep when run. The hook packs read the inbox at each turn, so in a home with active agents the gap is short.
   - A resource whose only leases were another node's and have run out is listed as `not recorded by a sweep yet` in place of a time.
 - **`listeners`** counts listening TCP sockets that match no registered resource by pid or port, and names up to five by port and program name. System services and Another itself are left out.
   - It is `info`, never a warning, and never changes the exit status. A dev server you started by hand and never registered is counted here; that is expected.

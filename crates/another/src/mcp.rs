@@ -1207,7 +1207,8 @@ impl AnotherMcp {
 
     #[tool(
         description = "Find registered resources before starting a server or job. Returns \
-        live and lapsed resources with owner, leases (refcount), endpoint and status."
+        owners, leases, endpoints and lease status. Local live and lapsed resources \
+        also show liveness: alive, dead or unknown."
     )]
     async fn resource_find(
         &self,
@@ -1229,8 +1230,10 @@ impl AnotherMcp {
     }
 
     #[tool(
-        description = "Borrow a shared resource (reference-counted lease with TTL). \
-        Exclusive resources refuse; borrowing a lapsed resource adopts it; borrowing again renews."
+        description = "Borrow a shared resource for the lease duration. Borrowing a lapsed \
+        local resource takes ownership if its process or port is alive, or if no PID, port \
+        or endpoint is recorded. Start and register a replacement if the server is dead \
+        or its recorded location cannot be checked. Borrowing again renews a legacy lease."
     )]
     async fn resource_borrow(
         &self,

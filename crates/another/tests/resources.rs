@@ -175,8 +175,16 @@ fn reap_requires_lapse_grace_and_confirmation() {
     assert!(!refused.status.success());
     assert!(child.try_wait().unwrap().is_none(), "still running");
 
-    json(home, &["release", &id, "--agent", "alice"]);
-    // Lapsed but inside the grace period: blocked.
+    let db = rusqlite::Connection::open(home.join(another_core::DB_FILE)).unwrap();
+    let set_expiry = |age_seconds: i64| {
+        db.execute(
+            "UPDATE resource_leases SET expires_at = ?1 WHERE resource_id = ?2",
+            rusqlite::params![another_core::now_ms() - age_seconds * 1000, id],
+        )
+        .unwrap();
+    };
+    set_expiry(1);
+    // Lapsed but inside the grace period: blocked without sweeping the lease.
     let plan = json(home, &["reap", &id]);
     assert_eq!(plan["eligible"], false);
     assert!(plan["blockers"]
@@ -185,8 +193,9 @@ fn reap_requires_lapse_grace_and_confirmation() {
         .iter()
         .any(|b| b.as_str().unwrap().contains("grace period is 600s")));
 
-    // Eligible, but without --confirm nothing happens.
-    let plan = json(home, &["reap", &id, "--grace", "0"]);
+    // Move the unswept lease past grace. The plan still leaves it untouched.
+    set_expiry(601);
+    let plan = json(home, &["reap", &id]);
     assert_eq!(plan["eligible"], true, "{plan}");
     assert_eq!(plan["executed"], false);
     #[cfg(not(windows))]
@@ -196,12 +205,21 @@ fn reap_requires_lapse_grace_and_confirmation() {
         .contains("resource_cli_flow"));
     #[cfg(windows)]
     assert_eq!(
-        std::path::Path::new(plan["command"].as_str().unwrap()),
-        std::env::current_exe().unwrap()
+        std::fs::canonicalize(plan["command"].as_str().unwrap()).unwrap(),
+        std::env::current_exe().unwrap().canonicalize().unwrap()
     );
     assert!(child.try_wait().unwrap().is_none(), "plan must not signal");
 
-    let done = json(home, &["reap", &id, "--grace", "0", "--confirm"]);
+    assert_eq!(
+        db.query_row(
+            "SELECT lapsed_at FROM resources WHERE resource_id = ?1",
+            [&id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .unwrap(),
+        None
+    );
+    let done = json(home, &["reap", &id, "--confirm"]);
     assert_eq!(done["executed"], true);
     let status = child.wait().unwrap();
     assert!(!status.success(), "confirmed stop must terminate the child");
@@ -502,22 +520,60 @@ fn scan_finds_unregistered_listeners() {
     drop(listener);
 }
 
-/// `another doctor` reads the same findings without the sweep. `another orphans` and
-/// `another reap` keep theirs: a lease that ran out by the clock is expired and recorded
-/// by the listing, and the reap plan counts the grace period from that record.
 #[test]
-fn orphans_and_reap_still_sweep_before_they_list() {
+fn orphan_age_is_zero_when_the_clock_moves_back() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     setup(home);
     let reg = json(
         home,
         &[
-            "resource", "register", "long_job", "eval-run", "--agent", "alice",
+            "resource",
+            "register",
+            "long_job",
+            "clock-test",
+            "--agent",
+            "alice",
+        ],
+    );
+    let id = reg["resource"]["resource_id"].as_str().unwrap();
+    json(home, &["release", id, "--agent", "alice"]);
+    rusqlite::Connection::open(home.join(another_core::DB_FILE))
+        .unwrap()
+        .execute(
+            "UPDATE resources SET lapsed_at = ?1 WHERE resource_id = ?2",
+            rusqlite::params![another_core::now_ms() + 60_000, id],
+        )
+        .unwrap();
+    let orphans = json(home, &["orphans", "--no-scan"]);
+    assert_eq!(orphans["orphans"][0]["age_seconds"], 0);
+}
+
+/// Orphans and the reap plan account for the lease deadline before the next sweep.
+#[test]
+fn resource_and_orphan_listings_report_dead_pid_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    setup(home);
+    let mut child = sleeper();
+    let pid = child.id().to_string();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let reg = json(
+        home,
+        &[
+            "resource",
+            "register",
+            "dev_server",
+            "eval-run",
+            "--agent",
+            "alice",
+            "--pid",
+            &pid,
         ],
     );
     let id = reg["resource"]["resource_id"].as_str().unwrap().to_string();
-    let db = rusqlite::Connection::open(home.join("another.db")).unwrap();
+    let db = rusqlite::Connection::open(home.join(another_core::DB_FILE)).unwrap();
     db.execute(
         "UPDATE resource_leases SET expires_at = 1000 WHERE resource_id = ?1",
         [&id],
@@ -534,22 +590,32 @@ fn orphans_and_reap_still_sweep_before_they_list() {
     assert_eq!(expired(&db), 0);
 
     let orphans = json(home, &["orphans", "--no-scan"]);
-    assert_eq!(expired(&db), 1, "orphans did not sweep");
+    assert_eq!(expired(&db), 0, "orphans must not sweep");
     let list = orphans["orphans"].as_array().unwrap();
     assert_eq!(list.len(), 1, "{orphans}");
     assert_eq!(list[0]["source"], "lapsed_lease");
     assert_eq!(list[0]["target"], id.as_str());
     assert_eq!(list[0]["resource"]["status"], "lapsed");
+    assert_eq!(list[0]["resource"]["liveness"], "dead");
     assert!(list[0]["resource"]["lapsed_since"].is_string(), "{orphans}");
     assert!(list[0]["age_seconds"].as_i64().unwrap() > 600, "{orphans}");
+    let resources = json(home, &["resources"]);
+    assert_eq!(resources[0]["liveness"], "dead");
+    assert_eq!(expired(&db), 0, "resources must not sweep");
+    for args in [&["resources"][..], &["orphans", "--no-scan"][..]] {
+        let output = another(home, args);
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("dead"));
+    }
 
     let plan = json(home, &["reap", &id]);
+    assert_eq!(plan["eligible"], false, "{plan}");
     assert_eq!(plan["executed"], false);
     assert!(plan["age_seconds"].as_i64().unwrap() > 600, "{plan}");
     let blockers = plan["blockers"].as_array().unwrap();
-    assert_eq!(blockers.len(), 1, "{plan}");
-    assert!(blockers[0]
-        .as_str()
-        .unwrap()
-        .contains("no pid is registered"));
+    assert!(!blockers.is_empty(), "{plan}");
+    assert!(
+        blockers[0].as_str().unwrap().contains("is not running"),
+        "{plan}"
+    );
 }
