@@ -358,6 +358,48 @@ fn an_actor_borrows_another_actors_resource_through_the_contract() {
         .any(|l| l.agent == b.actor.name));
 }
 
+#[test]
+fn an_actor_cannot_adopt_a_lapsed_server_with_a_closed_port() {
+    use std::sync::atomic::Ordering;
+
+    let start = 1_800_000_000_000;
+    let (clock, time) = Clock::manual(start);
+    let store = Store::open_in_memory(clock).unwrap();
+    let participant = store.enroll_participant().unwrap();
+    let owner = store
+        .register_actor(&participant, "owner", "owner", None)
+        .unwrap();
+    let borrower = store
+        .register_actor(&participant, "borrower", "borrower", None)
+        .unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let registered = act(
+        &store,
+        &owner.proof,
+        "resource",
+        CompatibilityAction::RegisterResource {
+            name: "shared-server".into(),
+            kind: ResourceKind::DevServer,
+            endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+            ttl_seconds: Some(60),
+        },
+    )
+    .unwrap();
+    let resource_id = registered["projection"]["resource"]["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    time.store(start + 61_000, Ordering::SeqCst);
+    drop(listener);
+    let borrow = CompatibilityAction::Borrow {
+        resource_id,
+        ttl_seconds: None,
+    };
+    let err = act(&store, &borrower.proof, "borrow", borrow).unwrap_err();
+    assert_eq!(err.code(), "conflict");
+    assert!(err.to_string().contains("server is not running"));
+}
+
 /// PR #296 review P2: the worker completes the creator's request through the contract;
 /// the completion notice is sent as the authenticated worker, not refused as a name.
 #[test]

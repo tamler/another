@@ -1059,29 +1059,40 @@ pub(crate) fn reachable_with_timeout(
     port: Option<u16>,
     timeout: std::time::Duration,
 ) -> bool {
-    use std::net::{IpAddr, SocketAddr, TcpStream};
+    endpoint
+        .and_then(|endpoint| resource_socket_addr(endpoint, port, false))
+        .is_some_and(|addr| std::net::TcpStream::connect_timeout(&addr, timeout).is_ok())
+}
+
+pub(crate) fn resource_socket_addr(
+    endpoint: &str,
+    port: Option<u16>,
+    local: bool,
+) -> Option<std::net::SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     let host = endpoint
-        .map(|e| e.split_once("://").map_or(e, |(_, rest)| rest))
-        .map(|e| e.split('/').next().unwrap_or_default().to_string());
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest);
+    let host = host.split('/').next().unwrap_or_default();
     let (host, port) = match host {
-        Some(h) if h.starts_with('[') => {
-            let (addr, rest) = h.split_once(']').unwrap_or((&h, ""));
+        h if h.starts_with('[') => {
+            let (addr, rest) = h.split_once(']').unwrap_or((h, ""));
             let p = rest.trim_start_matches(':').parse().ok().or(port);
-            (addr.trim_start_matches('[').to_string(), p)
+            (addr.trim_start_matches('['), p)
         }
-        Some(h) => match h.rsplit_once(':') {
+        h => match h.rsplit_once(':') {
             Some((host, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
-                (host.to_string(), p.parse().ok().or(port))
+                (host, p.parse().ok().or(port))
             }
             _ => (h, port),
         },
-        None => return false,
     };
-    let Some(port) = port else { return false };
-    let Ok(ip) = host.parse::<IpAddr>() else {
-        return false;
+    let ip = if local && host.eq_ignore_ascii_case("localhost") {
+        Ipv4Addr::LOCALHOST.into()
+    } else {
+        host.parse::<IpAddr>().ok()?
     };
-    TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout).is_ok()
+    Some(SocketAddr::new(ip, port?))
 }
 
 fn verify_wire(conn: &Connection, ev: &WireEvent) -> Result<()> {

@@ -53,6 +53,106 @@ fn name_ref() -> ResourceRef {
     ResourceRef::Name(ResourceKind::ModelServer, "ollama@11434".into())
 }
 
+fn server(pid: Option<u32>, port: Option<u16>) -> RegisterResource {
+    RegisterResource {
+        agent: "alice".into(),
+        kind: ResourceKind::DevServer,
+        name: "local-server".into(),
+        endpoint: None,
+        port,
+        pid,
+        project: None,
+        purpose: None,
+        mode: LeaseMode::Shared,
+        ttl_seconds: Some(60),
+        metadata: None,
+    }
+}
+
+#[test]
+fn lapsed_local_server_with_dead_pid_is_listed_and_refuses_borrow() {
+    let (store, clock) = setup();
+    // A value above the OS PID allocation range.
+    let registered = store
+        .register_resource(server(Some(i32::MAX as u32), None))
+        .unwrap();
+    clock.store(T0 + 61_000, Ordering::SeqCst);
+    let events = store.events(1000).unwrap().len();
+    let list = store.find_resources(ResourceFilter::default()).unwrap();
+    assert_eq!(list[0].status, "lapsed");
+    assert_eq!(serde_json::to_value(&list[0]).unwrap()["liveness"], "dead");
+    assert_eq!(store.events(1000).unwrap().len(), events);
+    let target = ResourceRef::Id(registered.resource.resource_id);
+    let err = store.borrow_resource("bob", &target, None).unwrap_err();
+    assert_eq!(err.code(), "conflict");
+    assert!(err.to_string().contains("server is not running"));
+    assert_eq!(store.events(1000).unwrap().len(), events);
+}
+
+#[test]
+fn lapsed_local_server_with_live_pid_can_be_borrowed() {
+    let (store, clock) = setup();
+    let registered = store
+        .register_resource(server(Some(std::process::id()), None))
+        .unwrap();
+    clock.store(T0 + 61_000, Ordering::SeqCst);
+    let list = store.find_resources(ResourceFilter::default()).unwrap();
+    assert_eq!(serde_json::to_value(&list[0]).unwrap()["liveness"], "alive");
+    let target = ResourceRef::Id(registered.resource.resource_id);
+    let borrowed = store.borrow_resource("bob", &target, None).unwrap();
+    assert_eq!(borrowed.outcome, "adopted");
+    assert_eq!(
+        serde_json::to_value(&borrowed.resource).unwrap()["liveness"],
+        "alive"
+    );
+}
+
+#[test]
+fn lapsed_local_server_follows_the_listening_port() {
+    let (store, clock) = setup();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    store
+        .register_resource(server(None, Some(listener.local_addr().unwrap().port())))
+        .unwrap();
+    clock.store(T0 + 61_000, Ordering::SeqCst);
+    let list = || store.find_resources(ResourceFilter::default()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&list()[0]).unwrap()["liveness"],
+        "alive"
+    );
+    drop(listener);
+    assert_eq!(
+        serde_json::to_value(&list()[0]).unwrap()["liveness"],
+        "dead"
+    );
+}
+
+#[test]
+fn register_new_pid_reuses_lapsed_name() {
+    let (store, clock) = setup();
+    let old = store
+        .register_resource(server(Some(i32::MAX as u32), None))
+        .unwrap();
+    clock.store(T0 + 61_000, Ordering::SeqCst);
+    let mut replacement = server(Some(std::process::id()), None);
+    replacement.agent = "bob".into();
+    let registered = store.register_resource(replacement).unwrap();
+    assert_eq!(registered.outcome, "adopted");
+    assert_eq!(registered.resource.resource_id, old.resource.resource_id);
+    assert_eq!(registered.resource.pid, Some(std::process::id()));
+}
+
+#[test]
+fn borrow_without_a_recorded_location_reports_unknown() {
+    let (store, clock) = setup();
+    let registered = store.register_resource(server(None, None)).unwrap();
+    clock.store(T0 + 61_000, Ordering::SeqCst);
+    let target = ResourceRef::Id(registered.resource.resource_id);
+    let adopted = store.borrow_resource("bob", &target, None).unwrap();
+    assert_eq!(adopted.outcome, "adopted");
+    assert_eq!(adopted.resource.liveness, Some(ResourceLiveness::Unknown));
+}
+
 #[test]
 fn register_find_borrow_release() {
     let (store, _) = setup();
@@ -189,6 +289,7 @@ fn leases_expire_lapse_and_can_be_adopted() {
     assert_eq!(lapsed[0].status, "lapsed");
     assert!(lapsed[0].owner.is_none());
     assert!(lapsed[0].lapsed_since.is_some());
+    store.sweep().unwrap();
     // Lapsed since the lease's real expiry (renewed at +521s with a 600s TTL), not the sweep.
     clock.fetch_add(30_000, Ordering::SeqCst);
     let ms = store
@@ -197,7 +298,7 @@ fn leases_expire_lapse_and_can_be_adopted() {
         .unwrap();
     assert_eq!(ms, (121 + 400 + 400 + 601 + 30 - 521 - 600) * 1000);
 
-    // Registering the same identity adopts it; so would borrowing.
+    // Registering with server coordinates can reuse the same identity.
     let adopted = ollama(&store, "carol", LeaseMode::Shared, 600).unwrap();
     assert_eq!(adopted.outcome, "adopted");
     assert_eq!(adopted.resource.resource_id, reg.resource.resource_id);
@@ -340,10 +441,10 @@ fn validates_input() {
 }
 
 /// `another doctor` reads resources without the sweep (docs/DOCTOR.md). This node's lease
-/// that ran out by the clock still counts in that read; `find_resources` expires it first,
-/// as it always did.
+/// that ran out by the clock still counts in that read. The ordinary listing observes
+/// expiry without recording it.
 #[test]
-fn resources_unswept_writes_nothing_and_find_resources_still_sweeps() {
+fn listings_observe_expiry_without_writing_and_doctor_reads_last_sweep() {
     let (store, clock) = setup();
     let reg = ollama(&store, "alice", LeaseMode::Shared, 60).unwrap();
     let id = reg.resource.resource_id;
@@ -357,9 +458,12 @@ fn resources_unswept_writes_nothing_and_find_resources_still_sweeps() {
     assert_eq!(store.lapsed_for_ms(&id).unwrap(), None);
     assert_eq!(store.events(1000).unwrap().len(), events, "an event");
 
-    let swept = store.find_resources(ResourceFilter::default()).unwrap();
-    assert_eq!(swept[0].status, "lapsed");
-    assert!(swept[0].lapsed_since.is_some());
+    let observed = store.find_resources(ResourceFilter::default()).unwrap();
+    assert_eq!(observed[0].status, "lapsed");
+    assert!(observed[0].lapsed_since.is_some());
+    assert_eq!(store.lapsed_for_ms(&id).unwrap(), None);
+    assert_eq!(store.events(1000).unwrap().len(), events);
+    store.sweep().unwrap();
     assert_eq!(store.lapsed_for_ms(&id).unwrap(), Some(1_000));
     let kinds: Vec<String> = store
         .events(1000)

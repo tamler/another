@@ -2083,7 +2083,15 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let store = if matches!(cli.command, Command::Status { .. }) {
+    let store = if matches!(
+        cli.command,
+        Command::Resources { .. } | Command::Orphans { .. }
+    ) {
+        let home = home
+            .map(Path::to_path_buf)
+            .map_or_else(another_core::default_home, Ok)?;
+        open_read_only(&home, Duration::from_secs(5))?
+    } else if matches!(cli.command, Command::Status { .. }) {
         Store::open_quick(&another_home()?, Duration::from_millis(300))?
     } else {
         open(home)?

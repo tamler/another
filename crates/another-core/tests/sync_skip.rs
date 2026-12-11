@@ -1340,11 +1340,10 @@ fn an_own_resource_released_for_the_remedy_can_be_adopted_by_another_agent_in_be
     let n = node("solo");
     n.register("wordy");
     n.register("other");
-    for (name, mode) in [
-        ("tcp:127.0.0.1:6101", LeaseMode::Shared),
-        ("tcp:127.0.0.1:6102", LeaseMode::Exclusive),
-    ] {
-        let rid = ResourceRef::Id(port_resource(&n, "wordy", name, None, mode));
+    for mode in [LeaseMode::Shared, LeaseMode::Exclusive] {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let name = format!("tcp:{}", listener.local_addr().unwrap());
+        let rid = ResourceRef::Id(port_resource(&n, "wordy", &name, None, mode));
         let released = n.store.release_resource("wordy", &rid, false).unwrap();
         assert_eq!(released.outcome, "released");
         assert_eq!(released.resource.refcount, 0);

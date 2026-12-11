@@ -31,6 +31,7 @@ mod listener_accounting_tests {
             endpoint: None,
             port: Some(5173),
             pid: Some(1234),
+            pid_unverified: false,
             project: None,
             purpose: None,
             mode: LeaseMode::Shared,
@@ -43,6 +44,7 @@ mod listener_accounting_tests {
             created_at: String::new(),
             node: Some("peer".into()),
             reachable: None,
+            liveness: None,
         };
         assert!(!accounts_for_listener(&resource, 1234, 9000));
         assert!(!accounts_for_listener(&resource, 5678, 5173));
@@ -78,21 +80,22 @@ pub struct OrphanReport {
 /// registered resource accounts for.
 pub fn orphans(store: &Store, scan_listeners: bool) -> another_core::Result<OrphanReport> {
     let registered = store.find_resources(ResourceFilter::default())?;
-    orphans_among(store, registered, scan_listeners)
+    Ok(orphans_among(store, registered, scan_listeners))
 }
 
 /// [`orphans`] for `another doctor`, which must change nothing: the same findings from the
-/// same scan, read without the sweep (`Store::resources_unswept`).
+/// same scan, using the last recorded lease state and skipping network probes.
 pub fn orphans_unswept(store: &Store) -> another_core::Result<OrphanReport> {
     let registered = store.resources_unswept(ResourceFilter::default())?;
-    orphans_among(store, registered, true)
+    Ok(orphans_among(store, registered, true))
 }
 
-fn orphans_among(
-    store: &Store,
-    registered: Vec<Resource>,
-    scan_listeners: bool,
-) -> another_core::Result<OrphanReport> {
+fn lapse_age(store: &Store, resource: &Resource) -> Option<i64> {
+    let since = another_core::parse_ts(resource.lapsed_since.as_deref()?)?;
+    Some((store.now() - since) / 1000)
+}
+
+fn orphans_among(store: &Store, registered: Vec<Resource>, scan_listeners: bool) -> OrphanReport {
     let mut orphans = Vec::new();
     for r in registered.iter().filter(|r| r.status == "lapsed") {
         orphans.push(Orphan {
@@ -101,8 +104,12 @@ fn orphans_among(
             resource: Some(r.clone()),
             pid: r.pid,
             port: r.port,
-            command: r.pid.and_then(scan::process_info).map(|p| p.command),
-            age_seconds: store.lapsed_for_ms(&r.resource_id)?.map(|ms| ms / 1000),
+            command: r
+                .pid
+                .filter(|_| r.node.is_none() && !r.pid_unverified)
+                .and_then(scan::process_info)
+                .map(|p| p.command),
+            age_seconds: lapse_age(store, r),
         });
     }
     let scan = scan_listeners.then(scan::scan_listeners);
@@ -130,7 +137,7 @@ fn orphans_among(
             });
         }
     }
-    Ok(OrphanReport { orphans, scan })
+    OrphanReport { orphans, scan }
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -246,9 +253,7 @@ pub fn plan(store: &Store, target: &str, grace_seconds: i64) -> anyhow::Result<R
                     .join(", ")
             ));
         }
-        plan.age_seconds = store
-            .lapsed_for_ms(&resource.resource_id)?
-            .map(|ms| ms / 1000);
+        plan.age_seconds = lapse_age(store, &resource);
         let release_stopped = format!(
             "another --unguarded-repair release {} --stopped --agent <agent>",
             resource.resource_id
