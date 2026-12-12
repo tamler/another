@@ -70,6 +70,9 @@ fn private_host_inbox_is_actor_scoped_readable_until_ack_and_revocable() {
     let sender = store
         .register_actor(&grant, "sender", "claude", None)
         .unwrap();
+    for actor in [&parent, &child_a, &child_b, &sender] {
+        another::join_grants::approve_actor(&store, &actor.actor.actor_id).unwrap();
+    }
 
     let call = |request: Value| {
         let (ok, stdout, stderr) = event_json(dir.path(), request);

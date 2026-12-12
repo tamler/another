@@ -8,6 +8,15 @@ use another_core::{crypto, now_ms, Store};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
+mod admission;
+#[cfg(test)]
+mod tests;
+#[cfg(feature = "test-support")]
+pub use admission::approve_actor;
+#[cfg(not(feature = "test-support"))]
+pub(crate) use admission::approve_actor;
+pub(crate) use admission::{contract, registration, require};
+
 const REFUSED: &str = "A fresh join grant is required. Ask the owner to run another join grant NAME --owner and set ANOTHER_JOIN_GRANT_FILE to the returned path.";
 
 #[derive(Serialize, Deserialize)]
@@ -90,8 +99,13 @@ pub(crate) fn validate(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Issue in a trusted local home. CLI callers must first confirm at a terminal.
+/// Populate an isolated integration fixture without a live owner terminal.
+#[cfg(feature = "test-support")]
 pub fn issue(home: &Path, name: &str, ttl_seconds: u64) -> Result<PathBuf> {
+    issue_invite(home, name, ttl_seconds)
+}
+
+fn issue_invite(home: &Path, name: &str, ttl_seconds: u64) -> Result<PathBuf> {
     validate(name)?;
     let dir = directory(home)?;
     let ticket = Ticket {
@@ -129,11 +143,20 @@ fn remove(dir: &Path, id: &str) -> Result<()> {
 }
 
 pub(crate) fn consume(store: &Store, name: &str, path: Option<&Path>) -> Result<()> {
+    if path.is_none() {
+        return admission::request(store, name, None);
+    }
     let redeem = || -> Result<()> {
         let home = store.db_path().and_then(Path::parent).context(REFUSED)?;
         let ticket: Ticket = read_private(path.context(REFUSED)?)?;
         ensure!(crypto::is_request_nonce(&ticket.id), "{REFUSED}");
         let dir = directory(home)?;
+        if dir.join(format!("{}.accepted", ticket.id)).try_exists()? {
+            return admission::redeem(store, name, &ticket, "local");
+        }
+        if dir.join(format!("{}.request", ticket.id)).try_exists()? {
+            anyhow::bail!("{REFUSED}");
+        }
         let record: Record = read_private(&dir.join(&ticket.id))?;
         ensure!(
             record.name == name
@@ -158,9 +181,15 @@ pub enum Action {
         #[arg(long)]
         owner: bool,
     },
-    /// List pending grants and open joined actors without credentials.
+    /// List invites, requests and approval status for existing actors.
     Grants,
-    /// Invalidate one pending grant by ID.
+    /// Approve a pending request or re-approve an existing actor by ID.
+    Approve {
+        id: String,
+        #[arg(long)]
+        owner: bool,
+    },
+    /// Revoke an invite, request or approved actor by ID.
     Revoke {
         id: String,
         #[arg(long)]
@@ -168,8 +197,54 @@ pub enum Action {
     },
 }
 
+// A worker can create a PTY, set USER or claim an agent name. None of those
+// establishes who logged into the server. sudo preserves the audit login UID.
+#[cfg(target_os = "linux")]
+fn verify_owner() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let policy = Path::new("/etc/another/join-owner.uid");
+    let host = fs::read_to_string("/proc/sys/kernel/hostname")?;
+    if !policy.try_exists()? && host.trim().split('.').next() != Some("agents") {
+        return Ok(());
+    }
+    let message = "shared server join changes require Jacob's separate owner login and /etc/another/join-owner.uid";
+    for path in [Path::new("/etc/another"), policy] {
+        let meta = fs::symlink_metadata(path).context(message)?;
+        ensure!(
+            meta.uid() == 0
+                && meta.mode() & 0o022 == 0
+                && if path == policy {
+                    meta.is_file()
+                } else {
+                    meta.is_dir()
+                },
+            "{message}"
+        );
+    }
+    let owner: u32 = fs::read_to_string(policy)?
+        .trim()
+        .parse()
+        .context(message)?;
+    let login: u32 = fs::read_to_string("/proc/self/loginuid")?
+        .trim()
+        .parse()
+        .context(message)?;
+    ensure!(
+        owner_login(owner, login, unsafe { libc::geteuid() }),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn owner_login(owner: u32, login: u32, effective: u32) -> bool {
+    owner != u32::MAX && owner == login && owner != effective
+}
+
 fn confirm(owner: bool, action: &str, target: &str) -> Result<()> {
     ensure!(owner, "join grant changes require --owner");
+    #[cfg(target_os = "linux")]
+    verify_owner()?;
     crate::queue_cli::owner_terminal()?;
     eprint!("{action}. Type {target} to confirm: ");
     std::io::stderr().flush()?;
@@ -180,6 +255,15 @@ fn confirm(owner: bool, action: &str, target: &str) -> Result<()> {
 }
 
 pub(crate) fn run(action: &Action, store: &Store, json: bool) -> Result<()> {
+    run_with_confirmation(action, store, json, confirm)
+}
+
+fn run_with_confirmation(
+    action: &Action,
+    store: &Store,
+    json: bool,
+    confirm: impl Fn(bool, &str, &str) -> Result<()>,
+) -> Result<()> {
     let home = store
         .db_path()
         .and_then(Path::parent)
@@ -189,23 +273,70 @@ pub(crate) fn run(action: &Action, store: &Store, json: bool) -> Result<()> {
         Action::Grant { name, owner } => {
             validate(name)?;
             confirm(*owner, "Issue a ten-minute join grant", name)?;
-            let path = issue(&home, name, 600)?;
+            let path = issue_invite(&home, name, 600)?;
             if json {
                 println!("{}", serde_json::json!({"grant_file":path}));
             } else {
                 println!("{}", path.display());
             }
         }
-        Action::Revoke { id, owner } => {
-            ensure!(crypto::is_request_nonce(id), "invalid grant ID");
-            confirm(*owner, "Revoke join grant", id)?;
-            remove(&directory(&home)?, id).context("no such pending grant")?;
+        Action::Approve { id, owner } | Action::Revoke { id, owner } => {
+            let approve = matches!(action, Action::Approve { .. });
+            let verb = if approve { "Approve" } else { "Revoke" };
+            if crypto::is_request_nonce(id) {
+                let dir = directory(&home)?;
+                let pending = dir.join(format!("{id}.request"));
+                let accepted = dir.join(format!("{id}.accepted"));
+                if pending.try_exists()? || accepted.try_exists()? {
+                    let path = if pending.try_exists()? {
+                        &pending
+                    } else {
+                        &accepted
+                    };
+                    let req: admission::Request = read_private(path)?;
+                    validate(&req.name)?;
+                    confirm(*owner, &format!("{verb} request for {}", req.name), id)?;
+                    let current: admission::Request = read_private(path)?;
+                    ensure!(current == req, "request changed during confirmation");
+                    if approve {
+                        ensure!(!accepted.try_exists()?, "request already approved");
+                        fs::rename(pending, accepted)?;
+                    } else {
+                        fs::remove_file(path)?;
+                    }
+                } else {
+                    ensure!(!approve, "no such pending request");
+                    confirm(*owner, "Revoke join grant", id)?;
+                    remove(&dir, id).context("no such pending grant")?;
+                }
+            } else {
+                let actor = store
+                    .contract_actors()?
+                    .into_iter()
+                    .find(|a| a.actor_id == *id)
+                    .context("no such actor ID")?;
+                confirm(*owner, &format!("{verb} actor {}", actor.name), id)?;
+                if approve {
+                    approve_actor(store, id)?;
+                } else {
+                    admission::revoke_actor(store, id)?;
+                }
+            }
         }
         Action::Grants => {
             let mut pending = Vec::new();
+            let mut requests = Vec::new();
             for entry in fs::read_dir(directory(&home)?)? {
                 let entry = entry?;
                 let id = entry.file_name().to_string_lossy().into_owned();
+                if let Some((key, state @ ("request" | "accepted"))) = id.split_once('.') {
+                    if crypto::is_request_nonce(key) {
+                        let req: admission::Request = read_private(&entry.path())?;
+                        validate(&req.name)?;
+                        requests.push(serde_json::json!({"id":key,"name":req.name,"kind":req.kind,"created_at":req.created_at,"approved":state=="accepted"}));
+                    }
+                    continue;
+                }
                 if !crypto::is_request_nonce(&id) {
                     continue;
                 }
@@ -217,14 +348,17 @@ pub(crate) fn run(action: &Action, store: &Store, json: bool) -> Result<()> {
                     pending.push(serde_json::json!({"id":id, "name":record.name, "expires_at":record.expires_at}));
                 }
             }
-            let joined: Vec<_> = store
-                .contract_actors()?
-                .into_iter()
-                .filter(|a| a.closed_at.is_none())
-                .map(|a| a.name)
-                .collect();
+            let mut joined = Vec::new();
+            let actors: Vec<_> = store.contract_actors()?.into_iter().map(|a| {
+                let approved = admission::approved(store,&a.actor_id);
+                if approved && a.closed_at.is_none() { joined.push(a.name.clone()); }
+                serde_json::json!({"id":a.actor_id,"name":a.name,"approved":approved,"closed":a.closed_at.is_some()})
+            }).collect();
             if json {
-                println!("{}", serde_json::json!({"pending":pending,"joined":joined}));
+                println!(
+                    "{}",
+                    serde_json::json!({"pending":pending,"requests":requests,"actors":actors,"joined":joined})
+                );
             } else {
                 println!("Pending grants (ID, name, expiry in Unix milliseconds)");
                 for row in pending {
@@ -235,9 +369,31 @@ pub(crate) fn run(action: &Action, store: &Store, json: bool) -> Result<()> {
                         row["expires_at"]
                     );
                 }
-                println!("Joined actors");
-                for name in joined {
-                    println!("{name}");
+                println!("Join requests");
+                for row in requests {
+                    println!(
+                        "{} {} {}",
+                        row["id"].as_str().unwrap(),
+                        row["name"].as_str().unwrap(),
+                        if row["approved"] == true {
+                            "approved, waiting for retry"
+                        } else {
+                            "pending"
+                        }
+                    );
+                }
+                println!("Existing actors");
+                for row in actors {
+                    println!(
+                        "{} {} {}",
+                        row["id"].as_str().unwrap(),
+                        row["name"].as_str().unwrap(),
+                        if row["approved"] == true {
+                            "approved"
+                        } else {
+                            "needs re-approval"
+                        }
+                    );
                 }
             }
         }

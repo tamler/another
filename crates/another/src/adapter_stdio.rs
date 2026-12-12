@@ -136,6 +136,7 @@ impl Session {
             grant.or(crate::join_grants::env_file().as_deref()),
         )?;
         let actor = store.join_actor(label)?;
+        crate::join_grants::approve_actor(&store, &actor.actor.actor_id)?;
         Ok(Self::from_actor(store, actor, end_id))
     }
 
@@ -248,6 +249,7 @@ impl Session {
     }
 
     pub(crate) fn touch(&self) -> Result<()> {
+        crate::join_grants::require(&self.store, &self.proof.actor_id)?;
         Ok(self.store.actor_heartbeat(&self.proof)?)
     }
 
@@ -535,6 +537,7 @@ pub(crate) fn load_joined_credential(store: &Store, path: &Path) -> Result<(Acto
     if actual != expected.canonicalize().map_err(|_| no_actor())? {
         return Err(no_actor().into());
     }
+    crate::join_grants::require(store, &proof.actor_id)?;
     Ok((proof, expected))
 }
 

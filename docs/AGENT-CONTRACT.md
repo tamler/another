@@ -7,25 +7,33 @@ integrations and optional MCP are adapters over it.
 
 ## Private enrollment and protocol
 
-Each new local actor requires a single-use grant issued by the owner. This
-includes every new `register` through `another adapter event`. Set
-`ANOTHER_JOIN_GRANT_FILE` on that process for the exact requested label.
-The participant proof alone can only recover an existing binding. Run
-`another join grant NAME --owner` in a terminal on the machine hosting the
-Another home, then type `NAME` to confirm. The grant is valid for 600 seconds
-and is bound to that exact name. The private verifier holds a SHA-256 hash.
-Only the separate handoff file contains the secret. Another prints its path.
-The agent consumes it through
-`another join --name NAME --grant-file PATH`; local MCP `another_join`,
-`another serve --stdio --join NAME`, and `another adapter stdio --label NAME`
-read the grant file named by `ANOTHER_JOIN_GRANT_FILE`. The grant cannot be
-reused. `another join grants` lists existing actors and pending grant metadata
-without secrets. `another join revoke GRANT_ID --owner` revokes a pending grant
-after terminal confirmation. Actors already joined before upgrade remain authorized with
-their existing credentials. Native hooks may rebind a retained proof for an
-approved actor, but they cannot register a new root or child without a grant.
-Unauthenticated loopback HTTP has no actor authority and refuses actor
-mutations by name.
+Every actor needs explicit owner approval before it can act. A one-use invite
+may be issued in advance. Without an invite, a join or new `register`
+creates a pending request without creating an actor or granting access.
+The owner lists invites, pending requests and actors with
+`another join grants`. Approve a request ID or actor ID with
+`another join approve ID --owner`, typing the ID at a terminal. Actor
+approval lasts until revoked. CLI and stdio clients retry enrollment with
+the returned receipt path in `ANOTHER_JOIN_GRANT_FILE`. Native hooks retry
+on the next event. Custom adapters must repeat `register` with the same
+participant, native key and label.
+
+Issue an invite with `another join grant NAME --owner` and type `NAME` to
+confirm. It is bound to that exact label, expires after 600 seconds and is
+consumed once. The private verifier stores only a SHA-256 hash; the separate
+handoff file contains the secret and the command prints its path. Pass it to
+`another join --name NAME --grant-file PATH`, or set
+`ANOTHER_JOIN_GRANT_FILE` for local MCP `another_join`,
+`another serve --stdio --join NAME`, `another adapter stdio --label NAME`,
+native hooks or custom adapters. `another join revoke ID --owner` revokes an
+actor approval, invite or pending request. Every actor, including those
+present before upgrade, needs approval after upgrade. Messages and history
+are preserved.
+
+On shared OVH, only Jacob may issue invites or approve actors and requests.
+An agent or bot cannot approve itself or another agent. Typed confirmation
+does not isolate processes sharing the same OS account. Unauthenticated
+loopback HTTP has no actor authority and refuses actor mutations by name.
 
 `another adapter enroll` creates a local integration grant in a private
 directory and prints only its location and participant id. The integration

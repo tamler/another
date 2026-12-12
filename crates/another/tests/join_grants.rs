@@ -24,6 +24,28 @@ fn command(home: &Path, grant: Option<&Path>) -> Command {
 }
 
 #[test]
+fn no_invite_creates_only_a_pending_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let out = command(home, None)
+        .args(["join", "--name", "pending-test"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(Store::open(home)
+        .unwrap()
+        .contract_actors()
+        .unwrap()
+        .is_empty());
+    let out = command(home, None)
+        .args(["--json", "join", "grants"])
+        .output()
+        .unwrap();
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list["requests"][0]["name"], "pending-test");
+}
+
+#[test]
 fn all_local_transports_reject_invalid_grants_and_replay() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
@@ -157,7 +179,9 @@ fn concurrent_joins_have_one_winner_and_listing_exposes_only_metadata() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let before = list();
-    assert_eq!(before["joined"], json!([old.actor.name]));
+    assert_eq!(before["joined"], json!([]));
+    assert_eq!(before["actors"][0]["id"], old.actor.actor_id);
+    assert_eq!(before["actors"][0]["approved"], false);
     let row = &before["pending"][0];
     assert_eq!(row.as_object().unwrap().len(), 3);
     assert_eq!(row["name"], "worker");
@@ -191,7 +215,46 @@ fn concurrent_joins_have_one_winner_and_listing_exposes_only_metadata() {
     );
     assert_eq!(list()["pending"], json!([]));
     assert_eq!(store.joined_actors().unwrap().len(), 2);
-    store.actor_heartbeat(&old.proof).unwrap();
+    assert_eq!(list()["joined"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn old_credential_needs_approval_and_keeps_the_same_mail_after_reapproval() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let store = Store::open(home).unwrap();
+    let old = store.join_actor("legacy").unwrap();
+    let id = &old.actor.actor_id;
+    let path = home.join(format!("joined-{id}.json"));
+    let mut file = fs::File::create(&path).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    serde_json::to_writer(&mut file, &old.proof).unwrap();
+    drop(file);
+    let call = |args: &[&str]| {
+        command(home, None)
+            .env("ANOTHER_CREDENTIAL", &path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let denial = call(&["inbox"]);
+    assert!(!denial.status.success());
+    assert!(String::from_utf8_lossy(&denial.stderr).contains("approval required"));
+    another::join_grants::approve_actor(&store, id).unwrap();
+    assert!(
+        call(&["send", &old.actor.name, "migration-check", "history"])
+            .status
+            .success()
+    );
+    fs::remove_file(home.join("join-grants").join(format!("{id}.actor"))).unwrap();
+    assert!(!call(&["heartbeat"]).status.success());
+    assert!(!call(&["inbox"]).status.success());
+    another::join_grants::approve_actor(&store, id).unwrap();
+    let inbox = call(&["inbox"]);
+    assert!(inbox.status.success());
+    assert!(String::from_utf8_lossy(&inbox.stdout).contains("migration-check"));
+    assert_eq!(store.joined_actors().unwrap().len(), 1);
 }
 
 #[test]
@@ -235,6 +298,9 @@ fn owner_can_revoke_a_grant_before_use() {
         let mut child = cmd
             .env("ANOTHER_HOME", home)
             .env_remove("ANOTHER_CREDENTIAL")
+            .env("USER", "jacob")
+            .env("LOGNAME", "jacob")
+            .env("HOSTNAME", "personal")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -255,6 +321,38 @@ fn owner_can_revoke_a_grant_before_use() {
     assert_eq!(pending(), json!([]));
     terminal("grant", "worker", "worker");
     let grants = pending();
+    #[cfg(target_os = "linux")]
+    if std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .unwrap()
+        .trim()
+        .split('.')
+        .next()
+        == Some("agents")
+        && !Path::new("/etc/another/join-owner.uid").exists()
+    {
+        // The shared worker cannot become the owner through a PTY or environment.
+        assert_eq!(grants, json!([]));
+        let out = command(home, None)
+            .args(["join", "--name", "worker"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let out = command(home, None)
+            .args(["--json", "join", "grants"])
+            .output()
+            .unwrap();
+        let requests: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let id = requests["requests"][0]["id"].as_str().unwrap();
+        assert!(another_core::crypto::is_request_nonce(id));
+        terminal("approve", id, id);
+        let out = command(home, None)
+            .args(["--json", "join", "grants"])
+            .output()
+            .unwrap();
+        let after: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(after["requests"][0]["approved"], false);
+        return;
+    }
     let id = grants[0]["id"].as_str().unwrap();
     assert!(another_core::crypto::is_request_nonce(id));
     let copy = home.join("copy");
