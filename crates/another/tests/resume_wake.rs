@@ -1,8 +1,9 @@
-//! Wake by headless resume, with a notification fallback (docs/WAKE.md, "Resume wake and notification fallback").
+//! Notification-only fallback for sessions outside any pane (docs/WAKE.md, "Notification-only
+//! fallback for sessions outside a pane").
 //!
-//! The harness and the notifier are fake scripts in a temp directory that record their
-//! arguments and working directory. No shell is involved in the code under test, so an
-//! argument with shell syntax in it must arrive as one untouched argument.
+//! Headless resume is disabled: Another never starts or resumes a harness process, even when
+//! a legacy `resume-wake.json` opt-in is present. The fake harness script acts as a sentinel
+//! and must never run. The fake notifier records its arguments.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -65,7 +66,10 @@ impl Fx {
                 })
                 .unwrap();
         }
-        another::wake::set_resume_enabled(&store, "worker", true).unwrap();
+        // Simulate a legacy home with prior resume opt-in configured.
+        let opt_in = root.join("home").join("resume-wake.json");
+        std::fs::write(&opt_in, r#"["worker"]"#).unwrap();
+        std::fs::set_permissions(&opt_in, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut waker = Waker::with_transports(Vec::new());
         waker.settle = Duration::ZERO;
         waker.resume_program = Some(root.join("harness"));
@@ -131,54 +135,47 @@ impl Fx {
 }
 
 #[test]
-fn argv_per_harness_is_one_argument_per_value() {
+fn resume_argv_is_disabled_for_every_harness() {
     let line = "mail; $(touch x) `id`";
-    assert_eq!(
-        resume_argv("claude", "S", line).unwrap(),
-        ["claude", "--resume", "S", "-p", line]
-    );
-    assert_eq!(
-        resume_argv("codex", "S", line).unwrap(),
-        ["codex", "exec", "resume", "S", line]
-    );
-    assert_eq!(
-        resume_argv("grok", "S", line).unwrap(),
-        ["grok", "--resume", "S", "-p", line]
-    );
-    assert_eq!(
-        resume_argv("agy", "S", line).unwrap(),
-        ["agy", "--conversation", "S", "-p", line]
-    );
-    assert!(resume_argv("cursor", "S", line).is_none());
+    for client in ["claude", "codex", "grok", "agy", "cursor"] {
+        assert!(resume_argv(client, "S", line).is_none(), "{client}");
+        assert!(!another::transport::resume::can_resume(client), "{client}");
+    }
 }
 
 #[test]
-fn ended_session_is_resumed_in_its_directory_without_a_shell() {
+fn ended_session_is_notified_only_and_never_starts_harness() {
     let mut fx = Fx::new("exec sleep 2");
     fx.stamp("claude", "ended");
     fx.mail("Review `rm -rf /` please");
     let events = fx.tick();
     assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].0, "started", "{events:?}");
-    let seen = fx.recorded("harness.out").expect("harness ran");
-    assert_eq!(seen[0], fx.root.join("work").display().to_string());
-    assert_eq!(&seen[1..4], ["--resume", "sess-1", "-p"], "{seen:?}");
-    assert!(seen[4].starts_with("Another:"), "{seen:?}");
-    assert_eq!(seen.len(), 5, "the line is one argument: {seen:?}");
-    assert!(fx.recorded("notify.out").is_none());
+    assert_eq!(events[0].0, "notified", "{events:?}");
+    assert!(
+        fx.recorded("harness.out").is_none(),
+        "harness must never run"
+    );
+    let shown = fx.recorded("notify.out").expect("notifier ran");
+    assert!(
+        shown.iter().any(|a| a.contains("Another: mail for worker")),
+        "{shown:?}"
+    );
 }
 
 #[test]
-fn dead_process_chain_is_resumed_and_a_failing_harness_is_undelivered() {
+fn dead_process_chain_is_notified_only_and_never_starts_harness() {
     let mut fx = Fx::new("exit 3");
     let mut child = std::process::Command::new("true").spawn().unwrap();
     child.wait().unwrap();
     fx.stamp("codex", &format!("pids:{}", child.id()));
     fx.mail("hello");
     let events = fx.tick();
-    assert_eq!(events[0].0, "undelivered", "{events:?}");
-    let seen = fx.recorded("harness.out").unwrap();
-    assert_eq!(&seen[1..4], ["exec", "resume", "sess-1"], "{seen:?}");
+    assert_eq!(events[0].0, "notified", "{events:?}");
+    assert!(
+        fx.recorded("harness.out").is_none(),
+        "harness must never run"
+    );
+    assert!(fx.recorded("notify.out").is_some());
 }
 
 #[test]
@@ -219,37 +216,27 @@ fn no_evidence_or_no_resume_flag_means_notify_only() {
 }
 
 #[test]
-fn transport_refuses_live_and_option_like_input() {
+fn resume_transport_always_refuses_and_never_starts_a_process() {
+    let fx = Fx::new("exit 0");
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_str().unwrap();
     let mut rt = ResumeTransport::new("claude", "sess", cwd);
-    rt.program = Some(PathBuf::from("/nonexistent/never-run"));
-    let live = format!("pids:{}", std::process::id());
-    assert_eq!(
-        rt.wake(&live, "hi", None).outcome,
-        WakeOutcome::RefusedBlocked
-    );
-    assert_eq!(
-        rt.wake("unknown", "hi", None).outcome,
-        WakeOutcome::RefusedBlocked
-    );
-    assert_eq!(
-        rt.wake("ended", "--help", None).outcome,
-        WakeOutcome::Undelivered
-    );
-    assert_eq!(
-        rt.wake("ended", "hi", None).outcome,
-        WakeOutcome::Undelivered
-    );
-    let gone = ResumeTransport::new("claude", "sess", "/nonexistent/dir");
-    assert_eq!(
-        gone.wake("ended", "hi", None).outcome,
-        WakeOutcome::Undelivered
-    );
-    let dashed = ResumeTransport::new("claude", "--evil", cwd);
-    assert_eq!(
-        dashed.wake("ended", "hi", None).outcome,
-        WakeOutcome::Undelivered
+    rt.program = Some(fx.root.join("harness"));
+    for target in [
+        format!("pids:{}", std::process::id()),
+        "unknown".into(),
+        "ended".into(),
+        "pids:bad,99999999".into(),
+    ] {
+        let res = rt.wake(&target, "hi", None);
+        assert_eq!(res.outcome, WakeOutcome::Undelivered, "{target}: {res:?}");
+        assert!(res.detail.contains("disabled"), "{res:?}");
+    }
+    assert!(rt.wake_argv("ended", "hi").is_empty());
+    assert!(rt.started_pid().is_none());
+    assert!(
+        fx.recorded("harness.out").is_none(),
+        "ResumeTransport::wake must never spawn a process"
     );
 }
 
@@ -269,7 +256,7 @@ fn session_end_keeps_the_row_as_ended_and_a_new_run_replaces_it() {
 }
 
 #[test]
-fn shell_syntax_in_the_line_arrives_literally_and_runs_nothing() {
+fn shell_syntax_in_the_line_never_runs_a_harness() {
     let fx = Fx::new("exit 0");
     let marker = fx.root.join("pwned");
     let line = format!(
@@ -283,61 +270,28 @@ fn shell_syntax_in_the_line_arrives_literally_and_runs_nothing() {
     );
     rt.program = Some(fx.root.join("harness"));
     rt.window = Duration::from_millis(300);
-    let _ = rt.wake("ended", &line, None);
-    let seen = fx.recorded("harness.out").expect("harness ran");
-    assert_eq!(seen.len(), 5, "{seen:?}");
-    assert!(
-        seen[4].contains("`touch") && seen[4].contains("$(touch"),
-        "{seen:?}"
-    );
-    assert!(!seen[4].contains('\n'), "{seen:?}");
+    let res = rt.wake("ended", &line, None);
+    assert_eq!(res.outcome, WakeOutcome::Undelivered);
+    assert!(fx.recorded("harness.out").is_none());
     assert!(!marker.exists());
-    assert_eq!(
-        rt.wake_argv("ended", &line)[0][0],
-        fx.root.join("harness").display().to_string()
-    );
+    assert!(rt.wake_argv("ended", &line).is_empty());
 }
 
 #[test]
-fn a_fast_clean_exit_is_unconfirmed() {
-    let fx = Fx::new("exit 0");
-    let mut rt = ResumeTransport::new("claude", "s", &fx.root.join("work").display().to_string());
-    rt.program = Some(fx.root.join("harness"));
-    rt.window = Duration::from_secs(2);
-    assert_eq!(
-        rt.wake("ended", "Another: x", None).outcome,
-        WakeOutcome::Unconfirmed
-    );
-}
-
-#[test]
-fn a_corrupt_pid_record_is_refused() {
-    let fx = Fx::new("exit 0");
-    let rt = ResumeTransport::new("claude", "s", &fx.root.join("work").display().to_string());
-    assert_eq!(
-        rt.wake("pids:bad,99999999", "Another: x", None).outcome,
-        WakeOutcome::RefusedBlocked
-    );
-}
-
-fn only_target(fx: &Fx) -> String {
-    fx.store.transport_sessions().unwrap()[0].target.clone()
-}
-
-#[test]
-fn headless_resume_is_off_unless_the_owner_switched_it_on() {
+fn headless_resume_is_always_disabled_even_with_prior_opt_in() {
     let mut fx = Fx::new("exit 0");
-    another::wake::set_resume_enabled(&fx.store, "worker", false).unwrap();
+    assert!(!another::wake::resume_enabled(&fx.store, "worker"));
     fx.stamp("claude", "ended");
     fx.mail("hello");
     let events = fx.tick();
     assert_eq!(events[0].0, "notified", "{events:?}");
-    assert!(events[0].1.contains("off for this agent"));
-    assert!(fx.recorded("harness.out").is_none(), "no resume while off");
+    assert!(events[0].1.contains("disabled"), "{events:?}");
+    assert!(events[0].1.contains("inert"), "{events:?}");
+    assert!(fx.recorded("harness.out").is_none());
 }
 
 #[test]
-fn mail_from_another_node_never_starts_a_headless_turn() {
+fn mail_from_another_node_notifies_and_never_starts_a_harness() {
     let mut fx = Fx::new("exit 0");
     fx.stamp("claude", "ended");
     fx.mail("from afar");
@@ -351,60 +305,26 @@ fn mail_from_another_node_never_starts_a_headless_turn() {
     drop(db);
     let events = fx.tick();
     assert_eq!(events[0].0, "notified", "{events:?}");
-    assert!(events[0].1.contains("another node"), "{events:?}");
     assert!(fx.recorded("harness.out").is_none());
 }
 
 #[test]
-fn resumes_are_rate_limited_per_agent() {
+fn notifications_are_rate_limited_per_agent_and_never_start_a_harness() {
     let mut fx = Fx::new("exit 0");
     fx.stamp("claude", "ended");
     fx.mail("one");
-    assert_eq!(fx.tick()[0].0, "unconfirmed");
-    std::fs::remove_file(fx.root.join("harness.out")).unwrap();
-    // Past the row gap, inside the agent's rate limit: a notification, no second run.
+    assert_eq!(fx.tick()[0].0, "notified");
+    assert!(fx.recorded("harness.out").is_none());
+    // Inside the 5-minute notification gap: skipped, no second notification, no harness.
     fx.mail("two");
     fx.clock.fetch_add(2 * 60_000, Ordering::SeqCst);
     let events = fx.tick();
-    assert_eq!(events[0].0, "notified", "{events:?}");
-    assert!(events[0].1.contains("rate limit"), "{events:?}");
-    assert!(fx.recorded("harness.out").is_none());
-    fx.clock.fetch_add(11 * 60_000, Ordering::SeqCst);
-    assert_eq!(fx.tick()[0].0, "unconfirmed");
-    assert!(fx.recorded("harness.out").is_some());
-}
-
-#[test]
-fn a_session_that_ended_a_moment_ago_may_be_resumed_by_hand_and_waits() {
-    let mut fx = Fx::new("exit 0");
-    fx.stamp_now("claude", "ended");
-    fx.mail("hello");
-    let events = fx.tick();
     assert_eq!(events[0].0, "skipped", "{events:?}");
-    assert!(events[0].1.contains("by hand"), "{events:?}");
     assert!(fx.recorded("harness.out").is_none());
-    assert!(
-        fx.recorded("notify.out").is_none(),
-        "no notification either"
-    );
-    fx.clock.fetch_add(3 * 60_000, Ordering::SeqCst);
-    assert_eq!(fx.tick()[0].0, "unconfirmed");
-}
-
-#[test]
-fn a_running_resume_is_the_sessions_process_and_blocks_a_second_one() {
-    let mut fx = Fx::new("exec sleep 5");
-    fx.stamp("claude", "ended");
-    fx.mail("one");
-    assert_eq!(fx.tick()[0].0, "started");
-    let target = only_target(&fx);
-    assert!(target.starts_with("pids:"), "{target}");
-    std::fs::remove_file(fx.root.join("harness.out")).unwrap();
-    fx.mail("two");
-    fx.clock.fetch_add(15 * 60_000, Ordering::SeqCst);
-    let events = fx.tick();
-    assert_eq!(events[0].0, "notified", "{events:?}");
-    assert!(fx.recorded("harness.out").is_none(), "no second writer");
+    // Past the 5-minute gap: notifies again, still no harness.
+    fx.clock.fetch_add(6 * 60_000, Ordering::SeqCst);
+    assert_eq!(fx.tick()[0].0, "notified");
+    assert!(fx.recorded("harness.out").is_none());
 }
 
 #[test]
@@ -614,32 +534,35 @@ fn an_idle_pane_row_is_picked_over_a_newer_resume_row() {
 }
 
 #[test]
-fn a_gone_pane_row_does_not_block_a_resume_row() {
+fn a_gone_pane_row_does_not_block_notification_on_a_resume_row() {
     let mut fx = Fx::new("exit 0");
     fx.pane("gone");
     fx.clock.fetch_add(1000, Ordering::SeqCst);
     fx.stamp("claude", "ended");
     fx.mail("one");
     let events = fx.tick();
-    assert!(events.iter().any(|e| e.0 == "unconfirmed"), "{events:?}");
-    assert!(fx.recorded("harness.out").is_some());
+    assert!(events.iter().any(|e| e.0 == "notified"), "{events:?}");
+    assert!(fx.recorded("harness.out").is_none());
+    assert!(fx.recorded("notify.out").is_some());
 }
 
 #[test]
-fn the_opt_in_file_is_kept_on_corrupt_input_and_the_name_is_checked() {
+fn enabling_resume_is_refused_and_clearing_inert_opt_in_validates_input() {
     let fx = Fx::new("exit 0");
     let file = fx.root.join("home").join("resume-wake.json");
+    assert!(another::wake::set_resume_enabled(&fx.store, "worker", true).is_err());
     std::fs::write(&file, "{not json").unwrap();
-    assert!(another::wake::set_resume_enabled(&fx.store, "other", true).is_err());
+    assert!(another::wake::set_resume_enabled(&fx.store, "other", false).is_err());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
-    std::fs::remove_file(&file).unwrap();
-    assert!(another::wake::set_resume_enabled(&fx.store, "", true).is_err());
-    assert!(another::wake::set_resume_enabled(&fx.store, "a\nb", true).is_err());
-    another::wake::set_resume_enabled(&fx.store, "worker", true).unwrap();
-    another::wake::set_resume_enabled(&fx.store, "other", true).unwrap();
+    std::fs::write(&file, r#"["other","worker"]"#).unwrap();
+    assert!(another::wake::set_resume_enabled(&fx.store, "", false).is_err());
+    assert!(another::wake::set_resume_enabled(&fx.store, "a\nb", false).is_err());
+    another::wake::set_resume_enabled(&fx.store, "worker", false).unwrap();
     let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
-    assert!(another::wake::resume_enabled(&fx.store, "worker"));
+    assert!(!another::wake::resume_enabled(&fx.store, "other"));
+    another::wake::set_resume_enabled(&fx.store, "other", false).unwrap();
+    assert!(!file.exists(), "empty legacy file is removed");
 }
 
 #[test]
@@ -662,7 +585,8 @@ fn a_participating_actor_never_aborts_the_pass_and_gets_no_message_wake() {
         .end_actor_resume_session(&actor.proof, "s-9")
         .unwrap());
     fx.store.end_actor_session(&actor.proof, "end-9").unwrap();
-    another::wake::set_resume_enabled(&fx.store, "aaa-actor", true).unwrap();
+    let opt_in = fx.root.join("home").join("resume-wake.json");
+    std::fs::write(&opt_in, r#"["aaa-actor","worker"]"#).unwrap();
     let _ = fx.store.send_message(SendMessage {
         from: "sender".into(),
         to: vec!["aaa-actor".into()],
@@ -675,9 +599,10 @@ fn a_participating_actor_never_aborts_the_pass_and_gets_no_message_wake() {
     fx.clock.fetch_add(3_000_000, Ordering::SeqCst);
     let events = fx.tick();
     assert!(
-        events.iter().any(|e| e.0 == "started"),
-        "the later agent is still woken: {events:?}"
+        events.iter().any(|e| e.0 == "notified"),
+        "the later agent still gets its notification: {events:?}"
     );
+    assert!(fx.recorded("harness.out").is_none());
     let notified = fx.recorded("notify.out").unwrap_or_default().join("\n");
     assert!(!notified.contains("for the actor"), "{notified}");
     assert!(!notified.contains("aaa-actor"), "{notified}");
@@ -692,63 +617,8 @@ fn an_alert_reservation_for_a_closed_actor_is_refused() {
     assert!(matches!(r, Reservation::Refused(_)), "{r:?}");
 }
 
-/// The probe the test below runs in a child process, so the test binary's own
-/// environment is never changed.
 #[test]
-#[ignore]
-fn env_probe() {
-    let mut fx = Fx::new("env > \"$(dirname \"$0\")/env.out\"; exec sleep 2");
-    fx.stamp("claude", "ended");
-    fx.mail("hello");
-    let events = fx.tick();
-    assert_eq!(events[0].0, "started", "{events:?}");
-    let env = std::fs::read_to_string(fx.root.join("env.out")).unwrap();
-    for gone in [
-        "HERDR_PANE_ID",
-        "TMUX_PANE",
-        "ANOTHER_AGENT",
-        "CLAUDE_CODE_SESSION_ID",
-    ] {
-        assert!(!env.contains(&format!("{gone}=")), "{gone} leaked: {env}");
-    }
-    assert!(env.contains("ANOTHER_RESUME_PARENT="));
-    let home = fx.root.join("home");
-    assert!(
-        env.lines()
-            .any(|l| l == format!("ANOTHER_HOME={}", home.display())),
-        "wrong home: {env}"
-    );
-}
-
-fn run_probe(other_home: Option<&Path>) {
-    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-    cmd.args(["--ignored", "--exact", "env_probe"])
-        .env("HERDR_PANE_ID", "pane-x")
-        .env("TMUX_PANE", "%9")
-        .env("ANOTHER_AGENT", "someone")
-        .env("CLAUDE_CODE_SESSION_ID", "other-session");
-    match other_home {
-        Some(h) => cmd.env("ANOTHER_HOME", h),
-        None => cmd.env_remove("ANOTHER_HOME"),
-    };
-    let out = cmd.output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[test]
-fn the_resumed_child_inherits_no_identity_and_gets_the_stores_home() {
-    let other = tempfile::tempdir().unwrap();
-    run_probe(None);
-    run_probe(Some(other.path()));
-}
-
-#[test]
-fn a_cancel_during_the_watch_window_still_records_the_child() {
+fn a_cancel_flag_still_leaves_resume_transport_inert() {
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     script(
@@ -760,8 +630,9 @@ fn a_cancel_during_the_watch_window_still_records_the_child() {
     rt.program = Some(root.join("harness"));
     let cancel = std::sync::atomic::AtomicBool::new(true);
     let r = rt.wake("ended", "hi", Some(&cancel));
-    assert_eq!(r.outcome, WakeOutcome::Unconfirmed, "{r:?}");
-    assert!(rt.started_pid().is_some());
+    assert_eq!(r.outcome, WakeOutcome::Undelivered, "{r:?}");
+    assert!(rt.started_pid().is_none());
+    assert!(!root.join("harness.out").exists());
 }
 
 #[test]

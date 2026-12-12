@@ -1,27 +1,18 @@
-//! The `resume` transport: wake an idle session by resuming its conversation headless
-//! through the harness's own CLI, never through the terminal.
+//! The `resume` transport: notification-only fallback for sessions running outside any
+//! terminal pane.
 //!
-//! A hook outside any pane records a `resume` row: the session id, the harness (`hook_client`),
-//! the directory, and as the row's target the liveness evidence of its interactive process:
-//! `pids:<a>,<b>,...` (the hook's ancestors, nearest first) while the session runs, `ended`
-//! once its session-end hook ran. A session is resumed only when that evidence says the
-//! interactive process is gone: `ended`, or every recorded ancestor dead. Anything else
-//! (a live process, or no evidence) means a TUI may still hold the conversation, and the
-//! owner gets one notification instead ([`Notifier`]).
-//!
-//! Flags, from each tool's `--help` (argv only, no shell, the message as one argument):
-//! - Claude Code: `claude --resume <session> -p <line>`
-//! - Codex: `codex exec resume <session> <line>`
-//! - Grok CLI: `grok --resume <session> -p <line>`
-//! - agy: `agy --conversation <session> -p <line>`
-//!
-//! Each runs in the session's recorded directory (Claude and Codex look sessions up per
-//! project). Cursor has no resume flag, so it is notified only.
+//! Another is a communication and information channel only and never starts or resumes a
+//! harness process. A hook outside any pane records a `resume` row (the session id, the
+//! harness, the directory, and ancestor process evidence) so the daemon can send a desktop
+//! notification ([`Notifier`]) when mail or an alert waits. Messages stay unread in the
+//! inbox and are delivered on the session's next natural turn or inbox read.
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use super::{bare, ListResult, Observation, State, Transport, WakeOutcome, WakeResult};
 use crate::wake::Bounded;
@@ -31,41 +22,25 @@ const MAX_LINE_CHARS: usize = 1000;
 /// How long one notifier command may run.
 const NOTIFY_DEADLINE: Duration = Duration::from_secs(5);
 
-const SESSION_ENV: [&str; 4] = [
-    "CLAUDE_CODE_SESSION_ID",
-    "CODEX_THREAD_ID",
-    "GROK_SESSION_ID",
-    "GROK_HOOK_EVENT",
-];
-
 /// The transport name of a session that is outside every pane.
 pub const NAME: &str = "resume";
 /// The row target once the session-end hook ran.
 pub const ENDED: &str = "ended";
+/// Why headless resume never runs a harness process.
+pub const DISABLED_REASON: &str =
+    "headless resume is disabled: Another is notification-only and never starts or resumes a harness process";
 
-/// The harness argv that resumes `session` with `line`, or `None` when the harness has no
-/// headless resume. `line` and `session` never start with `-`, checked by the caller.
-pub fn resume_argv(client: &str, session: &str, line: &str) -> Option<Vec<String>> {
-    let v = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let mut argv = match client {
-        "claude" => v(&["claude", "--resume", session, "-p"]),
-        "codex" => v(&["codex", "exec", "resume", session]),
-        "grok" => v(&["grok", "--resume", session, "-p"]),
-        "agy" => v(&["agy", "--conversation", session, "-p"]),
-        _ => return None,
-    };
-    argv.push(line.to_string());
-    Some(argv)
+/// Always `None`: Another never constructs or runs a harness resume command.
+pub fn resume_argv(_client: &str, _session: &str, _line: &str) -> Option<Vec<String>> {
+    None
 }
 
-/// Whether a harness has a headless resume.
-pub fn can_resume(client: &str) -> bool {
-    resume_argv(client, "x", "x").is_some()
+/// Always `false`: headless resume is disabled for every harness.
+pub fn can_resume(_client: &str) -> bool {
+    false
 }
 
-/// Set in the environment of every headless resume: the daemon's process id. The hooks of
-/// the resumed session stop their ancestor chain before it, so the daemon that started the
-/// turn never counts as the session's terminal.
+/// Legacy environment variable kept for compatibility when walking ancestor processes.
 pub const PARENT_ENV: &str = "ANOTHER_RESUME_PARENT";
 
 /// The row target for a session running now: the hook's ancestor processes.
@@ -157,19 +132,18 @@ pub fn process_gone(target: &str) -> Result<(), String> {
     }
 }
 
-/// The resume transport of one session row.
+/// The resume transport of one session row. Process-starting headless resume is disabled,
+/// so `wake` never spawns a harness process.
 pub struct ResumeTransport {
     pub client: String,
     pub session_id: String,
     pub cwd: PathBuf,
-    /// Run this instead of the harness's name (tests).
+    /// Inert: headless resume is disabled and never runs a program.
     pub program: Option<PathBuf>,
-    /// The store's home, handed to the child as `ANOTHER_HOME`.
+    /// Inert: headless resume is disabled and never spawns a child.
     pub home: Option<PathBuf>,
-    /// How long to watch the started process for an early failure.
+    /// Inert: headless resume is disabled and never watches a child.
     pub window: Duration,
-    /// The process id of the run left going by the last `wake` (0: none).
-    child: AtomicU32,
 }
 
 impl ResumeTransport {
@@ -181,34 +155,13 @@ impl ResumeTransport {
             program: None,
             home: None,
             window: Duration::from_secs(3),
-            child: AtomicU32::new(0),
         }
     }
 
-    /// Run the child against this home (the store that started it).
+    /// Kept for source compatibility; inert because headless resume is disabled.
     pub fn with_home(mut self, home: Option<&std::path::Path>) -> ResumeTransport {
         self.home = home.map(|h| h.to_path_buf());
         self
-    }
-
-    /// The wake line as one short line without control characters.
-    fn clean(line: &str) -> String {
-        another_core::single_line(line, MAX_LINE_CHARS)
-    }
-
-    fn unsafe_input(&self, line: &str) -> Option<String> {
-        if self.session_id.is_empty() || self.session_id.starts_with('-') {
-            Some("the session id is empty or reads as an option".into())
-        } else if line.trim().is_empty() || line.starts_with('-') {
-            Some("the wake line is empty or reads as an option".into())
-        } else if !self.cwd.is_absolute() || !self.cwd.is_dir() {
-            Some(format!(
-                "the session directory {} is gone",
-                self.cwd.display()
-            ))
-        } else {
-            None
-        }
     }
 }
 
@@ -217,109 +170,12 @@ impl Transport for ResumeTransport {
         NAME
     }
 
-    fn wake(&self, target: &str, line: &str, cancel: Option<&AtomicBool>) -> WakeResult {
-        let line = &Self::clean(line);
-        if let Err(why) = process_gone(target) {
-            return WakeResult::new(WakeOutcome::RefusedBlocked, format!("not resumed: {why}"));
-        }
-        if let Some(why) = self.unsafe_input(line) {
-            return WakeResult::new(WakeOutcome::Undelivered, why);
-        }
-        let Some(mut argv) = resume_argv(&self.client, &self.session_id, line) else {
-            return WakeResult::new(
-                WakeOutcome::Undelivered,
-                format!("{} has no headless resume", self.client),
-            );
-        };
-        if let Some(program) = &self.program {
-            argv[0] = program.display().to_string();
-        }
-        let mut cmd = Command::new(&argv[0]);
-        // The child is its own session: nothing of the daemon's pane, multiplexer or
-        // another session's identity is inherited (ANOTHER_HOME is the store's).
-        for (k, _) in std::env::vars_os() {
-            let k = k.to_string_lossy().into_owned();
-            let ours = k.starts_with("ANOTHER_");
-            if ours
-                || k.starts_with("HERDR_")
-                || k.starts_with("TMUX")
-                || k.starts_with("CMUX_")
-                || SESSION_ENV.contains(&k.as_str())
-            {
-                cmd.env_remove(&k);
-            }
-        }
-        if let Some(home) = &self.home {
-            cmd.env("ANOTHER_HOME", home);
-        }
-        let spawned = cmd
-            .args(&argv[1..])
-            .current_dir(&self.cwd)
-            .env(PARENT_ENV, std::process::id().to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(e) => {
-                return WakeResult::new(
-                    WakeOutcome::Undelivered,
-                    format!("could not start {}: {e}", argv[0]),
-                )
-            }
-        };
-        let began = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => {
-                    return WakeResult::new(
-                        WakeOutcome::Unconfirmed,
-                        format!("{} resumed the session and finished at once", self.client),
-                    )
-                }
-                Ok(Some(status)) => {
-                    return WakeResult::new(
-                        WakeOutcome::Undelivered,
-                        format!("{} exited with {status}", self.client),
-                    )
-                }
-                Ok(None) => {}
-                Err(e) => return WakeResult::new(WakeOutcome::Unknown, e.to_string()),
-            }
-            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                // Not watched for the whole window: the start is not confirmed, but the
-                // run is left going, so it is recorded as the session's process.
-                self.child.store(child.id(), Ordering::SeqCst);
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return WakeResult::new(
-                    WakeOutcome::Unconfirmed,
-                    format!(
-                        "{} was started, then the daemon stopped watching",
-                        self.client
-                    ),
-                );
-            }
-            if began.elapsed() >= self.window {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        // Still running: the turn is under way. Reap it on the side.
-        self.child.store(child.id(), Ordering::SeqCst);
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        WakeResult::new(
-            WakeOutcome::Started,
-            format!("{} is running the resumed session", self.client),
-        )
+    fn wake(&self, _target: &str, _line: &str, _cancel: Option<&AtomicBool>) -> WakeResult {
+        WakeResult::new(WakeOutcome::Undelivered, DISABLED_REASON)
     }
 
     fn started_pid(&self) -> Option<u32> {
-        Some(self.child.load(Ordering::SeqCst)).filter(|p| *p != 0)
+        None
     }
 
     fn status(&self, target: &str, _cancel: Option<&AtomicBool>) -> Observation {
@@ -335,16 +191,8 @@ impl Transport for ResumeTransport {
         ListResult::Unsupported
     }
 
-    fn wake_argv(&self, _target: &str, line: &str) -> Vec<Vec<String>> {
-        resume_argv(&self.client, &self.session_id, &Self::clean(line))
-            .map(|mut argv| {
-                if let Some(program) = &self.program {
-                    argv[0] = program.display().to_string();
-                }
-                argv
-            })
-            .into_iter()
-            .collect()
+    fn wake_argv(&self, _target: &str, _line: &str) -> Vec<Vec<String>> {
+        Vec::new()
     }
 }
 

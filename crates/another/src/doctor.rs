@@ -117,6 +117,9 @@ pub fn run(inputs: &Inputs) -> Report {
         ),
     });
     checks.push(transports(&inputs.another_home, store.as_ref()));
+    if let Some(row) = resume_wake(&inputs.another_home) {
+        checks.push(row);
+    }
     checks.extend(alerts(&inputs.another_home, another_core::now_ms()));
     checks.extend(orphan_scan(store.as_ref()));
 
@@ -927,7 +930,7 @@ fn transports(home: &Path, store: Option<&Store>) -> Check {
         return check(
             "transports",
             Level::Info,
-            "herdr and the built-in resume (no transports.json, so no command transport)",
+            "herdr and desktop notifications (no transports.json, so no command transport)",
         );
     }
     let names: Vec<&str> = config.transports.iter().map(|t| t.name.as_str()).collect();
@@ -936,6 +939,54 @@ fn transports(home: &Path, store: Option<&Store>) -> Check {
         Level::Ok,
         format!("herdr and {} from transports.json", names.join(", ")),
     )
+}
+
+/// Legacy `resume-wake.json` (from builds that supported headless resume): inert now,
+/// because Another is notification-only and never starts or resumes a harness process.
+/// No row when the file does not exist.
+fn resume_wake(home: &Path) -> Option<Check> {
+    let found = crate::wake::legacy_resume_opt_in(home)?;
+    let path = home.join(crate::wake::RESUME_OPT_IN);
+    Some(match found {
+        Ok(agents) if !agents.is_empty() => {
+            let shown: Vec<String> = agents
+                .iter()
+                .map(|a| another_core::single_line(a, 60))
+                .collect();
+            check(
+                "resume wake",
+                Level::Warn,
+                format!(
+                    "{} lists {} agent(s) ({}): headless resume is disabled and inert; Another is notification-only and never starts or resumes a harness",
+                    path.display(),
+                    agents.len(),
+                    named(shown)
+                ),
+            )
+            .fix(format!(
+                "remove {} (or clear entries with another wake resume --agent NAME --off)",
+                path.display()
+            ))
+        }
+        Ok(_) => check(
+            "resume wake",
+            Level::Info,
+            format!(
+                "{} is empty and inert; headless resume is disabled (Another is notification-only)",
+                path.display()
+            ),
+        )
+        .fix(format!("remove {}", path.display())),
+        Err(err) => check(
+            "resume wake",
+            Level::Warn,
+            format!(
+                "{} is unreadable or invalid ({err}); headless resume is disabled and inert, so this file has no effect",
+                path.display()
+            ),
+        )
+        .fix(format!("remove {}", path.display())),
+    })
 }
 
 /// External subagent alerting (docs/ALERTS.md), read only: the subscription file and

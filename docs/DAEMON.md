@@ -6,7 +6,7 @@ Current participating policy: contract-minted actors authorize actions; names an
 
 - sweeps expired holds and overdue requests every 30 seconds, and releases legacy repair queue claims with no sign of life for the historical grace period (`another queue grace`). Participating queue claims need no sweep: they end at their lease deadline or at session end ([QUEUE.md](QUEUE.md#release-expiry-and-results));
 - asks each transport in use (Herdr) what it can see every 30 seconds, and records it per agent session ("The sweep", below);
-- wakes an idle agent session when a message is waiting and no channel has announced it ("Waking idle agents", below);
+- delivers notification-only wakes to an already-running idle Herdr session, or sends a desktop notification for a session outside a pane, when a message is waiting and no channel has announced it ("Waking idle agents", below). The daemon never starts or resumes a harness process;
 - every 10 minutes, drops session rows and captured wake targets that have aged out.
 
 Waking through a transport is a core part of Another, and hooks are the fallback everywhere (D84). Hooks work without the daemon: holds still expire when the next command looks at them, and agents can still read messages through their own inbox channels. Without the daemon an idle agent is not woken automatically, no session is checked, and `another transport status` says so.
@@ -126,7 +126,9 @@ The sweep writes no event in steady state, whatever the agents do.
 
 ## Waking idle agents
 
-Agents read messages through their own inbox channels. Routine hooks print no inbox digest ([HOOKS.md](HOOKS.md)). The loopback daemon can nudge an idle Herdr session:
+Another never starts or resumes a harness process. Delivery is notification-only: messages stay in the inbox and are delivered through inbox reads, hook lines at the session's next natural turn, native channels, desktop notifications, signed webhooks, or one notification line sent to an already-running idle Herdr session.
+
+Agents read messages through their own inbox channels. Routine hooks print no inbox digest ([HOOKS.md](HOOKS.md)). For an agent running outside a pane with a `resume` row, the loopback daemon sends a desktop notification at most once every 5 minutes and leaves the message unread in the inbox (any legacy `resume-wake.json` opt-in file is inert, and `another serve` logs a note at startup if it exists). For an already-running idle Herdr session, the loopback daemon can send one notification line:
 
 1. Every 2 seconds (`--wake-secs`) it looks, for each agent with a session row, for unread messages that no channel has announced yet. A pass with nothing new starts no process.
 2. The daemon waits 2 seconds after a message arrives, so a burst of messages becomes one wake.

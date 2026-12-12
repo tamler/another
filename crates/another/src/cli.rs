@@ -667,14 +667,13 @@ pub enum WakeCmd {
     },
     /// List stored wake targets.
     List,
-    /// Allow (or with --off, forbid) waking this agent's idle sessions by headless resume.
-    /// Off unless you switch it on: a resumed turn runs with the harness's own permissions.
-    /// The owner's alone: needs a terminal and a typed yes.
+    /// Headless resume is disabled (Another never starts or resumes a harness process).
+    /// Existing entries in resume-wake.json are inert; pass --off to remove one.
     Resume {
-        /// The agent name (never taken from $ANOTHER_AGENT: an agent cannot allow itself).
+        /// The agent name (never taken from $ANOTHER_AGENT).
         #[arg(long, short = 'a')]
         agent: String,
-        /// Switch it off again.
+        /// Remove an inert entry for this agent from resume-wake.json.
         #[arg(long)]
         off: bool,
     },
@@ -2922,19 +2921,25 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if agent.is_empty() || agent.chars().any(char::is_control) {
                 anyhow::bail!("the agent name is empty or has control characters");
             }
+            if !off {
+                anyhow::bail!(
+                    "{}; existing entries in {} are inert (remove them with --off or delete {})",
+                    crate::transport::resume::DISABLED_REASON,
+                    crate::wake::RESUME_OPT_IN,
+                    crate::wake::RESUME_OPT_IN
+                );
+            }
             crate::queue_cli::owner_terminal()?;
             crate::queue_cli::owner_confirm(&format!(
-                "{} headless resume of {agent}'s idle sessions (a model turn with the harness's own permissions)",
-                if off { "Forbid" } else { "Allow" }
+                "Remove inert headless resume entry for {agent} from {}",
+                crate::wake::RESUME_OPT_IN
             ))?;
-            crate::wake::set_resume_enabled(&store, &agent, !off)?;
-            let report = serde_json::json!({ "agent": agent, "resume": !off });
+            crate::wake::set_resume_enabled(&store, &agent, false)?;
+            let report = serde_json::json!({ "agent": agent, "resume": false, "inert": true });
             emit(json, &report, |_| {
-                if off {
-                    format!("headless resume off for {agent}")
-                } else {
-                    format!("headless resume on for {agent}")
-                }
+                format!(
+                    "removed inert headless resume entry for {agent}; wakes are notification-only"
+                )
             })
         }
         Command::Wake {
