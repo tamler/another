@@ -299,7 +299,8 @@ pub const HTTP_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 /// `GET /health`. With `auth`, `/mcp` and `/activity` require a bearer token.
 pub fn http_router(store: Store, ct: CancellationToken, opts: &HttpOptions) -> axum::Router {
     let factory_store = store.clone();
-    let legacy_repair = opts.legacy_repair;
+    // A loopback connection carries no proof of a local agent's identity.
+    let legacy_repair = opts.auth && opts.legacy_repair;
     let mut config =
         StreamableHttpServerConfig::default().with_cancellation_token(ct.child_token());
     if opts.auth && (!opts.allowed_hosts.is_empty() || opts.oauth.is_some()) {

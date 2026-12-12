@@ -16,10 +16,12 @@ struct AdapterProcess {
 
 impl AdapterProcess {
     fn start(home: &Path, label: &str) -> Self {
+        let grant = another::join_grants::issue(home, label, 600).expect("issue test join grant");
         let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
             .arg("--home")
             .arg(home)
             .args(["adapter", "stdio", "--label", label])
+            .env("ANOTHER_JOIN_GRANT_FILE", grant)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

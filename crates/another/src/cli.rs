@@ -66,8 +66,13 @@ pub struct OptionalAgentArg {
 pub enum Command {
     /// Join as a local actor and print one line to paste into its instructions.
     Join {
+        #[command(subcommand)]
+        action: Option<crate::join_grants::Action>,
         #[arg(long)]
-        name: String,
+        name: Option<String>,
+        /// Private single-use file from another join grant.
+        #[arg(long, requires = "name")]
+        grant_file: Option<PathBuf>,
         /// Seconds without an authenticated call before this actor goes away.
         #[arg(long)]
         away_after: Option<i64>,
@@ -1661,10 +1666,29 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     match &cli.command {
-        Command::Join { name, away_after } => {
+        Command::Join {
+            name,
+            away_after,
+            grant_file,
+            action,
+        } => {
             anyhow::ensure!(!cli.unguarded_repair, "join requires guarded participation");
-            let result = crate::adapter_stdio::Session::enroll(open(home)?, name, *away_after)?
-                .onboarding()?;
+            if let Some(action) = action {
+                anyhow::ensure!(
+                    name.is_none() && away_after.is_none(),
+                    "choose a join action or --name"
+                );
+                crate::join_grants::run(action, &open(home)?, json)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let name = name.as_deref().context("join requires --name NAME")?;
+            let result = crate::adapter_stdio::Session::enroll(
+                open(home)?,
+                name,
+                *away_after,
+                grant_file.as_deref(),
+            )?
+            .onboarding()?;
             if json {
                 println!("{result}");
             } else if let Some(line) = result["instruction"].as_str() {
@@ -2083,7 +2107,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             _ => open(home)?,
         };
+        let new_actor = crate::join_grants::contract(&store, &envelope.operation)?;
         let response = store.agent_contract(envelope)?;
+        if new_actor {
+            let id = response["result"]["actor"]["actor_id"]
+                .as_str()
+                .context("registration returned no actor")?;
+            crate::join_grants::approve_actor(&store, id)?;
+        }
         println!("{response}");
         return Ok(ExitCode::SUCCESS);
     }

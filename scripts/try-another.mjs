@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { constants, existsSync } from 'node:fs';
-import { access, mkdtemp, mkdir, open, rm } from 'node:fs/promises';
+import { access, chmod, mkdtemp, mkdir, open, rm } from 'node:fs/promises';
 
 const timeoutMs = 12_000;
 const closeTimeoutMs = 5_000;
@@ -171,7 +171,7 @@ try {
 const anotherHome = join(workRoot, 'home');
 const projectDirectory = join(workRoot, 'project');
 
-function isolatedEnvironment() {
+function isolatedEnvironment(joinGrant) {
   const environment = {
     PATH: process.env.PATH || delimiter,
     LANG: 'C',
@@ -187,13 +187,43 @@ function isolatedEnvironment() {
     TMPDIR: workRoot,
     TMP: workRoot,
     TEMP: workRoot,
+    ANOTHER_HOME: anotherHome,
   };
+  if (joinGrant) environment.ANOTHER_JOIN_GRANT_FILE = joinGrant;
 
   for (const name of ['SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT']) {
     if (process.env[name]) environment[name] = process.env[name];
   }
 
   return environment;
+}
+
+async function issueScratchJoinGrant(label) {
+  const directory = join(anotherHome, 'join-grants');
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') await chmod(directory, 0o700);
+  const id = randomBytes(16).toString('hex');
+  const secret = randomBytes(32).toString('hex');
+  const ticketPath = join(directory, `${id}.ticket`);
+  const recordPath = join(directory, id);
+  const digest = createHash('sha256').update(secret).digest('hex');
+  const writePrivate = async (path, value) => {
+    const file = await open(path, 'wx', 0o600);
+    try {
+      await file.writeFile(JSON.stringify(value));
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+  };
+  await writePrivate(ticketPath, { id, secret });
+  try {
+    await writePrivate(recordPath, { name: label, expires_at: Date.now() + 600_000, digest });
+  } catch (error) {
+    await rm(ticketPath, { force: true });
+    throw error;
+  }
+  return ticketPath;
 }
 
 function withTimeout(promise, duration, message) {
@@ -220,13 +250,13 @@ function describeSpawnError(error) {
   return `Could not start ${executable} (${error?.code ?? 'unknown error'}).\n${archiveAdvice}`;
 }
 
-function createActor(label) {
+function createActor(label, joinGrant) {
   const child = spawn(executable, [
     '--home', anotherHome,
     'adapter', 'stdio', '--label', label,
   ], {
     cwd: projectDirectory,
-    env: isolatedEnvironment(),
+    env: isolatedEnvironment(joinGrant),
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -395,7 +425,9 @@ async function closeActors() {
 async function main() {
   await mkdir(anotherHome, { recursive: true });
   await mkdir(projectDirectory, { recursive: true });
-  const left = createActor('tester-left');
+  if (process.platform !== 'win32') await chmod(anotherHome, 0o700);
+  const leftGrant = await issueScratchJoinGrant('tester-left');
+  const left = createActor('tester-left', leftGrant);
   const leftHelloLine = await left.readLine();
   const leftHello = parseProtocolLine(leftHelloLine);
   requireCondition(
@@ -404,7 +436,8 @@ async function main() {
     typeof leftHello.actor?.name === 'string',
     'The first Another adapter did not identify its actor.',
   );
-  const right = createActor('tester-right');
+  const rightGrant = await issueScratchJoinGrant('tester-right');
+  const right = createActor('tester-right', rightGrant);
   const rightHelloLine = await right.readLine();
   const rightHello = parseProtocolLine(rightHelloLine);
   requireCondition(

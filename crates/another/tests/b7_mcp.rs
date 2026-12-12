@@ -55,12 +55,26 @@ struct McpProcess {
 
 impl McpProcess {
     fn start(home: &Path, extra_args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
+        let grant = extra_args
+            .windows(2)
+            .find(|args| args[0] == "--join")
+            .map(|args| another::join_grants::issue(home, args[1], 600).unwrap());
+        Self::start_with_grant(home, extra_args, grant.as_deref())
+    }
+
+    fn start_with_grant(home: &Path, extra_args: &[&str], grant: Option<&Path>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_another"));
+        command
             .arg("--home")
             .arg(home)
             .args(["serve", "--stdio"])
             .args(extra_args)
-            .stdin(Stdio::piped())
+            .env_remove("ANOTHER_JOIN_GRANT_FILE")
+            .stdin(Stdio::piped());
+        if let Some(grant) = grant {
+            command.env("ANOTHER_JOIN_GRANT_FILE", grant);
+        }
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -317,7 +331,8 @@ fn local_mcp_join_creates_a_private_credential_and_eof_leaves() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
-    let mut client = McpProcess::start(dir.path(), &[]);
+    let grant = another::join_grants::issue(dir.path(), "reviewer", 600).unwrap();
+    let mut client = McpProcess::start_with_grant(dir.path(), &[], Some(&grant));
     initialize(&mut client);
     let store = Store::open(dir.path()).unwrap();
     assert!(store.joined_actors().unwrap().is_empty());
@@ -356,6 +371,40 @@ fn local_mcp_join_creates_a_private_credential_and_eof_leaves() {
     client.close();
     assert!(store.joined_actors().unwrap().is_empty());
     assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_mcp_join_requires_a_fresh_grant_for_the_requested_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let store = Store::open(home).unwrap();
+    let join = |grant: Option<&Path>| {
+        let mut client = McpProcess::start_with_grant(home, &[], grant);
+        initialize(&mut client);
+        let response = client.request(
+            2,
+            "tools/call",
+            json!({"name":"another_join", "arguments":{"name":"reviewer"}}),
+        );
+        client.close();
+        response
+    };
+    let valid = another::join_grants::issue(home, "reviewer", 600).unwrap();
+    let copy = home.join("saved-ticket");
+    std::fs::copy(&valid, &copy).unwrap();
+    assert!(join(Some(&valid))["result"]["structuredContent"]["actor"].is_object());
+    let wrong = another::join_grants::issue(home, "other", 600).unwrap();
+    let expired = another::join_grants::issue(home, "reviewer", 0).unwrap();
+    for grant in [None, Some(wrong.as_path()), Some(&expired), Some(&copy)] {
+        let reply = join(grant);
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("join grant"));
+        assert!(store.joined_actors().unwrap().is_empty());
+    }
 }
 
 #[test]

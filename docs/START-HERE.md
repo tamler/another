@@ -24,6 +24,8 @@ Extract the archive. Open a terminal in the extracted folder containing `try-ano
 node try-another.mjs
 ```
 
+The exercise creates a temporary Another home and issues a separate single-use join grant for each of its two test agents there. It leaves your normal Another home alone.
+
 Look for **Handoff verified. Both agents received the expected message.** The exercise runs the adjacent Another executable and removes its temporary mailboxes when it finishes. It doesn't install hooks or send feedback. You can run it again or delete the extracted folder.
 
 If `node` is missing, you can still check the binary with `./another --version` on macOS or Linux, or `.\another.exe --version` in PowerShell. If macOS or Windows blocks the executable, record the exact warning and stop there. That result is useful feedback.

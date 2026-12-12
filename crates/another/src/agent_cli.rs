@@ -56,6 +56,7 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
         let proof = native_proof(&home).ok_or_else(no_actor)?;
         (open()?, proof)
     };
+    crate::join_grants::require(&store, &proof.actor_id)?;
     let selected = match &cli.command {
         Command::Send { from, .. } | Command::Reply { from, .. } => from.as_deref(),
         Command::Inbox { agent, .. }

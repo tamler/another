@@ -540,32 +540,24 @@ async fn mark_read_only_preserves_other_recipient_unread() {
 #[tokio::test]
 async fn streamable_http_on_loopback() {
     let dir = tempfile::tempdir().unwrap();
-    let project_path = dir.path().join("site");
     let store = Store::open(dir.path()).unwrap();
     let srv = start_http(store.clone(), CancellationToken::new(), |_, _| {}).await;
 
     let client = connect_unauth(&srv.base).await;
-    let agent = call_ok(
-        &client,
-        "register_agent",
-        json!({ "name": "grok-bot", "program": "grok_bot", "project": project_path }),
-    )
-    .await;
-    assert_eq!(agent["address"], "grok-bot@site");
-    // Written through HTTP, visible to any other connection on the same database.
-    assert_eq!(store.agent("grok-bot").unwrap().program, "grok_bot");
-
-    let before = store.agent("grok-bot").unwrap();
-    let error = call_error(
-        &client,
-        "heartbeat",
-        json!({ "agent": "grok-bot", "start": true, "end": true }),
-    )
-    .await;
-    assert_eq!(error["code"], "invalid");
-    let after = store.agent("grok-bot").unwrap();
-    assert_eq!(after.status, before.status);
-    assert_eq!(after.last_seen_at, before.last_seen_at);
+    // Even an operator's legacy repair flag cannot grant loopback callers identity.
+    call_ok(&client, "another_identity", json!({})).await;
+    for (tool, args) in [
+        (
+            "register_agent",
+            json!({"name":"grok-bot","program":"grok_bot"}),
+        ),
+        ("another_join", json!({"name":"grok-bot"})),
+        ("heartbeat", json!({"agent":"grok-bot"})),
+    ] {
+        assert_eq!(call_err(&client, tool, args).await, "forbidden");
+    }
+    assert!(store.agent("grok-bot").is_err());
+    assert!(store.contract_actors().unwrap().is_empty());
 
     client.cancel().await.unwrap();
     srv.stop().await;
