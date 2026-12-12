@@ -178,6 +178,9 @@ An authenticated worker can [ask for a decision](docs/REQUESTS.md#decision-reque
 with `another decision ask --to owner --question "Which build?"` or name a local
 bot. Answers arrive as replies. A timeout records the optional default and
 closes the request without granting approval.
+[Separate subscriptions](docs/ALERTS.md#decisions-and-job-outcomes) can send
+decisions and reported failures (`lane.failed`) to Fleshapron and successful
+completions (`lane.done`) to each job's owning bot, with no progress alerts.
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 An [opt-in coordination scenario harness](docs/COORDINATION-EVALS.md) (Q43, M10)

@@ -413,6 +413,102 @@ fn a_delivery_is_signed_over_the_exact_body_with_every_field() {
 }
 
 #[test]
+fn fleshapron_gets_decisions_and_failures_but_only_the_job_owner_gets_completion() {
+    let fx = Fx::new();
+    let worker = fx.store.join_actor("worker").unwrap();
+    let coordinator = fx.store.join_actor("fleshapron").unwrap();
+    let owner = fx.store.join_actor("build-bot").unwrap();
+    let subscribe = |label: &str, subscriber: &str, event: &str, scope: &str| {
+        fx.store
+            .subscribe(
+                &fx.home,
+                &SubscribeCaller::Owner,
+                NewSubscription {
+                    label: label.into(),
+                    subscriber: Some(subscriber.into()),
+                    events: vec![event.into()],
+                    scopes: vec![scope.into()],
+                    channels: vec![AlertChannel::Inbox],
+                },
+            )
+            .unwrap();
+    };
+    subscribe(
+        "questions",
+        &coordinator.actor.name,
+        "decision.requested",
+        &format!("agent:{}", coordinator.actor.name),
+    );
+    subscribe("failures", &coordinator.actor.name, "lane.failed", "all");
+    subscribe("builds", &owner.actor.name, "lane.done", "agent:build-42@");
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+    fx.store
+        .set_actor_work(&worker.proof, Some("Build"))
+        .unwrap();
+    fx.store.actor_progress(&worker.proof).unwrap();
+    fx.store.set_actor_status(&worker.proof, "Halfway").unwrap();
+    let emit = |event: &str, lane: &str| {
+        fx.store
+            .emit_external(
+                &fx.home,
+                &EmitCaller::Owner,
+                event,
+                ExternalFact {
+                    lane: Some(lane.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    emit("lane.blocked", "build-42");
+    emit("lane.done", "build-43");
+    assert_eq!(fx.pass(&sender).delivered, 0);
+
+    let request = fx
+        .store
+        .ask_decision(
+            &worker.proof,
+            &coordinator.actor.name,
+            "Which target?",
+            None,
+            None,
+        )
+        .unwrap();
+    emit("lane.failed", "build-41");
+    emit("lane.done", "build-42");
+    assert_eq!(fx.pass(&sender).delivered, 3);
+    assert_eq!(fx.pass(&sender).delivered, 0);
+    let inbox = |proof: &ActorProof| {
+        fx.store
+            .actor_inbox(proof, InboxQuery::default())
+            .unwrap()
+            .messages
+    };
+    let alerts = |proof: &ActorProof| {
+        inbox(proof)
+            .into_iter()
+            .filter(|m| m.message.request_id.is_none())
+            .map(|m| serde_json::from_str::<Value>(&m.message.body).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let received = alerts(&coordinator.proof);
+    assert_eq!(received.len(), 2);
+    assert!(received
+        .iter()
+        .any(|a| a["event"] == "decision.requested" && a["item"] == request.request_id));
+    assert!(received
+        .iter()
+        .any(|a| a["event"] == "lane.failed" && a["lane"] == "build-41"));
+    let done = alerts(&owner.proof);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["event"], "lane.done");
+    assert_eq!(done[0]["lane"], "build-42");
+    assert!(inbox(&worker.proof).is_empty());
+    assert!(sender.wakes.borrow().is_empty());
+}
+
+#[test]
 fn owner_request_and_timeout_alert_reach_both_scopes_once() {
     let fx = Fx::new();
     let worker = fx.store.join_actor("worker").unwrap();

@@ -133,8 +133,8 @@ pub enum EventCmd {
     /// request's CI) so subscriptions can be told. Needs --owner, or an emitter key in
     /// $ANOTHER_EMIT_KEY.
     Emit {
-        /// lane.done, lane.blocked, lane.needs_input, review.verdict, pr.ci_changed or
-        /// pr.mergeable.
+        /// lane.done, lane.failed, lane.blocked, lane.needs_input, review.verdict,
+        /// pr.ci_changed or pr.mergeable.
         #[arg(value_name = "TYPE")]
         ty: String,
         #[arg(long)]

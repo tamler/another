@@ -64,6 +64,7 @@ pub const ALERT_TYPES: &[(&str, &str)] = &[
     ("decision.answered", "an owner decision was answered"),
     ("decision.timed_out", "a decision timed out and its default was recorded"),
     ("lane.done", "emitted: a lane finished"),
+    ("lane.failed", "emitted: a lane ended in failure"),
     ("lane.blocked", "emitted: a lane is blocked"),
     ("lane.needs_input", "emitted: a lane needs input"),
     ("review.verdict", "emitted: a review verdict was written"),
@@ -99,6 +100,7 @@ pub const ALERT_TYPES: &[(&str, &str)] = &[
 /// be emitted.
 pub const EMIT_TYPES: &[&str] = &[
     "lane.done",
+    "lane.failed",
     "lane.blocked",
     "lane.needs_input",
     "review.verdict",

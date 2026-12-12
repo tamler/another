@@ -34,6 +34,20 @@ addressee in `decision_to`, and any `due_at` and `decision_default`. A bot
 also receives the opening message. The human owner uses the request list
 and can subscribe to [decision alerts](ALERTS.md#decision-alerts).
 
+When Fleshapron handles decisions, use its full local actor address even
+if another bot owns the job. For example, with that address in
+`FLESHAPRON_ADDRESS`, the worker can ask
+
+```sh
+another decision ask --to "$FLESHAPRON_ADDRESS" --question "Which target?"
+```
+
+Fleshapron can subscribe to `decision.requested` for that address and
+answer with its own credential. The literal `owner` selects the human,
+so it does not select Fleshapron. The [quiet subscription example](ALERTS.md#decisions-and-job-outcomes)
+sends failures to Fleshapron and completions to the bot that owns each
+job. Progress stays quiet. Asking a question leaves job ownership alone.
+
 With the addressed bot's credential selected, answer using the request ID.
 
 ```sh

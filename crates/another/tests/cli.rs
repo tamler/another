@@ -172,8 +172,10 @@ fn mail_requests_and_holds_from_the_cli() {
     assert!(String::from_utf8_lossy(&text.stdout).contains("Done: Review PR"));
 }
 
+// The CLI stores joined credentials using Unix owner-only file permissions.
+#[cfg(unix)]
 #[test]
-fn decision_commands_use_joined_credentials_and_owner_gate() {
+fn decision_ask_uses_joined_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("h");
     json(&home, &["init"]);
@@ -213,7 +215,19 @@ fn decision_commands_use_joined_credentials_and_owner_gate() {
     );
     let request: Value = serde_json::from_slice(&ask.stdout).unwrap();
     assert_eq!(request["decision_to"], "owner");
-    let id = request["request_id"].as_str().unwrap();
+    assert!(request["request_id"].is_string());
+}
+
+#[test]
+fn decision_answer_requires_guarded_authority_and_an_interactive_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("h");
+    let store = another_core::Store::open(&home).unwrap();
+    let worker = store.join_actor("worker").unwrap();
+    let request = store
+        .ask_decision(&worker.proof, "owner", "Ship?", None, None)
+        .unwrap();
+    let id = request.request_id.as_str();
     let denied = another(&home, &["decision", "answer", id, "--answer", "yes"]);
     assert!(!denied.status.success());
     let owner_nonterminal = another_cmd(&home)
@@ -223,8 +237,13 @@ fn decision_commands_use_joined_credentials_and_owner_gate() {
     assert!(!owner_nonterminal.status.success());
     assert!(String::from_utf8_lossy(&owner_nonterminal.stderr)
         .contains("owner actions need an interactive terminal"));
+    assert_eq!(
+        store.request(id).unwrap().status,
+        another_core::RequestStatus::Open
+    );
 }
 
+#[cfg(unix)]
 #[test]
 fn decision_answer_from_addressed_bot_returns_to_worker() {
     let dir = tempfile::tempdir().unwrap();

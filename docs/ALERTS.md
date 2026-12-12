@@ -45,6 +45,7 @@ Names are stable. `another subscribe types` prints this list.
 | `decision.answered` | An explicit answer reaches the worker's inbox | `item`, `agent` (worker), `status: "answered"` |
 | `decision.timed_out` | The deadline passes without an answer | `item`, `agent` (addressee), `worker`, `status: "timed_out"` |
 | `lane.done` | Emitted: a lane finished | `lane`, `receipt_path`, `status` |
+| `lane.failed` | Emitted: a lane ended in failure | `lane`, optional `receipt_path` and `status` |
 | `lane.blocked` | Emitted: a lane is blocked | `lane`, `status` |
 | `lane.needs_input` | Emitted: a lane needs input | `lane`, `status` |
 | `review.verdict` | Emitted: a review verdict was written | `status` (for example `approve`), `pr`, `head_sha` |
@@ -80,6 +81,37 @@ each side to receive it. The question, answer and default stay out of
 alerts. Look up `item` in [requests](REQUESTS.md#decision-requests).
 These events are local and cannot be emitted with `another event emit`.
 
+### Decisions and job outcomes
+
+To send decisions and failures to Fleshapron while keeping completions
+with each job's own bot, keep the subscriptions separate. In this example
+`FLESHAPRON_ADDRESS` and `BUILD_BOT_ADDRESS` are full local actor addresses.
+The build bot owns the job reported as lane `build-42`. The owner can
+configure these inbox subscriptions at a terminal.
+
+```sh
+another subscribe add --owner --label decisions --channel inbox \
+  --subscriber "$FLESHAPRON_ADDRESS" --event decision.requested \
+  --scope "agent:$FLESHAPRON_ADDRESS"
+another subscribe add --owner --label failures --channel inbox \
+  --subscriber "$FLESHAPRON_ADDRESS" --event lane.failed --scope all
+another subscribe add --owner --label build-42-finished --channel inbox \
+  --subscriber "$BUILD_BOT_ADDRESS" --event lane.done --scope 'agent:build-42@'
+```
+
+Workers [address questions to Fleshapron](REQUESTS.md#decision-requests).
+It receives the question as mail and the alert with its request ID.
+The trailing `@` matches the bare lane name exactly. Set the completion
+scope and subscriber for each job according to its owner. Another does
+not infer ownership from the worker that asked a question.
+
+The reporting tool must emit one terminal outcome per job, `lane.failed`
+for failure or `lane.done` for successful completion. A status string on
+`lane.done` does not change its event type. These subscriptions ignore
+progress, heartbeats and temporary blocks. They only deliver information.
+They do not start, resume, relaunch or schedule a worker. This example
+leaves the interim watcher in place.
+
 ### Emitting facts from outside
 
 Some facts start outside Another: a lane's receipt file, a review verdict, a pull request's CI state on GitHub. `another event emit` records them so subscriptions are told through the same path:
@@ -88,9 +120,10 @@ Some facts start outside Another: a lane's receipt file, a review verdict, a pul
 export ANOTHER_EMIT_KEY=...   # from `another event emitter add ci-watch --owner`, shown once
 another event emit pr.ci_changed --pr tamler/another#336 --head-sha 5b04c2e0 --status success
 another event emit lane.done --lane lane-a --receipt-path /home/me/.lanes/lane-a/DONE.md --status completed
+another event emit lane.failed --lane lane-b --status failed
 ```
 
-- Only the six emitted types above can be emitted. Another's own types (`agent.*`, `queue.*`, `alert.*`, `process.*`, `host.*`) cannot: an emitted fact is stored as `external.<type>`, and the dispatcher reads only those six from that prefix. A row of any other `external.*` kind is ignored.
+- Only types marked "Emitted" in the table can be emitted. Another stores each as `external.<type>`. The dispatcher ignores any other kind under that prefix, including attempts to emit `decision.*` events.
 - An emitted fact is attributed. With a key it is recorded as `emitter:<name>`; with `--owner` at a terminal, as `owner`. The webhook body carries it as `emitted_by` and `source: "external"`, so a subscriber can tell a fact Another observed from one an emitter reported.
 - Values are checked: one line each, no control characters, `--head-sha` 7 to 64 hex digits, `--status` one lowercase word, `--pr` as `OWNER/REPO#N`, `#N` or `N`. The whole fact is at most 4 KiB.
 - Emitter keys are minted and removed by the owner (`another event emitter add|remove NAME --owner`) and read only from `$ANOTHER_EMIT_KEY`, never from a flag. Only a hash is kept.
