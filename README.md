@@ -174,6 +174,13 @@ webhook uses that actor's own threshold, the same one `another needs` uses (15
 minutes unless the actor set one). Hung declared work is delivered as `agent.hung`.
 Local agents can subscribe through joined stdio MCP and receive inbox messages,
 hook lines, Herdr wakes, desktop notifications for sessions outside a pane, or MCP alerts. See [alert configuration](docs/ALERTS.md).
+An authenticated worker can [ask for a decision](docs/REQUESTS.md#decision-requests)
+with `another decision ask --to owner --question "Which build?"` or name a local
+bot. Answers arrive as replies. A timeout records the optional default and
+closes the request without granting approval.
+[Separate subscriptions](docs/ALERTS.md#decisions-and-job-outcomes) can send
+decisions and reported failures (`lane.failed`) to Fleshapron and successful
+completions (`lane.done`) to each job's owning bot, with no progress alerts.
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 An [opt-in coordination scenario harness](docs/COORDINATION-EVALS.md) (Q43, M10)
@@ -395,6 +402,7 @@ Logs go to stderr: `info` and above for `another serve`, `warn` and above for ev
 | Agents | `another agent register <name> --program claude\|codex\|grok\|cursor\|grok_bot\|other [--project PATH]`, `another agent list` |
 | Messages | `another send <agent> <subject> [body]`, `another inbox [--new]`, `another reply <message-id> <text>`, `another ack <message-id>`, `another threads`, `another thread <id>` |
 | Requests | `another requests`, `another request claim\|release\|complete\|cancel <id>` (recorded walkthrough: [docs/REQUESTS.md](docs/REQUESTS.md)) |
+| Decisions | `another decision ask --to ADDRESS --question TEXT [--timeout SECONDS] [--default TEXT]`, `another decision answer ID --answer TEXT [--owner]` |
 | Work queue | `another queue propose\|list\|show\|next\|note\|release\|done` for agents; `another queue admit\|reject\|edit` for the owner (`--owner`, at a terminal) or a delegate (key in `$ANOTHER_ADMIT_KEY`); `another queue limit set\|default\|list`, `another queue delegate add\|remove\|list`, `another queue grace [<duration>]`, `another queue list --needs-owner`, `another queue audit` (`next` exits with status 3 when the agent is at its limit; [docs/QUEUE.md](docs/QUEUE.md)) |
 | What needs the owner | `another needs [--brief] [--limit N] [--json]` (read-only, exits 1 when the list cannot be read and prints a CLI error object with `--json`. Database open failures include the hint `run another doctor`. [docs/NEEDS.md](docs/NEEDS.md)) |
 | Holds | `another hold acquire\|check\|renew\|release\|request-release`, `another holds` (conflicts exit with status 3; `--repo-wide` for a whole-project hold) |

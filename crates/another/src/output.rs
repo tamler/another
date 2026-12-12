@@ -253,7 +253,11 @@ pub fn thread(t: &Thread) -> String {
 pub fn requests(rs: &[Request]) -> String {
     rs.iter()
         .map(|r| {
-            let owner = r.owner.as_deref().unwrap_or("-");
+            let owner = r
+                .owner
+                .as_deref()
+                .or(r.decision_to.as_deref())
+                .unwrap_or("-");
             let due = r
                 .due_at
                 .as_deref()

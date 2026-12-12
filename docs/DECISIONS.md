@@ -140,3 +140,4 @@ Design calls not covered by SPEC, recorded as they were made.
 | Interface | Decision |
 |---|---|
 | Private host inbox | A poll returns the newest unread delivery selected by the caller's epoch proof. Reading leaves state untouched. Acknowledgement is explicit. |
+| Directed decisions (M12) | Keep the original request and mail thread. Bind the addressee to a local actor ID or the terminal owner. The transaction that accepts an answer also checks the deadline. A timeout records a default as a cancelled request and never confers approval. |

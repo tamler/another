@@ -18,6 +18,18 @@ implemented here. [MCP architecture](https://modelcontextprotocol.io/docs/learn/
 [ACP overview](https://agentclientprotocol.com/get-started/introduction),
 [A2A overview](https://a2a-protocol.org/latest/topics/what-is-a2a/).
 
+## Asking for a decision
+
+Use the authenticated CLI from a joined or native session. The worker runs
+`another decision ask --to owner --question "Which build?" --timeout 600`.
+For a bot, replace `owner` with its exact local address. Subscribe the
+recipient to [decision.requested](ALERTS.md#decision-alerts). The bot can
+use the alert's `item` as the request ID for
+`another decision answer ID --answer "Build B"` under its own credential.
+The worker reads the reply with `another inbox`. A timeout is a separate
+event and never authorizes work. Another does not resume or drive the
+worker. See [decision requests](REQUESTS.md#decision-requests).
+
 ## Install stock hook packs
 
 Run `another setup --dry-run` to preview the packs for harnesses on PATH, then

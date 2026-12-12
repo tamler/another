@@ -13,6 +13,8 @@ use crate::mail::{send_tx, touch, Importance, SendMessage};
 use crate::store::{Store, Tx};
 use crate::time::{fmt_opt, fmt_ts, later_secs};
 
+mod decisions;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestStatus {
@@ -91,6 +93,10 @@ pub struct Request {
     pub updated_at: String,
     pub claimed_at: Option<String>,
     pub closed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_default: Option<String>,
 }
 
 /// Longest completion or cancellation note a local caller may give, in bytes (D99).
@@ -117,7 +123,8 @@ pub struct RequestFilter {
 }
 
 const REQUEST_SELECT: &str = "SELECT r.request_id, r.title, r.status, o.address, NULL, c.address, NULL,
-       r.thread_id, r.message_id, r.due_at, r.note, r.created_at, r.updated_at, r.claimed_at, r.closed_at
+       r.thread_id, r.message_id, r.due_at, r.note, r.created_at, r.updated_at, r.claimed_at, r.closed_at,
+       r.decision_to, r.decision_default
      FROM requests r
      JOIN agents c ON c.agent_id = r.created_by
      LEFT JOIN projects cp ON cp.project_id = c.project_id
@@ -144,6 +151,8 @@ fn request_from_row(r: &Row<'_>) -> rusqlite::Result<Request> {
         updated_at: fmt_ts(r.get(12)?),
         claimed_at: fmt_opt(r.get(13)?),
         closed_at: fmt_opt(r.get(14)?),
+        decision_to: r.get(15)?,
+        decision_default: r.get(16)?,
     })
 }
 
@@ -197,6 +206,7 @@ pub(crate) fn create_request_tx(
 
 /// Mark open/claimed requests past their due time as stale. Returns how many changed.
 pub(crate) fn stale_overdue_tx(tx: &Tx<'_>) -> Result<usize> {
+    decisions::expire_tx(tx)?;
     let mut stmt = tx.prepare(
         "SELECT request_id, status, message_id, thread_id, title, created_by, owner_id, due_at
          FROM requests
@@ -538,7 +548,7 @@ impl Store {
             ) = tx
                 .query_row(
                     "SELECT status, owner_id, created_by, title, thread_id, message_id
-                     FROM requests WHERE request_id = ?1",
+                     FROM requests WHERE request_id = ?1 AND decision_to IS NULL",
                     [&input.request_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )

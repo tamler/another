@@ -60,7 +60,11 @@ pub const ALERT_TYPES: &[(&str, &str)] = &[
         "queue.released",
         "a claim was given back or handed off; status is released or handoff",
     ),
+    ("decision.requested", "an owner decision was requested"),
+    ("decision.answered", "an owner decision was answered"),
+    ("decision.timed_out", "a decision timed out and its default was recorded"),
     ("lane.done", "emitted: a lane finished"),
+    ("lane.failed", "emitted: a lane ended in failure"),
     ("lane.blocked", "emitted: a lane is blocked"),
     ("lane.needs_input", "emitted: a lane needs input"),
     ("review.verdict", "emitted: a review verdict was written"),
@@ -96,6 +100,7 @@ pub const ALERT_TYPES: &[(&str, &str)] = &[
 /// be emitted.
 pub const EMIT_TYPES: &[&str] = &[
     "lane.done",
+    "lane.failed",
     "lane.blocked",
     "lane.needs_input",
     "review.verdict",
@@ -196,11 +201,26 @@ impl AlertScope {
     fn matches(&self, ev: &AlertEvent) -> bool {
         match self {
             AlertScope::All => true,
-            AlertScope::Agent(a) => [ev.agent.as_deref(), ev.lane.as_deref()]
-                .into_iter()
-                .flatten()
-                .any(|who| agent_matches(a, who)),
-            AlertScope::Project(p) => ev.project.as_deref() == Some(p.as_str()),
+            AlertScope::Agent(a) => [
+                ev.agent.as_deref(),
+                ev.worker.as_deref(),
+                ev.lane.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|who| {
+                if ev.event.starts_with("decision.")
+                    && (a.eq_ignore_ascii_case("owner") || who == "owner")
+                {
+                    a.eq_ignore_ascii_case(who)
+                } else {
+                    agent_matches(a, who)
+                }
+            }),
+            AlertScope::Project(p) => {
+                ev.project.as_deref() == Some(p.as_str())
+                    || ev.worker.as_deref().and_then(project_of).as_deref() == Some(p.as_str())
+            }
             AlertScope::Queue(s) => ev.scope.as_deref() == Some(s.as_str()),
             AlertScope::Pr(p) => ev.pr.as_deref().is_some_and(|pr| pr_matches(p, pr)),
         }
@@ -1020,6 +1040,9 @@ pub struct AlertEvent {
     pub status: Option<String>,
     pub receipt_path: Option<String>,
     pub agent: Option<String>,
+    /// The worker who asked for a decision, when this alert is about one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
     pub project: Option<String>,
     /// A queue item's label, for example `Q12`.
     pub item: Option<String>,
@@ -1055,6 +1078,9 @@ struct WebhookBody<'a> {
     subscription: &'a str,
     event_id: &'a str,
     agent: &'a Option<String>,
+    // Decision alerts only, preserving the established body for older events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker: &'a Option<String>,
     project: &'a Option<String>,
     item: &'a Option<String>,
     scope: &'a Option<String>,
@@ -1083,6 +1109,7 @@ pub fn webhook_body(sub_id: &str, ev: &AlertEvent) -> Vec<u8> {
         subscription: sub_id,
         event_id: &ev.event_id,
         agent: &ev.agent,
+        worker: &ev.worker,
         project: &ev.project,
         item: &ev.item,
         scope: &ev.scope,
@@ -1138,6 +1165,9 @@ fn alert_of(conn: &Connection, row: &LogRow) -> Option<AlertEvent> {
     }
     let (event, status) = match row.kind.as_str() {
         "session.ended" => ("agent.done", None),
+        "decision.requested" => ("decision.requested", Some("requested")),
+        "decision.answered" => ("decision.answered", Some("answered")),
+        "decision.timed_out" => ("decision.timed_out", Some("timed_out")),
         "queue.proposed" => ("queue.proposed", None),
         "queue.admitted" => ("queue.admitted", None),
         "queue.claimed" => ("queue.claimed", None),
@@ -1147,8 +1177,18 @@ fn alert_of(conn: &Connection, row: &LogRow) -> Option<AlertEvent> {
         "queue.handoff" => ("queue.released", Some("handoff")),
         _ => return None,
     };
+    if event.starts_with("decision.") && !row.local {
+        return None;
+    }
     ev.event = event.into();
     ev.status = status.map(str::to_string);
+    if event.starts_with("decision.") {
+        ev.item = s(&p, "request_id");
+        ev.agent = s(&p, "agent");
+        ev.worker = s(&p, "worker");
+        ev.project = ev.agent.as_deref().and_then(project_of);
+        return Some(ev);
+    }
     if row.actor != "owner" && row.actor != "system" {
         ev.agent = Some(row.actor.clone());
         ev.project = project_of(&row.actor);
@@ -1947,7 +1987,8 @@ const WAKE_STARTED: &str = "wake submission started; delivery could not be confi
 /// One bounded, single-line notice for a hook or transport.
 pub fn native_line(body: &Value) -> String {
     let fields = [
-        "event", "status", "agent", "item", "pr", "lane", "subject", "summary", "event_id",
+        "event", "status", "agent", "worker", "item", "pr", "lane", "subject", "summary",
+        "event_id",
     ];
     let details = fields
         .iter()
@@ -2076,6 +2117,7 @@ impl Dispatcher<'_> {
                 return Ok(report);
             }
         };
+        store.expire_decisions()?;
         self.fan_out(store, &alerts, &subs, probe, now, &mut report)?;
         self.deliver(store, &alerts, &mut report)?;
         alerts.prune(now)?;
