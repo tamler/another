@@ -104,6 +104,24 @@ Automatic edit holds require
 verified edit arguments and outcomes and are unavailable with this pack.
 See the [Antigravity hook reference](https://antigravity.google/docs/hooks/?tab=cli).
 
+## Setup evidence
+
+The live `non-cmux` matrix stages Another's generated hook pack in a scratch
+project and supplies the session flags needed for unattended testing. A pass
+shows that the staged hooks can join and receive a message in that cell. It
+does not show that a normal installation or the harness's default trust flow
+is ready to join.
+
+The separate `default-setup` probe runs `another setup` through the ordinary
+setup path in an isolated scratch home and project. It does not install project
+hooks, grant trust, inject credentials or answer prompts. Its receipt records
+whether registration and message delivery happened, when the first prompt was submitted,
+and any observed trust or first-turn prompt. If setup needs hand wiring or a
+manual trust step, the probe flags a gap. Only a matching reply proves a
+successful join. A test environment must have an approved login available to
+the harness through its operating system credential store. Login files and API
+keys are never copied into the scratch home.
+
 ## Identity and private storage
 
 The CLI enrolls the adapter locally and mints an individual canonical root

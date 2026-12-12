@@ -17,24 +17,16 @@ HARNESSES = ("claude", "codex", "grok", "agy")
 TERMINALS = ("herdr", "cmux", "tmux", "plain")
 CELLS = tuple(f"{h}/{t}" for h in HARNESSES for t in TERMINALS)
 WAKE_CELLS = tuple(f"{h}/wake" for h in HARNESSES)
+PRESETS = {
+    "non-cmux": tuple(f"{h}/{t}" for h in HARNESSES for t in ("plain", "tmux", "herdr")),
+    "default-setup": ("codex/plain", "agy/plain", "claude/plain"),
+}
 HOOK_PATHS = {
     "claude": (".claude/settings.json", ".claude/settings.json"),
     "codex": (".codex/hooks.json", ".codex/hooks.json"),
     "grok": (".grok/hooks/another.json", ".grok/hooks/another.json"),
     "agy": (".gemini/config/hooks.json", ".agents/hooks.json"),
 }
-PROTECTED_CONFIG = (".claude/settings.json", ".codex/config.toml", ".codex/hooks.json",
-                    ".grok/config.toml", ".grok/trusted_folders.toml", ".gemini/config/hooks.json",
-                    ".gemini/antigravity-cli/settings.json")
-# Removed from each harness environment: config overrides, actor and session identity,
-# terminal session ids. The cmux control client keeps the caller's environment.
-SCRUB = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_ENTRYPOINT",
-         "ANTIGRAVITY_CONVERSATION_ID", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
-         "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
-         "ANOTHER_CREDENTIAL", "ANOTHER_AGENT", "ANOTHER_HOME", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID",
-         "TMUX", "TMUX_PANE", "CMUX_SOCKET_PASSWORD"}
-SCRUB_PREFIXES = ("CMUX_", "HERDR_", "CLAUDE_CODE_", "CLAUDECODE", "CODEX_", "GROK_", "GEMINI_", "ANOTHER_",
-                  "ANTHROPIC_", "ANTIGRAVITY_")
 # The prompt never carries the token: the harness can only learn it from the delivered message.
 # Each call is a single CLI command so it can pass the native shell guard.
 PROMPT = ("Matrix check. Poll for a message from matrix-sender with separate shell tool "
@@ -91,22 +83,45 @@ def screen_tail(text):
 
 
 def bin(name):
-    return os.environ.get(f"ANOTHER_MATRIX_BIN_{name.upper()}") or name
+    override = os.environ.get(f"ANOTHER_MATRIX_BIN_{name.upper()}")
+    if override:
+        return os.path.abspath(shutil.which(override) or override)
+    return name
+
+
+def fixture_run():
+    return any(os.environ.get(f"ANOTHER_MATRIX_BIN_{name.upper()}")
+               for name in (*HARNESSES, "git", "herdr", "tmux", "cmux"))
 
 
 def run(argv, **kw):
-    kw.setdefault("text", True)
-    kw.setdefault("capture_output", True)
-    kw.setdefault("timeout", CLI_TIMEOUT)
-    return subprocess.run(argv, **kw)
+    # subprocess.run uses a force stop on timeout or interruption.
+    timeout = kw.pop("timeout", CLI_TIMEOUT)
+    data = kw.pop("input", None)
+    proc = None
+    try:
+        with defer_interrupts():
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+        out, err = proc.communicate(data, timeout=timeout)
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    finally:
+        if proc is not None and proc.poll() is None:
+            with defer_interrupts():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError("command cleanup failed") from None
 
 
 def version_of(name):
     try:
-        env = scrubbed_env() if name in HARNESSES else None
-        p = run([bin(name), VERSION_FLAG.get(name, "--version")], timeout=15, env=env)
-        out = (p.stdout or p.stderr).strip().splitlines()
-        return out[0] if p.returncode == 0 and out else None
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(scrubbed_env(), HOME=home, ANOTHER_HOME=home)
+            p = run([bin(name), VERSION_FLAG.get(name, "--version")], timeout=15, env=env, cwd=home)
+        match = re.search(r"\b\d+(?:\.\d+){0,3}[a-z]?\b", p.stdout or p.stderr)
+        return f"{name} {match[0]}" if p.returncode == 0 and match else None
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -116,29 +131,10 @@ class Skip(Exception):
 
 
 def scrubbed_env():
-    return {k: v for k, v in os.environ.items() if k not in SCRUB and not k.startswith(SCRUB_PREFIXES)}
-
-
-def config_checksums(home):
-    paths = set(PROTECTED_CONFIG)
-    paths.update(str(p.relative_to(home)) for p in (home / ".grok/hooks").glob("**/*.json"))
-    checksums = {}
-    for path in sorted(paths):
-        try:
-            checksums[path] = hashlib.sha256((home / path).read_bytes()).digest()
-        except FileNotFoundError:
-            checksums[path] = None
-    return checksums
-
-
-def config_failure(home, before):
-    try:
-        after = config_checksums(home)
-    except OSError as e:
-        return f"user config verification failed: {e}"[:400]
-    changed = sorted(path for path in before.keys() | after.keys()
-                     if path not in before or path not in after or before[path] != after[path])
-    return "user config changed: " + ", ".join(changed) if changed else ""
+    fixture = fixture_run()
+    return {k: v for k, v in os.environ.items()
+            if k in {"PATH", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME"}
+            or (fixture and (k == "MATRIX_LOG" or k.startswith(("FAKE_", "MATRIX_TEST_"))))}
 
 
 def agy_startup_issue(text):
@@ -265,9 +261,18 @@ class Cell:
         # resolved: macOS /var is a symlink to /private/var and harnesses canonicalize cwd
         self.root = Path(tempfile.mkdtemp(prefix=f"matrix-{harness}-{terminal}-", dir=base)).resolve()
         self.home = self.root / "home"
-        self.harness_home = Path.home()
+        self.default_setup = getattr(args, "preset", None) == "default-setup"
+        self.harness_home = self.home if self.default_setup else self.root / "harness-home"
         self.ahome = self.root / "another"
-        self.proj = self.harness_home / "another-matrix" / "projects" / harness
+        self.proj = self.root / "project"
+        self.challenge = uuid.uuid4().hex
+        self.started = self.first_turn_ms = self.join_ms = None
+        self.trust = "no override" if self.default_setup else {
+            "claude": "scratch project trust and bypassPermissions",
+            "codex": "inline project trust and hook trust bypass",
+            "grok": "GROK_FOLDER_TRUST=0",
+            "agy": "trustedWorkspaces override",
+        }[harness]
         self.cleanups = []
         self.env = None
         self.recipient = None
@@ -276,29 +281,24 @@ class Cell:
         self.read_screen = None
 
     def setup(self):
-        for d in (self.home, self.ahome):
-            d.mkdir(parents=True)
-        for d in (self.proj.parent.parent, self.proj.parent, self.proj):
-            if d.is_symlink():
-                raise RuntimeError(f"matrix project path is a symlink: {d}")
-            d.mkdir(mode=0o700, exist_ok=True)
-        self.proj = self.proj.resolve()
-        lock = os.open(self.proj, os.O_RDONLY)
-        self.cleanups.append(lambda: os.close(lock))
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        for d in {self.home, self.ahome, self.proj, self.harness_home}:
+            d.mkdir(mode=0o700)
         self.cleanups.append(self.clear_project)
-        self.clear_project()
-        # Only the installer and runner-side Another commands use the scratch HOME.
         self.env = self.scratch_env()
         p = run([bin("git"), "init", "-q"], cwd=self.proj, env=self.env)
         if p.returncode != 0:
             raise RuntimeError(f"git init failed: {p.stderr.strip()}")
+        if self.default_setup:
+            self.another("setup")
+            return
         self.another("init")
         self.install_hooks()
         if self.h == "claude":
             update_claude_trust(self.harness_home / ".claude.json", self.proj)
 
     def clear_project(self):
+        if self.proj.is_symlink():
+            raise RuntimeError("scratch project was replaced")
         def retry_removal(remove, name, error):
             if not isinstance(error[1], PermissionError) or remove not in (os.unlink, os.rmdir):
                 raise error[1]
@@ -345,7 +345,13 @@ class Cell:
 
     # terminals: each returns after the harness was started; registers its own cleanup
     def launch(self):
+        self.started = time.monotonic()
+        if self.t != "herdr":
+            self.first_turn_ms = 0
         getattr(self, f"launch_{self.t}")(self.harness_argv())
+
+    def elapsed_ms(self):
+        return round((time.monotonic() - self.started) * 1000)
 
     def harness_argv(self):
         flags = list(APPROVAL[self.h])
@@ -361,6 +367,8 @@ class Cell:
             polling = (f"If the message is missing, keep retrying the inbox call for {window} seconds "
                        "and check once more at the end. Stop polling as soon as the message arrives.")
         prompt = PROMPT.format(another=shlex.quote(str(Path(another_exe).resolve())), polling=polling)
+        if self.default_setup:
+            return [bin(self.h), *(["-i"] if self.h == "agy" else []), prompt]
         if self.h == "agy":
             settings = json.dumps({"trustedWorkspaces": [str(self.proj)]})
             return [bin("agy"), *flags, "--settings", settings, "-i", prompt]
@@ -386,16 +394,25 @@ class Cell:
                     os.execvpe(argv[0], argv, {**self.env, "TERM": "xterm-256color"})
                 finally:
                     os._exit(127)
-            self.cleanups.extend((lambda: _kill(pid), lambda: _close(fd)))
+            self.cleanups.extend((lambda: _close(fd), lambda: _kill(pid)))
         stop = threading.Event()
 
         def drain():
+            tail = b""
             while not stop.is_set():
                 try:
                     if not select.select([fd], [], [], 0.5)[0]:
                         continue
-                    if not os.read(fd, 65536):
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
                         return
+                    if self.default_setup:
+                        tail = (tail + chunk)[-SCREEN_BYTES:]
+                        text = TERMINAL_ESCAPE.sub("", tail.decode(errors="ignore")).lower()
+                        if any(word in text for word in ("trust this", "trust the files", "/hooks", "trust folder")):
+                            self.trust = "trust prompt observed"
+                        elif any(word in text for word in ("sign in", "log in", "login with", "choose your color")):
+                            self.trust = "login or onboarding observed"
                 except OSError:
                     return
         t = threading.Thread(target=drain, daemon=True)
@@ -404,22 +421,22 @@ class Cell:
             self.cleanups.extend((lambda: t.join(2), stop.set))
 
     def launch_tmux(self, argv):
-        sock = f"matrix-{self.tag}"
+        # A private directory prevents even a socket-name collision with a neighbor.
+        scratch = tempfile.TemporaryDirectory(prefix="am-tmux-", dir="/tmp")
+        self.cleanups.append(scratch.cleanup)
+        sock = str(Path(scratch.name) / "socket")
         def close_tmux():
-            result = run([bin("tmux"), "-L", sock, "kill-server"], env=self.env, timeout=15)
+            result = run([bin("tmux"), "-S", sock, "kill-session", "-t", "=m"], env=self.env, timeout=15)
             if "no server running" not in result.stderr and "No such file or directory" not in result.stderr:
                 return result
 
         wrapped = self.wrapped(argv)
         with defer_interrupts():
-            p = run([bin("tmux"), "-L", sock, "new-session", "-d", "-s", "m", "-c", str(self.proj),
+            self.cleanups.append(close_tmux)
+            p = run([bin("tmux"), "-S", sock, "new-session", "-d", "-s", "m", "-c", str(self.proj),
                      "-x", "200", "-y", "50", "--", *wrapped], env=self.env)
             if p.returncode != 0:
                 raise RuntimeError(f"tmux start failed: {p.stderr.strip()}")
-            self.cleanups.append(close_tmux)
-        self.read_screen = lambda: run([bin("tmux"), "-L", sock, "capture-pane", "-pJ",
-                                        "-t", "=m:", "-S", f"-{SCREEN_LINES}"],
-                                       env=self.env, timeout=5, errors="replace")
 
     def launch_cmux(self, argv):
         # The cmux client keeps the caller's environment (socket and config discovery);
@@ -433,8 +450,6 @@ class Cell:
             if p.returncode != 0 or not ref:
                 raise RuntimeError(f"cmux new-workspace failed: {(p.stderr or p.stdout).strip()}")
             self.cleanups.append(lambda: run([bin("cmux"), "close-workspace", "--workspace", ref], timeout=15))
-        self.read_screen = lambda: run([bin("cmux"), "read-screen", "--workspace", ref,
-                                        "--scrollback", "--lines", SCREEN_LINES], timeout=5, errors="replace")
 
     def shim(self, executable=None):
         """A PATH shim named like the harness. `herdr agent start --kind X -- ARGS` forwards ARGS
@@ -445,19 +460,16 @@ class Cell:
         d.mkdir(exist_ok=True)
         executable = executable or bin(self.h)
         real = shutil.which(executable) or executable
-        static = " ".join(sorted(SCRUB | {"CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID", "CMUX_TAB_ID", "CMUX_SOCKET_PATH"}))
-        pats = "|".join(p + "*" for p in SCRUB_PREFIXES)
-        # Grok's --trust persists a grant. GROK_FOLDER_TRUST=0 is scoped to this
-        # process and exposes project hooks to the scratch checkout without a grant.
-        trust = "export GROK_FOLDER_TRUST=0\n" if self.h == "grok" else ""
-        script = (f"#!/bin/sh\nunset {static}\n"
-                  f"for v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do\n"
-                  f"  case $v in {pats}) unset \"$v\";; esac\ndone\n"
-                  f"HOME={shlex.quote(str(self.harness_home))}; ANOTHER_HOME={shlex.quote(str(self.ahome))}\n"
-                  f"export HOME ANOTHER_HOME\n{trust}"
-                  'case "${TERM:-}" in ""|dumb) export TERM=xterm-256color;; esac\n'
+        # A terminal daemon can add its own settings and actor credentials.
+        # Reconstruct the environment even if it ignored the launch environment.
+        env = dict(scrubbed_env(), HOME=str(self.harness_home), ANOTHER_HOME=str(self.ahome),
+                   TERM="xterm-256color")
+        if self.h == "grok":
+            env["GROK_FOLDER_TRUST"] = "0"
+        command = ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), real]
+        script = ("#!/bin/sh\n"
                   f": > {shlex.quote(str(self.root / 'shim-ran'))}\n"
-                  f"exec {shlex.quote(real)} \"$@\"\n")
+                  f'exec {shlex.join(command)} "$@"\n')
         f = d / self.h
         f.write_text(script)
         f.chmod(0o755)
@@ -500,14 +512,14 @@ class Cell:
                     try:
                         server.wait(timeout=5)
                     except subprocess.TimeoutExpired:
-                        server.kill()
-                        server.wait()
+                        raise RuntimeError("isolated Herdr server cleanup failed") from None
 
         with defer_interrupts():
             server = subprocess.Popen([*scoped, "server"], env=env, start_new_session=True,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL)
-            self.cleanups.append(lambda: run([exe, "session", "delete", session], env=env, timeout=15))
+            self.cleanups.append(lambda: run([exe, "session", "delete", session], env=env, timeout=15)
+                                 if server.poll() is not None else None)
             self.cleanups.append(stop_server)
         end = time.monotonic() + 10
         while True:
@@ -549,13 +561,13 @@ class Cell:
             except (ValueError, AttributeError):
                 code = None
             if self.h != "codex" or code != "agent_not_ready":
-                raise RuntimeError(f"herdr agent start failed: {detail}")
+                raise RuntimeError("herdr agent start failed")
             # Herdr retains the named agent after this error. Let it settle without
             # sending input to a potentially genuine approval or onboarding dialog.
             ready = herdr("agent", "wait", name, "--until", "idle", "--until", "done",
                           "--timeout", "10000", check=False)
             if ready.returncode:
-                raise RuntimeError(f"herdr agent start failed: {detail}")
+                raise RuntimeError("herdr agent_not_ready")
         if not (self.root / "shim-ran").exists():
             # macOS path_helper can reorder PATH and bypass the scrubbing shim.
             raise RuntimeError("herdr did not run the scrubbing shim (PATH was reordered); cell is not trustworthy")
@@ -563,20 +575,27 @@ class Cell:
             issue = agy_startup_issue(self.failure_screen())
             if issue:
                 raise RuntimeError(issue)
-        if HERDR_FIRST_TURN_JOIN[self.h]:
+        def prompt():
+            self.first_turn_ms = self.elapsed_ms()
             herdr("agent", "prompt", name, argv[-1])
+
+        if HERDR_FIRST_TURN_JOIN[self.h]:
+            prompt()
         else:
-            self.herdr_task = lambda: herdr("agent", "prompt", name, argv[-1])
+            self.herdr_task = prompt
 
     def find_recipient(self, timeout):
         """The harness's hook joins it. Wait until a new address shows up in this scratch home."""
-        end = time.time() + timeout
-        while time.time() < end:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
             p = self.another("--json", "agent", "list", check=False)
-            if p.returncode == 0:
+            if p.returncode == 0 and time.monotonic() < end:
                 for addr in agent_addresses(p.stdout):
-                    if not addr.startswith("matrix-sender@"):
-                        return addr
+                    if addr.startswith("matrix-sender@"):
+                        continue
+                    if self.default_setup and not addr.startswith(self.h + "@"):
+                        raise RuntimeError("unexpected registration")
+                    return addr
             time.sleep(0.2)
         raise TimeoutError("harness did not join within the timeout")
 
@@ -584,6 +603,16 @@ class Cell:
         """The sender is a joined actor; only its credential may send."""
         out = json.loads(self.another("--json", "join", "--name", "matrix-sender").stdout)
         self.sender = (out["actor"]["name"], out["credential_path"])
+
+    def check_default_setup(self):
+        # A manual join writes a joined-*.json file. Native hooks bind the
+        # session under adapters instead. Inspect names only, never credentials.
+        if self.trust != "no override":
+            raise RuntimeError("interactive setup required")
+        if any(path != Path(self.sender[1]) for path in self.ahome.glob("joined-*.json")):
+            raise RuntimeError("manual credential detected")
+        if any((self.proj / path).exists() for _, path in HOOK_PATHS.values()):
+            raise RuntimeError("manual project hooks detected")
 
     def sender_call(self, *a, check=True):
         """Run the Another CLI as the joined sender: ANOTHER_CREDENTIAL=<path> another ..."""
@@ -596,8 +625,8 @@ class Cell:
 
     def send(self, recipient):
         # The token comes first so it survives the 120 character inbox preview.
-        body = f"matrix token {self.tag}: acknowledge this message and reply with the token"
-        subject = f"matrix {self.tag}"
+        body = f"matrix token {self.challenge}: acknowledge this message and reply with the token"
+        subject = "matrix delivery"
         p = self.sender_call("--json", "send", recipient, subject, body, check=False)
         mid = message_id(p.stdout) if p.returncode == 0 else None
         if mid:
@@ -617,13 +646,13 @@ class Cell:
         self.send(recipient)
         if self.herdr_task is not None:
             self.herdr_task()
-        end = time.time() + timeout
-        while time.time() < end:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
             verdict = self.judge()
-            if verdict:
+            if verdict and time.monotonic() < end:
                 return verdict
-            time.sleep(3)
-        raise TimeoutError(f"no acknowledgement of token {self.tag} within {timeout}s")
+            time.sleep(min(3, max(0, end - time.monotonic())))
+        raise TimeoutError("no matching reply within the timeout")
 
     def judge(self):
         # The agent CLI offers no view of another actor's acknowledgement without that actor's
@@ -632,7 +661,7 @@ class Cell:
         back = self.sender_call("--json", "inbox", check=False)
         if back.returncode != 0:
             back = self.another("--json", "inbox", "--agent", self.sender[0], check=False)
-        return judge(back.stdout if back.returncode == 0 else "", self.tag, self.recipient)
+        return judge(back.stdout if back.returncode == 0 else "", self.challenge, self.recipient)
 
     def close(self):
         failures = []
@@ -643,7 +672,7 @@ class Cell:
                     failures.append("terminal cleanup failed")
             except Exception as e:
                 failures.append(str(e))
-        shutil.rmtree(self.root, ignore_errors=True)
+        shutil.rmtree(self.root)
         if failures:
             raise RuntimeError(", ".join(failures))
 
@@ -663,9 +692,11 @@ def in_cmux():
 
 def _kill(pid):
     try:
-        os.killpg(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
+        if os.waitpid(pid, os.WNOHANG)[0]:
+            return
+        os.kill(pid, signal.SIGTERM)
+    except (ChildProcessError, ProcessLookupError):
+        return
     end = time.monotonic() + 10
     while time.monotonic() < end:
         try:
@@ -675,11 +706,7 @@ def _kill(pid):
         if done:
             return
         time.sleep(0.1)
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    os.waitpid(pid, 0)
+    raise RuntimeError("plain harness cleanup failed")
 
 
 def _close(fd):
@@ -752,7 +779,7 @@ def judge(sender_inbox, token, recipient):
         return None
     rows = data.get("messages") if isinstance(data, dict) else None
     for m in rows or []:
-        if isinstance(m, dict) and m.get("from") == recipient and token in str(m.get("body") or m.get("preview") or ""):
+        if isinstance(m, dict) and m.get("from") == recipient and str(m.get("body") or m.get("preview") or "").strip() == token:
             return "recipient replied with token"
     return None
 
@@ -760,50 +787,53 @@ def judge(sender_inbox, token, recipient):
 def run_cell(name, args, base):
     h, t = name.split("/")
     c = Cell(h, t, args, base)
-    before = None
-    r = {}
+    r = {"status": "fail", "reason": "interrupted"}
+    stage = "setup"
     try:
-        before = config_checksums(c.harness_home)
         if not shutil.which(bin(h)):
             raise Skip(f"{h} is not installed")
         if t != "plain" and not shutil.which(bin(t)):
             raise Skip(f"{t} is not installed")
         if t == "cmux" and not in_cmux():
-            raise Skip("runner is not inside cmux; the cmux socket is cmuxOnly and is not changed")
+            raise Skip("runner is not inside cmux")
         c.setup()
         c.join_sender()
+        stage = f"{t} start"
         c.launch()
+        stage = "registration"
         recipient = c.find_recipient(args.timeout)
+        c.join_ms = c.elapsed_ms()
+        if c.default_setup:
+            c.check_default_setup()
+        stage = "delivery"
         reason = c.send_and_wait(recipient, args.timeout)
+        if c.default_setup:
+            c.check_default_setup()
         r = {"status": "pass", "reason": reason}
     except Skip as e:
         r = {"status": "skip", "reason": str(e)}
     except Exception as e:
-        r = {"status": "fail", "reason": f"{type(e).__name__}: {e}"[:400]}
+        # Never serialize arbitrary command output, arguments or screen text.
+        safe = {"manual credential detected", "manual project hooks detected", "unexpected registration",
+                "interactive setup required", "herdr agent_not_ready", "agy is waiting for first-run setup",
+                "agy is waiting for sign-in", "command cleanup failed",
+                "herdr did not run the scrubbing shim (PATH was reordered); cell is not trustworthy"}
+        reason = str(e) if str(e) in safe else f"{stage} failed"
+        if isinstance(e, (TimeoutError, subprocess.TimeoutExpired)):
+            reason = f"{stage} timed out"
+        r = {"status": "fail", "reason": reason}
     finally:
         with defer_interrupts():
-            config_note = config_failure(c.harness_home, before) if before is not None else ""
-            tail = c.failure_screen() if config_note or r.get("status") == "fail" else ""
+            r.update(joined=c.join_ms is not None, received=r["status"] == "pass",
+                     first_turn_ms=c.first_turn_ms, join_ms=c.join_ms, trust=c.trust)
             try:
                 c.close()
-            except Exception as e:
-                r["note"] = f"cleanup failed: {e}"[:400]
-            if before is not None:
-                config_note = config_failure(c.harness_home, before) or config_note
-            if config_note:
-                if r.get("status") == "fail":
-                    r["reason"] += ". " + config_note
-                else:
-                    r.update(status="fail", reason=config_note)
-                if sys.exc_info()[0] is KeyboardInterrupt:
-                    print(config_note, file=sys.stderr)
-            if tail:
-                r["notes"] = {"screen_tail": tail}
-                if name == "agy/herdr" and "harness did not join" in r["reason"]:
-                    issue = agy_startup_issue(tail)
-                    if issue:
-                        r["reason"] += ". " + issue
-    if h == "codex" and r["status"] != "skip":
+            except Exception:
+                r.update(status="fail", reason="cleanup failed")
+                print(f"{name}: cleanup failed", file=sys.stderr)
+    if c.default_setup and r["status"] != "pass":
+        r["gap"] = "default setup unverified without manual intervention"
+    if h == "codex" and not c.default_setup and r["status"] != "skip":
         r.setdefault("notes", {})["codex"] = CODEX_NOTE
     return r
 
@@ -814,15 +844,15 @@ def run_wake(name, args, base):
     try:
         if not shutil.which(bin(h)):
             raise Skip(f"{h} is not installed")
-        p = run([bin("another"), "wake", "--help"], timeout=15)
+        p = run([bin("another"), "wake", "--help"], timeout=15,
+                env=dict(scrubbed_env(), HOME=base, ANOTHER_HOME=base))
         if p.returncode != 0 or "resume" not in (p.stdout + p.stderr).lower():
             raise Skip("this build has no headless resume wake (aac-wake)")
         raise Skip("resume wake driver not wired for this harness yet")
     except Skip as e:
         return {"status": "skip", "reason": str(e)}
-    except Exception as e:
-        text = f"{type(e).__name__}: {e}"
-        return {"status": "fail", "reason": text[:400]}
+    except Exception:
+        return {"status": "fail", "reason": "wake check failed"}
 
 
 def git_out(*a):
@@ -839,7 +869,9 @@ def cargo_version(root):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--cell", action="append", help="run only this cell (repeatable), e.g. claude/tmux")
+    select_cells = ap.add_mutually_exclusive_group()
+    select_cells.add_argument("--cell", action="append", help="run only this cell (repeatable), e.g. claude/tmux")
+    select_cells.add_argument("--preset", choices=PRESETS, help="diagnostic run, no wake or allowed skips")
     ap.add_argument("--allow-skip", action="append", default=[], metavar="CELL",
                     help="a skip in this cell does not fail the run (repeatable; 'harness/terminal')")
     ap.add_argument("--timeout", type=int, default=240, help="seconds to join and to be acknowledged")
@@ -848,8 +880,14 @@ def main(argv=None):
     ap.add_argument("--no-wake", action="store_true", help="leave out the idle-wake cases")
     ap.add_argument("--dry-run", action="store_true", help="list cells and exit")
     args = ap.parse_args(argv)
-    cells = list(args.cell or CELLS)
-    wakes = [] if args.no_wake or args.cell else list(WAKE_CELLS)
+    cells = list(PRESETS[args.preset] if args.preset else args.cell or CELLS)
+    if args.preset and args.allow_skip:
+        ap.error("presets require every cell to pass")
+    if len(set(cells)) != len(cells):
+        ap.error("duplicate cell")
+    if args.timeout <= 0:
+        ap.error("timeout must be positive")
+    wakes = [] if args.no_wake or args.cell or args.preset else list(WAKE_CELLS)
     for c in cells + wakes + args.allow_skip:
         if c not in CELLS + WAKE_CELLS:
             ap.error(f"unknown cell {c}")
@@ -860,9 +898,24 @@ def main(argv=None):
         print("Refusing to run: this starts live harness sessions. Set ANOTHER_MATRIX_LIVE=1.", file=sys.stderr)
         return 2
     root = Path(__file__).resolve().parent.parent
+    out = Path(args.out_dir).resolve() if args.out_dir else root / "release-gate"
+    if args.preset and (out == root or root in out.parents):
+        ap.error("use --out-dir outside the checkout for diagnostic evidence")
     sha = git_out("-C", str(root), "rev-parse", "HEAD")
     dirty = bool(git_out("-C", str(root), "status", "--porcelain", "--", ".", ":(exclude)release-gate"))
+    if args.preset and dirty and not fixture_run():
+        ap.error("live diagnostic evidence requires a clean checkout")
     version = args.version or cargo_version(root)
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?", version):
+        ap.error("invalid version")
+    executable = shutil.which(bin("another"))
+    if not executable:
+        ap.error("another is not installed")
+    binary = Path(executable).resolve(strict=True)
+    digest = hashlib.sha256()
+    with binary.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
     base = str(Path(tempfile.mkdtemp(prefix="another-matrix-")).resolve())
     results = {}
     def interrupt(signum, _frame):
@@ -884,22 +937,33 @@ def main(argv=None):
         shutil.rmtree(base, ignore_errors=True)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-    tools = {t: version_of(t) or "" for t in ("another", "git", *HARNESSES, "herdr", "cmux", "tmux")}
+    selected = {part for name in cells for part in name.split("/")} - {"plain", "wake"}
+    if not in_cmux():
+        selected.discard("cmux")
+    tools = {t: version_of(t) or "" for t in ("another", "git", *sorted(selected))}
+    preset = args.preset or ("custom" if args.cell else "full")
     record = {
-        "schema": 1, "kind": "live", "commit": sha, "version": version, "dirty_tree": dirty,
+        "preset": preset,
+        "binary": {"path": str(binary), "sha256": digest.hexdigest(), "version": tools["another"]},
+        "schema": 1, "kind": "fixture" if fixture_run() else "live",
+        "commit": sha, "version": version, "dirty_tree": dirty,
         "host": {"system": platform.system(), "machine": platform.machine(), "release": platform.release()},
         "tools": tools,
         "allowed_skips": sorted(args.allow_skip),
         "finished": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "cells": results,
     }
-    out = Path(args.out_dir) if args.out_dir else root / "release-gate"
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"{version}-{sha[:12]}.json"
-    path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    suffix = "" if preset == "full" else f"-{preset}"
+    path = out / f"{version}-{sha[:12]}{suffix}.json"
+    if args.preset and path.exists():
+        path = path.with_name(f"{path.stem}-{uuid.uuid4().hex[:8]}.json")
+    with path.open("x" if args.preset else "w") as stream:
+        stream.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
     print(f"record: {path}")
     bad = [n for n, r in results.items()
            if r["status"] == "fail"
-           or (r["status"] == "skip" and n not in args.allow_skip and not n.endswith("/wake"))]
+           or (r["status"] == "skip" and not n.endswith("/wake")
+               and (n not in args.allow_skip or (n.endswith("/cmux") and not in_cmux())))]
     if bad:
         print("not passing: " + ", ".join(bad), file=sys.stderr)
     return 1 if bad else 0
