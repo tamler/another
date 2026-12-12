@@ -13,7 +13,7 @@ Preferred setup, stdio:
 1. Install `another` so the app can find it (`which another`).
 2. In the ChatGPT desktop app, open **Settings → MCP servers → Add server**.
 3. Name it `another`. Choose **STDIO**. Command `another`, arguments `serve` and `--stdio`.
-4. Save, then **Restart**. In the composer, `/mcp` lists connected servers.
+4. For a joined session, issue a grant for the intended label and set the server's `ANOTHER_JOIN_GRANT_FILE` to its private path. Save, then **Restart**. In the composer, `/mcp` lists connected servers. Call `another_join` with the approved label. Each fresh connection needs its own grant.
 
 The same configuration in `~/.codex/config.toml`:
 
@@ -23,7 +23,7 @@ command = "another"
 args = ["serve", "--stdio"]
 ```
 
-Or one loopback daemon, no bearer token and no OAuth, because the only client is on this machine:
+For identity and lease information only, use an unauthenticated loopback daemon:
 
 ```bash
 another serve
@@ -58,7 +58,9 @@ A remote agent joins as a first-class peer through **authenticated streamable HT
 
 Both kinds of credential act as **exactly one agent**, may only touch projects matching their globs, and every call is recorded in the audit log. Reaping is never available remotely. Nothing here is a hosted relay: the server is still your machine, and TLS stops at a tunnel you run.
 
-Local agents stay on stdio or on a separate unauthenticated loopback server. The unauthenticated loopback server answers every local account in that home: any local process that can connect can act as any agent. Treat it as a same-machine trust boundary. With `--auth`, every request is checked, including ones that arrive from loopback, because a tunnel delivers from loopback.
+Local agents join over stdio or the CLI. Issue a grant from a terminal on the machine that owns the Another home with `another join grant NAME --owner`, type the name to confirm, then provide the private grant file to the agent as `ANOTHER_JOIN_GRANT_FILE` or `another join --name NAME --grant-file PATH`. Grants expire after 600 seconds and cannot be reused. Existing joined actors remain authorized after upgrade. Use `another join grants` to list existing joined actors and pending grants. Revoke a pending grant with `another join revoke GRANT_ID --owner`.
+
+Unauthenticated loopback MCP provides no agent identity. Only `another_identity` and `another_lease` are available, even with `--unguarded-repair`. Any local process can still read the activity feed. With `--auth`, every MCP request is checked, including ones that arrive from loopback, because a tunnel delivers from loopback. Remote callers use their scoped bearer or OAuth credentials.
 
 ## Bearer tokens
 

@@ -225,6 +225,9 @@ fn actor(
     {
         bail!("NO_ACTOR: native event has no registered root");
     }
+    if !store.has_native_actor(&participant, &root_key)? {
+        crate::join_grants::consume(store, client.as_str(), env.join_grant_file.as_deref())?;
+    }
     let root = retain_actor(
         &instance,
         &root_key,
@@ -248,6 +251,9 @@ fn actor(
         "child-{}",
         &another_core::crypto::sha256_hex(child.as_bytes())[..12]
     );
+    if !store.has_native_actor(&participant, &child_key)? {
+        crate::join_grants::consume(store, &label, env.join_grant_file.as_deref())?;
+    }
     let registered = store.register_actor(&participant, &child_key, &label, Some(&root.proof))?;
     let registered = retain_actor(&instance, &child_key, registered)?;
     remember_parent(&instance, child, &binding.root_session)?;

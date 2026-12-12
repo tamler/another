@@ -40,7 +40,19 @@ impl Fixture {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.cli_with_grant(args, input, None)
+    }
+
+    fn cli_with_grant<I, S>(&self, args: I, input: Option<Value>, grant: Option<PathBuf>) -> Output
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let mut command = Command::new(BIN);
+        command.env_remove("ANOTHER_JOIN_GRANT_FILE");
+        if let Some(path) = grant {
+            command.env("ANOTHER_JOIN_GRANT_FILE", path);
+        }
         command
             .arg("--home")
             .arg(&self.home)
@@ -72,7 +84,16 @@ impl Fixture {
 
     fn hook_as(&self, client: &str, event: &str, mut payload: Value) -> Output {
         payload["cwd"] = json!(self.project);
-        self.cli(["hook", "run", event, "--client", client], Some(payload))
+        let grant = if !matches!(event, "idle" | "session-end" | "post-tool") {
+            native_join_grant(&self.home, client, &payload)
+        } else {
+            None
+        };
+        self.cli_with_grant(
+            ["hook", "run", event, "--client", client],
+            Some(payload),
+            grant,
+        )
     }
 
     fn write_pair(&self, session: &str, call: &str, path: &Path, content: &str) -> Output {
@@ -155,6 +176,44 @@ impl Fixture {
             .unwrap()
             .unread
     }
+}
+
+fn native_join_grant(home: &Path, client: &str, payload: &Value) -> Option<PathBuf> {
+    let session = [
+        "session_id",
+        "sessionId",
+        "conversation_id",
+        "conversationId",
+    ]
+    .iter()
+    .find_map(|key| payload.get(key).and_then(Value::as_str))?;
+    let child = ["agent_id", "subagentId", "subagent_id"]
+        .iter()
+        .find_map(|key| payload.get(key).and_then(Value::as_str));
+    let store = Store::open(home).ok()?;
+    let actors = store.contract_actors().ok()?;
+    let native_key = if let Some(child) = child {
+        let root_key = json!([client, session, null]).to_string();
+        if !actors.iter().any(|actor| actor.native_key == root_key) {
+            return None;
+        }
+        let name = format!(
+            "child-{}",
+            &another_core::crypto::sha256_hex(child.as_bytes())[..12]
+        );
+        let child_key = json!([client, session, child]).to_string();
+        if actors.iter().any(|actor| actor.native_key == child_key) {
+            return None;
+        }
+        name
+    } else {
+        let key = json!([client, session, null]).to_string();
+        if actors.iter().any(|actor| actor.native_key == key) {
+            return None;
+        }
+        client.to_owned()
+    };
+    Some(another::join_grants::issue(home, &native_key, 600).unwrap())
 }
 
 fn patch_add(path: &Path, content: &str) -> String {

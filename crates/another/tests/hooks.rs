@@ -90,6 +90,22 @@ impl Env {
         } else {
             self.cmd(&args)
         };
+        if native && matches!(event, "session-start" | "child-start") {
+            let label = if event == "child-start" {
+                let child = ["agent_id", "subagentId", "subagent_id"]
+                    .iter()
+                    .find_map(|key| stdin.get(key).and_then(Value::as_str))
+                    .expect("child-start fixture must identify its child");
+                format!(
+                    "child-{}",
+                    &another_core::crypto::sha256_hex(child.as_bytes())[..12]
+                )
+            } else {
+                client.to_owned()
+            };
+            let grant = another::join_grants::issue(&self.another_home, &label, 600).unwrap();
+            cmd.env("ANOTHER_JOIN_GRANT_FILE", grant);
+        }
         for (k, v) in extra_env {
             cmd.env(k, v);
         }

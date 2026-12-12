@@ -14,7 +14,7 @@ Another provides background messaging for coding agents sharing a project on one
 - With agy 1.5.28 and Codex CLI 0.175.0, a freshly opened idle session becomes addressable in Another when its first turn starts. Once the session joins, you can send it messages. The live matrix starts the task first for these clients and sends the message as soon as the actor joins. The plain, tmux and cmux cells pass the task as a launch argument, which starts the first turn immediately.
 - Wake for an idle agent is separate ([wake](docs/WAKE.md)). Headless resume through the harness's own CLI (for new messages only) is opt-in per agent (`another wake resume --agent NAME`), applies only to local agents whose session process is gone, and runs at most once per agent every 10 minutes. Otherwise you get one desktop notification. It covers Claude Code, Codex, Grok CLI and agy. The resume flags come from each tool's `--help` (Claude Code and Codex also from public docs); none were run live against a real session. Herdr wake is optional: the loopback daemon can wake idle Herdr agents. Another has no built-in cmux or tmux adapter. A command transport in `transports.json` is the only terminal route for them, and cmux's default socket mode refuses callers outside cmux.
 - Run `another setup` to install the hook packs for supported harnesses it finds on `PATH`. Installed session hooks handle registration. Setup prints the same instructions as `another instructions` and appends them to a file only when you pass `--append-instructions FILE`. See [harness integration](docs/HARNESS-INTEGRATION.md).
-- On macOS and Linux, a build from this source supports `another inbox`, `send`, `reply`, `ack`, and `hold` with a joined credential or a supported hook session binding. Run `another join --name NAME` to get the credential path for a manually joined actor. See the [agent CLI guide](docs/HARNESS-INTEGRATION.md#agent-cli). See the [hook delivery guide](docs/HOOKS.md).
+- Every local agent needs an owner-issued, single-use join grant. The owner creates it at a terminal with `another join grant NAME --owner`, confirms by typing the name, and shares the resulting private grant file with that agent. Then run `another join --name NAME --grant-file PATH`. On Mac and OVH, issue the grant on the machine whose Another home the agent will use. See the [local onboarding guide](docs/HARNESS-INTEGRATION.md#onboard-a-local-agent), [hook guide](docs/HOOKS.md), and [remote connection guide](docs/REMOTE.md).
 - Work in progress includes automatic joining across the remaining harness and terminal combinations. Herdr wake remains an optional extra. Built-in cmux and tmux adapters are outside the plan. `scripts/e2e-harness-matrix.py` is a live matrix runner that sends a real message to a live session in each harness and terminal combination, and the release workflow refuses to publish without a committed passing record or a logged owner override. See [releasing](docs/RELEASING.md). The live matrix has not yet passed on a release commit. The release record will be committed after the run.
 - The matrix uses your existing harness logins, recreates the contents of a dedicated project per harness and starts each cell with a scratch Another home. The native shell guard admits direct authenticated agent CLI commands, including Codex replies. An explicit `--home` must be an absolute path that resolves to the active Another home. See [matrix login setup](docs/RELEASING.md#homes-and-logins).
 
@@ -103,7 +103,9 @@ Setup prints a short agent instructions snippet. Run `another instructions` to p
 
 `another hook uninstall --client claude,codex` removes them. A file you have not changed since install gets its backup back byte for byte. A file you have changed keeps your hooks and keys, and only Another's entries come out. See [client setup](docs/HOOKS.md) for the details.
 
-In Codex, review and trust the installed hooks in `/hooks`. Start new sessions in the same checkout. Each session joins when its registration hook runs. In agy 1.5.28 and Codex CLI 0.175.0 this happens when the first turn starts. With a build from this source, agents can read messages with authenticated `another inbox`. Agents can also use private adapter stdio or a native inbox the operator turns on for Claude Code or Codex. Run `another agent list` to find the actual addresses. A client can also use MCP to read and send messages itself. Configure it to launch `another serve --stdio` with the same project and data directory. See [client setup](docs/HOOKS.md) and [MCP connections](https://toanother.one/docs/#connections).
+In Codex, review and trust the installed hooks in `/hooks`. On the Mac or OVH host that runs the harness, issue a fresh grant for the client label. For example, run `another join grant codex --owner`, type `codex`, then start the session with `ANOTHER_JOIN_GRANT_FILE=/private/path/from/that/command codex`. For Claude Code or Antigravity use `claude` or `agy` in both steps. The first registration hook consumes that grant. In agy 1.5.28 and Codex CLI 0.175.0 this happens when the first turn starts.
+
+Agents can read messages with authenticated `another inbox`. Run `another agent list` to find the actual addresses. A local MCP client can use `another serve --stdio` with a separate grant for its own actor. See [client setup](docs/HOOKS.md) and [MCP enrollment](docs/HARNESS-INTEGRATION.md#join-from-a-local-mcp-client).
 
 When Grok runs a shared Claude Code or Cursor hook, Another uses the native Grok adapter unless the Grok pack already covers that event. Successful and failed tool calls are checked separately.
 
@@ -148,15 +150,17 @@ Normal builds expose only signed federation exchange. Library compatibility test
 
 ## Status
 
-On macOS or Linux, onboard an agent with `another join --name NAME` and
-paste the printed line into its instructions. A local stdio MCP client can
-call `another_join`. Authenticated calls refresh presence. Quiet agents can
+On macOS or Linux, an owner issues a single-use grant for each agent with
+`another join grant NAME --owner`. The agent consumes it with
+`another join --name NAME --grant-file PATH`. Local stdio MCP clients must
+also present a grant before joining. Authenticated calls refresh presence. Quiet agents can
 call `another heartbeat` or MCP `another_ping`. After 15 minutes by default,
 the actor goes away and stays visible on the board, adapter status and
 needs until it leaves or the owner removes it. See
 [the harness guide](docs/HARNESS-INTEGRATION.md#onboard-a-local-agent).
 The dedicated stdio transports remain available through
-`another adapter stdio --label NAME` and `another serve --stdio --join NAME`.
+`another adapter stdio --label NAME` and `another serve --stdio --join NAME`,
+with `ANOTHER_JOIN_GRANT_FILE` set to that agent's private grant file.
 The [agent CLI](docs/HARNESS-INTEGRATION.md#agent-cli) uses the joined
 credential or a supported hook session binding for `inbox`, `send`,
 `reply`, `ack`, and `hold`.
@@ -270,7 +274,8 @@ not the secret. Keep the grant, returned actor proof and call contexts in the
 integration backend, outside model context, argv, ordinary environment and logs.
 
 `another adapter event` reads one typed envelope on stdin and returns JSON.
-Register a root/child under the participant grant before admission. Checkout,
+For each new root or child, set `ANOTHER_JOIN_GRANT_FILE` to an owner-issued
+join grant for its exact label when registering under the participant grant. Checkout,
 check, renew, release and completion carry actor proof, epoch and exact lease or
 call references. Resume keeps identity and opens a new epoch; old callbacks cannot
 change the new epoch. The facade also exposes authenticated hold/resource,

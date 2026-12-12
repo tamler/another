@@ -509,7 +509,13 @@ async fn needs_is_not_reachable_remotely() {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert!(tools.len() > 10, "{tools:?}");
+        if secret.is_empty() {
+            let mut guarded = tools.clone();
+            guarded.sort();
+            assert_eq!(guarded, ["another_identity", "another_lease"]);
+        } else {
+            assert!(tools.len() > 10, "{tools:?}");
+        }
         assert!(
             !tools.iter().any(|name| name.contains("needs")),
             "{tools:?}"

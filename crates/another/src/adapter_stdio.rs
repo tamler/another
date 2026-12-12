@@ -124,15 +124,17 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn open(store: Store, label: &str) -> Result<Self> {
-        if label.is_empty()
-            || label.len() > 64
-            || !label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
-            bail!("label must be 1-64 ASCII letters, digits, '-', '_' or '.'");
-        }
+        Self::open_with_grant(store, label, None)
+    }
+
+    fn open_with_grant(store: Store, label: &str, grant: Option<&Path>) -> Result<Self> {
+        crate::join_grants::validate(label)?;
         let end_id = format!("stdio-{}", another_core::crypto::request_nonce()?);
+        crate::join_grants::consume(
+            &store,
+            label,
+            grant.or(crate::join_grants::env_file().as_deref()),
+        )?;
         let actor = store.join_actor(label)?;
         Ok(Self::from_actor(store, actor, end_id))
     }
@@ -148,7 +150,12 @@ impl Session {
     }
 
     #[cfg(unix)]
-    pub(crate) fn enroll(store: Store, name: &str, away_after: Option<i64>) -> Result<Self> {
+    pub(crate) fn enroll(
+        store: Store,
+        name: &str,
+        away_after: Option<i64>,
+        grant: Option<&Path>,
+    ) -> Result<Self> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         if let Some(seconds) = away_after {
@@ -167,7 +174,7 @@ impl Session {
                 .is_some_and(|path| !path.chars().any(char::is_control)),
             "join requires a UTF-8 home path without control characters"
         );
-        let mut session = Self::open(store, name)?;
+        let mut session = Self::open_with_grant(store, name, grant)?;
         let result = (|| -> Result<()> {
             if let Some(seconds) = away_after {
                 session
@@ -196,7 +203,12 @@ impl Session {
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn enroll(_store: Store, _name: &str, _away_after: Option<i64>) -> Result<Self> {
+    pub(crate) fn enroll(
+        _store: Store,
+        _name: &str,
+        _away_after: Option<i64>,
+        _grant: Option<&Path>,
+    ) -> Result<Self> {
         bail!("file-backed join requires Unix owner-only file permissions")
     }
 

@@ -10,6 +10,9 @@ fn quiet_events_and_idle_reminder_do_not_renew_files() {
     let (clock, now) = Clock::manual(1_800_000_000_000);
     let store = Store::open_with_clock(&dir.path().join("state"), clock).unwrap();
     let env = HookEnv {
+        join_grant_file: Some(
+            another::join_grants::issue(&dir.path().join("state"), "claude", 600).unwrap(),
+        ),
         home: dir.path().join("user"),
         another_home: dir.path().join("state"),
         exe: std::env::current_exe().unwrap(),

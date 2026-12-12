@@ -253,6 +253,8 @@ const PRE_EDIT_CHECK_DENY: &str = "Another stopped this edit: the hold check fai
 /// Locations used by install/uninstall.
 #[derive(Debug, Clone)]
 pub struct HookEnv {
+    /// A single-use owner grant for a new native actor.
+    pub join_grant_file: Option<PathBuf>,
     /// The user's home directory (client configs live under it).
     pub home: PathBuf,
     /// The Another data directory (the wrapper script lives under it).
@@ -268,6 +270,7 @@ impl HookEnv {
             .map(PathBuf::from)
             .context("HOME is not set")?;
         Ok(HookEnv {
+            join_grant_file: crate::join_grants::env_file(),
             home,
             another_home,
             exe: crate::bin_path::resolve_current_exe()?,
@@ -759,6 +762,7 @@ pub fn drift(env: &HookEnv, client: Client) -> Vec<String> {
             .and_then(Path::parent)
             .unwrap_or(theirs.as_path());
         HookEnv {
+            join_grant_file: None,
             home: env.home.clone(),
             another_home: home.to_path_buf(),
             exe: env.exe.clone(),
@@ -2178,6 +2182,7 @@ mod tests {
     #[test]
     fn hook_wrapper_falls_back_to_trusted_bindirs_not_path() {
         let env = HookEnv {
+            join_grant_file: None,
             home: PathBuf::from("/tmp/home"),
             another_home: PathBuf::from("/tmp/another"),
             exe: PathBuf::from("/opt/another/bin/another"),

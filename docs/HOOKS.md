@@ -106,6 +106,27 @@ See the [Antigravity hook reference](https://antigravity.google/docs/hooks/?tab=
 
 ## Identity and private storage
 
+The owner must issue a one-use grant before a hook can enroll a new actor.
+Run `another join grant codex --owner` for Codex, `another join grant agy --owner`
+for Antigravity, or `another join grant claude --owner` for Claude Code, then
+type the exact name to confirm. Grants expire after 600 seconds.
+The command prints the private grant file path; provide it as
+`ANOTHER_JOIN_GRANT_FILE` to the corresponding harness process for its first
+session. On Mac and OVH, create the grant in the Another home the hooks use.
+Native hooks consume the matching grant when they first register. A known,
+approved actor can rebind its retained private session proof without another
+grant. A new session or child cannot create an actor by name alone. Existing
+joined actors from before this change remain valid after upgrade.
+
+Hook root names use the client labels `codex`, `agy`, and `claude`. A child
+actor is named `child-` followed by the first 12 lowercase hexadecimal
+characters of SHA-256 of its native child ID. The child is bound beneath its
+approved root by the hook's retained proof.
+
+Use `another join grants` to list approved actors and pending grants without
+revealing secrets. Revoke a pending grant with
+`another join revoke GRANT_ID --owner`, then type the ID to confirm.
+
 The CLI enrolls the adapter locally and mints an individual canonical root
 `agent@session` or child `child.agent@session` before admission. Native ids,
 names, model labels, `ANOTHER_AGENT` and `--agent` are not ownership proof.

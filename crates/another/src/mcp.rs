@@ -708,8 +708,8 @@ impl AnotherMcp {
                 }
                 ActorBinding::Unjoined => {}
             }
-            let session =
-                Session::enroll(store, &args.name, args.away_after).map_err(|e| e.to_string())?;
+            let session = Session::enroll(store, &args.name, args.away_after, None)
+                .map_err(|e| e.to_string())?;
             let response = session.onboarding().map_err(|e| e.to_string());
             *binding = ActorBinding::Joined(Arc::new(session));
             response.map(Json)

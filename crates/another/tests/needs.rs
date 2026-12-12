@@ -627,9 +627,11 @@ fn sections_are_in_the_fixed_order() {
 #[test]
 fn joined_actor_without_hooks_or_transport_goes_stale_and_recovers_in_needs() {
     let fx = Fx::empty();
+    let grant = another::join_grants::issue(&fx.home, "plain", 600).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
         .args(["adapter", "stdio", "--label", "plain"])
         .env("ANOTHER_HOME", &fx.home)
+        .env("ANOTHER_JOIN_GRANT_FILE", grant)
         .env_remove("ANOTHER_AGENT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
