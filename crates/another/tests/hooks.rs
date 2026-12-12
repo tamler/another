@@ -629,13 +629,26 @@ fn setup_detects_runnable_harnesses_and_plans_before_writing() {
     assert!(!env.another_home.exists());
     assert_eq!(std::fs::read_to_string(&agy).unwrap(), "{// invalid\n}");
 
-    std::fs::write(&agy, "{}").unwrap();
+    let personal = json!({"matcher": "custom", "hooks": [{"type": "command", "command": "local"}]});
+    let original = json!({"hooks": {"SessionStart": [personal]}});
+    std::fs::write(&agy, original.to_string()).unwrap();
+    let trust = env.home.join(".codex/config.toml");
+    std::fs::create_dir_all(trust.parent().unwrap()).unwrap();
+    let prior = "[projects.'/work/other']\ntrust_level = 'trusted'\n";
+    std::fs::write(&trust, prior).unwrap();
     assert!(setup(&[]).status.success());
     assert_eq!(ours(&env.read(".gemini/config/hooks.json")), 5);
     assert_eq!(ours(&env.read(".codex/hooks.json")), 8);
     assert!(!env.home.join(".cursor").exists());
     let repeat = setup(&[]);
     assert!(repeat.status.success());
+    assert_eq!(std::fs::read_to_string(trust).unwrap(), prior);
+    assert!(
+        env.read(".gemini/config/hooks.json")["hooks"]["SessionStart"]
+            .as_array()
+            .unwrap()
+            .contains(&personal)
+    );
     let report: Value = serde_json::from_slice(&repeat.stdout).unwrap();
     assert!(report["changes"]
         .as_array()
