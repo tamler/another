@@ -7,6 +7,26 @@ integrations and optional MCP are adapters over it.
 
 ## Private enrollment and protocol
 
+Each new local actor requires a single-use grant issued by the owner. This
+includes every new `register` through `another adapter event`. Set
+`ANOTHER_JOIN_GRANT_FILE` on that process for the exact requested label.
+The participant proof alone can only recover an existing binding. Run
+`another join grant NAME --owner` in a terminal on the machine hosting the
+Another home, then type `NAME` to confirm. The grant is valid for 600 seconds
+and is bound to that exact name. The private verifier holds a SHA-256 hash.
+Only the separate handoff file contains the secret. Another prints its path.
+The agent consumes it through
+`another join --name NAME --grant-file PATH`; local MCP `another_join`,
+`another serve --stdio --join NAME`, and `another adapter stdio --label NAME`
+read the grant file named by `ANOTHER_JOIN_GRANT_FILE`. The grant cannot be
+reused. `another join grants` lists existing actors and pending grant metadata
+without secrets. `another join revoke GRANT_ID --owner` revokes a pending grant
+after terminal confirmation. Actors already joined before upgrade remain authorized with
+their existing credentials. Native hooks may rebind a retained proof for an
+approved actor, but they cannot register a new root or child without a grant.
+Unauthenticated loopback HTTP has no actor authority and refuses actor
+mutations by name.
+
 `another adapter enroll` creates a local integration grant in a private
 directory and prints only its location and participant id. The integration
 backend retains the grant; never put it or actor proof in model context,

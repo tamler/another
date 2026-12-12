@@ -107,7 +107,7 @@ For staged delivery, each harness uses a scratch home and project. Trust is scop
 
 The staged harness launcher removes inherited identity and session variables and assigns scratch homes. It supplies no API key and copies no login files. Approved logins are available only through the operating system credential store. Herdr control commands run with private configuration and the cell's own named session. cmux control commands use the caller's environment for discovery.
 
-The sender is a second joined actor (`another join --name matrix-sender`) that sends with `ANOTHER_CREDENTIAL=<path> another send`. Builds without the agent CLI (v0.1.1) fall back to `another --credential <path> adapter call`; that fallback is marked in the script and goes away once the agent CLI is in the minimum release. The agent CLI shows no one else's acknowledgement without that actor's credential, so the runner passes a cell only on a reply: a message from the recipient in the sender's own inbox whose body or preview carries the token. The prompt tells the harness to acknowledge and reply.
+The runner acts as the owner in each scratch home. It confirms a separate join grant for the harness and the `matrix-sender` label at a pseudo-terminal. The harness receives its grant path in `ANOTHER_JOIN_GRANT_FILE` after the shim clears inherited settings. The sender consumes its own grant and sends with `ANOTHER_CREDENTIAL=<path> another send`. The runner checks for a reply from the recipient in the sender's own inbox whose body or preview carries the token. The prompt tells the harness to acknowledge and reply.
 
 ## Record schema (version 1)
 

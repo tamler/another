@@ -22,7 +22,15 @@ fn event(home: &std::path::Path, request: &AgentEnvelope) -> (bool, Value) {
 }
 
 fn event_json(home: &std::path::Path, request: Value) -> (bool, Vec<u8>, Vec<u8>) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_another"));
+    if request["operation"]["operation"] == "register" {
+        let label = request["operation"]["label"].as_str().unwrap();
+        command.env(
+            "ANOTHER_JOIN_GRANT_FILE",
+            another::join_grants::issue(home, label, 600).unwrap(),
+        );
+    }
+    let mut child = command
         .args(["--json", "adapter", "event"])
         .env("ANOTHER_HOME", home)
         .current_dir(home)
