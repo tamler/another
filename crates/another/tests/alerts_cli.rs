@@ -343,6 +343,25 @@ fn status_filters_survive_reload_and_retry_only_matching_facts() {
         ]
         .concat(),
     );
+    let list: Value = serde_json::from_str(&fx.ok(&["subscribe", "list", "--json"])).unwrap();
+    let filters = &list[0]["subscription"]["statuses"];
+    assert_eq!(
+        filters["lane.done"],
+        serde_json::json!(["completed", "success"])
+    );
+    assert_eq!(filters["queue.done"], serde_json::json!(["completed"]));
+    assert_eq!(filters["agent.stale"], serde_json::json!(["raised"]));
+    for shown in [
+        fx.ok(&["subscribe", "show", "quiet"]),
+        fx.ok(&["subscribe", "list"]),
+    ] {
+        assert!(
+            shown.contains("lane.done statuses completed,success"),
+            "{shown}"
+        );
+        assert!(shown.contains("queue.done statuses completed"), "{shown}");
+        assert!(shown.contains("agent.stale statuses raised"), "{shown}");
+    }
     let flush =
         || -> Value { serde_json::from_str(&fx.ok(&["subscribe", "flush", "--json"])).unwrap() };
     flush();
@@ -631,6 +650,39 @@ fn doctor_names_a_loose_secret_and_a_failing_subscription_and_needs_shows_it() {
         .find(|r| r["kind"] == "alert_failing")
         .unwrap_or_else(|| panic!("no alert row in {needs}"));
     assert!(row["next"][0].as_str().unwrap().contains("subscribe log"));
+}
+
+#[test]
+fn invalid_hand_edited_status_is_visible_in_show_flush_and_doctor() {
+    let fx = Fx::new();
+    fx.configure("http://127.0.0.1:1/hook", &["queue.done"]);
+    let path = fx.home.join(ALERTS_DIR).join("subscriptions.json");
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["subscriptions"][0]["statuses"] = json!({"queue.done": ["complted"]});
+    std::fs::write(&path, file.to_string()).unwrap();
+    let show = fx.fail(false, &["subscribe", "show", "fleshapron"]);
+    let flush = fx.cmd(false, &["subscribe", "flush", "--json"]);
+    let pass: Value = serde_json::from_slice(&flush.stdout).unwrap();
+    let doctor = fx.cmd(false, &["doctor", "--json"]);
+    assert!(!doctor.status.success());
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let row = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "alerts")
+        .unwrap();
+    assert_eq!(row["status"], "fail");
+    for message in [
+        show.as_str(),
+        pass["problems"][0].as_str().unwrap(),
+        row["detail"].as_str().unwrap(),
+    ] {
+        assert!(
+            message.contains("subscriptions.json") && message.contains("fleshapron"),
+            "{message}"
+        );
+    }
 }
 
 #[test]

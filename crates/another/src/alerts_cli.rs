@@ -389,8 +389,19 @@ pub fn run_subscribe(
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            if !statuses.is_empty() {
-                shown.push_str(&format!("\n  statuses {statuses:?}"));
+            if !filters.is_empty() {
+                let summary = filters
+                    .iter()
+                    .map(|(event, allowed)| {
+                        format!(
+                            "{}={}",
+                            event.escape_default(),
+                            allowed.join(",").escape_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                shown.push_str(&format!("\n  statuses {summary}"));
             }
             let caller = caller(who, || shown)?;
             let sub = store.subscribe_with_statuses(home, &caller, input, filters)?;

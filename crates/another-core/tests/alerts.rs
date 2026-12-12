@@ -100,7 +100,11 @@ fn native_channels_deliver_once_and_retry_a_down_wake_target() {
                         AlertChannel::Hook,
                     ],
                 },
-                [("queue.done".into(), vec!["completed".into()])].into(),
+                [(
+                    "queue.done".into(),
+                    vec!["completed".into(), "completed".into()],
+                )]
+                .into(),
             )
             .unwrap();
     }
@@ -159,6 +163,7 @@ fn native_channels_deliver_once_and_retry_a_down_wake_target() {
         )
         .unwrap();
     let fallback = find_subscription(&fx.home, "overlap").unwrap();
+    assert_eq!(fallback.statuses["queue.done"], ["completed"]);
     let mut expected = body;
     expected["subscription"] = serde_json::json!(fallback.id);
     for channel in [AlertChannel::Hook, AlertChannel::Mcp] {
@@ -1140,6 +1145,55 @@ fn outbox_row(fx: &Fx, event_id: &str) -> OutboxRow {
         .into_iter()
         .find(|r| r.event_id == event_id)
         .unwrap()
+}
+
+#[test]
+fn alerts_invalid_hand_edited_statuses_stop_delivery_until_repaired() {
+    use serde_json::json;
+
+    let fx = Fx::new();
+    let sub = fx.owner_sub(
+        "quiet",
+        &["queue.proposed", "queue.done", "lane.done"],
+        &["all"],
+    );
+    queue_row(&fx, &sub.id, "waiting", T0);
+    let path = subscriptions_path(&fx.home);
+    let mut file = json!({"subscriptions": [sub]});
+    let sender = FakeSender::default();
+    for filters in [
+        json!({"queue.done": ["complted"]}),
+        json!({"queue.done": []}),
+        json!({"agent.stale": ["raised"]}),
+        json!({"queue.proposed": ["completed"]}),
+        json!({"alert.test": ["test"]}),
+        json!({"lane.done": ["OK"]}),
+        json!({"lane.done": [""]}),
+        json!({"lane.done": ["a".repeat(33)]}),
+        json!({"lane.done": ["bad\nstatus"]}),
+    ] {
+        file["subscriptions"][0]["statuses"] = filters;
+        std::fs::write(&path, file.to_string()).unwrap();
+        let problem = load_subscriptions(&fx.home)
+            .expect_err("invalid filter loaded")
+            .to_string();
+        assert!(
+            problem.contains("subscriptions.json") && problem.contains("quiet"),
+            "{problem}"
+        );
+        let report = fx.pass(&sender);
+        assert_eq!(report.problems, std::slice::from_ref(&problem));
+        assert_eq!(inspect(&fx.home, T0).unwrap().file_problem, Some(problem));
+        let row = outbox_row(&fx, "waiting");
+        assert_eq!(row.state, "pending");
+        assert_eq!(row.attempts, 0);
+        assert!(sender.sent.borrow().is_empty());
+    }
+    file["subscriptions"][0]["statuses"] = json!({"queue.done": ["completed"]});
+    std::fs::write(&path, file.to_string()).unwrap();
+    assert!(inspect(&fx.home, T0).unwrap().file_problem.is_none());
+    assert_eq!(fx.pass(&sender).delivered, 1);
+    assert_eq!(fx.pass(&sender).delivered, 0);
 }
 
 /// Review P1-1: a subscription file that does not load for a moment must not turn pending

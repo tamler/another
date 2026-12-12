@@ -384,6 +384,20 @@ impl Subscription {
             .unwrap_or(false)
     }
 
+    fn validate_statuses(&self) -> Result<()> {
+        for (event, statuses) in &self.statuses {
+            if !self.events.contains(event) {
+                return Err(invalid(format!(
+                    "status filter requires a subscription to {event:?}"
+                )));
+            }
+            if statuses.is_empty() || statuses.iter().any(|s| !valid_status(event, s)) {
+                return Err(invalid(format!("invalid status filter for {event}")));
+            }
+        }
+        Ok(())
+    }
+
     /// The whole entry is well formed. Secret files and URLs are checked too, so a
     /// subscription is never saved that could not deliver.
     pub fn validate(&self) -> Result<()> {
@@ -408,16 +422,7 @@ impl Subscription {
                 )));
             }
         }
-        for (event, statuses) in &self.statuses {
-            if !self.events.contains(event) {
-                return Err(invalid(format!(
-                    "status filter requires a subscription to {event:?}"
-                )));
-            }
-            if statuses.is_empty() || statuses.iter().any(|s| !valid_status(event, s)) {
-                return Err(invalid(format!("invalid status filter for {event}")));
-            }
-        }
+        self.validate_statuses()?;
         if self.scopes.is_empty() {
             return Err(invalid("a subscription needs at least one scope"));
         }
@@ -699,6 +704,13 @@ fn read_subscriptions(home: &Path) -> Result<Option<Vec<Subscription>>> {
                 s.label
             )));
         }
+        s.validate_statuses().map_err(|error| {
+            invalid(format!(
+                "{}: subscription {}: {error}",
+                path.display(),
+                s.label
+            ))
+        })?;
     }
     if file.subscriptions.len() > MAX_SUBSCRIPTIONS {
         return Err(invalid(format!(
@@ -935,7 +947,10 @@ impl Store {
             created_by,
             created_at: Some(fmt_ts(self.now())),
             events: dedup(input.events),
-            statuses,
+            statuses: statuses
+                .into_iter()
+                .map(|(event, values)| (event, dedup(values)))
+                .collect(),
             scopes: dedup(parsed.iter().map(AlertScope::as_string).collect()),
             channels,
             paused: false,

@@ -173,7 +173,11 @@ is on main for the public beta, with process and host detectors on Linux, macOS 
 webhook uses that actor's own threshold, the same one `another needs` uses (15
 minutes unless the actor set one). Hung declared work is delivered as `agent.hung`.
 Local agents can subscribe through joined stdio MCP and receive inbox messages,
-hook lines, Herdr wakes, desktop notifications for sessions outside a pane, or MCP alerts. Subscriptions can filter each event by status to focus on decisions, completed work and failures. Decision requests and verified job outcomes are planned follow-up work. See [alert configuration](docs/ALERTS.md).
+hook lines, Herdr wakes, desktop notifications for sessions outside a pane, or MCP alerts.
+Subscriptions can filter each event by status to focus on decisions, completed work and failures.
+If a hand-edited filter is invalid, `another doctor` identifies the subscription and
+pending deliveries wait until the file is fixed. Decision requests and verified job
+outcomes are planned follow-up work. See [alert configuration](docs/ALERTS.md).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 An [opt-in coordination scenario harness](docs/COORDINATION-EVALS.md) (Q43, M10)
