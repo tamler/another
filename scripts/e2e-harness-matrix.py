@@ -47,6 +47,7 @@ HERDR_FIRST_TURN_JOIN = {"claude": False, "codex": True, "grok": False, "agy": T
 CLI_TIMEOUT = 60
 HERDR_TIMEOUT = 15
 VERSION_FLAG = {"tmux": "-V"}  # tmux rejects --version
+RELEASE_VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?"
 INTERRUPTS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 SCREEN_LINES = "40"
 SCREEN_BYTES = 4096
@@ -105,14 +106,18 @@ def run(argv, **kw):
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
         out, err = proc.communicate(data, timeout=timeout)
         return subprocess.CompletedProcess(argv, proc.returncode, out, err)
-    finally:
-        if proc is not None and proc.poll() is None:
+    except BaseException as original:
+        try:
             with defer_interrupts():
-                proc.terminate()
-                try:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
                     proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    raise RuntimeError("command cleanup failed") from None
+        except Exception:
+            if isinstance(original, Exception):
+                raise RuntimeError("command cleanup failed") from None
+            # An interrupt must still unwind the matrix, even if cleanup fails.
+            print("command cleanup failed", file=sys.stderr)
+        raise
 
 
 def version_of(name):
@@ -120,8 +125,9 @@ def version_of(name):
         with tempfile.TemporaryDirectory() as home:
             env = dict(scrubbed_env(), HOME=home, ANOTHER_HOME=home)
             p = run([bin(name), VERSION_FLAG.get(name, "--version")], timeout=15, env=env, cwd=home)
-        match = re.search(r"\b\d+(?:\.\d+){0,3}[a-z]?\b", p.stdout or p.stderr)
-        return f"{name} {match[0]}" if p.returncode == 0 and match else None
+        pattern = RELEASE_VERSION if name == "another" else r"\d+(?:\.\d+){1,3}[a-z]?(?:[-+][A-Za-z0-9.+-]+)?"
+        match = re.search(rf"(?<!\S)v?({pattern})(?!\S)", p.stdout or p.stderr)
+        return f"{name} {match[1]}" if p.returncode == 0 and match else None
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -906,7 +912,7 @@ def main(argv=None):
     if args.preset and dirty and not fixture_run():
         ap.error("live diagnostic evidence requires a clean checkout")
     version = args.version or cargo_version(root)
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?", version):
+    if not re.fullmatch(RELEASE_VERSION, version):
         ap.error("invalid version")
     executable = shutil.which(bin("another"))
     if not executable:

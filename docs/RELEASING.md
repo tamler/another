@@ -73,7 +73,7 @@ Staged cells run with nobody at the keyboard, so each harness starts with its no
 
 Each staged cell uses a scratch `ANOTHER_HOME` and harness home, plus a dedicated scratch project. Approved login access may come from the operating system credential store. The default-setup probe has no project hook staging and runs setup only inside its scratch home and project.
 
-The staged matrix prompt gives the harness the absolute path to the tested Another executable and asks it to poll the inbox with separate shell calls. The native guard admits these direct agent CLI calls, so Codex can read, acknowledge and reply with its authenticated session. The reply must start with the token because `another inbox` previews only 120 characters. Hook delivery alone cannot pass a staged cell. See [native hook delivery](HOOKS.md#new-messages-through-hooks).
+The staged matrix prompt gives the harness the absolute path to the tested Another executable and asks it to poll the inbox with separate shell calls. The native guard admits these direct agent CLI calls, so Codex can read, acknowledge and reply with its authenticated session. The reply body or inbox preview must equal the token after trimming surrounding whitespace. Extra text fails the check. Hook delivery alone cannot pass a staged cell. See [native hook delivery](HOOKS.md#new-messages-through-hooks).
 
 ## What the runner does
 
@@ -118,9 +118,9 @@ The sender is a second joined actor (`another join --name matrix-sender`) that s
   "preset": "non-cmux",
   "host": {"system": "Darwin", "machine": "arm64", "release": "..."},
   "binary": {"path": "...", "version": "another ...", "sha256": "..."},
-  "tools": {"another": "...", "git": "...", "claude": "...", "codex": "...", "grok": "...", "agy": "...", "herdr": "...", "cmux": "...", "tmux": "..."},
+  "tools": {"another": "...", "git": "...", "claude": "...", "codex": "...", "grok": "...", "agy": "...", "herdr": "...", "tmux": "..."},
   "allowed_skips": [], "finished": "2026-12-11T12:00:00+0800",
-  "cells": {"claude/tmux": {"status": "pass", "joined": true, "received": true, "join_ms": 1200, "first_turn_ms": 0, "trust": "staged", "reason": "recipient replied with token"}}
+  "cells": {"claude/tmux": {"status": "pass", "joined": true, "received": true, "join_ms": 1200, "first_turn_ms": 0, "trust": "scratch project trust and bypassPermissions", "reason": "recipient replied with token"}}
 }
 ```
 

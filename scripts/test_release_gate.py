@@ -98,12 +98,14 @@ if "--credential" in argv:
 envcred = os.environ.get("ANOTHER_CREDENTIAL")
 a = [x for x in argv if x != "--json"]
 if sys.argv[1:] == ["--version"]:
-    print("another 0.0.0"); sys.exit(0)
+    print(os.environ.get("FAKE_VERSION", "another 0.0.0")); sys.exit(0)
 home = os.environ["ANOTHER_HOME"]
 st = os.path.join(home, "state.json")
 db = json.load(open(st)) if os.path.exists(st) else {"actors": {}, "mail": []}
 default = Path(home, "setup-complete").exists()
 SESSION = (Path(home).parent.name.split("-")[1] if default else "fake-session") + "@ROOT"
+if os.environ.get("FAKE_UNEXPECTED_JOIN"):
+    SESSION = "unrelated@ROOT"
 
 
 def save():
@@ -223,7 +225,7 @@ FAKE_HERDR = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 a = sys.argv[1:]
 if a == ["--version"]:
-    print("herdr 1"); sys.exit(0)
+    print("herdr 1.0"); sys.exit(0)
 if a[:2] in (["session", "stop"], ["session", "delete"]):
     assert os.environ["HOME"] == os.environ["XDG_CONFIG_HOME"]
     pathlib.Path(os.environ["MATRIX_LOG"]).open("a").write("HERDR " + json.dumps(a) + "\n")
@@ -289,14 +291,14 @@ class Runner(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         b = Path(self.tmp.name).resolve()
         self.env = dict(os.environ, ANOTHER_MATRIX_LIVE="1", HOME=str(b))
-        for name, body in (("another", FAKE_ANOTHER), ("claude", "#!/bin/sh\n[ \"$1\" = --version ] && { echo claude 1; exit 0; }\nexec sleep 30\n"),
+        for name, body in (("another", FAKE_ANOTHER), ("claude", "#!/bin/sh\n[ \"$1\" = --version ] && { echo claude 1.0; exit 0; }\nexec sleep 30\n"),
                            ("tmux", FAKE_TMUX)):
             p = b / name; p.write_text(body); p.chmod(p.stat().st_mode | stat.S_IEXEC)
             self.env[f"ANOTHER_MATRIX_BIN_{name.upper()}"] = str(p)
         self.env["ANOTHER_MATRIX_BIN_CODEX"] = str(b / "no-such-codex")
         self.log = b / "term.log"
         term = b / "faketerm"
-        term.write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo cmux 1 && exit 0\n"
+        term.write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo cmux 1.0 && exit 0\n"
                         "echo \"HOME=$HOME $*\" >> \"$MATRIX_LOG\"\n"
                         "if [ \"$1\" = read-screen ]; then\n"
                         "    [ \"$2\" = --workspace ] && [ \"$3\" = workspace:42 ] && [ \"$6\" = 40 ] || exit 1\n"
@@ -307,7 +309,7 @@ class Runner(unittest.TestCase):
         term.chmod(term.stat().st_mode | stat.S_IEXEC)
         self.env["MATRIX_LOG"] = str(self.log)
         hv = b / "fakeharness"
-        hv.write_text("#!/bin/sh\n[ \"$1\" = --version ] && { echo harness 1; exit 0; }\nexec sleep 30\n")
+        hv.write_text("#!/bin/sh\n[ \"$1\" = --version ] && { echo harness 1.0; exit 0; }\nexec sleep 30\n")
         hv.chmod(0o755)
         self.hv = str(hv)
         for n in ("GROK", "AGY"):
@@ -361,12 +363,14 @@ class Runner(unittest.TestCase):
         fake = Path(self.tmp.name) / "default-harness"
         fake.write_text(
             '#!/bin/sh\n'
-            '[ "$1" = --version ] && { echo "harness 1"; exit 0; }\n'
+            '[ "$1" = --version ] && { echo "harness 1.0"; exit 0; }\n'
             '[ -z "$ANOTHER_CREDENTIAL$ANOTHER_AGENT$OPENAI_API_KEY" ] || exit 1\n'
             '[ -f "$ANOTHER_HOME/setup-complete" ] || exit 2\n'
             '[ ! -d .codex ] && [ ! -d .agents ] && [ ! -d .claude ] || exit 3\n'
             'printf "HARNESS %s %s\\n" "$HOME" "$*" >> "$MATRIX_LOG"\n'
             '[ -z "$FAKE_MANUAL_JOIN" ] || touch "$ANOTHER_HOME/joined-manual.json"\n'
+            '[ -z "$FAKE_PROJECT_HOOKS" ] || { mkdir .codex && touch .codex/hooks.json; }\n'
+            '[ -z "$FAKE_TRUST" ] || echo "Trust this folder? private text"\n'
             '[ -z "$FAKE_MISSING_JOIN" ] || { echo "Trust this folder? private text"; exit 0; }\n'
             'touch "$ANOTHER_HOME/native-session"\n'
             'exec sleep 30\n')
@@ -393,9 +397,14 @@ class Runner(unittest.TestCase):
             self.assertIsInstance(row["join_ms"], int)
             self.assertEqual(row["trust"], "no override")
 
-    def test_default_setup_missing_registration_and_manual_join_fail(self):
+    def test_default_setup_rejects_unverified_registration_and_delivery(self):
         for flag, reason in (("FAKE_MISSING_JOIN", "registration timed out"),
-                             ("FAKE_MANUAL_JOIN", "manual credential detected")):
+                             ("FAKE_MANUAL_JOIN", "manual credential detected"),
+                             ("FAKE_PROJECT_HOOKS", "manual project hooks detected"),
+                             ("FAKE_TRUST", "interactive setup required"),
+                             ("FAKE_UNEXPECTED_JOIN", "unexpected registration"),
+                             ("FAKE_REPLY_WRONG_SENDER", "delivery timed out"),
+                             ("FAKE_REPLY_WRONG_CHALLENGE", "delivery timed out")):
             with self.subTest(flag=flag):
                 code, rec = self.default_probe(**{flag: "1"})
                 self.assertEqual(code, 1)
@@ -403,8 +412,10 @@ class Runner(unittest.TestCase):
                     self.assertEqual(row["reason"], reason)
                     self.assertIn("gap", row)
                     self.assertFalse(row["received"])
-                    if flag == "FAKE_MISSING_JOIN":
+                    if flag in ("FAKE_MISSING_JOIN", "FAKE_TRUST"):
                         self.assertEqual(row["trust"], "trust prompt observed")
+                    if flag.startswith("FAKE_REPLY_"):
+                        self.assertTrue(row["joined"])
                 self.assertNotIn("private text", json.dumps(rec))
 
     def test_wake_is_a_skip_and_never_join_evidence(self):
@@ -414,6 +425,39 @@ class Runner(unittest.TestCase):
         self.assertEqual(row["status"], "skip")
         self.assertNotIn("joined", row)
         self.assertNotIn("received", row)
+
+    def test_interrupt_during_stubborn_helper_stops_matrix(self):
+        previous = {sig: signal.getsignal(sig) for sig in matrix.INTERRUPTS}
+
+        def interrupted_setup(cell):
+            with patch.object(matrix.subprocess, "Popen") as start:
+                proc = start.return_value
+                proc.poll.return_value = None
+                proc.communicate.side_effect = lambda *a, **kw: signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                proc.wait.side_effect = subprocess.TimeoutExpired("helper", 5)
+                try:
+                    matrix.run(["helper"])
+                finally:
+                    proc.terminate.assert_called_once_with()
+                    proc.kill.assert_not_called()
+
+        with patch.object(matrix.Cell, "setup", autospec=True, side_effect=interrupted_setup) as setup:
+            with self.assertRaisesRegex(KeyboardInterrupt, "SIGINT"):
+                self.go("--cell", "claude/plain", "--cell", "agy/plain")
+            setup.assert_called_once()
+        self.assertEqual({sig: signal.getsignal(sig) for sig in matrix.INTERRUPTS}, previous)
+        self.assertIn("command cleanup failed", self.output.getvalue())
+
+    def test_stubborn_helper_timeout_reports_cleanup_failure(self):
+        with patch.object(matrix.subprocess, "Popen") as start:
+            proc = start.return_value
+            proc.poll.return_value = None
+            proc.communicate.side_effect = subprocess.TimeoutExpired("helper", 1)
+            proc.wait.side_effect = subprocess.TimeoutExpired("helper", 5)
+            with self.assertRaisesRegex(RuntimeError, "command cleanup failed"):
+                matrix.run(["helper"], timeout=1)
+            proc.terminate.assert_called_once_with()
+            proc.kill.assert_not_called()
 
     def test_stubborn_plain_process_reports_cleanup_failure_without_force_kill(self):
         sent = []
@@ -569,7 +613,7 @@ class Runner(unittest.TestCase):
                 fake = outside / f"fake-{harness}"
                 fake.write_text(
                     '#!/bin/sh\n'
-                    '[ "$1" = --version ] && { echo "fake 1"; exit 0; }\n'
+                    '[ "$1" = --version ] && { echo "fake 1.0"; exit 0; }\n'
                     'case "$HOME" in */matrix-' + harness + '-plain-*/harness-home) ;; *) exit 2;; esac\n'
                     'case "$ANOTHER_HOME" in */matrix-' + harness + '-plain-*/another) ;; *) exit 3;; esac\n'
                     'case "$PWD" in */matrix-' + harness + '-plain-*/project) ;; *) exit 6;; esac\n'
@@ -1012,6 +1056,22 @@ class Runner(unittest.TestCase):
                         self.assertNotIn(f"{name}=", p.stdout)
             finally:
                 c.close()
+
+    def test_prerelease_and_build_versions_reach_gate_intact(self):
+        for version in ("0.1.2-rc.1", "0.1.2+build.42", "0.1.2-rc.1+build.42"):
+            with self.subTest(version=version):
+                prefix = "2026 " if version.endswith("build.42") else ""
+                code, rec = self.go("--cell", "claude/plain", "--version", version,
+                                    FAKE_REPLY="1", FAKE_VERSION=f"{prefix}another {version}")
+                self.assertEqual(code, 0)
+                self.assertEqual(rec["tools"]["another"], f"another {version}")
+                self.assertEqual(rec["binary"]["version"], rec["tools"]["another"])
+                full = record(version=version)
+                full["tools"]["another"] = rec["tools"]["another"]
+                gate.validate(full, version, SHA)
+                full["version"] = "0.1.2"
+                with self.assertRaisesRegex(ValueError, "different another version"):
+                    gate.validate(full, "0.1.2", SHA)
 
     def test_tool_versions_and_roundtrip(self):
         old = dict(os.environ)
