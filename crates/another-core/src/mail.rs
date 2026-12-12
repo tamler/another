@@ -424,9 +424,37 @@ fn agent_by_id(tx: &Tx<'_>, agent_id: &str) -> Result<AgentRef> {
     .ok_or_else(|| Error::NotFound(format!("unknown agent id {agent_id:?}")))
 }
 
+/// The terminal owner has no agent account. Keep the opening message on the
+/// worker's thread without creating a delivery to a namesake agent. An owner
+/// answer uses the same local mailbox convention as an inbox alert.
+pub(crate) fn owner_mail_tx(tx: &Tx<'_>, worker_id: &str, input: &SendMessage) -> Result<Message> {
+    check_text(&input.subject, &input.body)?;
+    let worker = agent_by_id(tx, worker_id)?;
+    if input.request.is_some() {
+        deliver_tx(
+            tx,
+            input,
+            &worker,
+            &[],
+            &[],
+            DeliverySource::Agent { touch_sender: true },
+        )
+    } else {
+        deliver_tx(
+            tx,
+            input,
+            &worker,
+            std::slice::from_ref(&worker),
+            &[],
+            DeliverySource::Owner,
+        )
+    }
+}
+
 enum DeliverySource {
     Agent { touch_sender: bool },
     Alert(String),
+    Owner,
 }
 
 /// Store and deliver a message whose sender and recipients are already resolved.
@@ -441,6 +469,7 @@ fn deliver_tx(
     let (message_id, event_actor, touch_sender) = match source {
         DeliverySource::Agent { touch_sender } => (new_id(), sender.address.as_str(), touch_sender),
         DeliverySource::Alert(id) => (id, "system", false),
+        DeliverySource::Owner => (new_id(), "owner", false),
     };
     let thread_id = match (&input.reply_to, &input.thread_id) {
         (Some(parent), given) => {

@@ -413,6 +413,110 @@ fn a_delivery_is_signed_over_the_exact_body_with_every_field() {
 }
 
 #[test]
+fn owner_request_and_timeout_alert_reach_both_scopes_once() {
+    let fx = Fx::new();
+    let worker = fx.store.join_actor("worker").unwrap();
+    fx.owner_sub("owner-request", &["decision.requested"], &["agent:owner"]);
+    let owner_timeout = fx.owner_sub("owner-timeout", &["decision.timed_out"], &["agent:owner"]);
+    let worker_timeout = fx.owner_sub("worker-timeout", &["decision.timed_out"], &["agent:worker"]);
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+
+    let request = fx
+        .store
+        .ask_decision(
+            &worker.proof,
+            "owner",
+            "Approve this change?",
+            Some("hold"),
+            Some(1),
+        )
+        .unwrap();
+    fx.pass(&sender);
+    fx.advance(1_000);
+    fx.pass(&sender);
+    fx.pass(&sender);
+
+    let bodies = sender.bodies();
+    assert_eq!(bodies.len(), 3, "{bodies:?}");
+    let requested = bodies
+        .iter()
+        .filter(|b| b["event"] == "decision.requested")
+        .collect::<Vec<_>>();
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0]["agent"], "owner");
+    assert!(requested[0].get("worker").is_none());
+    let timed_out = bodies
+        .iter()
+        .filter(|b| b["event"] == "decision.timed_out")
+        .collect::<Vec<_>>();
+    assert_eq!(timed_out.len(), 2);
+    assert!(timed_out.iter().all(|b| b["status"] == "timed_out"));
+    assert!(timed_out.iter().all(|b| b["item"] == request.request_id));
+    assert!(timed_out
+        .iter()
+        .any(|b| b["subscription"] == owner_timeout.id));
+    assert!(timed_out
+        .iter()
+        .any(|b| b["subscription"] == worker_timeout.id));
+    assert!(timed_out
+        .iter()
+        .all(|b| b["agent"] == "owner" && b["worker"] == worker.actor.name));
+    assert_eq!(fx.store.expire_decisions().unwrap(), 0);
+}
+
+#[test]
+fn decision_answer_alert_reaches_worker_and_rejects_other_or_late_answers() {
+    let fx = Fx::new();
+    let worker = fx.store.join_actor("worker").unwrap();
+    let owner_bot = fx.store.join_actor("owner-bot").unwrap();
+    let other = fx.store.join_actor("other").unwrap();
+    fx.owner_sub("worker-answer", &["decision.answered"], &["agent:worker"]);
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+
+    let request = fx
+        .store
+        .ask_decision(
+            &worker.proof,
+            &owner_bot.actor.name,
+            "Proceed?",
+            Some("pause"),
+            Some(60),
+        )
+        .unwrap();
+    fx.pass(&sender);
+    assert!(fx
+        .store
+        .answer_decision(Some(&other.proof), &request.request_id, "yes")
+        .is_err());
+    fx.store
+        .answer_decision(Some(&owner_bot.proof), &request.request_id, "yes")
+        .unwrap();
+    assert!(fx
+        .store
+        .answer_decision(Some(&owner_bot.proof), &request.request_id, "again")
+        .is_err());
+    fx.pass(&sender);
+    fx.pass(&sender);
+
+    let bodies = sender.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert_eq!(bodies[0]["event"], "decision.answered");
+    assert_eq!(bodies[0]["status"], "answered");
+    assert_eq!(bodies[0]["agent"], worker.actor.name);
+    assert_eq!(bodies[0]["item"], request.request_id);
+    assert_eq!(
+        fx.store
+            .actor_inbox(&worker.proof, InboxQuery::default())
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn only_the_subscribed_types_and_scopes_are_delivered() {
     let fx = Fx::new();
     fx.owner_sub("proposals", &["queue.proposed"], &["queue:M7"]);
@@ -532,6 +636,24 @@ fn an_agent_may_subscribe_only_to_what_it_may_read() {
             SubscriptionChange::Remove,
         )
         .unwrap();
+}
+
+#[test]
+fn owner_scope_matches_only_the_literal_owner_address() {
+    let fx = Fx::new();
+    let sub = fx.owner_sub("owner-decision", &["decision.requested"], &["agent:owner"]);
+    assert!(sub.wants(&AlertEvent {
+        event: "decision.requested".into(),
+        ts_ms: fx.store.now(),
+        agent: Some("owner".into()),
+        ..Default::default()
+    }));
+    assert!(!sub.wants(&AlertEvent {
+        event: "decision.requested".into(),
+        ts_ms: fx.store.now(),
+        agent: Some("owner@project".into()),
+        ..Default::default()
+    }));
 }
 
 #[test]

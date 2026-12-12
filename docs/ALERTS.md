@@ -41,6 +41,9 @@ Names are stable. `another subscribe types` prints this list.
 | `queue.claimed` | An item was claimed | `item`, `scope`, `agent` |
 | `queue.done` | An item was closed | `item`, `scope`, `status: "completed"` or `"rejected"` |
 | `queue.released` | A claim was given back or handed off | `item`, `scope`, `status: "released"` or `"handoff"` |
+| `decision.requested` | A worker asks a local bot or the owner | `item` (request ID), `agent` (addressee), `status: "requested"` |
+| `decision.answered` | An explicit answer reaches the worker's inbox | `item`, `agent` (worker), `status: "answered"` |
+| `decision.timed_out` | The deadline passes without an answer | `item`, `agent` (addressee), `worker`, `status: "timed_out"` |
 | `lane.done` | Emitted: a lane finished | `lane`, `receipt_path`, `status` |
 | `lane.blocked` | Emitted: a lane is blocked | `lane`, `status` |
 | `lane.needs_input` | Emitted: a lane needs input | `lane`, `status` |
@@ -57,6 +60,25 @@ Names are stable. `another subscribe types` prints this list.
 An agent session alert fires once per episode: when the reason appears or changes, not again while it lasts. A session that recovers and is blocked again is a new episode.
 
 The queue has no `blocked` state in v0.1.0. A blocked claimer shows as `agent.blocked` for its session, or as `lane.blocked` if the lane emits it.
+
+### Decision alerts
+
+For a quiet webhook, subscribe only to questions for one bot. Supply its
+full address in `BOT_ADDRESS`. Run this as the owner at a terminal.
+
+```sh
+another subscribe add --owner --label questions \
+  --event decision.requested --scope "agent:$BOT_ADDRESS" \
+  --webhook https://bot.example.net/another \
+  --secret-file ~/.config/another/bot-webhook.secret
+```
+
+Use `--scope agent:owner` for the human owner's questions. A timeout matches
+both the addressee and the asking worker. One subscription matching both
+gets one alert per selected channel. Subscribe to `decision.timed_out` on
+each side to receive it. The question, answer and default stay out of
+alerts. Look up `item` in [requests](REQUESTS.md#decision-requests).
+These events are local and cannot be emitted with `another event emit`.
 
 ### Emitting facts from outside
 

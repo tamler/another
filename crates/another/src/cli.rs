@@ -289,6 +289,11 @@ pub enum Command {
         #[arg(long)]
         due: Option<i64>,
     },
+    /// Ask an owner or bot for a decision.
+    Decision {
+        #[command(subcommand)]
+        command: DecisionCmd,
+    },
     /// Acquire, check, renew or release path holds.
     #[command(
         subcommand_precedence_over_arg = true,
@@ -526,6 +531,30 @@ pub enum Command {
     Events {
         #[arg(long, default_value_t = 20)]
         limit: u32,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DecisionCmd {
+    /// Ask an owner or bot a question.
+    Ask {
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        question: String,
+        #[arg(long)]
+        default: Option<String>,
+        /// Timeout in seconds.
+        #[arg(long)]
+        timeout: Option<i64>,
+    },
+    /// Answer a decision request as the addressed owner or bot.
+    Answer {
+        request_id: String,
+        #[arg(long)]
+        answer: String,
+        #[arg(long)]
+        owner: bool,
     },
 }
 
@@ -1619,6 +1648,10 @@ fn client_shown(text: &str) -> String {
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let json = cli.json;
     let home = cli.home.as_deref();
+    anyhow::ensure!(
+        !cli.unguarded_repair || !matches!(&cli.command, Command::Decision { .. }),
+        "decision requests require guarded actor or owner authority"
+    );
     if matches!(&cli.command, Command::Instructions) {
         let text = crate::agent_instructions::TEXT;
         return Ok(emit(
@@ -2380,6 +2413,26 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 due_in_seconds: due,
             })?;
             emit(json, &r, |r| output::requests(std::slice::from_ref(r)))
+        }
+        Command::Decision {
+            command:
+                DecisionCmd::Answer {
+                    request_id,
+                    answer,
+                    owner: true,
+                },
+        } => {
+            crate::queue_cli::owner_terminal()?;
+            let request = store.request(&request_id)?;
+            crate::queue_cli::owner_confirm(&format!(
+                "Answer decision {} from {} as the owner?\nQuestion: {}\nAnswer: {}",
+                request.request_id, request.created_by, request.title, answer
+            ))?;
+            let result = store.answer_decision(None, &request_id, &answer)?;
+            emit(json, &result, |r| format!("{}\n", r.request_id))
+        }
+        Command::Decision { .. } => {
+            anyhow::bail!("decision request commands require authenticated actor authority")
         }
         Command::Hold { command: None, .. } => {
             anyhow::bail!("path shorthand requires an actor credential")

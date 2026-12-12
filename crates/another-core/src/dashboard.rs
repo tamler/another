@@ -492,8 +492,8 @@ impl Store {
         let dash_requests: Vec<DashRequest> = requests
             .into_iter()
             .map(|request| {
-                let expirable =
-                    matches!(request.status, RequestStatus::Open | RequestStatus::Claimed);
+                let expirable = request.decision_to.is_none()
+                    && matches!(request.status, RequestStatus::Open | RequestStatus::Claimed);
                 let to = extra
                     .request_to
                     .get(&request.request_id)
@@ -734,6 +734,9 @@ impl Store {
     pub fn expire_request_from_dashboard(&self, request_id: &str) -> Result<Request> {
         self.write(|tx| {
             requests::stale_overdue_tx(tx)?;
+            if requests::get_request(tx, request_id)?.decision_to.is_some() {
+                return Err(Error::Forbidden("a decision expires only at its deadline".into()));
+            }
             let (node_id, status): (String, String) = tx
                 .query_row(
                     "SELECT node_id, status FROM requests WHERE request_id = ?1",

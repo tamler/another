@@ -245,6 +245,10 @@ impl Fx {
 
     /// A subscription the owner wrote into the config file by hand.
     fn configure(&self, url: &str, events: &[&str]) {
+        self.configure_scoped(url, events, &["all".into()]);
+    }
+
+    fn configure_scoped(&self, url: &str, events: &[&str], scopes: &[String]) {
         let dir = self.home.join(ALERTS_DIR);
         std::fs::create_dir_all(&dir).unwrap();
         let file = json!({"subscriptions": [{
@@ -252,7 +256,7 @@ impl Fx {
             "label": "fleshapron",
             "subscriber": "fleshapron",
             "events": events,
-            "scopes": ["all"],
+            "scopes": scopes,
             "channels": [{"kind": "webhook", "url": url, "secret_file": self.secret}],
         }]});
         std::fs::write(
@@ -322,6 +326,56 @@ fn a_loopback_subscriber_receives_a_signed_alert_it_can_verify() {
     // A second flush delivers nothing again.
     let out = fx.ok(&["--json", "subscribe", "flush"]);
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["delivered"], 0);
+    assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+#[test]
+fn a_loopback_subscriber_receives_a_signed_decision_request_for_its_agent_scope() {
+    let fx = Fx::new();
+    let store = another_core::Store::open(&fx.home).unwrap();
+    let worker = store.join_actor("decision-worker").unwrap();
+    let bot = store.join_actor("decision-bot").unwrap();
+    let (url, received) = listener(200);
+    fx.configure_scoped(
+        &url,
+        &["decision.requested"],
+        &[format!("agent:{}", bot.actor.name)],
+    );
+    fx.ok(&["subscribe", "flush"]); // establish the cursor before the request
+    store
+        .ask_decision(&worker.proof, "owner", "Another question?", None, None)
+        .unwrap();
+
+    let request = store
+        .ask_decision(
+            &worker.proof,
+            &bot.actor.name,
+            "Proceed with this change?",
+            Some("pause"),
+            Some(60),
+        )
+        .unwrap();
+    let output = fx.ok(&["--json", "subscribe", "flush"]);
+    let report: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["delivered"], 1, "{report}");
+
+    let got = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(got.request_line, "POST /hook HTTP/1.1");
+    let expected = format!("sha256={}", hmac_sha256_hex(SECRET.as_bytes(), &got.body));
+    assert!(got.header("x-hub-signature-256") == Some(expected.as_str()));
+    let body: Value = serde_json::from_slice(&got.body).unwrap();
+    assert_eq!(body["event"], "decision.requested");
+    assert!(!String::from_utf8_lossy(&got.body).contains("pause"));
+    assert_eq!(body["agent"], bot.actor.name);
+    assert_eq!(body["item"], request.request_id);
+    assert_eq!(body["status"], "requested");
+    assert!(!String::from_utf8_lossy(&got.body).contains("Proceed with this change?"));
+
+    let output = fx.ok(&["--json", "subscribe", "flush"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap()["delivered"],
+        0
+    );
     assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
 }
 

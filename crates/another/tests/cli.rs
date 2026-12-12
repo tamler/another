@@ -172,6 +172,173 @@ fn mail_requests_and_holds_from_the_cli() {
     assert!(String::from_utf8_lossy(&text.stdout).contains("Done: Review PR"));
 }
 
+#[test]
+fn decision_commands_use_joined_credentials_and_owner_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("h");
+    json(&home, &["init"]);
+    let join = another_cmd(&home)
+        .args(["--json", "join", "--name", "worker"])
+        .output()
+        .unwrap();
+    assert!(
+        join.status.success(),
+        "{}",
+        String::from_utf8_lossy(&join.stderr)
+    );
+    let joined: Value = serde_json::from_slice(&join.stdout).unwrap();
+    let credential = joined["credential_path"].as_str().unwrap();
+    let ask = another_cmd(&home)
+        .arg("--credential")
+        .arg(credential)
+        .args([
+            "--json",
+            "decision",
+            "ask",
+            "--to",
+            "owner",
+            "--question",
+            "Ship?",
+            "--default",
+            "no",
+            "--timeout",
+            "60",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ask.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ask.stderr)
+    );
+    let request: Value = serde_json::from_slice(&ask.stdout).unwrap();
+    assert_eq!(request["decision_to"], "owner");
+    let id = request["request_id"].as_str().unwrap();
+    let denied = another(&home, &["decision", "answer", id, "--answer", "yes"]);
+    assert!(!denied.status.success());
+    let owner_nonterminal = another_cmd(&home)
+        .args(["decision", "answer", id, "--answer", "yes", "--owner"])
+        .output()
+        .unwrap();
+    assert!(!owner_nonterminal.status.success());
+    assert!(String::from_utf8_lossy(&owner_nonterminal.stderr)
+        .contains("owner actions need an interactive terminal"));
+}
+
+#[test]
+fn decision_answer_from_addressed_bot_returns_to_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("h");
+    json(&home, &["init"]);
+    let join = |name: &str| {
+        let out = another_cmd(&home)
+            .args(["--json", "join", "--name", name])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let worker = join("worker");
+    let bot = join("bot");
+    let worker_credential = worker["credential_path"].as_str().unwrap();
+    let bot_credential = bot["credential_path"].as_str().unwrap();
+    let bot_name = bot["actor"]["name"].as_str().unwrap();
+    let ask = another_cmd(&home)
+        .args([
+            "--credential",
+            worker_credential,
+            "--json",
+            "decision",
+            "ask",
+            "--to",
+            bot_name,
+            "--question",
+            "Ship?",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ask.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ask.stderr)
+    );
+    let request: Value = serde_json::from_slice(&ask.stdout).unwrap();
+    let id = request["request_id"].as_str().unwrap();
+    let bot_inbox = another_cmd(&home)
+        .args(["--credential", bot_credential, "--json", "inbox"])
+        .output()
+        .unwrap();
+    assert!(
+        bot_inbox.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bot_inbox.stderr)
+    );
+    let bot_messages: Value = serde_json::from_slice(&bot_inbox.stdout).unwrap();
+    assert!(bot_messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["request_id"] == id));
+    let wrong = another_cmd(&home)
+        .args([
+            "--credential",
+            worker_credential,
+            "--json",
+            "decision",
+            "answer",
+            id,
+            "--answer",
+            "yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong.stdout).contains("only the addressee or owner can answer"),
+        "unexpected refusal, code {:?}, stdout {}, stderr {}",
+        wrong.status.code(),
+        String::from_utf8_lossy(&wrong.stdout),
+        String::from_utf8_lossy(&wrong.stderr)
+    );
+    let answer = another_cmd(&home)
+        .args([
+            "--credential",
+            bot_credential,
+            "--json",
+            "decision",
+            "answer",
+            id,
+            "--answer",
+            "yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        answer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&answer.stderr)
+    );
+    let inbox = another_cmd(&home)
+        .args(["--credential", worker_credential, "--json", "inbox"])
+        .output()
+        .unwrap();
+    assert!(
+        inbox.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inbox.stderr)
+    );
+    let messages: Value = serde_json::from_slice(&inbox.stdout).unwrap();
+    assert!(messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["preview"] == "yes"));
+}
+
 /// `another inbox` is not an ack, `another ack` only records the acting agent's receipt, and
 /// `--mark-read-only` marks read without acknowledging.
 #[test]
