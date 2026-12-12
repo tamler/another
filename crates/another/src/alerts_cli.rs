@@ -648,6 +648,7 @@ pub fn spawn_alerter(
     wake: bool,
 ) {
     tokio::spawn(async move {
+        let mut sources = crate::sources::Sources::default();
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -658,11 +659,21 @@ pub fn spawn_alerter(
                     let home = home.clone();
                     let pass = tokio::task::spawn_blocking(move || {
                         let sender = HttpSender { wake };
-                        dispatcher(&home, &sender).pass(&store)
+                        // Establish the dispatch cursor before recording the first samples.
+                        let report = dispatcher(&home, &sender).pass(&store);
+                        if report.is_ok() {
+                            sources.poll(&store, &home);
+                        }
+                        (sources, report)
                     })
                     .await;
-                    match pass {
-                        Ok(Ok(r)) => {
+                    let Ok((next, report)) = pass else {
+                        tracing::warn!("alert task failed; alert delivery stopped");
+                        break;
+                    };
+                    sources = next;
+                    match report {
+                        Ok(r) => {
                             if r.delivered + r.failed + r.retried > 0 {
                                 tracing::info!(
                                     delivered = r.delivered,
@@ -676,11 +687,7 @@ pub fn spawn_alerter(
                                 tracing::warn!(problem = %p, "alerts");
                             }
                         }
-                        Ok(Err(e)) => tracing::warn!(error = %format!("{e:#}"), "alert pass failed"),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "alert task failed; alert delivery stopped");
-                            break;
-                        }
+                        Err(e) => tracing::warn!(error = %format!("{e:#}"), "alert pass failed"),
                     }
                 }
             }

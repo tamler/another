@@ -1187,6 +1187,15 @@ struct LogRow {
 // Emitting external facts
 // ---------------------------------------------------------------------------------------
 
+/// One stable sample from a daemon source. An empty event clears an episode silently.
+#[derive(Debug, Clone)]
+pub struct Observation {
+    pub key: String,
+    pub revision: String,
+    pub event: &'static str,
+    pub fact: ExternalFact,
+}
+
 /// A fact from outside Another: a lane receipt, a review verdict, a pull request's CI.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ExternalFact {
@@ -1512,6 +1521,91 @@ impl AlertStore {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    /// Repository checkpoints include pagination and retry timing. Network reads
+    /// take place outside both database transactions.
+    pub fn github_state(&self, repo: &str) -> Result<Option<String>> {
+        self.meta(&format!("github:{repo}"))
+    }
+
+    pub fn save_github_state(&self, repo: &str, state: &str) -> Result<()> {
+        Self::set_meta(&self.lock(), &format!("github:{repo}"), state)
+    }
+
+    /// Record only transitions. The event log commits first. After a crash between
+    /// commits, replay its signed local revision hashes before comparing samples.
+    pub fn observe(&self, store: &Store, samples: Vec<Observation>) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock();
+        let db = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let get = |key: &str| -> rusqlite::Result<Option<String>> {
+            db.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+                .optional()
+        };
+        let through = get("observed_through")?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let latest = store.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq, payload FROM events WHERE seq > ?1 AND node_id = ?2
+                 AND actor = 'another:source' AND kind LIKE 'external.%' ORDER BY seq",
+            )?;
+            let mut rows = stmt.query(params![through, store.node_id()])?;
+            let mut last = through;
+            while let Some(row) = rows.next()? {
+                let p: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                if let (Some(key), Some(rev)) = (p["source_key"].as_str(), p["revision"].as_str()) {
+                    Self::set_meta(&db, &format!("sample:{key}"), rev)?;
+                }
+                last = row.get(0)?;
+            }
+            Ok(last)
+        })?;
+        let mut changes = Vec::new();
+        for mut sample in samples {
+            let hash = sha256_hex(sample.key.as_bytes());
+            let key = format!("sample:{hash}");
+            if sample.event.is_empty() {
+                db.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+                continue;
+            }
+            let revision = sha256_hex(sample.revision.as_bytes());
+            if get(&key)?.as_ref() == Some(&revision) {
+                continue;
+            }
+            if !EMIT_TYPES.contains(&sample.event) || sample.fact.validate(sample.event).is_err() {
+                continue;
+            }
+            let mut payload = serde_json::to_value(sample.fact)?;
+            payload["source_key"] = json!(hash);
+            payload["revision"] = json!(revision);
+            if payload.to_string().len() <= MAX_EMIT_BYTES {
+                Self::set_meta(&db, &key, &revision)?;
+                changes.push((sample.event, payload));
+            }
+        }
+        let last = if changes.is_empty() {
+            latest
+        } else {
+            store.write(|tx| {
+                for (event, payload) in changes {
+                    tx.emit(
+                        "another:source",
+                        &format!("{EXTERNAL_PREFIX}{event}"),
+                        payload,
+                    )?;
+                }
+                Ok(tx.last_insert_rowid())
+            })?
+        };
+        if last != through {
+            Self::set_meta(&db, "observed_through", &last.to_string())?;
+        }
+        db.commit()?;
         Ok(())
     }
 
