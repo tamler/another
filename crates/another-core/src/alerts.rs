@@ -310,6 +310,9 @@ pub struct Subscription {
     pub created_at: Option<String>,
     /// Alert types (see [`ALERT_TYPES`]).
     pub events: Vec<String>,
+    /// Only listed statuses match for these event types. Omitted types are unrestricted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub statuses: BTreeMap<String, Vec<String>>,
     /// `all`, `agent:NAME`, `project:SLUG`, `queue:SCOPE_ID` or `pr:OWNER/REPO#N`.
     pub scopes: Vec<String>,
     pub channels: Vec<AlertChannel>,
@@ -319,6 +322,29 @@ pub struct Subscription {
 
 fn config_author() -> String {
     "config".into()
+}
+
+fn valid_emitted_status(status: &str) -> bool {
+    (1..=32).contains(&status.len())
+        && status
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+}
+
+fn valid_status(event: &str, status: &str) -> bool {
+    match event {
+        "queue.done" => matches!(status, "completed" | "rejected"),
+        "queue.released" => matches!(status, "released" | "handoff"),
+        "agent.blocked" => status == "blocked",
+        "agent.needs_owner" => matches!(
+            status,
+            "stuck" | "gone" | "unknown" | "no_answer" | "undelivered"
+        ),
+        "agent.stale" | "agent.hung" => matches!(status, "raised" | "cleared" | "ended"),
+        "process.runaway" | "host.pressure" => matches!(status, "raised" | "cleared" | "gone"),
+        "process.duplicate" => matches!(status, "raised" | "cleared"),
+        _ => EMIT_TYPES.contains(&event) && valid_emitted_status(status),
+    }
 }
 
 impl Subscription {
@@ -340,6 +366,15 @@ impl Subscription {
         }
         if !self.events.iter().any(|e| e == &ev.event) {
             return false;
+        }
+        if let Some(allowed) = self.statuses.get(&ev.event) {
+            if !ev
+                .status
+                .as_ref()
+                .is_some_and(|status| allowed.contains(status))
+            {
+                return false;
+            }
         }
         if ev.ts_ms < self.created_ms() {
             return false;
@@ -371,6 +406,16 @@ impl Subscription {
                 return Err(invalid(format!(
                     "unknown event type {e:?}; see `another subscribe types`"
                 )));
+            }
+        }
+        for (event, statuses) in &self.statuses {
+            if !self.events.contains(event) {
+                return Err(invalid(format!(
+                    "status filter requires a subscription to {event:?}"
+                )));
+            }
+            if statuses.is_empty() || statuses.iter().any(|s| !valid_status(event, s)) {
+                return Err(invalid(format!("invalid status filter for {event}")));
             }
         }
         if self.scopes.is_empty() {
@@ -823,6 +868,17 @@ impl Store {
         caller: &SubscribeCaller<'_>,
         input: NewSubscription,
     ) -> Result<Subscription> {
+        self.subscribe_with_statuses(home, caller, input, BTreeMap::new())
+    }
+
+    /// Add a subscription with per-event status allowlists under the same scope checks.
+    pub fn subscribe_with_statuses(
+        &self,
+        home: &Path,
+        caller: &SubscribeCaller<'_>,
+        input: NewSubscription,
+        statuses: BTreeMap<String, Vec<String>>,
+    ) -> Result<Subscription> {
         let agent = subscription_agent(self, caller)?;
         let me = agent.as_ref().map(|agent| agent.address.as_str());
         let mut parsed = if input.scopes.is_empty() {
@@ -879,6 +935,7 @@ impl Store {
             created_by,
             created_at: Some(fmt_ts(self.now())),
             events: dedup(input.events),
+            statuses,
             scopes: dedup(parsed.iter().map(AlertScope::as_string).collect()),
             channels,
             paused: false,
@@ -1227,12 +1284,7 @@ impl ExternalFact {
             self.head_sha = Some(sha.to_ascii_lowercase());
         }
         if let Some(status) = &self.status {
-            if status.is_empty()
-                || status.len() > 32
-                || !status
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
-            {
+            if !valid_emitted_status(status) {
                 return Err(invalid(
                     "--status must be 1 to 32 lowercase letters, digits, '_' or '-'",
                 ));

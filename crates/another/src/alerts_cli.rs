@@ -8,6 +8,7 @@
 //! read. Facts from outside are emitted by the owner or with an emitter key the owner
 //! minted, read from `$ANOTHER_EMIT_KEY` only.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -52,6 +53,9 @@ pub enum SubscribeCmd {
         /// Event type (repeat or comma-separate; see `another subscribe types`).
         #[arg(long = "event", short = 'e', value_delimiter = ',', required = true)]
         events: Vec<String>,
+        /// Allow a status for one subscribed event (repeat for alternatives).
+        #[arg(long = "status", value_name = "EVENT=STATUS")]
+        statuses: Vec<String>,
         /// all, agent:NAME, project:SLUG, queue:SCOPE_ID or pr:OWNER/REPO#N (repeat or
         /// comma-separate). An agent defaults to itself.
         #[arg(long = "scope", value_delimiter = ',')]
@@ -292,6 +296,9 @@ fn sub_line(s: &Subscription, health: Option<&alerts::SubscriptionHealth>) -> St
         s.scopes.join(","),
         channels.join(", ")
     );
+    for (event, statuses) in &s.statuses {
+        line.push_str(&format!("\n    {event} statuses {}", statuses.join(",")));
+    }
     if let Some(h) = health {
         line.push_str(&format!(
             "\n    delivered {}  waiting {}  failed {}",
@@ -327,6 +334,7 @@ pub fn run_subscribe(
             label,
             subscriber,
             events,
+            statuses,
             scopes,
             webhook,
             secret_file,
@@ -348,6 +356,16 @@ pub fn run_subscribe(
                 )
                 .into());
             }
+            let mut filters = BTreeMap::<String, Vec<String>>::new();
+            for pair in &statuses {
+                let (event, status) = pair.split_once('=').ok_or_else(|| {
+                    crate::templates::UsageError("expected --status EVENT=STATUS".into())
+                })?;
+                let allowed = filters.entry(event.into()).or_default();
+                if !allowed.iter().any(|s| s == status) {
+                    allowed.push(status.into());
+                }
+            }
             let input = NewSubscription {
                 label,
                 subscriber,
@@ -355,7 +373,7 @@ pub fn run_subscribe(
                 scopes,
                 channels,
             };
-            let shown = format!(
+            let mut shown = format!(
                 "Subscribe as the owner:\n  label    {}\n  events   {}\n  scopes   {}\n  recipient {}\n  channels {}",
                 input.label,
                 input.events.join(","),
@@ -371,8 +389,11 @@ pub fn run_subscribe(
                     .collect::<Vec<_>>()
                     .join(", ")
             );
+            if !statuses.is_empty() {
+                shown.push_str(&format!("\n  statuses {statuses:?}"));
+            }
             let caller = caller(who, || shown)?;
-            let sub = store.subscribe(home, &caller, input)?;
+            let sub = store.subscribe_with_statuses(home, &caller, input, filters)?;
             emit(json, &public(&sub), |s| {
                 format!(
                     "subscribed {} ({}); the daemon delivers, or run another subscribe flush",

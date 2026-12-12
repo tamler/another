@@ -84,13 +84,13 @@ fn native_channels_deliver_once_and_retry_a_down_wake_target() {
     fx.pass(&sender);
     for label in ["native", "overlap"] {
         fx.store
-            .subscribe(
+            .subscribe_with_statuses(
                 &fx.home,
                 &SubscribeCaller::Owner,
                 NewSubscription {
                     label: label.into(),
                     subscriber: Some(actor.actor.name.clone()),
-                    events: vec!["queue.proposed".into()],
+                    events: vec!["queue.done".into()],
                     scopes: vec!["queue:M12".into()],
                     channels: vec![
                         AlertChannel::Inbox,
@@ -100,6 +100,7 @@ fn native_channels_deliver_once_and_retry_a_down_wake_target() {
                         AlertChannel::Hook,
                     ],
                 },
+                [("queue.done".into(), vec!["completed".into()])].into(),
             )
             .unwrap();
     }
@@ -114,8 +115,30 @@ fn native_channels_deliver_once_and_retry_a_down_wake_target() {
         Err(Error::Invalid(_))
     ));
     assert!(sender.wakes.borrow().is_empty());
-    fx.propose("ann", "M10");
-    let item = fx.propose("ann", "M12");
+    let rejected = fx.propose("ann", "M12");
+    fx.store
+        .queue_reject(&QueueCaller::Owner, &rejected.label, "duplicate")
+        .unwrap();
+    let complete = |scope| {
+        let item = fx.propose("ann", scope);
+        fx.store
+            .queue_admit(&QueueCaller::Owner, &item.label, AdmitItem::default())
+            .unwrap();
+        let claim = fx.store.queue_next("ann").unwrap().claimed.unwrap();
+        fx.store
+            .queue_done(
+                "ann",
+                &claim.label,
+                DoneItem {
+                    summary: "fixed".into(),
+                    pointer_kind: PointerKind::Commit,
+                    pointer: "abc1234".into(),
+                },
+            )
+            .unwrap()
+    };
+    complete("M10");
+    let item = complete("M12");
     let first = fx.pass(&sender);
     assert_eq!((first.queued, first.delivered, first.retried), (4, 3, 1));
 
@@ -126,6 +149,7 @@ fn native_channels_deliver_once_and_retry_a_down_wake_target() {
     assert_eq!(inbox.messages.len(), 1);
     let body: Value = serde_json::from_str(&inbox.messages[0].message.body).unwrap();
     assert_eq!(body["item"], item.label);
+    assert_eq!(body["status"], "completed");
     fx.store
         .change_subscription(
             &fx.home,
@@ -410,6 +434,72 @@ fn a_delivery_is_signed_over_the_exact_body_with_every_field() {
     // No body, title or secret of the item travels.
     let text = String::from_utf8_lossy(body);
     assert!(!text.contains("Fix it") && !text.contains(SECRET), "{text}");
+}
+
+#[test]
+fn alerts_status_filters_select_only_actionable_events() {
+    let fx = Fx::new();
+    let legacy = fx.owner_sub(
+        "quiet",
+        &["queue.done", "agent.stale", "agent.hung", "agent.blocked"],
+        &["project:shop"],
+    );
+    let mut config = serde_json::to_value(&legacy).unwrap();
+    assert!(config.get("statuses").is_none());
+    config["statuses"] = serde_json::json!({
+        "queue.done": ["completed"], "agent.stale": ["raised"], "agent.hung": ["raised"]
+    });
+    let mut sub: Subscription = serde_json::from_value(config).unwrap();
+    sub.validate().unwrap();
+    for (event, values) in [
+        ("queue.done", vec![]),
+        ("queue.done", vec!["completed", "raised"]),
+        ("agent.hung", vec!["typo"]),
+        ("queue.released", vec!["handoff"]),
+        ("alert.test", vec!["test"]),
+    ] {
+        let mut invalid = sub.clone();
+        invalid
+            .statuses
+            .insert(event.into(), values.into_iter().map(String::from).collect());
+        assert!(invalid.validate().is_err(), "{event}");
+    }
+    let stream = [
+        ("queue.admitted", None),
+        ("queue.claimed", None),
+        ("queue.done", Some("completed")),
+        ("queue.done", Some("rejected")),
+        ("queue.done", None),
+        ("queue.done", Some("future")),
+        ("agent.stale", Some("raised")),
+        ("agent.stale", Some("cleared")),
+        ("agent.stale", Some("ended")),
+        ("agent.hung", Some("raised")),
+        ("agent.hung", Some("cleared")),
+        ("agent.blocked", Some("blocked")),
+        ("alert.test", Some("test")),
+    ];
+    let selected = |s: &Subscription, project: &str| {
+        stream
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(event, status))| {
+                s.wants(&AlertEvent {
+                    event: event.into(),
+                    project: Some(project.into()),
+                    status: status.map(String::from),
+                    ts_ms: T0 + 1000,
+                    ..Default::default()
+                })
+                .then_some(i)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(selected(&legacy, "shop"), (2..12).collect::<Vec<_>>());
+    assert_eq!(selected(&sub, "shop"), [2, 6, 9, 11]);
+    assert!(selected(&sub, "elsewhere").is_empty());
+    sub.paused = true;
+    assert!(selected(&sub, "shop").is_empty());
 }
 
 #[test]

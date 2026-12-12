@@ -120,11 +120,17 @@ impl Received {
 /// A loopback HTTP listener that answers each request with `status` (and a Location
 /// header for a 3xx) and hands what it received to the test.
 fn listener(status: u16) -> (String, mpsc::Receiver<Received>) {
+    listener_with_responses(std::iter::repeat(status))
+}
+
+fn listener_with_responses(
+    statuses: impl Iterator<Item = u16> + Send + 'static,
+) -> (String, mpsc::Receiver<Received>) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = server.local_addr().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        for stream in server.incoming() {
+        for (status, stream) in statuses.zip(server.incoming()) {
             let Ok(mut stream) = stream else { return };
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -287,6 +293,135 @@ fn write_secret(path: &Path, mode: u32) {
     }
     #[cfg(not(unix))]
     let _ = mode;
+}
+
+#[test]
+fn status_filters_survive_reload_and_retry_only_matching_facts() {
+    use another_core::alerts::{EmitCaller, ExternalFact};
+    let fx = Fx::new();
+    let (url, received) = listener_with_responses([503, 200].into_iter());
+    let add = [
+        "subscribe",
+        "add",
+        "--agent",
+        "lead",
+        "--label",
+        "quiet",
+        "--event",
+        "lane.done,queue.done,agent.stale,agent.hung,agent.blocked",
+        "--webhook",
+        &url,
+        "--secret-file",
+        fx.secret.to_str().unwrap(),
+        "--status",
+    ];
+    for bad in [
+        "missing",
+        "queue.done=",
+        "queue.done=raised",
+        "agent.stale=typo",
+        "lane.done=Bad",
+        "review.verdict=approve",
+        "agent.done=ended",
+    ] {
+        fx.fail(true, &[&add[..], &[bad]].concat());
+    }
+    fx.repair(
+        &[
+            &add[..],
+            &[
+                "lane.done=completed",
+                "--status",
+                "lane.done=success",
+                "--status",
+                "queue.done=completed",
+                "--status",
+                "agent.stale=raised",
+                "--status",
+                "agent.hung=raised",
+            ],
+        ]
+        .concat(),
+    );
+    let flush =
+        || -> Value { serde_json::from_str(&fx.ok(&["subscribe", "flush", "--json"])).unwrap() };
+    flush();
+    let store = another_core::Store::open(&fx.home).unwrap();
+    let emit = |lane: &str, status: Option<&str>| {
+        store
+            .emit_external(
+                &fx.home,
+                &EmitCaller::Owner,
+                "lane.done",
+                ExternalFact {
+                    lane: Some(lane.into()),
+                    status: status.map(String::from),
+                    receipt_path: Some("/fixture/DONE.md".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    fx.repair(&["subscribe", "pause", "quiet", "--agent", "lead"]);
+    emit("lead@shop", Some("completed"));
+    assert_eq!(flush()["queued"], 0);
+    fx.repair(&["subscribe", "resume", "quiet", "--agent", "lead"]);
+    let saved = another_core::alerts::find_subscription(&fx.home, "quiet").unwrap();
+    for (event, status, expected) in [
+        ("queue.admitted", None, false),
+        ("queue.claimed", None, false),
+        ("queue.done", Some("completed"), true),
+        ("queue.done", Some("rejected"), false),
+        ("agent.stale", Some("raised"), true),
+        ("agent.stale", Some("cleared"), false),
+        ("agent.stale", Some("ended"), false),
+        ("agent.hung", Some("raised"), true),
+        ("agent.hung", Some("cleared"), false),
+        ("agent.blocked", Some("blocked"), true),
+        ("lane.done", Some("success"), true),
+    ] {
+        let alert = another_core::alerts::AlertEvent {
+            event: event.into(),
+            status: status.map(String::from),
+            agent: Some("lead@shop".into()),
+            ts_ms: i64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(saved.wants(&alert), expected, "{event} {status:?}");
+    }
+    emit("lead@shop", None);
+    emit("lead@shop", Some("rejected"));
+    emit("worker@shop", Some("completed"));
+    emit("lead@shop", Some("completed"));
+    let first = flush();
+    assert_eq!(first["queued"], 1, "{first}");
+    assert_eq!(first["retried"], 1, "{first}");
+    let mut seen = std::collections::HashSet::new();
+    for attempt in 0..2 {
+        if attempt == 1 {
+            std::thread::sleep(Duration::from_secs(5));
+            assert_eq!(flush()["delivered"], 1);
+        }
+        let got = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        let signature = format!("sha256={}", hmac_sha256_hex(SECRET.as_bytes(), &got.body));
+        assert_eq!(got.header("x-hub-signature-256"), Some(signature.as_str()));
+        let body: Value = serde_json::from_slice(&got.body).unwrap();
+        assert_eq!(body["status"], "completed");
+        assert_eq!(body["lane"], "lead@shop");
+        assert_eq!(
+            seen.insert(body["event_id"].as_str().unwrap().to_owned()),
+            attempt == 0
+        );
+    }
+    assert_eq!(flush()["delivered"], 0);
+    assert_eq!(
+        AlertStore::open(&fx.home)
+            .unwrap()
+            .outbox(10)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
