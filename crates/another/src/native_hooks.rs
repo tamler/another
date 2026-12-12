@@ -225,14 +225,21 @@ fn actor(
     {
         bail!("NO_ACTOR: native event has no registered root");
     }
-    if !store.has_native_actor(&participant, &root_key)? {
-        crate::join_grants::consume(store, client.as_str(), env.join_grant_file.as_deref())?;
-    }
+    let new_root = crate::join_grants::registration(
+        store,
+        &participant,
+        &root_key,
+        client.as_str(),
+        env.join_grant_file.as_deref(),
+    )?;
     let root = retain_actor(
         &instance,
         &root_key,
         store.register_actor(&participant, &root_key, client.as_str(), None)?,
     )?;
+    if new_root {
+        crate::join_grants::approve_actor(store, &root.actor.actor_id)?;
+    }
     let outcome = binding.outcome;
     let Some(child) = binding.child_id.as_deref() else {
         return Ok((root, outcome));
@@ -251,10 +258,17 @@ fn actor(
         "child-{}",
         &another_core::crypto::sha256_hex(child.as_bytes())[..12]
     );
-    if !store.has_native_actor(&participant, &child_key)? {
-        crate::join_grants::consume(store, &label, env.join_grant_file.as_deref())?;
-    }
+    let new_child = crate::join_grants::registration(
+        store,
+        &participant,
+        &child_key,
+        &label,
+        env.join_grant_file.as_deref(),
+    )?;
     let registered = store.register_actor(&participant, &child_key, &label, Some(&root.proof))?;
+    if new_child {
+        crate::join_grants::approve_actor(store, &registered.actor.actor_id)?;
+    }
     let registered = retain_actor(&instance, &child_key, registered)?;
     remember_parent(&instance, child, &binding.root_session)?;
     Ok((registered, outcome))
@@ -466,6 +480,7 @@ pub fn event(
     }
     let (registered, native_outcome) = actor(store, env, client, event, input)?;
     let proof = &registered.proof;
+    crate::join_grants::require(store, &proof.actor_id)?;
     if event == HookEvent::SessionEnd {
         let id = input
             .raw

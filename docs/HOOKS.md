@@ -106,26 +106,35 @@ See the [Antigravity hook reference](https://antigravity.google/docs/hooks/?tab=
 
 ## Identity and private storage
 
-The owner must issue a one-use grant before a hook can enroll a new actor.
-Run `another join grant codex --owner` for Codex, `another join grant agy --owner`
-for Antigravity, or `another join grant claude --owner` for Claude Code, then
-type the exact name to confirm. Grants expire after 600 seconds.
-The command prints the private grant file path; provide it as
-`ANOTHER_JOIN_GRANT_FILE` to the corresponding harness process for its first
-session. On Mac and OVH, create the grant in the Another home the hooks use.
-Native hooks consume the matching grant when they first register. A known,
-approved actor can rebind its retained private session proof without another
-grant. A new session or child cannot create an actor by name alone. Existing
-joined actors from before this change remain valid after upgrade.
+The owner can issue a one-use, ten-minute invite before a hook enrolls an
+actor. Run `another join grant codex --owner` for Codex,
+`another join grant agy --owner` for Antigravity, or
+`another join grant claude --owner` for Claude Code, then type the exact name
+to confirm. Set `ANOTHER_JOIN_GRANT_FILE` to that private handoff file for the
+first session. On Mac and OVH, use the Another home where the harness runs.
+
+Without an invite, the first hook registration creates a pending request with
+no actor or access. The owner sees it with `another join grants` and approves
+its ID using `another join approve ID --owner`, typing the ID at the terminal.
+The next hook event in the same session retries after approval. Actor
+approval lasts until revoked. `another join revoke ID --owner`, confirmed by
+typing the ID, revokes an actor approval, invite or pending request. On
+upgrade, every existing actor needs approval again. Use `another join grants`
+to find actors marked as needing approval, then approve each actor ID.
+Messages and history remain available.
 
 Hook root names use the client labels `codex`, `agy`, and `claude`. A child
 actor is named `child-` followed by the first 12 lowercase hexadecimal
 characters of SHA-256 of its native child ID. The child is bound beneath its
 approved root by the hook's retained proof.
 
-Use `another join grants` to list approved actors and pending grants without
-revealing secrets. Revoke a pending grant with
-`another join revoke GRANT_ID --owner`, then type the ID to confirm.
+`another join grants` lists invites, pending requests and actors with their
+approval status without exposing secrets. Approval is per actor and persists
+until revoked.
+
+On the shared OVH host, only Jacob may issue invites or approve actors and
+requests. Agents and bots cannot approve themselves or one another. This
+owner boundary does not isolate processes that share the same OS account.
 
 The CLI enrolls the adapter locally and mints an individual canonical root
 `agent@session` or child `child.agent@session` before admission. Native ids,

@@ -2107,22 +2107,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             _ => open(home)?,
         };
-        if let another_core::AgentOperation::Register {
-            participant,
-            native_key,
-            label,
-            ..
-        } = &envelope.operation
-        {
-            if !store.has_native_actor(participant, native_key)? {
-                crate::join_grants::consume(
-                    &store,
-                    label,
-                    crate::join_grants::env_file().as_deref(),
-                )?;
-            }
-        }
+        let new_actor = crate::join_grants::contract(&store, &envelope.operation)?;
         let response = store.agent_contract(envelope)?;
+        if new_actor {
+            let id = response["result"]["actor"]["actor_id"]
+                .as_str()
+                .context("registration returned no actor")?;
+            crate::join_grants::approve_actor(&store, id)?;
+        }
         println!("{response}");
         return Ok(ExitCode::SUCCESS);
     }
