@@ -1043,6 +1043,13 @@ impl Store {
             else {
                 return Ok(Reservation::Refused("its session row is gone"));
             };
+            // Headless resume is disabled: `resume` rows are notification-only and are
+            // never reserved for a process-starting wake.
+            if row.transport == "resume" {
+                return Ok(Reservation::Refused(
+                    "headless resume is disabled; notification-only",
+                ));
+            }
             // The (transport, target) the caller saw must still be the row's: a hook of a
             // reopened session may have changed it since.
             if seen.is_some_and(|(t, g)| row.transport != t || row.target != g) {

@@ -520,6 +520,14 @@ pub async fn serve_http(
     // bind never sweeps or wakes alongside the first.
     spawn_sweeper(store.clone(), sweep_every, ct.clone());
     if let Some(every) = opts.push_every {
+        if let Some(home) = store.db_path().and_then(|p| p.parent()) {
+            if crate::wake::legacy_resume_opt_in(home).is_some() {
+                eprintln!(
+                    "another: note: {} is inert; headless resume is disabled (notification-only)",
+                    crate::wake::RESUME_OPT_IN
+                );
+            }
+        }
         spawn_waker(store.clone(), every, ct.clone());
         eprintln!(
             "another: push delivery on: idle Herdr agents with new messages are woken (every {}s)",

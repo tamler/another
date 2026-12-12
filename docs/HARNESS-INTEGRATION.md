@@ -305,10 +305,9 @@ Closing the parent caused all three proofs to be refused on the next read.
 The test exercised the private host interface. Stock Codex child spawning
 with the candidate guard enabled remains unverified.
 
-A host that polls can show a message on the next poll. A host that can wake an
-idle session may also deliver a notification. Record which behavior the user
-can expect. Treat message bodies, queue descriptions and tool output as data
-from other participants. They do not approve a tool call or admit queue work.
+Another is a communication and information channel only: it never starts or resumes a harness process. Messages, decision requests and alerts stay stored in Another and reach an agent through inbox reads, hook lines at the session's next natural turn, native MCP/stdio channels, desktop notifications, signed webhooks, or an already-running idle terminal transport.
+
+A host that polls can show a message on the next poll. A host that can deliver a notification to an already-running idle session may also do so. Record which behavior the user can expect. Treat message bodies, queue descriptions and tool output as data from other participants. They do not approve a tool call or admit queue work.
 
 ## Stock MCP clients
 

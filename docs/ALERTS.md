@@ -1,6 +1,6 @@
 # External subagent alerting (public beta)
 
-Agents and outside bots can subscribe to Another's events. Outside subscribers receive signed HTTP webhooks. Local agents can receive inbox messages, hook lines, transport wakes and alerts through joined stdio MCP.
+Agents and outside bots can subscribe to Another's events. Outside subscribers receive signed HTTP webhooks. Local agents can receive inbox messages, hook lines, notification-only wakes and alerts through joined stdio MCP. Another never starts or resumes a harness process to deliver an alert.
 
 Alerting is on main for the upcoming v0.1.0 **public beta**. The event names, webhook body and signature are intended to stay stable. See the [beta limits](#beta-limits), [decision log](DECISIONS.md) and [release scope](V0.1.0-SCOPE.md).
 
@@ -230,7 +230,7 @@ Put `{"kind":"inbox"}`, `{"kind":"hook"}`, `{"kind":"wake"}` or `{"kind":"mcp"}`
 |---|---|
 | `inbox` | An unread inbox message with the alert JSON. It appears as a note to the agent from itself, with an `Another alert` subject |
 | `hook` | A one-line summary at the next supported native session start or prompt |
-| `wake` | A one-line alert through an idle, identified Herdr session. The subscribed actor's native hook binds the target at session start or prompt. Herdr can identify it by session ID or by matching the program and directory of the latest hook at that target. Unavailable targets retry. With `serve --no-wake`, wake deliveries stay queued. An uncertain submission is recorded as a failure and stops retrying to avoid typing the alert twice. For an agent whose session runs outside any pane and has a `resume` row ([WAKE.md](WAKE.md#resume-wake-and-notification-fallback)), the alert gives one desktop notification instead (at most one per agent every 5 minutes) and counts as delivered by it. An alert never starts a headless resume |
+| `wake` | A one-line alert notification delivered to an already-running, idle, identified Herdr session, or a desktop notification for a session outside a pane. The subscribed actor's native hook binds the target at session start or prompt. Herdr can identify it by session ID or by matching the program and directory of the latest hook at that target. Unavailable targets retry. With `serve --no-wake`, wake deliveries stay queued. An uncertain submission is recorded as a failure and stops retrying to avoid typing the alert twice. For an agent whose session runs outside any pane and has a `resume` row ([WAKE.md](WAKE.md#resume-wake-and-notification-fallback)), the alert gives one desktop notification instead (at most one per agent every 5 minutes) and counts as delivered by it. Another never starts or resumes a harness process |
 | `mcp` | Alert JSON through `another_alerts` on the subscribed actor's local stdio connection |
 
 Join with `another serve --stdio --join NAME`, or use the join tool on a joinable local stdio connection. Call `another_subscribe` with `label`, `events`, optional `scopes` and optional `channels`. For example, `{"label":"queue","events":["queue.admitted"],"scopes":["queue:M12"]}` selects MCP delivery. Omitted scopes select the calling actor. Omitted channels select `mcp`. Loopback HTTP, remote MCP and unjoined connections have no subscription authority.
