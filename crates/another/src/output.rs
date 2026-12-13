@@ -3,10 +3,10 @@
 use std::fmt::Write;
 
 use another_core::{
-    ActivityFeed, Agent, AuditEntry, Event, HeartbeatReport, Hold, HoldConflict, HoldReport, Inbox,
-    LeaseOutcome, ListedHold, Message, NodeInfo, Peer, Project, QueueAudit, QueueDelegate,
-    QueueGrace, QueueItem, QueueLimits, QueueNeedsOwner, QueueNext, QuietClaim, Request, Resource,
-    Thread, ThreadSummary, Token, WakeTarget,
+    ActivityFeed, Agent, AuditEntry, Event, HeartbeatReport, Hold, HoldConflict, HoldReport,
+    Inbox, JobRecord, LeaseOutcome, ListedHold, Message, NodeInfo, Peer, Project, QueueAudit,
+    QueueDelegate, QueueGrace, QueueItem, QueueLimits, QueueNeedsOwner, QueueNext, QuietClaim,
+    Request, Resource, Thread, ThreadSummary, Token, WakeTarget,
 };
 use serde::Serialize;
 
@@ -1107,6 +1107,43 @@ pub fn daemon_status(s: &crate::daemon::DaemonStatus) -> String {
     if let Some(detail) = &s.detail {
         out.push_str(&format!("\ndetail    {detail}"));
     }
+    out
+}
+
+pub fn job_records(items: &[JobRecord]) -> String {
+    if items.is_empty() {
+        return "no jobs".to_string();
+    }
+    items.iter().map(job_line).collect()
+}
+
+fn job_line(job: &JobRecord) -> String {
+    format!(
+        "{:<16} {:<6} {:<24} {:<20} {}\n",
+        job.job_id,
+        job.priority.as_str(),
+        job.owner_bot,
+        job.reporter,
+        job.goal.replace('\n', " ")
+    )
+}
+
+pub fn job_record(job: &JobRecord) -> String {
+    let mut out = format!("{}\n", job.job_id);
+    let _ = writeln!(out, "reporter        {}", job.reporter);
+    let _ = writeln!(out, "reported at     {}", job.reported_at);
+    let _ = writeln!(out, "owner bot       {}", job.owner_bot);
+    let _ = writeln!(out, "priority        {}", job.priority.as_str());
+    let _ = writeln!(out, "deadline        {}", job.deadline);
+    let _ = writeln!(out, "output location {}", job.output_location);
+    out.push_str("goal\n");
+    indented(&mut out, &job.goal);
+    out.push_str("inputs\n");
+    indented(&mut out, &job.inputs);
+    out.push_str("done criteria\n");
+    indented(&mut out, &job.done_criteria);
+    out.push_str("gates\n");
+    indented(&mut out, &job.gates);
     out
 }
 

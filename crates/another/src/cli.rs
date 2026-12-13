@@ -505,6 +505,9 @@ pub enum Command {
     /// The work queue: propose items, admit them, take the next one, record its result.
     #[command(subcommand)]
     Queue(crate::queue_cli::QueueCmd),
+    /// Record and read job briefs. Job records are information only.
+    #[command(subcommand)]
+    Job(crate::job_cli::JobCmd),
     /// Subscribe to events, delivered to a signed webhook (public beta; docs/ALERTS.md).
     #[command(subcommand)]
     Subscribe(crate::alerts_cli::SubscribeCmd),
@@ -2164,6 +2167,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             ..
         } => true,
         Command::Queue(cmd) => crate::queue_cli::requires_actor(cmd),
+        Command::Job(cmd) => crate::job_cli::requires_actor(cmd),
         Command::Subscribe(cmd) => crate::alerts_cli::requires_actor(cmd),
         _ => false,
     };
@@ -2179,7 +2183,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     | crate::queue_cli::QueueCmd::Edit { .. }
                     | crate::queue_cli::QueueCmd::Release { .. }
             )
-        ) || matches!(cli.command, Command::Subscribe(_))
+        ) || matches!(cli.command, Command::Job(_)) || matches!(cli.command, Command::Subscribe(_))
         {
             message.push_str(
                 ". To act as the owner at a terminal, add --owner (it asks you to type yes)",
@@ -3062,6 +3066,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
         Command::Queue(cmd) => crate::queue_cli::run(&store, cmd, json)?,
+        Command::Job(cmd) => crate::job_cli::run(&store, cmd, json)?,
         Command::Subscribe(cmd) => {
             crate::alerts_cli::run_subscribe(&store, &another_home()?, cmd, json)?
         }

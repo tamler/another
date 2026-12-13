@@ -1752,7 +1752,30 @@ ALTER TABLE queue_items_new RENAME TO queue_items;
 CREATE INDEX queue_ready   ON queue_items(state, priority, admitted_at, seq);
 CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
 "#,
-    // v20 (proposed; decision number at merge). v15 ended every live resource lease at the
+    // v20 (proposed; decision number at merge). Job briefs are information only: one
+    // authenticated actor records the job id, the eight brief fields, and its reporter.
+    // Submission is durable and idempotent for an identical retry by that reporter. It does
+    // not claim queue work, take a lease, or launch anything.
+    r#"
+CREATE TABLE jobs (
+    job_id           TEXT PRIMARY KEY,
+    node_id          TEXT NOT NULL REFERENCES nodes(node_id),
+    goal             TEXT NOT NULL,
+    inputs           TEXT NOT NULL,
+    done_criteria    TEXT NOT NULL,
+    gates            TEXT NOT NULL,
+    output_location  TEXT NOT NULL,
+    owner_bot        TEXT NOT NULL,
+    priority         INTEGER NOT NULL CHECK (priority IN (1, 2)),
+    deadline_at      INTEGER NOT NULL,
+    reporter         TEXT NOT NULL,
+    reported_at      INTEGER NOT NULL,
+    event_id         TEXT NOT NULL
+);
+CREATE INDEX jobs_reported_at ON jobs(reported_at DESC, job_id);
+CREATE INDEX jobs_owner_bot   ON jobs(owner_bot, reported_at DESC, job_id);
+"#,
+    // v21 (proposed; decision number at merge). v15 ended every live resource lease at the
     // cutover without stamping `lapsed_at`, so such a resource showed as lapsed with no
     // lapse time. The old rows cannot say when it really lapsed: the cutover wrote the
     // lease's last renewal as its release, and a lease renewed minutes before could have

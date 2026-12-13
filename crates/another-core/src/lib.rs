@@ -20,6 +20,7 @@ mod error;
 mod federation;
 mod holds;
 mod identity;
+mod jobs;
 mod lease_policy;
 mod mail;
 mod native_actor;
@@ -80,6 +81,7 @@ pub use holds::{
 pub use identity::{
     Agent, Program, Project, RegisterAgent, MAX_AGENT_DESCRIPTION_BYTES, MAX_AGENT_MODEL_BYTES,
 };
+pub use jobs::{JobRecord, JobSubmit, DEFAULT_JOB_LIMIT, MAX_JOB_LIMIT};
 pub use lease_policy::{checkout_ttl, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS, MIN_TTL_SECONDS};
 pub use mail::{
     display_line, is_unsafe_text_char, reply_subject, single_line, AckOutcome, ActorInbox,
