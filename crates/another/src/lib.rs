@@ -31,6 +31,7 @@ pub mod reap;
 pub mod remote;
 pub mod scan;
 pub mod serve;
+mod sources;
 pub mod templates;
 pub mod transport;
 pub mod wake;

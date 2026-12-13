@@ -73,6 +73,71 @@ another event emit lane.done --lane lane-a --receipt-path /home/me/.lanes/lane-a
 - Values are checked: one line each, no control characters, `--head-sha` 7 to 64 hex digits, `--status` one lowercase word, `--pr` as `OWNER/REPO#N`, `#N` or `N`. The whole fact is at most 4 KiB.
 - Emitter keys are minted and removed by the owner (`another event emitter add|remove NAME --owner`) and read only from `$ANOTHER_EMIT_KEY`, never from a flag. Only a hash is kept.
 
+## Built-in sources
+
+Both sources are off by default. The owner can put this JSON in
+`alerts/sources.json` under the Another home. Either list can be omitted.
+
+```json
+{
+  "lane_roots": ["/home/me/Projects/.lanes"],
+  "repositories": ["owner/repo"]
+}
+```
+
+Use a regular file of at most 64 KiB and absolute paths to existing directories.
+Expand `~` yourself. The daemon rereads the file each pass. An invalid file
+disables observation and adds an `alert sources` failure to `another doctor`.
+Other alerts keep working. Remove the file to stop polling.
+
+Only the local alert dispatcher observes sources. It records local
+`external.*` events with `source` set to `external` and `emitted_by` set to
+`another:source`. The usual subscription scopes, outbox, signing and retries
+apply. The sources only read. They never change a lane, process or pull request.
+Revision hashes and GitHub checkpoints survive restarts in `alerts/alerts.db`.
+
+### Lane receipts
+
+Each immediate subdirectory of a root names a lane. Use regular UTF-8 files up
+to 64 KiB. Keep symlinks out of the paths. Another waits for two consecutive
+identical reads, normally two seconds apart, before recording a change.
+The first stable receipts count, including files already present. To avoid
+sending old completions to a new bot, configure the roots first and let the
+dispatcher read the existing receipts before adding the subscription.
+
+| File | What produces an event |
+|---|---|
+| `DONE.md` | A nonempty file without the words `not done` in any case produces `lane.done` with status `completed`. Rewriting the same bytes is quiet. Different bytes count as a new revision. |
+| `STATUS.md` | A `Status: blocked` or `Status: needs_input` line produces `lane.blocked` or `lane.needs_input` once per change. Use `working`, `running`, `ready` or `cleared` to end the episode silently. |
+| `REVIEW.md` | A verdict with a PR and head produces `review.verdict` when any of those three fields changes. Use the same PR, SHA and status syntax as `event emit`. |
+
+For example, a review can contain these lines. Field names ignore case.
+Another also accepts `Head` for `Head_SHA` and can read the PR number from
+a lane name such as `app-pr42-review` when the `PR` field is absent.
+The webhook includes the lane and absolute receipt path, never the review text.
+
+```text
+Verdict: approve
+PR: owner/repo#42
+Head_SHA: abcdef012345
+```
+
+### GitHub pull requests
+
+The daemon uses the existing GitHub CLI login for github.com. Give that login
+read access to the configured repositories and checks. A read-only GraphQL
+query visits pull requests in order of recent updates, up to 20 pages of 50
+per repository per minute. Longer scans resume at the saved cursor.
+The first scan establishes existing merges and the first CI state for each PR
+without replaying them. A change of head or check rollup produces
+`pr.ci_changed` with `pending`, `success` or `failure`. A missing rollup gives
+no CI result. A merge produces `pr.mergeable` with status `merged` even when
+the PR has no checks. Both carry `pr` and `head_sha`.
+
+Failed requests, including rate limits, delay the next attempt for that
+repository by two minutes, doubling to 16 minutes. Successful pages keep
+their progress. Polling can miss intermediate changes between reads.
+
 ## Detectors
 
 Some conditions are not events anyone writes down: an agent that went quiet, a joined actor whose declared work stopped moving, a test run that has held 4 GB for an hour, the same `cargo test` started twice in one worktree, a host deep in swap. Five detectors watch for them and report through the same subscriptions, outbox, caps and delivery channels as every other alert.
@@ -334,10 +399,9 @@ Before alerting existed, one installation ran a stopgap: a Python service (`fles
 
 Steps, in order:
 
-1. Configure the bot as an Another subscription. Write the entry in `alerts/subscriptions.json` (see [Subscriptions](#subscriptions)) with the bot's URL and `"secret_file"` pointing at the existing secret file, so neither passes through a command line. Choose decision-worthy types only.
-2. `another subscribe test <label>` must show `delivered`.
-3. Until Another records lane receipts and pull request state itself, whatever observes them records them with `another event emit` and an emitter key, so they reach the subscription. Built-in receipt and pull request sources are the follow-up to this release; the watcher keeps running until they ship.
-4. Then the owner disables the watcher: `systemctl --user disable --now fleshapron-events.service`, removes the unit and runs `systemctl --user daemon-reload`. Another never stops it.
+1. Configure the [built-in sources](#built-in-sources) and check `another doctor`. Let the initial scan finish, then add the bot to [subscriptions](#subscriptions) with its URL and existing secret file. Check that `another subscribe test <label>` shows `delivered`.
+2. Keep the watcher running while you compare the bot's signed deliveries with the watcher's reports. Match lanes, verdicts, PR heads, CI transitions and merges using the table above. Check `another subscribe log` for failures.
+3. Once the comparison agrees, the owner disables the watcher with `systemctl --user disable --now fleshapron-events.service`, removes the unit and runs `systemctl --user daemon-reload`. Another never stops it.
 
 With alerts pushed, a coordinator stops polling on a timer. A rare safety sweep (`another needs`, `another subscribe log`) replaces the hourly check: it catches a subscription that has been failing, not the events themselves.
 

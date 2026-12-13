@@ -118,6 +118,14 @@ pub fn run(inputs: &Inputs) -> Report {
     });
     checks.push(transports(&inputs.another_home, store.as_ref()));
     checks.extend(alerts(&inputs.another_home, another_core::now_ms()));
+    match crate::sources::load(&inputs.another_home) {
+        Ok(Some(_)) => checks.push(check("alert sources", Level::Ok, "sources.json loads")),
+        Ok(None) => {}
+        Err(problem) => checks.push(
+            check("alert sources", Level::Fail, problem)
+                .fix("check alerts/sources.json against docs/ALERTS.md"),
+        ),
+    }
     checks.extend(orphan_scan(store.as_ref()));
 
     Report {

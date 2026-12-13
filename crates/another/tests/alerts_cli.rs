@@ -326,6 +326,135 @@ fn a_loopback_subscriber_receives_a_signed_alert_it_can_verify() {
 }
 
 #[test]
+fn daemon_sources_sign_transitions_once_across_restarts() {
+    let fx = Fx::new();
+    let (url, received) = listener(200);
+    fx.configure(
+        &url,
+        &[
+            "lane.done",
+            "lane.blocked",
+            "lane.needs_input",
+            "review.verdict",
+        ],
+    );
+    let root = fx.shop.join("lanes");
+    let lane = root.join("example");
+    std::fs::create_dir_all(&lane).unwrap();
+    std::fs::write(
+        fx.home.join(ALERTS_DIR).join("sources.json"),
+        json!({"lane_roots":[root]}).to_string(),
+    )
+    .unwrap();
+    let start = || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let guard = runtime.enter();
+        another::alerts_cli::spawn_alerter(
+            another_core::Store::open(&fx.home).unwrap(),
+            fx.home.clone(),
+            Duration::from_millis(30),
+            tokio_util::sync::CancellationToken::new(),
+            false,
+        );
+        drop(guard);
+        runtime
+    };
+    let expect = |event: &str| {
+        let got = received.recv_timeout(Duration::from_secs(8)).unwrap();
+        let expected = format!("sha256={}", hmac_sha256_hex(SECRET.as_bytes(), &got.body));
+        assert!(got.header("x-hub-signature-256") == Some(expected.as_str()));
+        let body: Value = serde_json::from_slice(&got.body).unwrap();
+        assert_eq!(body["event"], event);
+        assert_eq!(body["lane"], "example");
+        assert_eq!(body["emitted_by"], "another:source");
+        body
+    };
+    let done = lane.join("DONE.md");
+    let status = lane.join("STATUS.md");
+    std::fs::write(&done, "NOT Done yet").unwrap();
+    std::fs::write(&status, "Status: blocked").unwrap();
+    let first = start();
+    expect("lane.blocked");
+    std::fs::write(&done, "Finished revision one").unwrap();
+    expect("lane.done");
+    std::fs::write(&done, "Finished revision one").unwrap();
+    std::fs::write(&status, "Status: needs_input").unwrap();
+    expect("lane.needs_input");
+    drop(first);
+    let _second = start();
+    std::fs::write(
+        lane.join("REVIEW.md"),
+        "Verdict: approve\nPR: org/repo#7\nHead_SHA: abcdef012345",
+    )
+    .unwrap();
+    let verdict = expect("review.verdict");
+    assert_eq!(verdict["pr"], "org/repo#7");
+    assert_eq!(verdict["head_sha"], "abcdef012345");
+    assert_eq!(verdict["status"], "approve");
+    std::fs::write(&done, "Finished revision two").unwrap();
+    expect("lane.done");
+    assert!(received.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+#[test]
+fn github_observations_survive_an_interrupted_checkpoint() {
+    use another_core::alerts::{ExternalFact, Observation};
+    let fx = Fx::new();
+    let (url, received) = listener(200);
+    fx.configure(&url, &["pr.ci_changed", "pr.mergeable"]);
+    fx.ok(&["subscribe", "flush"]);
+    let store = another_core::Store::open(&fx.home).unwrap();
+    let samples =
+        [("pr.ci_changed", "success"), ("pr.mergeable", "merged")].map(|(event, status)| {
+            Observation {
+                key: format!("org/repo#7:{event}"),
+                revision: format!("abcdef0123:{status}"),
+                event,
+                fact: ExternalFact {
+                    status: Some(status.into()),
+                    pr: Some("org/repo#7".into()),
+                    head_sha: Some("abcdef0123".into()),
+                    ..Default::default()
+                },
+            }
+        });
+    let record = || {
+        AlertStore::open(&fx.home)
+            .unwrap()
+            .observe(&store, samples.to_vec())
+            .unwrap()
+    };
+    record();
+    // Simulate losing the alerts transaction after the signed event log committed.
+    rusqlite::Connection::open(fx.home.join(ALERTS_DIR).join(ALERTS_DB))
+        .unwrap()
+        .execute(
+            "DELETE FROM meta WHERE key LIKE 'sample:%' OR key='observed_through'",
+            [],
+        )
+        .unwrap();
+    record();
+    let report: Value = serde_json::from_str(&fx.ok(&["--json", "subscribe", "flush"])).unwrap();
+    assert_eq!(report["delivered"], 2);
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        let got = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        let expected = format!("sha256={}", hmac_sha256_hex(SECRET.as_bytes(), &got.body));
+        assert!(got.header("x-hub-signature-256") == Some(expected.as_str()));
+        let body: Value = serde_json::from_slice(&got.body).unwrap();
+        assert_eq!(body["head_sha"], "abcdef0123");
+        assert_eq!(body["pr"], "org/repo#7");
+        events.push(body["event"].as_str().unwrap().to_owned());
+    }
+    events.sort();
+    assert_eq!(events, ["pr.ci_changed", "pr.mergeable"]);
+}
+
+#[test]
 fn subscribe_test_sends_one_signed_test_alert() {
     let fx = Fx::new();
     let (url, received) = listener(204);
@@ -509,11 +638,30 @@ fn a_home_without_alerting_has_no_doctor_rows() {
         .iter()
         .filter_map(|c| c["name"].as_str())
         .collect();
-    for row in ["alerts", "alert secrets", "alert outbox"] {
+    for row in ["alerts", "alert secrets", "alert outbox", "alert sources"] {
         assert!(!names.contains(&row), "{row} in {names:?}");
     }
     // Nothing was created in the home either.
     assert!(!fx.home.join(ALERTS_DIR).exists());
+}
+
+#[test]
+fn doctor_flags_invalid_sources_even_without_subscriptions() {
+    let fx = Fx::new();
+    let dir = fx.home.join(ALERTS_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("sources.json"),
+        r#"{"repositories":["--bad/repo"]}"#,
+    )
+    .unwrap();
+    let doctor = fx.cmd(false, &["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert!(report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["name"] == "alert sources" && row["status"] == "fail"));
 }
 
 fn refs(v: &[String]) -> Vec<&str> {

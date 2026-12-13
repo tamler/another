@@ -174,6 +174,9 @@ webhook uses that actor's own threshold, the same one `another needs` uses (15
 minutes unless the actor set one). Hung declared work is delivered as `agent.hung`.
 Local agents can subscribe through joined stdio MCP and receive inbox messages,
 hook lines, Herdr wakes, desktop notifications for sessions outside a pane, or MCP alerts. See [alert configuration](docs/ALERTS.md).
+The local daemon can also read lane receipts, review verdicts and GitHub pull
+request checks and merges. Both [alert sources](docs/ALERTS.md#built-in-sources)
+are off until the owner lists roots or repositories in `alerts/sources.json`.
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 An [opt-in coordination scenario harness](docs/COORDINATION-EVALS.md) (Q43, M10)

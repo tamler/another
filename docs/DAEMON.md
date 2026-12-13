@@ -153,6 +153,14 @@ The sweep and the wake pass run only on a loopback server without `--auth`, so a
 
 ## Delivering alerts (public beta)
 
+The local dispatcher also reads [optional sources](ALERTS.md#built-in-sources) from
+`alerts/sources.json` in the home. Both lists default to empty. It samples lane
+receipts on each pass and checks GitHub separately through the daemon user's
+`gh` login. The daemon needs `gh` on its PATH only for configured repositories.
+`--no-alerts` disables observation and delivery. A manual `subscribe flush`
+delivers recorded events without polling either source. Check the configuration
+with `another doctor`.
+
 When the home has alert subscriptions ([ALERTS.md](ALERTS.md)), the daemon delivers them. Every 2 seconds it reads the event log after the point it last reached, matches new events and session attention changes against `alerts/subscriptions.json`, writes matches to the outbox in `alerts/alerts.db`, and sends what is due as signed webhooks. A home with no subscriptions costs one read of the log per pass and sends nothing.
 
 Delivery runs on the blocking pool beside the sweep and the wake pass and never inside a command, so a slow or failing subscriber cannot hold up a command, the sweep or a wake. Each POST has a 10-second deadline and redirects are refused. Retries back off from 5 seconds to at most 5 minutes; after 8 attempts the delivery is recorded as `alert.delivery_failed`. At most 30 deliveries per subscription and 120 in all go out per minute; the rest wait. The outbox survives a restart, and the daemon picks up where it stopped.
