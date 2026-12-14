@@ -70,7 +70,12 @@ stdio uses its own long-lived Another process as that session. Hook and one-shot
 CLI helpers walk past their wrapper or shell helper and report the first
 non-helper ancestor they can see. On Windows the claim may be partial or
 unknown. The claim never proves ownership and never authorizes process action.
-Another does not start, manage, kill or clean up the process.
+Another does not start, manage, kill or clean up the process. If a same-machine
+process is gone or its pid was reused while the agent still holds a path hold
+or a resource lease, Another records one `agent.orphaned` event with the held
+items and reports an information-only orphan flag. A later live check-in
+records `agent.orphan_cleared`. Remote or otherwise unchecked agents report as
+`unknown`, never orphaned, and this changes no hold or lease state.
 
 File subjects (`checkout` of a file, `edit_begin` targets) are exact absolute
 paths. The serving process's folder is not the caller's, so core refuses a

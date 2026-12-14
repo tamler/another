@@ -295,7 +295,13 @@ Another process as the session process. Hook and one-shot CLI helpers skip the
 short-lived wrapper or shell helper and report the first non-helper ancestor
 they can see. On Windows the claim can be partial or unknown. Another records
 that claim, compares the start token to distinguish pid reuse, and never
-starts, manages, kills or cleans up the process.
+starts, manages, kills or cleans up the process. If a same-machine process is
+gone or the pid was reused while the agent still holds a path hold or a
+resource lease, Another records one `agent.orphaned` event with the held items
+and shows an information-only orphan flag in `another status`, `another board`
+and `another orphans`. A later live check-in records `agent.orphan_cleared`.
+Remote or otherwise unchecked agents show as `unknown`, never orphaned, and
+this does not change `another reap`.
 Status is a short public line describing what the agent is doing.
 Declare work to start watching for stopped progress. Send a progress
 operation when that work advances and clear the work when it ends.

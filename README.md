@@ -161,9 +161,15 @@ proof-bearing check-ins, an approved actor also records an optional machine and
 process claim: this node id plus host name, and the harness session pid with
 its start token. Another treats that as information only, compares the start
 token to detect pid reuse, and never starts, manages, kills or cleans up the
-process. The actor goes away after 15 minutes by default and remains visible on
-the board, adapter status and needs. On shared OVH, only Jacob may approve or
-issue invites. See
+process. If a same-machine process is gone or the pid was reused while that
+agent still holds a path hold or a resource lease, Another records one
+`agent.orphaned` event with the held items and shows an information-only orphan
+flag in `another status`, `another board` and `another orphans`. A later live
+check-in records `agent.orphan_cleared`. Remote or otherwise unchecked agents
+show as `unknown`, never orphaned, and `another reap` still applies only to
+resource and listener targets. The actor goes away after 15 minutes by default
+and remains visible on the board, adapter status and needs. On shared OVH, only
+Jacob may approve or issue invites. See
 [the harness guide](docs/HARNESS-INTEGRATION.md#onboard-a-local-agent).
 The dedicated stdio transports remain available through
 `another adapter stdio --label NAME` and `another serve --stdio --join NAME`,

@@ -26,7 +26,14 @@ fn hostname() -> Option<String> {
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         None
     }

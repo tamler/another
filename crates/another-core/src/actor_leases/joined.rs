@@ -163,6 +163,7 @@ impl Store {
             touch(tx, &actor)?;
             if let Some(claim) = presence {
                 super::report_presence_tx(tx, &actor, claim, "heartbeat")?;
+                crate::agent_orphans::clear_if_returned_tx(tx, &actor.actor_id)?;
             }
             Ok(())
         })
@@ -208,6 +209,7 @@ impl Store {
             touch(tx, &actor)?;
             if let Some(claim) = presence {
                 super::report_presence_tx(tx, &actor, claim, "joined_mutation")?;
+                crate::agent_orphans::clear_if_returned_tx(tx, &actor.actor_id)?;
             }
             if let Some((id, hash)) = &receipt {
                 if replay::<()>(tx, &actor, id, hash)?.is_some() {
