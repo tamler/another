@@ -5,9 +5,9 @@ Agents and outside bots can subscribe to Another's events. Outside subscribers r
 Alerting is on main for the upcoming v0.1.0 **public beta**. The event names, webhook body and signature are intended to stay stable. See the [beta limits](#beta-limits), [decision log](DECISIONS.md) and [release scope](V0.1.0-SCOPE.md).
 
 ```bash
-# The owner, at a terminal: tell a bot when any lane finishes or a PR's CI changes.
+# Tell a bot when a lane finishes, needs attention or a queue item completes.
 another subscribe add --owner --label lanes \
-  --event lane.done,lane.blocked,pr.ci_changed,agent.blocked \
+  --event lane.done,lane.blocked,queue.done --status queue.done=completed \
   --scope all \
   --webhook https://bot.example.net/another \
   --secret-file ~/.config/another/bot-webhook.secret
@@ -183,6 +183,7 @@ A subscription has an id, a label, a subscriber (who the alerts are for), event 
       "created_by": "owner",
       "created_at": "2026-12-04T09:00:00.000Z",
       "events": ["lane.done", "pr.ci_changed"],
+      "statuses": {"lane.done": ["completed"]},
       "scopes": ["all"],
       "channels": [
         {"kind": "webhook", "url": "https://bot.example.net/another", "secret_file": "/home/me/.config/another/bot-webhook.secret"}
@@ -195,9 +196,27 @@ A subscription has an id, a label, a subscriber (who the alerts are for), event 
 
 A hand-written entry needs `id`, `label`, `subscriber`, `events`, `scopes` and `channels`. An entry without `created_by` is shown as `config`. A file that does not parse, or a file that is missing while deliveries wait, stops all queueing and delivery until it is fixed or put back (waiting deliveries stay queued and are not failed; removing a subscription with `another subscribe remove` rewrites the file, and only then are its waiting deliveries failed as removed); `another doctor` fails its `alerts` row and says which file.
 
+`statuses` is optional. It maps an event type in `events` to one or more allowed status strings. Events without an entry keep their existing behavior. For a filtered event, an absent or unknown status does not match. A filter for an event the subscription does not name, or a status invalid for that event, makes the subscription invalid. Older subscription files without `statuses` continue to load unchanged. Add filters with repeated `--status EVENT=STATUS` arguments.
+
+For a quiet stream of decisions, completed jobs and failures, configure filters like this:
+
+```bash
+another subscribe add --owner --label decisions \
+  --event queue.done,agent.stale,agent.hung,agent.blocked,agent.needs_owner \
+  --event lane.done,lane.blocked,lane.needs_input,review.verdict,process.runaway,host.pressure \
+  --status queue.done=completed \
+  --status agent.stale=raised --status agent.hung=raised \
+  --status process.runaway=raised --status host.pressure=raised \
+  --scope all --webhook https://bot.example.net/another \
+  --secret-file ~/.config/another/bot-webhook.secret
+```
+
+This skips queue rejections, detector recoveries, session ends and raw PR updates. All owner attention reasons and review verdicts still arrive. To narrow an emitted event, use the producer's exact status strings (1 to 32 lowercase letters, digits, underscores or hyphens). Repeat the option for alternatives such as `--status review.verdict=approve --status review.verdict=request_changes`. A lane receipt is the emitter's report. Decision requests and verified job outcomes are planned for later work.
+
 | Command | What it does |
 |---|---|
 | `another subscribe add --owner --label L --event T[,T] --scope S[,S] --webhook URL --secret-file PATH` | Add a signed webhook subscription |
+| `--status EVENT=VALUE` (repeatable on `subscribe add`) | Allow only matching statuses for a subscribed event; a filtered event without a recognized status is skipped |
 | `another subscribe add --owner --label L --event T[,T] --scope S[,S] --subscriber NAME --channel inbox,hook,wake,mcp` | Select one or more native channels for a local agent. A subscription can also include a webhook |
 | `another subscribe list` / `show L` | Subscriptions, with delivered, waiting and failed counts. A URL is shown as scheme, host and port only |
 | `another subscribe pause L --owner` / `resume L --owner` | Stop and restart queueing alerts for it |
@@ -234,6 +253,8 @@ Put `{"kind":"inbox"}`, `{"kind":"hook"}`, `{"kind":"wake"}` or `{"kind":"mcp"}`
 | `mcp` | Alert JSON through `another_alerts` on the subscribed actor's local stdio connection |
 
 Join with `another serve --stdio --join NAME`, or use the join tool on a joinable local stdio connection. Call `another_subscribe` with `label`, `events`, optional `scopes` and optional `channels`. For example, `{"label":"queue","events":["queue.admitted"],"scopes":["queue:M12"]}` selects MCP delivery. Omitted scopes select the calling actor. Omitted channels select `mcp`. Loopback HTTP, remote MCP and unjoined connections have no subscription authority.
+
+The CLI and hand-written `subscriptions.json` support per-event status filters. MCP subscription arguments remain unchanged. MCP-created subscriptions receive events under their existing event and scope rules.
 
 Hook and MCP alerts wait in the outbox for up to seven days and are consumed in batches of up to 20. The read is recorded before returning the batch, so a repeated read cannot show it again. If the caller disconnects while receiving the result, use the delivery log to check what happened. The local channels use the existing private home and actor authentication. Webhook requests continue to carry their HMAC signature.
 
@@ -347,6 +368,8 @@ With alerts pushed, a coordinator stops polling on a timer. A rare safety sweep 
 - `another doctor` adds three rows when alerting is in use: `alerts` (the subscription file loads; subscriptions failing now), `alert secrets` (each webhook URL and secret file is usable) and `alert outbox` (deliveries stalled for 15 minutes or more, or a backlog of 100 or more).
 - `another needs` lists a subscription that has had no delivery for an hour while failing, under "Another", with the commands to look at it.
 - `alert.subscribed`, `alert.subscription_changed` and `alert.delivery_failed` are in `another events`.
+
+To migrate an existing subscription, add `statuses` to its entry in `alerts/subscriptions.json`. Keep the id, events and scopes. Check `another subscribe show LABEL` and compare `another subscribe log` with a matching event and an excluded event. A manual test checks delivery only. Filters apply before queueing and leave waiting deliveries alone. To roll back, remove the relevant key or the whole `statuses` field before running an older binary.
 
 ## Beta limits
 

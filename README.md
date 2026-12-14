@@ -173,7 +173,11 @@ is on main for the public beta, with process and host detectors on Linux, macOS 
 webhook uses that actor's own threshold, the same one `another needs` uses (15
 minutes unless the actor set one). Hung declared work is delivered as `agent.hung`.
 Local agents can subscribe through joined stdio MCP and receive inbox messages,
-hook lines, Herdr wakes, desktop notifications for sessions outside a pane, or MCP alerts. See [alert configuration](docs/ALERTS.md).
+hook lines, Herdr wakes, desktop notifications for sessions outside a pane, or MCP alerts.
+Subscriptions can filter each event by status to focus on decisions, completed work and failures.
+If a hand-edited filter is invalid, `another doctor` identifies the subscription and
+pending deliveries wait until the file is fixed. Decision requests and verified job
+outcomes are planned follow-up work. See [alert configuration](docs/ALERTS.md).
 See the [candidate field trials](docs/HARNESS-INTEGRATION.md#candidate-field-trials) and [v0.1.0 scope](docs/V0.1.0-SCOPE.md).
 
 An [opt-in coordination scenario harness](docs/COORDINATION-EVALS.md) (Q43, M10)
@@ -405,7 +409,7 @@ Logs go to stderr: `info` and above for `another serve`, `warn` and above for ev
 | Remote peers | `another serve --auth`, `another remote up`, `another token create\|list\|revoke`, `another oauth approve\|deny\|list\|revoke`, `another audit` |
 | Federation | `another pair invite\|join\|revoke\|readmit\|release-name`, `another peers`, `another sync [--watch]`, `another sync ack <event-id> --owner` (acknowledge an event that was skipped as too large to send; [docs/FEDERATION.md](docs/FEDERATION.md#an-event-that-is-too-large-to-send)), `another serve --federation` |
 | Wake and transports | `another wake [--agent X\|--all] [--dry-run]`, `another wake set\|clear\|list\|prune`, `another transport status [--attention]` ([docs/WAKE.md](docs/WAKE.md)) |
-| Alerts (public beta) | `another subscribe add --owner --label L --event T --scope S --webhook URL --secret-file PATH`, `another subscribe list\|show\|pause\|resume\|remove\|test\|log\|flush\|types`, `another event emit TYPE` (key in `$ANOTHER_EMIT_KEY`), `another event emitter add\|list\|remove`, `another serve --no-alerts` ([docs/ALERTS.md](docs/ALERTS.md)) |
+| Alerts (public beta) | `another subscribe add --owner --label L --event T --status T=VALUE --scope S --webhook URL --secret-file PATH`, `another subscribe list\|show\|pause\|resume\|remove\|test\|log\|flush\|types`, `another event emit TYPE` (key in `$ANOTHER_EMIT_KEY`), `another event emitter add\|list\|remove`, `another serve --no-alerts` ([docs/ALERTS.md](docs/ALERTS.md)) |
 | Dashboard | `another dashboard` (loopback UI), or `GET /ui` on a loopback `another serve` |
 | External commands | `another <name> [args]` runs `another-<name>` from `PATH` when `<name>` is not built in, like git ([docs/PLUGINS.md](docs/PLUGINS.md)) |
 

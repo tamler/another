@@ -829,12 +829,19 @@ umask 077
 openssl rand -hex 32 > ~/.config/another/coordinator-webhook.secret
 
 another subscribe add --owner --label coordinator --subscriber coordinator \
-  --event agent.done,agent.blocked,agent.needs_owner,queue.done,lane.done,pr.ci_changed \
+  --event agent.blocked,agent.needs_owner,queue.done,lane.done,lane.blocked \
+  --event agent.stale,agent.hung,lane.needs_input,review.verdict,process.runaway,host.pressure \
+  --status queue.done=completed --status agent.stale=raised --status agent.hung=raised \
+  --status process.runaway=raised --status host.pressure=raised \
   --scope all \
   --webhook https://coordinator.example.net/hooks/another \
   --secret-file ~/.config/another/coordinator-webhook.secret
 another subscribe test coordinator
 ```
+
+Repeated `--status EVENT=VALUE` options restrict one event to the listed values. This example skips rejected queue items and detector recoveries. Existing subscriptions without filters continue to receive all matching statuses. Decision requests and verified job outcomes are planned for follow-up work.
+
+For an existing subscription, add a [`statuses` object](ALERTS.md#subscriptions) keyed by event type. Check `another subscribe show coordinator` and `another subscribe log` after a real event. The test alert bypasses filters. Remove `statuses` to restore the previous behavior.
 
 The endpoint gets the same secret by its own means (a secret store, a file copied over ssh). Never paste it into a chat, a flag or a log.
 
