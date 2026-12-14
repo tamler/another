@@ -1769,6 +1769,15 @@ UPDATE resources
    AND NOT EXISTS (SELECT 1 FROM resource_leases l
                    WHERE l.resource_id = resources.resource_id AND l.released_at IS NULL);
 "#,
+    // v21: optional machine and process claims for approved joined actors. `presence_started`
+    // stores the platform's own process-start token and is compared only for equality, so a
+    // reused pid is a different subject.
+    r#"
+ALTER TABLE agents ADD COLUMN presence_host TEXT;
+ALTER TABLE agents ADD COLUMN presence_pid INTEGER;
+ALTER TABLE agents ADD COLUMN presence_started INTEGER;
+ALTER TABLE agents ADD COLUMN last_presence_at INTEGER;
+"#,
 ];
 
 /// Switch to WAL. While several connections convert a new database at once, SQLite answers
@@ -2172,6 +2181,8 @@ const CATALOGS: &[&str] = &[
     "9f839203f0aabbb8ee9623ebfe95624d0de61efc587fc0cd51ad171548e82292",
     // v20 adds resources.pid_unverified and stamps lapsed_at on resources v15 left without one.
     "faf9eead05a35a0046822a873f1dd1768882f1b96a887a5f584647a4d532a5ea",
+    // v21 adds agent presence columns.
+    "c234a353d6b7c80ffbe223b81dda47af9b711e49f75c4cfd53a59607b2494b42",
 ];
 
 /// The digest this build holds for schema `version`.
@@ -2636,6 +2647,10 @@ mod upgrade_tests {
              DROP TABLE fed_request_nonces;
              ALTER TABLE project_repos DROP COLUMN checkout;
              ALTER TABLE resources DROP COLUMN pid_unverified;
+             ALTER TABLE agents DROP COLUMN presence_host;
+             ALTER TABLE agents DROP COLUMN presence_pid;
+             ALTER TABLE agents DROP COLUMN presence_started;
+             ALTER TABLE agents DROP COLUMN last_presence_at;
              DROP TABLE transport_sessions;
              DROP TABLE queue_history;
              DROP TABLE queue_items;

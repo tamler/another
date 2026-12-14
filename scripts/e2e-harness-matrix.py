@@ -272,6 +272,7 @@ class Cell:
         self.env = None
         self.recipient = None
         self.sender = None  # (address, credential path), set by join_sender
+        self.join_grants = {}
         self.herdr_task = None
         self.read_screen = None
 
@@ -294,6 +295,8 @@ class Cell:
         if p.returncode != 0:
             raise RuntimeError(f"git init failed: {p.stderr.strip()}")
         self.another("init")
+        self.join_grants[self.h] = self.issue_join_grant(self.h)
+        self.env["ANOTHER_JOIN_GRANT_FILE"] = str(self.join_grants[self.h])
         self.install_hooks()
         if self.h == "claude":
             update_claude_trust(self.harness_home / ".claude.json", self.proj)
@@ -322,6 +325,30 @@ class Cell:
         if check and p.returncode != 0:
             raise RuntimeError(f"another {' '.join(a)} failed: {(p.stderr or p.stdout).strip()}")
         return p
+
+    def issue_join_grant(self, name):
+        """Act as the owner only in this cell's fresh scratch home."""
+        with defer_interrupts():
+            keyboard, terminal = pty.openpty()
+            try:
+                os.write(keyboard, (name + "\n").encode())
+                with subprocess.Popen(
+                    [bin("another"), "join", "grant", name, "--owner"],
+                    cwd=self.proj, env=self.env, stdin=terminal, stderr=terminal,
+                    stdout=subprocess.PIPE, text=True,
+                ) as child:
+                    try:
+                        output, _ = child.communicate(timeout=CLI_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        child.terminate()
+                        raise RuntimeError("join grant command timed out") from None
+            finally:
+                _close(terminal)
+                _close(keyboard)
+        path = Path(output.strip())
+        if child.returncode or not path.is_file() or self.ahome not in path.resolve().parents:
+            raise RuntimeError("owner did not issue a private grant in the scratch home")
+        return path
 
     def install_hooks(self):
         self.another("hook", "install", "--client", self.h)
@@ -450,11 +477,12 @@ class Cell:
         # Grok's --trust persists a grant. GROK_FOLDER_TRUST=0 is scoped to this
         # process and exposes project hooks to the scratch checkout without a grant.
         trust = "export GROK_FOLDER_TRUST=0\n" if self.h == "grok" else ""
+        grant = f"ANOTHER_JOIN_GRANT_FILE={shlex.quote(str(self.join_grants[self.h]))}\n"
         script = (f"#!/bin/sh\nunset {static}\n"
                   f"for v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do\n"
                   f"  case $v in {pats}) unset \"$v\";; esac\ndone\n"
                   f"HOME={shlex.quote(str(self.harness_home))}; ANOTHER_HOME={shlex.quote(str(self.ahome))}\n"
-                  f"export HOME ANOTHER_HOME\n{trust}"
+                  f"{grant}export HOME ANOTHER_HOME ANOTHER_JOIN_GRANT_FILE\n{trust}"
                   'case "${TERM:-}" in ""|dumb) export TERM=xterm-256color;; esac\n'
                   f": > {shlex.quote(str(self.root / 'shim-ran'))}\n"
                   f"exec {shlex.quote(real)} \"$@\"\n")
@@ -582,6 +610,8 @@ class Cell:
 
     def join_sender(self):
         """The sender is a joined actor; only its credential may send."""
+        grant = self.issue_join_grant("matrix-sender")
+        self.env["ANOTHER_JOIN_GRANT_FILE"] = str(grant)
         out = json.loads(self.another("--json", "join", "--name", "matrix-sender").stdout)
         self.sender = (out["actor"]["name"], out["credential_path"])
 

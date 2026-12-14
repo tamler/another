@@ -49,8 +49,26 @@ function fakeAnother(source) {
   return `#!/bin/sh\nexec "${process.execPath}" -e '${source.replaceAll("'", "'\\''")}' -- "$@"\n`;
 }
 
+const fakeGrantConsumer = `
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const crypto = require('node:crypto');
+  const args = process.argv.slice(1);
+  const label = args[args.indexOf('--label') + 1];
+  const ticketPath = process.env.ANOTHER_JOIN_GRANT_FILE;
+  if (!ticketPath || !label || !fs.existsSync(ticketPath)) process.exit(1);
+  const ticket = JSON.parse(fs.readFileSync(ticketPath));
+  const recordPath = path.join(process.env.ANOTHER_HOME, 'join-grants', ticket.id);
+  if (!/^[a-f0-9]{32}$/.test(ticket.id) || !fs.existsSync(recordPath)) process.exit(1);
+  const record = JSON.parse(fs.readFileSync(recordPath));
+  const digest = crypto.createHash('sha256').update(ticket.secret).digest('hex');
+  if (record.name !== label || record.expires_at <= Date.now() || record.digest !== digest) process.exit(1);
+  fs.unlinkSync(recordPath);
+  fs.unlinkSync(ticketPath);
+`;
+
 const refusingAnother = fakeAnother(`
-  const label = process.argv[process.argv.indexOf('--label') + 1];
+  ${fakeGrantConsumer}
   console.log(JSON.stringify({ protocol: 'another.adapter-stdio/1', actor: { id: label, name: label + '@x' } }));
   require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
     const request = JSON.parse(line);
@@ -62,10 +80,11 @@ const refusingAnother = fakeAnother(`
 `);
 
 // Answers nothing and ignores the end of its input, like a hung process.
-const silentAnother = fakeAnother('process.stdin.resume(); setInterval(() => {}, 1000);');
+const silentAnother = fakeAnother(`${fakeGrantConsumer} process.stdin.resume(); setInterval(() => {}, 1000);`);
 
 // Also ignores SIGTERM; it leaves by itself after 10 seconds so the test cleans up.
 const stubbornAnother = fakeAnother(`
+  ${fakeGrantConsumer}
   process.on('SIGTERM', () => {});
   process.stdin.resume();
   setTimeout(() => process.exit(0), 10_000);

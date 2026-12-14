@@ -24,6 +24,7 @@ impl Fixture {
         let home = dir.path().join("state");
         let store = Store::open_with_clock(&home, clock).unwrap();
         let env = HookEnv {
+            join_grant_file: None,
             home: dir.path().join("user"),
             another_home: home,
             exe: std::env::current_exe().unwrap(),
@@ -35,9 +36,25 @@ impl Fixture {
         if payload["cwd"].is_null() {
             payload["cwd"] = json!(self.dir.path());
         }
+        let mut env = self.env.clone();
+        let child = payload
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("subagentId").and_then(Value::as_str))
+            .or_else(|| payload.get("subagent_id").and_then(Value::as_str));
+        let label = child
+            .map(|child| {
+                format!(
+                    "child-{}",
+                    &another_core::crypto::sha256_hex(child.as_bytes())[..12]
+                )
+            })
+            .unwrap_or_else(|| client.as_str().to_owned());
+        env.join_grant_file =
+            Some(another::join_grants::issue(&env.another_home, &label, 600).unwrap());
         hooks::run(
             &self.store,
-            &self.env,
+            &env,
             event,
             client,
             HookInput::parse(&payload.to_string()),
@@ -54,7 +71,14 @@ impl Fixture {
             json!({"conversationId":"agy-session", "cwd":self.dir.path(), "hookEventName":native}),
             extra,
         );
-        let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_another"));
+        if event == "session-start" {
+            cmd.env(
+                "ANOTHER_JOIN_GRANT_FILE",
+                another::join_grants::issue(&self.env.another_home, "agy", 600).unwrap(),
+            );
+        }
+        let mut child = cmd
             .args(["hook", "run", event, "--client", "agy"])
             .env("HOME", &self.env.home)
             .env("ANOTHER_HOME", &self.env.another_home)

@@ -7,6 +7,34 @@ integrations and optional MCP are adapters over it.
 
 ## Private enrollment and protocol
 
+Every actor needs explicit owner approval before it can act. A one-use invite
+may be issued in advance. Without an invite, a join or new `register`
+creates a pending request without creating an actor or granting access.
+The owner lists invites, pending requests and actors with
+`another join grants`. Approve a request ID or actor ID with
+`another join approve ID --owner`, typing the ID at a terminal. Actor
+approval lasts until revoked. CLI and stdio clients retry enrollment with
+the returned receipt path in `ANOTHER_JOIN_GRANT_FILE`. Native hooks retry
+on the next event. Custom adapters must repeat `register` with the same
+participant, native key and label.
+
+Issue an invite with `another join grant NAME --owner` and type `NAME` to
+confirm. It is bound to that exact label, expires after 600 seconds and is
+consumed once. The private verifier stores only a SHA-256 hash; the separate
+handoff file contains the secret and the command prints its path. Pass it to
+`another join --name NAME --grant-file PATH`, or set
+`ANOTHER_JOIN_GRANT_FILE` for local MCP `another_join`,
+`another serve --stdio --join NAME`, `another adapter stdio --label NAME`,
+native hooks or custom adapters. `another join revoke ID --owner` revokes an
+actor approval, invite or pending request. Every actor, including those
+present before upgrade, needs approval after upgrade. Messages and history
+are preserved.
+
+On shared OVH, only Jacob may issue invites or approve actors and requests.
+An agent or bot cannot approve itself or another agent. Typed confirmation
+does not isolate processes sharing the same OS account. Unauthenticated
+loopback HTTP has no actor authority and refuses actor mutations by name.
+
 `another adapter enroll` creates a local integration grant in a private
 directory and prints only its location and participant id. The integration
 backend retains the grant; never put it or actor proof in model context,
@@ -32,6 +60,22 @@ serialization error. If saving the final receipt fails, the reservation can
 remain pending. These outcomes can occur even when no business change occurred.
 Retry an uncertain call with its original request id. On `INTERRUPTED`, inspect
 the message or queue item before deciding whether a new operation is needed.
+
+A join or proof-bearing call may also carry an optional presence claim:
+host name, pid and the process start token. Another records the local node id
+from the home that accepted the call, stores the host and process as a claim,
+and compares pid plus start token to distinguish pid reuse. The process that
+counts is the harness session process, not a short-lived hook helper. Joined
+stdio uses its own long-lived Another process as that session. Hook and one-shot
+CLI helpers walk past their wrapper or shell helper and report the first
+non-helper ancestor they can see. On Windows the claim may be partial or
+unknown. The claim never proves ownership and never authorizes process action.
+Another does not start, manage, kill or clean up the process. If a same-machine
+process is gone or its pid was reused while the agent still holds a path hold
+or a resource lease, Another records one `agent.orphaned` event with the held
+items and reports an information-only orphan flag. A later live check-in
+records `agent.orphan_cleared`. Remote or otherwise unchecked agents report as
+`unknown`, never orphaned, and this changes no hold or lease state.
 
 File subjects (`checkout` of a file, `edit_begin` targets) are exact absolute
 paths. The serving process's folder is not the caller's, so core refuses a

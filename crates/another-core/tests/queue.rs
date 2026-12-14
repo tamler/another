@@ -1988,6 +1988,10 @@ fn migration_adds_only_queue_tables() {
          DROP TABLE fed_request_nonces;
          DROP TABLE transport_sessions;
          ALTER TABLE resources DROP COLUMN pid_unverified;
+         ALTER TABLE agents DROP COLUMN presence_host;
+         ALTER TABLE agents DROP COLUMN presence_pid;
+         ALTER TABLE agents DROP COLUMN presence_started;
+         ALTER TABLE agents DROP COLUMN last_presence_at;
          ALTER TABLE project_repos DROP COLUMN checkout;",
     )
     .unwrap();

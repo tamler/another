@@ -16,6 +16,7 @@ pub struct Status {
     pub db_path: String,
     pub projects: Vec<Project>,
     pub agents: Vec<Agent>,
+    pub agent_orphan_flags: Vec<another_core::AgentOrphanFlag>,
     pub actors: Vec<another_core::ActorView>,
     pub leases: Vec<another_core::RightLease>,
     pub operations: Vec<another_core::OperationView>,
@@ -61,6 +62,8 @@ impl Status {
         }
         self.actors.retain(|a| actors.contains(&a.actor_id));
         self.agents.retain(|a| actors.contains(&a.agent_id));
+        self.agent_orphan_flags
+            .retain(|flag| actors.contains(&flag.agent_id));
         self.leases.retain(|l| {
             files.contains(&l.lease_id)
                 || (l.subject_kind != another_core::SubjectKind::File
@@ -87,6 +90,35 @@ pub fn status(s: &Status) -> String {
     if !s.agents.is_empty() {
         out.push('\n');
         out.push_str(&agents(&s.agents));
+    }
+    if !s.agent_orphan_flags.is_empty() {
+        let _ = writeln!(out, "\nAgent orphan flags (information only)");
+        for flag in &s.agent_orphan_flags {
+            let host = flag.host.as_deref().unwrap_or("unknown host");
+            let pid = flag
+                .pid
+                .map_or_else(|| "unknown pid".into(), |pid| pid.to_string());
+            let started = flag.started.as_deref().unwrap_or("unknown start");
+            let reported = flag.last_presence_at.as_deref().unwrap_or("never");
+            let held = flag
+                .held_items
+                .iter()
+                .map(|item| item.summary.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "  {}  {} ({}) host {} pid {} start {} reported {}: {}",
+                flag.agent,
+                flag.state.as_str(),
+                flag.reason,
+                host,
+                pid,
+                started,
+                reported,
+                held
+            );
+        }
     }
     for actor in &s.actors {
         let state = if actor.closed_at.is_some() {
@@ -147,13 +179,32 @@ pub fn agents(agents: &[Agent]) -> String {
     agents
         .iter()
         .map(|a| {
-            format!(
-                "{:<24} {:<9} {:<8} last seen {}\n",
+            let mut line = format!(
+                "{:<24} {:<9} {:<8} last seen {}",
                 a.address,
                 a.program,
                 a.status,
                 a.last_seen_at.as_deref().unwrap_or("never")
-            )
+            );
+            if let Some(pid) = a.presence_pid {
+                let host = a.presence_host.as_deref().unwrap_or("unknown host");
+                let started = a.presence_started.as_deref().unwrap_or("unknown start");
+                let reported = a.last_presence_at.as_deref().unwrap_or("never");
+                let _ = write!(
+                    line,
+                    ", presence node {} host {} pid {} start {} reported {}",
+                    a.node_id, host, pid, started, reported
+                );
+            } else if let Some(host) = &a.presence_host {
+                let reported = a.last_presence_at.as_deref().unwrap_or("never");
+                let _ = write!(
+                    line,
+                    ", presence node {} host {} process unknown reported {}",
+                    a.node_id, host, reported
+                );
+            }
+            line.push('\n');
+            line
         })
         .collect()
 }
@@ -539,7 +590,7 @@ pub fn lease_outcome(o: &LeaseOutcome) -> String {
 pub fn orphans(r: &crate::reap::OrphanReport) -> String {
     let mut out = String::new();
     if r.orphans.is_empty() {
-        out.push_str("no orphans found\n");
+        out.push_str("no resource orphans found\n");
     }
     for o in &r.orphans {
         let liveness = o
@@ -559,6 +610,25 @@ pub fn orphans(r: &crate::reap::OrphanReport) -> String {
             liveness,
             o.command.as_deref().unwrap_or("")
         );
+    }
+    if !r.agent_orphan_flags.is_empty() {
+        let _ = writeln!(out, "\nAgent orphan flags (information only)");
+        for flag in &r.agent_orphan_flags {
+            let held = flag
+                .held_items
+                .iter()
+                .map(|item| item.summary.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "{:<24} {:<9} {:<14} {}",
+                flag.agent,
+                flag.state.as_str(),
+                format!("({})", flag.reason),
+                held
+            );
+        }
     }
     if let Some(scan) = &r.scan {
         if let Some(e) = &scan.error {
@@ -1020,6 +1090,35 @@ pub fn board(b: &another_core::Board) -> String {
         }
         if a.holds > 0 {
             bits.push(format!("{} hold(s)", a.holds));
+        }
+        if let Some(pid) = a.presence_pid {
+            let host = a.presence_host.as_deref().unwrap_or("unknown host");
+            let started = a.presence_started.as_deref().unwrap_or("unknown start");
+            let reported = a
+                .last_presence_at
+                .as_deref()
+                .map(|at| ago(at, now))
+                .unwrap_or_else(|| "unknown time".to_string());
+            bits.push(format!(
+                "presence host {host}, pid {pid}, start {started}, reported {reported}"
+            ));
+        } else if let Some(host) = &a.presence_host {
+            let reported = a
+                .last_presence_at
+                .as_deref()
+                .map(|at| ago(at, now))
+                .unwrap_or_else(|| "unknown time".to_string());
+            bits.push(format!(
+                "presence host {host}, process unknown, reported {reported}"
+            ));
+        }
+        if let Some(flag) = a.orphan_flag {
+            let reason = a
+                .orphan_reason
+                .as_deref()
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
+            bits.push(format!("agent orphan flag {}{reason}", flag.as_str()));
         }
         if let Some(status) = &a.status {
             bits.push(format!(

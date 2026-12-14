@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::agent_orphans::clear_if_returned_tx;
 use crate::crypto::{request_nonce, sha256_hex};
 use crate::store::{new_id, Store, Tx};
 use crate::{checkout_ttl, Error, Result, DEFAULT_TTL_SECONDS};
@@ -300,6 +301,20 @@ pub struct ActorProof {
     pub actor_id: String,
     pub session_epoch: i64,
     pub secret: String,
+}
+
+/// A self-reported machine and process identity for a joined actor. `started` is the
+/// platform's own process-start token and is compared only for equality, so a reused pid is
+/// a different subject. It is a claim, not proof.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PresenceClaim {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -773,18 +788,103 @@ fn refresh_presence(tx: &Tx<'_>, actor: &ActorView, source: &str) -> Result<()> 
     Ok(())
 }
 
+fn normalized_presence(claim: &PresenceClaim) -> Result<PresenceClaim> {
+    let hostname = claim
+        .hostname
+        .as_deref()
+        .map(|name| crate::mail::display_line(name, 255).trim().to_owned())
+        .filter(|name| !name.is_empty());
+    if claim.pid.is_some() != claim.started.is_some() {
+        return Err(Error::Invalid(
+            "process presence requires pid and started together".into(),
+        ));
+    }
+    if claim.pid == Some(0) || claim.started == Some(0) {
+        return Err(Error::Invalid(
+            "process presence needs positive pid and started".into(),
+        ));
+    }
+    Ok(PresenceClaim {
+        hostname,
+        pid: claim.pid,
+        started: claim.started,
+    })
+}
+
+fn report_presence_tx(
+    tx: &Tx<'_>,
+    actor: &ActorView,
+    claim: &PresenceClaim,
+    source: &str,
+) -> Result<()> {
+    let claim = normalized_presence(claim)?;
+    let current: (Option<String>, Option<u32>, Option<i64>, Option<i64>) = tx.query_row(
+        "SELECT presence_host, presence_pid, presence_started, last_presence_at
+         FROM agents WHERE agent_id = ?1",
+        [&actor.actor_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let started_i64 = claim
+        .started
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| Error::Invalid("process start token is too large to store".into()))?;
+    let changed = current.3.is_none()
+        || current.0 != claim.hostname
+        || current.1 != claim.pid
+        || current.2 != started_i64;
+    tx.execute(
+        "UPDATE agents
+            SET presence_host = ?2,
+                presence_pid = ?3,
+                presence_started = ?4,
+                last_presence_at = ?5,
+                last_seen_at = max(coalesce(last_seen_at, 0), ?5)
+          WHERE agent_id = ?1",
+        params![
+            actor.actor_id,
+            claim.hostname,
+            claim.pid,
+            started_i64,
+            tx.now
+        ],
+    )?;
+    if changed {
+        tx.emit(
+            &actor.name,
+            "agent.presence",
+            json!({
+                "agent_id": actor.actor_id,
+                "node_id": tx.node_id,
+                "hostname": claim.hostname,
+                "pid": claim.pid,
+                "started": claim.started,
+                "source": source,
+                "reported_at": tx.now,
+            }),
+        )?;
+    }
+    Ok(())
+}
+
 fn record_actor_activity(
     tx: &Tx<'_>,
     actor: &ActorView,
     source: &str,
     reminded_activity_at: Option<i64>,
+    presence: Option<&PresenceClaim>,
 ) -> Result<()> {
     tx.execute(
         "UPDATE contract_actors SET last_actor_activity_at = ?2,
           reminded_activity_at = COALESCE(?3, reminded_activity_at) WHERE actor_id = ?1",
         params![actor.actor_id, tx.now, reminded_activity_at],
     )?;
-    refresh_presence(tx, actor, source)
+    refresh_presence(tx, actor, source)?;
+    if let Some(claim) = presence {
+        report_presence_tx(tx, actor, claim, source)?;
+        clear_if_returned_tx(tx, &actor.actor_id)?;
+    }
+    Ok(())
 }
 
 fn fingerprint(operation: &str, input: &impl Serialize) -> Result<String> {
@@ -1243,6 +1343,14 @@ impl Store {
     /// Evaluate the prior idle episode before recording real attributed activity.
     /// Presence is its own subject and cannot renew any file, queue or resource lease.
     pub fn actor_activity(&self, proof: &ActorProof) -> Result<Option<String>> {
+        self.actor_activity_with_presence(proof, None)
+    }
+
+    pub fn actor_activity_with_presence(
+        &self,
+        proof: &ActorProof,
+        presence: Option<&PresenceClaim>,
+    ) -> Result<Option<String>> {
         self.write(|tx| {
             let actor = check_actor(tx, proof, tx.now, true)?;
             let reminder = actor.reminder.clone();
@@ -1251,8 +1359,24 @@ impl Store {
                 &actor,
                 "attributed_activity",
                 reminder.as_ref().map(|_| actor.last_actor_activity_at),
+                presence,
             )?;
             Ok(reminder)
+        })
+    }
+
+    pub fn note_actor_presence(
+        &self,
+        proof: &ActorProof,
+        presence: &PresenceClaim,
+        source: &str,
+    ) -> Result<()> {
+        self.write(|tx| {
+            let actor = check_actor(tx, proof, tx.now, true)?;
+            if actor.closed_at.is_some() {
+                return Ok(());
+            }
+            report_presence_tx(tx, &actor, presence, source)
         })
     }
 

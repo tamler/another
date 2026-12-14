@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 
 use crate::actor_leases::JoinedMutation;
 use crate::{
-    ActorProof, CheckoutRight, EditOutcome, Error, LeaseRef, ParticipantProof, Result, Store,
+    ActorProof, CheckoutRight, EditOutcome, Error, LeaseRef, ParticipantProof, PresenceClaim,
+    Result, Store,
 };
 
 #[cfg(test)]
@@ -47,6 +48,8 @@ pub struct AgentEnvelope {
     pub request_id: String,
     #[serde(default)]
     pub required_features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<PresenceClaim>,
     pub operation: AgentOperation,
 }
 
@@ -225,6 +228,7 @@ impl Store {
             ));
         }
         let id = &request.request_id;
+        let presence = request.presence.clone();
         match &request.operation {
             AgentOperation::Check { actor, .. }
             | AgentOperation::CheckEdit { actor, .. }
@@ -234,7 +238,7 @@ impl Store {
             | AgentOperation::Release { actor, .. }
             | AgentOperation::EditBegin { actor, .. }
             | AgentOperation::EditComplete { actor, .. } => {
-                self.touch_joined_actor(actor, false)?;
+                self.touch_joined_actor_with_presence(actor, false, presence.as_ref())?;
             }
             _ => {}
         }
@@ -250,7 +254,7 @@ impl Store {
             }
             _ => None,
         };
-        let inbox_read = matches!(request.operation, AgentOperation::Inbox { .. });
+        let inbox_read = matches!(&request.operation, AgentOperation::Inbox { .. });
         let result = match request.operation {
             AgentOperation::Inbox { actor } => {
                 let inbox = self.actor_inbox(
@@ -518,17 +522,34 @@ impl Store {
                 call_id,
                 outcome,
             } => serde_json::to_value(self.complete_actor_edit(&actor, &call_id, outcome)?)?,
-            AgentOperation::Activity { actor } => json!({"reminder": self.actor_activity(&actor)?}),
+            AgentOperation::Activity { actor } => json!({
+                "reminder": self.actor_activity_with_presence(&actor, presence.as_ref())?
+            }),
             AgentOperation::Heartbeat { actor } => {
-                self.apply_joined_mutation(&actor, Some(id), JoinedMutation::Heartbeat)?;
+                self.apply_joined_mutation(
+                    &actor,
+                    Some(id),
+                    JoinedMutation::Heartbeat,
+                    presence.as_ref(),
+                )?;
                 json!({})
             }
             AgentOperation::SetStatus { actor, status } => {
-                self.apply_joined_mutation(&actor, Some(id), JoinedMutation::Status(&status))?;
+                self.apply_joined_mutation(
+                    &actor,
+                    Some(id),
+                    JoinedMutation::Status(&status),
+                    presence.as_ref(),
+                )?;
                 json!({})
             }
             AgentOperation::SetAwayAfter { actor, seconds } => {
-                self.apply_joined_mutation(&actor, Some(id), JoinedMutation::AwayAfter(seconds))?;
+                self.apply_joined_mutation(
+                    &actor,
+                    Some(id),
+                    JoinedMutation::AwayAfter(seconds),
+                    presence.as_ref(),
+                )?;
                 json!({})
             }
             AgentOperation::SetWork { actor, work } => {
@@ -536,11 +557,17 @@ impl Store {
                     &actor,
                     Some(id),
                     JoinedMutation::Work(work.as_deref()),
+                    presence.as_ref(),
                 )?;
                 json!({})
             }
             AgentOperation::Progress { actor } => {
-                self.apply_joined_mutation(&actor, Some(id), JoinedMutation::Progress)?;
+                self.apply_joined_mutation(
+                    &actor,
+                    Some(id),
+                    JoinedMutation::Progress,
+                    presence.as_ref(),
+                )?;
                 json!({})
             }
             AgentOperation::SessionEnd { actor } => {
@@ -629,6 +656,7 @@ mod compatibility_receipt_tests {
             minor: 0,
             request_id: request_id.into(),
             required_features: Vec::new(),
+            presence: None,
             operation: AgentOperation::Compatibility {
                 actor: sender.proof.clone(),
                 action: CompatibilityAction::Send {
