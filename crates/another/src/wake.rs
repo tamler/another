@@ -11,7 +11,7 @@
 //! configured in `transports.json`) are observed where the transport can list them, and
 //! woken by hand only.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -300,8 +300,8 @@ enum Step {
     Refused(String),
     /// A hook announced the mail while the transport was answering.
     AlreadyAnnounced,
-    /// The wake call was made. `recorded` is false when its outcome could not be written.
-    Woke { result: WakeResult, recorded: bool },
+    /// The wake call was made.
+    Woke { result: WakeResult },
 }
 
 /// Why a weakly matched session is skipped while [`HERDR_WAKES_WEAK_MATCH`] is off.
@@ -362,8 +362,8 @@ fn wake_row(
         Reservation::Refused(why) => return Ok(Step::Refused(format!("{} {why}", row.target))),
     };
     let result = transport.wake(&row.target, line, cancel);
-    let recorded = record(store, row, &result, claimed, trigger);
-    Ok(Step::Woke { result, recorded })
+    let _ = record(store, row, &result, claimed, trigger);
+    Ok(Step::Woke { result })
 }
 
 fn refusal(row: &TransportSession, reason: &str) -> String {
@@ -502,45 +502,19 @@ pub fn wake_alert_with(store: &Store, agent: &str, line: &str, notifier: &Notifi
     let Ok(all) = store.transport_sessions() else {
         return Tri::No;
     };
-    let rows: Vec<TransportSession> = all
-        .iter()
-        .filter(|r| r.transport != resume::NAME)
-        .cloned()
-        .collect();
-    if let Ok(row) = pick_row(
-        &rows,
-        agent,
-        None,
-        HERDR_WAKES_WEAK_MATCH,
-        store.now(),
-        |_| None,
-    ) {
-        return match wake_row(
-            store,
-            &HerdrTransport::from_env(),
-            row,
-            &rows,
-            line,
-            None,
-            HERDR_WAKES_WEAK_MATCH,
-            "alert",
-            None,
-        ) {
-            Ok(Step::Woke { result, .. }) => result.delivered(),
-            _ => Tri::No,
-        };
-    }
-    // A session in a pane that is busy or not seen idle is not replaced by a resume row.
-    let has_pane_row = rows
-        .iter()
-        .any(|r| r.agent == agent && r.hook_made() && r.state.as_deref() != Some("gone"));
+    let has_pane_row = all.iter().any(|r| {
+        r.agent == agent
+            && r.hook_made()
+            && r.transport != resume::NAME
+            && r.state.as_deref() != Some("gone")
+    });
     let has_resume_row = all
         .iter()
         .any(|r| r.agent == agent && r.transport == resume::NAME);
     if has_pane_row || !has_resume_row {
         return Tri::No;
     }
-    static LAST: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
+    static LAST: std::sync::Mutex<Vec<(String, String, i64)>> = std::sync::Mutex::new(Vec::new());
     let now = store.now();
     let slot = format!(
         "{}\0{agent}",
@@ -551,17 +525,19 @@ pub fn wake_alert_with(store: &Store, agent: &str, line: &str, notifier: &Notifi
     );
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last
-            .iter()
-            .any(|(a, at)| *a == slot && now - at < NOTIFY_GAP_MS)
-        {
-            // Already told in this window: not a failure to retry.
+        last.retain(|(_, _, at)| now - *at < NOTIFY_GAP_MS);
+        if last.iter().any(|(a, msg, _)| *a == slot && msg == line) {
             return Tri::Yes;
         }
-        last.retain(|(a, _)| *a != slot);
-        last.push((slot, now));
+        if last.iter().any(|(a, _, _)| *a == slot) {
+            return Tri::No;
+        }
     }
-    notifier.send(&format!("Another: alert for {agent}"), line, None);
+    if !notifier.send(&format!("Another: alert for {agent}"), line, None) {
+        return Tri::No;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    last.push((slot, line.to_string(), now));
     Tri::Yes
 }
 
@@ -1020,7 +996,7 @@ fn wake_one_of_all(
     )? {
         Step::Refused(why) => plan.skipped = Some(format!("nothing was typed: {why}")),
         Step::AlreadyAnnounced => plan.skipped = Some("already announced by a hook".into()),
-        Step::Woke { result, .. } => {
+        Step::Woke { result } => {
             plan.finish(&result);
             if result.outcome == WakeOutcome::NotStarted {
                 plan.hint = Some(INPUT_BOX_HINT.to_string());
@@ -1309,8 +1285,6 @@ pub struct Waker {
     next_check: HashMap<String, i64>,
     /// Rows whose pane did not identify them: not asked again before this.
     refused: HashMap<RowKey, i64>,
-    /// Rows whose wake outcome could not be written: not typed into again by this process.
-    unrecorded: HashSet<RowKey>,
     /// Last decision per agent, so only changes are reported.
     last_action: HashMap<String, String>,
     last_sweep: Option<i64>,
@@ -1356,7 +1330,6 @@ impl Waker {
             seen: HashMap::new(),
             next_check: HashMap::new(),
             refused: HashMap::new(),
-            unrecorded: HashSet::new(),
             last_action: HashMap::new(),
             last_sweep: None,
             config_error: None,
@@ -1593,9 +1566,7 @@ impl Waker {
         let now = store.now();
         let rows = store.transport_sessions()?;
         let held = |row: &TransportSession| {
-            if self.unrecorded.contains(&key(row)) {
-                Some("its last wake could not be recorded")
-            } else if self.refused.get(&key(row)).is_some_and(|at| now < *at) {
+            if self.refused.get(&key(row)).is_some_and(|at| now < *at) {
                 Some("the pane did not show this session idle a moment ago")
             } else {
                 None
@@ -1632,39 +1603,11 @@ impl Waker {
         if row.transport == resume::NAME {
             return self.pass_resume(store, agent, waiting, row);
         }
-        let Some(transport) = self.transport(&row.transport) else {
-            return Ok(("skipped".into(), target, "no such transport".into()));
-        };
-        let Some(line) = default_message(store, agent)?.0 else {
-            return Ok(("skipped".into(), target, "nothing unread".into()));
-        };
-        let step = wake_row(
-            store,
-            transport,
-            row,
-            &rows,
-            &line,
-            Some(&waiting.message_ids),
-            self.wake_weak,
-            "daemon",
-            Some(&self.cancel),
-        )?;
-        Ok(match step {
-            Step::Refused(why) => {
-                self.refused.insert(key(row), now + REFUSED_MS);
-                ("skipped".into(), target, why)
-            }
-            Step::AlreadyAnnounced => (
-                "skipped".into(),
-                target,
-                "already announced by a hook".into(),
-            ),
-            Step::Woke { result, recorded } => {
-                if !recorded {
-                    self.unrecorded.insert(key(row));
-                }
-                (result.outcome.as_str().into(), target, result.detail)
-            }
-        })
+        Ok((
+            "skipped".into(),
+            target,
+            "mail waits for the next natural hook turn; automatic transport submission is disabled"
+                .into(),
+        ))
     }
 }

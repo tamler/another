@@ -4,11 +4,9 @@
 //! and alerts never invoke a harness process even when an older home has `resume-wake.json`
 //! configured, while delivery continues through inbox, hook lines, desktop notifications, and
 //! signed webhooks.
-#![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -31,35 +29,60 @@ use serde_json::{json, Value};
 
 const WEBHOOK_SECRET: &str = "notify-only-test-secret-0123456789abcdef";
 
-fn write_executable(path: &Path, body: &str) {
+fn executable_path(dir: &Path, stem: &str) -> PathBuf {
+    if cfg!(windows) {
+        dir.join(format!("{stem}.cmd"))
+    } else {
+        dir.join(stem)
+    }
+}
+
+fn write_executable(path: &Path, unix_body: &str, windows_body: &str) {
+    let body = if cfg!(windows) {
+        windows_body
+    } else {
+        unix_body
+    };
     std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 fn make_sentinel(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let bin_dir = dir.join("fake-bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let marker = dir.join("sentinel.started");
-    let script = format!(
+    let sentinel = executable_path(&bin_dir, "harness-sentinel");
+    let unix = format!(
         "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> '{}'\nexit 0\n",
         marker.display()
     );
-    let sentinel = bin_dir.join("harness-sentinel");
-    write_executable(&sentinel, &script);
+    let windows = format!(
+        "@echo off\r\necho %~f0 %*>> \"{}\"\r\nexit /b 0\r\n",
+        marker.display()
+    );
+    write_executable(&sentinel, &unix, &windows);
     for name in ["claude", "codex", "grok", "agy"] {
-        write_executable(&bin_dir.join(name), &script);
+        write_executable(&executable_path(&bin_dir, name), &unix, &windows);
     }
     (bin_dir, sentinel, marker)
 }
 
 fn make_notifier(dir: &Path) -> (PathBuf, PathBuf) {
     let out = dir.join("notify.out");
-    let bin = dir.join("fake-notify");
-    let script = format!(
+    let bin = executable_path(dir, "fake-notify");
+    let unix = format!(
         "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> '{}'\nexit 0\n",
         out.display()
     );
-    write_executable(&bin, &script);
+    let windows = format!(
+        "@echo off\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\necho %~1>> \"{}\"\r\nshift\r\ngoto loop\r\n:done\r\nexit /b 0\r\n",
+        out.display()
+    );
+    write_executable(&bin, &unix, &windows);
     (bin, out)
 }
 
@@ -67,7 +90,30 @@ fn write_legacy_resume_opt_in(home: &Path, agents: &[&str]) {
     let path = home.join("resume-wake.json");
     let body = serde_json::to_string_pretty(&agents).unwrap();
     std::fs::write(&path, body).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn extend_path(bin_dir: &Path) -> std::ffi::OsString {
+    let joined = std::env::join_paths(std::iter::once(bin_dir.to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    joined
+}
+
+fn dead_process() -> std::process::Child {
+    if cfg!(windows) {
+        Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap()
+    } else {
+        Command::new("true").spawn().unwrap()
+    }
 }
 
 struct ReceivedWebhook {
@@ -223,7 +269,7 @@ fn prior_resume_opt_in_never_starts_harness_for_mail_decision_or_alert() {
     );
 
     // 3. Dead pids resume session with prior opt-in.
-    let mut exited = Command::new("true").spawn().unwrap();
+    let mut exited = dead_process();
     exited.wait().unwrap();
     store
         .stamp_transport_session(
@@ -309,7 +355,11 @@ fn messages_decisions_and_alerts_deliver_via_inbox_hook_and_signed_webhook() {
     let (notify_bin, _notify_out) = make_notifier(&root);
     let secret_file = root.join("webhook.secret");
     std::fs::write(&secret_file, WEBHOOK_SECRET).unwrap();
-    std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let store = Store::open(&home).unwrap();
     let env = HookEnv {
@@ -338,11 +388,7 @@ fn messages_decisions_and_alerts_deliver_via_inbox_hook_and_signed_webhook() {
     // Configure prior resume opt-in for this actor.
     write_legacy_resume_opt_in(&home, &[&actor.name]);
 
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path_env = extend_path(&bin_dir);
     // Initialize the alert dispatcher cursor before emitting the events under test.
     let init_flush = Command::new(env!("CARGO_BIN_EXE_another"))
         .arg("--home")
@@ -592,6 +638,28 @@ fn messages_decisions_and_alerts_deliver_via_inbox_hook_and_signed_webhook() {
     assert!(
         !marker.exists(),
         "harness sentinel must never start at any point"
+    );
+    let original = store
+        .inbox(
+            &actor.name,
+            InboxQuery {
+                unread_only: true,
+                urgent_only: false,
+                limit: 10,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        original.requests.len(),
+        1,
+        "original request stayed with its actor"
+    );
+    assert!(
+        original
+            .messages
+            .iter()
+            .any(|m| m.message.subject == "approve migration"),
+        "original actor kept the pending request: {original:?}"
     );
 }
 

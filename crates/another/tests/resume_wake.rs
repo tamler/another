@@ -526,9 +526,14 @@ fn an_idle_pane_row_is_picked_over_a_newer_resume_row() {
     fx.stamp("claude", "ended");
     fx.mail("one");
     let events = fx.tick();
-    // The pane row was chosen (no Herdr transport is registered here), not the resume row.
+    // The pane row was chosen, not the resume row, and automatic submission stayed off.
     assert_eq!(events[0].0, "skipped", "{events:?}");
-    assert!(events[0].1.contains("no such transport"), "{events:?}");
+    assert!(
+        events[0]
+            .1
+            .contains("automatic transport submission is disabled"),
+        "{events:?}"
+    );
     assert!(fx.recorded("harness.out").is_none());
     assert!(fx.recorded("notify.out").is_none());
 }
@@ -636,7 +641,7 @@ fn a_cancel_flag_still_leaves_resume_transport_inert() {
 }
 
 #[test]
-fn an_alert_never_resumes_and_notifies_once_for_a_resume_row() {
+fn an_alert_never_resumes_and_each_distinct_alert_is_delivered_or_deferred() {
     let fx = Fx::new("exit 0");
     fx.stamp("claude", "ended");
     let notifier = another::transport::resume::Notifier {
@@ -645,15 +650,26 @@ fn an_alert_never_resumes_and_notifies_once_for_a_resume_row() {
     let first = another::wake::wake_alert_with(&fx.store, "worker", "queue.proposed x", &notifier);
     assert_eq!(first, Tri::Yes);
     let again = another::wake::wake_alert_with(&fx.store, "worker", "queue.proposed y", &notifier);
-    assert_eq!(again, Tri::Yes);
+    assert_eq!(again, Tri::No);
     // One notification, and the harness never ran.
-    assert!(fx
-        .recorded("notify.out")
-        .unwrap()
-        .join(" ")
-        .contains("queue.proposed x"));
+    let shown = fx.recorded("notify.out").unwrap();
+    assert!(shown.join(" ").contains("queue.proposed x"));
+    assert!(!shown.join(" ").contains("queue.proposed y"));
     assert!(fx.recorded("harness.out").is_none());
     // An agent with no session row gets nothing.
     let none = another::wake::wake_alert_with(&fx.store, "sender", "z", &notifier);
     assert_eq!(none, Tri::No);
+}
+
+#[test]
+fn an_alert_records_notifier_failure_instead_of_marking_delivery() {
+    let fx = Fx::new("exit 0");
+    fx.stamp("claude", "ended");
+    let notifier = another::transport::resume::Notifier {
+        program: Some(fx.root.join("missing-notify")),
+    };
+    let result = another::wake::wake_alert_with(&fx.store, "worker", "queue.proposed x", &notifier);
+    assert_eq!(result, Tri::No);
+    assert!(fx.recorded("notify.out").is_none());
+    assert!(fx.recorded("harness.out").is_none());
 }

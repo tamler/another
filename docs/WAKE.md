@@ -1,10 +1,10 @@
 # Waking agents through a transport
 
-Another is a communication and information channel only: it never starts or resumes a harness process. Delivery is notification-only (inbox storage, hook lines at a session's next natural turn, native channels, desktop notifications, signed webhooks, and delivering one line to an already-running idle pane through a terminal transport).
+Another is a communication and information channel only: it never starts or resumes a harness process. Delivery is notification-only (inbox storage, hook lines at a session's next natural turn, native channels, desktop notifications and signed webhooks). The transport wake commands below are direct owner actions, not automatic delivery.
 
 Participating actors exchange mail through the [private actor contract](AGENT-CONTRACT.md). Ordinary mail wake and delivery reservations still refuse for participating actors. The name-based mail wake examples below are for operator repair under `--unguarded-repair` only.
 
-[Native alert wake](ALERTS.md#local-delivery) is a separate subscription route on main. The daemon sends one alert line to an identified idle Herdr target bound by a supported native hook. A joined actor's away or hung state comes from authenticated activity and declared progress, independent of transport status.
+[Native alert wake](ALERTS.md#local-delivery) is a separate subscription route on main. It uses one desktop notification for a session outside every pane; it never types into Herdr or another transport. A joined actor's away or hung state comes from authenticated activity and declared progress, independent of transport status.
 
 ## Installed-build field check
 
@@ -160,32 +160,19 @@ One risk remains with a weak match: another agent of the same kind, started in t
 
 **Automatic wakes for weak matches are switched on in this build** (`HERDR_WAKES_WEAK_MATCH` in `crates/another/src/transport/herdr.rs`), as they were before this interface, when every idle Herdr pane was woken. They rest on Herdr reporting a Codex at an approval dialog as `blocked` and refusing the prompt, which has not been checked against a live Codex yet. If that check fails, the constant is switched off: the daemon and `another wake --all` then skip every weakly matched session and say why, and `another wake --agent` still reaches it.
 
-After an upgrade to this build, an idle session is not woken by the daemon until it has run one hook, because the hook is what makes its row.
+After an upgrade to this build, the daemon observes a session only after one hook has made its row.
 
 A weak match also compares the session's stored working directory with what the transport reports, after both have been resolved the way the filesystem does. A missing directory is now resolved through its existing physical parent (on Windows that can restore a verbatim prefix and on-disk letter case). A cwd stamped by an older process may therefore miss a weak match until the next hook restamps the row. This is not a schema change.
 
-## When the daemon wakes an agent
+## What the daemon does with waiting mail
 
-The daemon ([DAEMON.md](DAEMON.md)) asks each transport in use what it can see every 30 seconds and records it per session. Every 2 seconds it looks for agents with mail that no channel has announced yet, and for each one:
+The daemon ([DAEMON.md](DAEMON.md)) still asks each transport in use what it can see every 30 seconds and records it per session. Every 2 seconds it also looks for agents with mail that no channel has announced yet. It does not submit a transport wake for that mail. Instead:
 
-1. picks the agent's `idle` session whose hooks ran last, even while a sibling session is working. If every session is working, the mail stays available in the inbox;
-2. asks `status` for that pane, and goes on only if the answer is `idle` and identifies the session (by its session id, or by the weak match);
-3. reserves the session and claims the mail in one step that reads the session's row again, so an announcement claimed meanwhile prevents a duplicate, and two passes that overlap (two daemons on one home, or `another wake --all` beside the daemon) cannot both type into one pane;
-4. calls `wake`, and records the outcome.
+1. if the session is outside every pane and has a `resume` row, the daemon can show one desktop notification;
+2. if the session is in Herdr or another transport, the mail stays unread and unannounced until the session's next natural hook turn or inbox read;
+3. overlapping passes still share the same session rows and announcement records, so a hook or inbox read that claims delivery first prevents duplicates.
 
-| Outcome | The mail | The session |
-|---|---|---|
-| `started` | announced | ready for the next wake after 60 seconds |
-| `unconfirmed` | announced | no change |
-| `not_started`, `unknown` | released | **stopped**: not typed into again |
-| `refused_blocked`, `gone` | released | no change |
-| `undelivered` | released | tried again after 60 seconds; after three in a row, once per 10 minutes |
-
-**A line that was or may have been typed is never typed again by itself.** Typing blind into a menu can choose an option, and the input box may hold the earlier line. The stop on a session ends only when the transport sees it `working` or `blocked`, when a hook of that session runs, when you wake it by hand and it starts, or when you run `another wake clear`. The mail stays available in the inbox whether the wake keeps or releases the announcement claim. Releasing it makes unread mail eligible for another announcement or wake, subject to the session's stop and retry rules.
-
-The daemon wakes only sessions it can identify. A target set by hand, a bare Herdr agent name, and a session in a command transport are never woken automatically. A `blocked` agent is never prompted, and neither is one in any state other than `idle`.
-
-A pane id that Herdr lists becomes a session's target, so it is held to the rule for every target. If one listed pane id breaks that rule (empty, longer than 200 characters, starting with `-`, or holding a control character), the whole listing counts as no answer: every Herdr session reads `no_answer` and none is woken until a later check lists only usable ids. Dropping just the bad entry would make that session look gone.
+A pane id that Herdr lists becomes a session's target, so it is held to the rule for every target. If one listed pane id breaks that rule (empty, longer than 200 characters, starting with `-`, or holding a control character), the whole listing counts as no answer: every Herdr session reads `no_answer` until a later check lists only usable ids. Dropping just the bad entry would make that session look gone.
 
 ## What you see
 

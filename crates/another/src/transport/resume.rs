@@ -229,6 +229,8 @@ impl Notifier {
                 s(title),
                 s(text),
             ]
+        } else if let Some(program) = &self.program {
+            vec![program.display().to_string(), s(title), s(text)]
         } else {
             return None;
         };

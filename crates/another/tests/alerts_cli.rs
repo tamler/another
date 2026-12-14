@@ -21,7 +21,7 @@ fn text(b: &[u8]) -> String {
 
 #[cfg(unix)]
 #[test]
-fn alert_wake_prompts_one_proof_bound_idle_herdr_session() {
+fn alert_wake_keeps_idle_herdr_sessions_notification_only() {
     use another_core::alerts::{
         AlertChannel, EmitCaller, ExternalFact, NewSubscription, SubscribeCaller,
     };
@@ -34,9 +34,12 @@ fn alert_wake_prompts_one_proof_bound_idle_herdr_session() {
     let captures = fx.shop.join("wakes");
     std::fs::write(&shim, r#"#!/bin/sh
 case "$2" in
-    get) printf '%s\n' '{"result":{"agent":{"agent":"claude","agent_status":"done","agent_session":{"kind":"id","value":"alert-test-session"}}}}' ;;
+    get)
+        printf '%s\n' "$3" >> "$TEST_ALERT_WAKES"
+        printf '%s\n' '{"result":{"agent":{"agent":"claude","agent_status":"idle","agent_session":{"kind":"id","value":"alert-test-session"}}}}'
+        ;;
     prompt)
-        printf '%s\n' "$3 $4" >> "$TEST_ALERT_WAKES"
+        printf '%s\n' "prompt $3 $4" >> "$TEST_ALERT_WAKES"
         printf '%s\n' '{"result":{"type":"agent_prompted","agent":{"agent_status":"working"}}}'
         ;;
     *) exit 1 ;;
@@ -92,13 +95,14 @@ esac
         assert!(output.status.success(), "{}", text(&output.stderr));
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
-    let delivered = flush();
-    assert_eq!(delivered["delivered"], 1, "{delivered}");
-    assert_eq!(flush()["delivered"], 0);
-    let line = std::fs::read_to_string(captures).unwrap();
-    assert_eq!(line.lines().count(), 1);
-    assert!(line.starts_with("test:p1 Another alert: lane.done"));
-    assert!(line.contains("wake-lane"));
+    let first = flush();
+    assert_eq!(first["delivered"], 0, "{first}");
+    assert_eq!(first["retried"], 1, "{first}");
+    let seen = std::fs::read_to_string(captures).unwrap_or_default();
+    assert!(
+        seen.lines().all(|line| !line.starts_with("prompt ")),
+        "{seen}"
+    );
 }
 
 /// One request a listener received.
@@ -441,6 +445,135 @@ fn emitting_needs_a_key_and_cannot_write_internal_types() {
     assert!(!events.contains(&key));
     let list = fx.ok(&["event", "emitter", "list"]);
     assert!(list.contains("ci") && !list.contains(&key), "{list}");
+}
+
+#[test]
+fn quiet_routing_examples_send_decisions_and_failures_to_fleshapron_and_done_to_the_owner_bot() {
+    use another_core::alerts::{
+        AlertChannel, EmitCaller, ExternalFact, NewSubscription, SubscribeCaller,
+    };
+    use another_core::InboxQuery;
+
+    let fx = Fx::new();
+    let store = another_core::Store::open(&fx.home).unwrap();
+    let fleshapron = store.join_actor("fleshapron").unwrap();
+    let alpha = store.join_actor("alpha-bot").unwrap();
+    let beta = store.join_actor("beta-bot").unwrap();
+    let subscribe = |label: &str, subscriber: &str, events: Vec<&str>, scopes: Vec<String>| {
+        store
+            .subscribe(
+                &fx.home,
+                &SubscribeCaller::Owner,
+                NewSubscription {
+                    label: label.into(),
+                    subscriber: Some(subscriber.to_string()),
+                    events: events.into_iter().map(str::to_string).collect(),
+                    scopes,
+                    channels: vec![AlertChannel::Inbox],
+                },
+            )
+            .unwrap();
+    };
+    subscribe(
+        "fleshapron",
+        &fleshapron.actor.name,
+        vec!["queue.proposed", "lane.blocked"],
+        vec!["all".into()],
+    );
+    subscribe(
+        "alpha-done",
+        &alpha.actor.name,
+        vec!["lane.done"],
+        vec!["agent:lane-alpha".into()],
+    );
+    subscribe(
+        "beta-done",
+        &beta.actor.name,
+        vec!["lane.done"],
+        vec!["agent:lane-beta".into()],
+    );
+    fx.ok(&["subscribe", "flush"]);
+
+    fx.propose();
+    store
+        .emit_external(
+            &fx.home,
+            &EmitCaller::Owner,
+            "lane.blocked",
+            ExternalFact {
+                lane: Some("lane-alpha".into()),
+                status: Some("blocked".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .emit_external(
+            &fx.home,
+            &EmitCaller::Owner,
+            "pr.ci_changed",
+            ExternalFact {
+                pr: Some("tamler/another#390".into()),
+                head_sha: Some("836350b2".into()),
+                status: Some("success".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for lane in ["lane-alpha", "lane-beta"] {
+        store
+            .emit_external(
+                &fx.home,
+                &EmitCaller::Owner,
+                "lane.done",
+                ExternalFact {
+                    lane: Some(lane.into()),
+                    status: Some("completed".into()),
+                    receipt_path: Some(format!("/tmp/{lane}/DONE.md")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let report: Value = serde_json::from_str(&fx.ok(&["--json", "subscribe", "flush"])).unwrap();
+    assert_eq!(report["delivered"], 4, "{report}");
+
+    let subjects = |who: &str| {
+        store
+            .inbox(
+                who,
+                InboxQuery {
+                    unread_only: true,
+                    urgent_only: false,
+                    limit: 10,
+                },
+            )
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|m| m.message.subject)
+            .collect::<Vec<_>>()
+    };
+    let flesh = subjects(&fleshapron.actor.name).join("\n");
+    assert!(flesh.contains("queue.proposed"), "{flesh}");
+    assert!(flesh.contains("lane.blocked"), "{flesh}");
+    assert!(!flesh.contains("pr.ci_changed"), "{flesh}");
+    assert!(!flesh.contains("lane.done"), "{flesh}");
+
+    let alpha_subjects = subjects(&alpha.actor.name).join("\n");
+    assert!(alpha_subjects.contains("lane.done"), "{alpha_subjects}");
+    assert!(alpha_subjects.contains("lane-alpha"), "{alpha_subjects}");
+    assert!(!alpha_subjects.contains("lane-beta"), "{alpha_subjects}");
+    assert!(
+        !alpha_subjects.contains("queue.proposed"),
+        "{alpha_subjects}"
+    );
+
+    let beta_subjects = subjects(&beta.actor.name).join("\n");
+    assert!(beta_subjects.contains("lane.done"), "{beta_subjects}");
+    assert!(beta_subjects.contains("lane-beta"), "{beta_subjects}");
+    assert!(!beta_subjects.contains("lane-alpha"), "{beta_subjects}");
+    assert!(!beta_subjects.contains("queue.proposed"), "{beta_subjects}");
 }
 
 #[cfg(unix)]

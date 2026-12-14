@@ -414,28 +414,21 @@ fn tool_context(event: HookEvent, text: String) -> String {
     json!({"hookSpecificOutput":{"hookEventName":name,"additionalContext":text}}).to_string()
 }
 
-/// The harness's Stop event: block the stop once for new mail so the agent carries on
-/// with it. Never blocks when the harness says a Stop hook already kept it going, so a
-/// message can cause at most one continuation (it is also claimed once). Fails open.
-fn idle(store: &Store, client: Client, registered: &RegisteredActor, input: &HookInput) -> String {
-    let active = ["stop_hook_active", "stopHookActive"]
-        .iter()
-        .any(|key| input.raw.get(*key).and_then(Value::as_bool) == Some(true));
-    if active
-        || client == Client::Cursor
+/// The harness's Stop event stays notification-only: mail is left for the next natural
+/// contact and never keeps a turn going or claims delivery here. Fails open.
+fn idle(
+    _store: &Store,
+    client: Client,
+    registered: &RegisteredActor,
+    _input: &HookInput,
+) -> String {
+    if client == Client::Cursor
         || registered.actor.parent_actor_id.is_some()
         || registered.actor.closed_at.is_some()
     {
         return String::new();
     }
-    crate::mail_delivery::take(
-        store,
-        &registered.proof,
-        crate::mail_delivery::Moment::Stop,
-        client.as_str(),
-    )
-    .map(|text| crate::mail_delivery::stop_block(&text))
-    .unwrap_or_default()
+    String::new()
 }
 
 /// No implicit allow decision bypasses the client's own permission prompt.
@@ -633,14 +626,6 @@ pub fn event(
         let moment = match event {
             HookEvent::SessionStart => Some(Moment::SessionStart),
             HookEvent::Prompt => Some(Moment::Prompt),
-            HookEvent::Idle
-                if input.raw["hookEventName"] == "Stop"
-                    && input.raw["terminationReason"] == "NO_TOOL_CALL"
-                    && (input.raw["error"].is_null() || input.raw["error"] == "")
-                    && input.raw["continuationActive"].as_bool() == Some(false) =>
-            {
-                Some(Moment::Stop)
-            }
             _ => None,
         };
         let text = moment
@@ -649,7 +634,7 @@ pub fn event(
             })
             .and_then(|moment| mail_delivery::take(store, proof, moment, client.as_str()));
         return Ok(match event {
-            HookEvent::Idle => mail_delivery::agy_stop(text.as_deref()),
+            HookEvent::Idle => mail_delivery::agy_stop(None),
             _ => text
                 .as_deref()
                 .map_or_else(|| "{}".into(), mail_delivery::agy_inject),
