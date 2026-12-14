@@ -124,10 +124,16 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn open(store: Store, label: &str) -> Result<Self> {
-        Self::open_with_grant(store, label, None)
+        let presence = crate::presence::current_process_claim();
+        Self::open_with_grant(store, label, None, &presence)
     }
 
-    fn open_with_grant(store: Store, label: &str, grant: Option<&Path>) -> Result<Self> {
+    fn open_with_grant(
+        store: Store,
+        label: &str,
+        grant: Option<&Path>,
+        presence: &another_core::PresenceClaim,
+    ) -> Result<Self> {
         crate::join_grants::validate(label)?;
         let end_id = format!("stdio-{}", another_core::crypto::request_nonce()?);
         crate::join_grants::consume(
@@ -135,7 +141,7 @@ impl Session {
             label,
             grant.or(crate::join_grants::env_file().as_deref()),
         )?;
-        let actor = store.join_actor(label)?;
+        let actor = store.join_actor_with_presence(label, Some(presence))?;
         crate::join_grants::approve_actor(&store, &actor.actor.actor_id)?;
         Ok(Self::from_actor(store, actor, end_id))
     }
@@ -175,7 +181,8 @@ impl Session {
                 .is_some_and(|path| !path.chars().any(char::is_control)),
             "join requires a UTF-8 home path without control characters"
         );
-        let mut session = Self::open_with_grant(store, name, grant)?;
+        let presence = crate::presence::helper_session_claim();
+        let mut session = Self::open_with_grant(store, name, grant, &presence)?;
         let result = (|| -> Result<()> {
             if let Some(seconds) = away_after {
                 session
@@ -250,7 +257,10 @@ impl Session {
 
     pub(crate) fn touch(&self) -> Result<()> {
         crate::join_grants::require(&self.store, &self.proof.actor_id)?;
-        Ok(self.store.actor_heartbeat(&self.proof)?)
+        let presence = crate::presence::current_process_claim();
+        Ok(self
+            .store
+            .actor_heartbeat_with_presence(&self.proof, Some(&presence))?)
     }
 
     pub(crate) fn alert_access(&self) -> Result<(&Store, &ActorProof, &Path)> {
@@ -472,11 +482,13 @@ impl Session {
     }
 
     fn contract(&self, request_id: &str, operation: AgentOperation) -> Result<Value> {
+        let presence = crate::presence::current_process_claim();
         Ok(self.store.agent_contract(another_core::AgentEnvelope {
             major: 1,
             minor: 0,
             request_id: request_id.to_owned(),
             required_features: vec![],
+            presence: Some(presence),
             operation,
         })?)
     }

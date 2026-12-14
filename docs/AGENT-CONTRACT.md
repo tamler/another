@@ -61,6 +61,17 @@ remain pending. These outcomes can occur even when no business change occurred.
 Retry an uncertain call with its original request id. On `INTERRUPTED`, inspect
 the message or queue item before deciding whether a new operation is needed.
 
+A join or proof-bearing call may also carry an optional presence claim:
+host name, pid and the process start token. Another records the local node id
+from the home that accepted the call, stores the host and process as a claim,
+and compares pid plus start token to distinguish pid reuse. The process that
+counts is the harness session process, not a short-lived hook helper. Joined
+stdio uses its own long-lived Another process as that session. Hook and one-shot
+CLI helpers walk past their wrapper or shell helper and report the first
+non-helper ancestor they can see. On Windows the claim may be partial or
+unknown. The claim never proves ownership and never authorizes process action.
+Another does not start, manage, kill or clean up the process.
+
 File subjects (`checkout` of a file, `edit_begin` targets) are exact absolute
 paths. The serving process's folder is not the caller's, so core refuses a
 relative path instead of resolving it. `another adapter event` runs in its

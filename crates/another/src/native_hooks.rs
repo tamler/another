@@ -481,6 +481,8 @@ pub fn event(
     let (registered, native_outcome) = actor(store, env, client, event, input)?;
     let proof = &registered.proof;
     crate::join_grants::require(store, &proof.actor_id)?;
+    let presence = crate::presence::helper_session_claim();
+    store.note_actor_presence(proof, &presence, "hook")?;
     if event == HookEvent::SessionEnd {
         let id = input
             .raw
@@ -600,7 +602,7 @@ pub fn event(
             return Ok(String::new());
         }
     }
-    let activity = store.actor_activity(proof)?;
+    let activity = store.actor_activity_with_presence(proof, Some(&presence))?;
     let setup_event = match (client, event) {
         (Client::Codex, HookEvent::SessionStart) => Some("SessionStart"),
         (Client::Codex, HookEvent::ChildStart) => Some("SubagentStart"),

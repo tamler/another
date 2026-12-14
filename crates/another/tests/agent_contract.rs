@@ -205,6 +205,7 @@ fn private_stdin_registration_checkout_and_public_status() {
         minor: 0,
         request_id: "register".into(),
         required_features: vec!["leases".into()],
+        presence: None,
         operation: AgentOperation::Register {
             participant,
             native_key: "native-root".into(),
