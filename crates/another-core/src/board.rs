@@ -148,6 +148,18 @@ pub struct BoardAgent {
     /// `live`, `away` or `hung` from their authenticated activity and progress.
     pub presence: String,
     pub last_seen_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_started: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_presence_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orphan_flag: Option<crate::AgentOrphanState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orphan_reason: Option<String>,
     /// The joined actor's self-reported status, available on local boards.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
@@ -204,6 +216,10 @@ struct AgentRow {
     project: Option<String>,
     status: String,
     last_seen_at: Option<i64>,
+    presence_host: Option<String>,
+    presence_pid: Option<u32>,
+    presence_started: Option<i64>,
+    last_presence_at: Option<i64>,
 }
 
 impl Store {
@@ -211,6 +227,11 @@ impl Store {
     pub fn board(&self, query: BoardQuery) -> Result<Board> {
         let now = self.now();
         let since = query.since_ms.unwrap_or(now - DEFAULT_BOARD_WINDOW_MS);
+        let orphan_flags: HashMap<_, _> = self
+            .agent_orphan_flags()?
+            .into_iter()
+            .map(|flag| (flag.agent_id, (flag.state, flag.reason)))
+            .collect();
         let limit = match query.limit {
             0 => DEFAULT_BOARD_LIMIT,
             n => n.min(MAX_BOARD_LIMIT),
@@ -525,6 +546,12 @@ impl Store {
                     project: a.project.clone(),
                     presence: presence.to_string(),
                     last_seen_at: last_seen,
+                    presence_host: a.presence_host.clone(),
+                    presence_pid: a.presence_pid,
+                    presence_started: a.presence_started.map(|n| n.to_string()),
+                    last_presence_at: fmt_opt(a.last_presence_at),
+                    orphan_flag: orphan_flags.get(&a.id).map(|(state, _)| *state),
+                    orphan_reason: orphan_flags.get(&a.id).map(|(_, reason)| reason.clone()),
                     status: joined.and_then(|actor| actor.status.clone()),
                     last_activity_at: fmt_opt(joined.map(|actor| actor.last_actor_activity_at)),
                     work: joined.and_then(|actor| actor.work.clone()),
@@ -637,7 +664,8 @@ fn project_scope(
 
 fn load_agents(conn: &Connection, local: &str) -> Result<Vec<AgentRow>> {
     let mut stmt = conn.prepare(
-        "SELECT a.agent_id, a.address, a.name, a.project_id, p.slug, a.status, a.last_seen_at
+        "SELECT a.agent_id, a.address, a.name, a.project_id, p.slug, a.status, a.last_seen_at,
+                a.presence_host, a.presence_pid, a.presence_started, a.last_presence_at
          FROM agents a LEFT JOIN projects p ON p.project_id = a.project_id
          WHERE a.node_id = ?1 AND NOT EXISTS (
              SELECT 1 FROM contract_actors ca JOIN session_scopes s
@@ -661,6 +689,10 @@ fn load_agents(conn: &Connection, local: &str) -> Result<Vec<AgentRow>> {
                 project: slug,
                 status: r.get(5)?,
                 last_seen_at: r.get(6)?,
+                presence_host: r.get(7)?,
+                presence_pid: r.get(8)?,
+                presence_started: r.get(9)?,
+                last_presence_at: r.get(10)?,
             })
         },
     )?;

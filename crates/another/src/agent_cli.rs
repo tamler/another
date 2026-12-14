@@ -56,6 +56,7 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
         let proof = native_proof(&home).ok_or_else(no_actor)?;
         (open()?, proof)
     };
+    crate::join_grants::require(&store, &proof.actor_id)?;
     let selected = match &cli.command {
         Command::Send { from, .. } | Command::Reply { from, .. } => from.as_deref(),
         Command::Inbox { agent, .. }
@@ -99,6 +100,8 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
         } => {
             let limit = (*limit).clamp(1, MAX_MAIL);
             anyhow::ensure!(!new || !urgent, "--new and --urgent cannot be combined");
+            let presence = crate::presence::helper_session_claim();
+            store.note_actor_presence(&proof, &presence, "agent_cli_inbox")?;
             let page = if *new {
                 store.take_actor_cli_mail(&proof, limit)?
             } else {
@@ -262,10 +265,11 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
             })?
         }
         Command::Heartbeat { .. } => {
+            let presence = crate::presence::helper_session_claim();
             if store.is_joined_actor(&proof.actor_id)? {
-                store.actor_heartbeat(&proof)?;
+                store.actor_heartbeat_with_presence(&proof, Some(&presence))?;
             } else {
-                store.actor_activity(&proof)?;
+                store.actor_activity_with_presence(&proof, Some(&presence))?;
             }
             return Ok(Some(ExitCode::SUCCESS));
         }
@@ -300,11 +304,13 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
 }
 
 fn call(store: &Store, operation: AgentOperation) -> Result<Value> {
+    let presence = crate::presence::helper_session_claim();
     Ok(store.agent_contract(AgentEnvelope {
         major: 1,
         minor: 0,
         request_id: another_core::crypto::request_nonce()?,
         required_features: Vec::new(),
+        presence: Some(presence),
         operation,
     })?)
 }

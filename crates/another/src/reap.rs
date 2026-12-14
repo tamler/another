@@ -19,6 +19,10 @@ fn accounts_for_listener(resource: &Resource, pid: u32, port: u16) -> bool {
 #[cfg(test)]
 mod listener_accounting_tests {
     use super::*;
+    use another_core::{
+        AgentEnvelope, AgentOperation, Clock, CompatibilityAction, PresenceClaim, Program,
+        RegisterAgent,
+    };
     use another_core::{LeaseMode, ResourceKind};
 
     #[test]
@@ -53,6 +57,72 @@ mod listener_accounting_tests {
         assert!(accounts_for_listener(&resource, 5678, 5173));
         assert!(!accounts_for_listener(&resource, 5678, 9000));
     }
+
+    #[test]
+    fn orphans_report_lists_agent_flags_separately_from_resource_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("work/app").to_string_lossy().into_owned();
+        let (clock, _) = Clock::manual(1_800_000_000_000);
+        let store = Store::open_in_memory(clock).unwrap();
+        let repair = store.unguarded_repair();
+        repair.ensure_project("test", &project).unwrap();
+        repair
+            .register_agent(RegisterAgent {
+                name: "owner".into(),
+                program: Program::Claude,
+                project: None,
+                model: None,
+                description: None,
+            })
+            .unwrap();
+        let joined = store
+            .join_actor_with_presence(
+                "shell",
+                Some(&PresenceClaim {
+                    hostname: Some("some-other-host".into()),
+                    pid: Some(4242),
+                    started: Some(77),
+                }),
+            )
+            .unwrap();
+        let held = store
+            .agent_contract(AgentEnvelope {
+                major: 1,
+                minor: 0,
+                request_id: "hold".into(),
+                required_features: vec![],
+                presence: None,
+                operation: AgentOperation::Compatibility {
+                    actor: joined.proof.clone(),
+                    action: CompatibilityAction::Hold {
+                        project,
+                        paths: vec!["src/lib.rs".into()],
+                        ttl_seconds: Some(300),
+                    },
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            held["result"]["projection"]["granted"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let report = orphans(&store, false).unwrap();
+        assert!(report.orphans.is_empty());
+        assert_eq!(report.agent_orphan_flags.len(), 1);
+        assert_eq!(
+            report.agent_orphan_flags[0].state,
+            another_core::AgentOrphanState::Unknown
+        );
+        assert!(store
+            .events(100)
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != "agent.orphaned"));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -72,6 +142,7 @@ pub struct Orphan {
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct OrphanReport {
     pub orphans: Vec<Orphan>,
+    pub agent_orphan_flags: Vec<another_core::AgentOrphanFlag>,
     /// Listener scan details (omitted when scanning was skipped).
     pub scan: Option<ScanResult>,
 }
@@ -97,6 +168,7 @@ fn lapse_age(store: &Store, resource: &Resource) -> Option<i64> {
 
 fn orphans_among(store: &Store, registered: Vec<Resource>, scan_listeners: bool) -> OrphanReport {
     let mut orphans = Vec::new();
+    let agent_orphan_flags = store.agent_orphan_flags().unwrap_or_default();
     for r in registered.iter().filter(|r| r.status == "lapsed") {
         orphans.push(Orphan {
             source: "lapsed_lease".into(),
@@ -137,7 +209,11 @@ fn orphans_among(store: &Store, registered: Vec<Resource>, scan_listeners: bool)
             });
         }
     }
-    OrphanReport { orphans, scan }
+    OrphanReport {
+        orphans,
+        agent_orphan_flags,
+        scan,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]

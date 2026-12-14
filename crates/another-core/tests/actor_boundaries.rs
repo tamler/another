@@ -12,6 +12,7 @@ fn act(store: &Store, actor: &ActorProof, id: &str, action: CompatibilityAction)
         minor: 0,
         request_id: id.into(),
         required_features: vec![],
+        presence: None,
         operation: AgentOperation::Compatibility {
             actor: actor.clone(),
             action,

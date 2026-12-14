@@ -109,6 +109,7 @@ fn protocol_retries_refresh_liveness_without_replaying_status_or_progress() {
             minor: 0,
             request_id: id.into(),
             required_features: vec![],
+            presence: None,
             operation,
         })
     };
@@ -232,4 +233,110 @@ fn a_fresh_join_with_the_same_label_does_not_inherit_prior_state() {
     assert_eq!(view.status, None);
     assert_eq!(view.work, None);
     assert_eq!(view.last_progress_at, None);
+}
+
+#[test]
+fn join_records_presence_and_heartbeat_refreshes_it_without_repeating_the_event() {
+    let start = 1_800_000_000_000;
+    let (clock, now) = Clock::manual(start);
+    let store = Store::open_in_memory(clock).unwrap();
+    let claim = another_core::PresenceClaim {
+        hostname: Some("builder".into()),
+        pid: Some(4242),
+        started: Some(77),
+    };
+    let joined = store
+        .join_actor_with_presence("shell", Some(&claim))
+        .unwrap();
+    let agent = store
+        .agents()
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.agent_id == joined.proof.actor_id)
+        .unwrap();
+    assert_eq!(agent.presence_host.as_deref(), Some("builder"));
+    assert_eq!(agent.presence_pid, Some(4242));
+    assert_eq!(agent.presence_started.as_deref(), Some("77"));
+    assert_eq!(
+        another_core::parse_ts(agent.last_presence_at.as_deref().unwrap()),
+        Some(start)
+    );
+    let events = || {
+        store
+            .events(100)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "agent.presence")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(events().len(), 1);
+    now.store(start + 1_000, Ordering::SeqCst);
+    store
+        .actor_heartbeat_with_presence(&joined.proof, Some(&claim))
+        .unwrap();
+    let agent = store
+        .agents()
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.agent_id == joined.proof.actor_id)
+        .unwrap();
+    assert_eq!(
+        another_core::parse_ts(agent.last_presence_at.as_deref().unwrap()),
+        Some(start + 1_000)
+    );
+    assert_eq!(events().len(), 1);
+}
+
+#[test]
+fn pid_reuse_is_detected_by_the_started_token() {
+    let (clock, now) = Clock::manual(1_800_000_000_000);
+    let store = Store::open_in_memory(clock).unwrap();
+    let joined = store.join_actor("shell").unwrap();
+    let first = another_core::PresenceClaim {
+        hostname: Some("builder".into()),
+        pid: Some(4242),
+        started: Some(77),
+    };
+    store
+        .note_actor_presence(&joined.proof, &first, "test")
+        .unwrap();
+    now.store(1_800_000_000_500, Ordering::SeqCst);
+    let reused = another_core::PresenceClaim {
+        hostname: Some("builder".into()),
+        pid: Some(4242),
+        started: Some(88),
+    };
+    store
+        .note_actor_presence(&joined.proof, &reused, "test")
+        .unwrap();
+    let events: Vec<_> = store
+        .events(100)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "agent.presence")
+        .collect();
+    assert_eq!(events.len(), 2);
+    let agent = store
+        .agents()
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.agent_id == joined.proof.actor_id)
+        .unwrap();
+    assert_eq!(agent.presence_started.as_deref(), Some("88"));
+}
+
+#[test]
+fn another_identity_cannot_report_someone_elses_presence() {
+    let (clock, _) = Clock::manual(1_800_000_000_000);
+    let store = Store::open_in_memory(clock).unwrap();
+    let alice = store.join_actor("alice").unwrap();
+    let bob = store.join_actor("bob").unwrap();
+    let mut forged = bob.proof.clone();
+    forged.actor_id = alice.proof.actor_id.clone();
+    let claim = another_core::PresenceClaim {
+        hostname: Some("builder".into()),
+        pid: Some(4242),
+        started: Some(77),
+    };
+    assert!(store.note_actor_presence(&forged, &claim, "test").is_err());
 }

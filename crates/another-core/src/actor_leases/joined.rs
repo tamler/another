@@ -1,6 +1,8 @@
 //! Local, proof-bound join and presence for a dedicated connection.
 
-use super::{check_actor, fingerprint, replay, save, ActorProof, ActorView, RegisteredActor};
+use super::{
+    check_actor, fingerprint, replay, save, ActorProof, ActorView, PresenceClaim, RegisteredActor,
+};
 use crate::{Error, Result, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -104,18 +106,47 @@ pub(crate) enum JoinedMutation<'a> {
 impl Store {
     /// Mint a fresh local root for one dedicated connection. Keep its proof private.
     pub fn join_actor(&self, label: &str) -> Result<RegisteredActor> {
+        self.join_actor_with_presence(label, None)
+    }
+
+    pub fn join_actor_with_presence(
+        &self,
+        label: &str,
+        presence: Option<&PresenceClaim>,
+    ) -> Result<RegisteredActor> {
         crate::identity::validate_name(label)?;
         let participant = self.enroll_participant()?;
-        self.register_actor(&participant, JOIN_NATIVE_KEY, label, None)
+        let actor = self.register_actor(&participant, JOIN_NATIVE_KEY, label, None)?;
+        if let Some(claim) = presence {
+            self.note_actor_presence(&actor.proof, claim, "joined")?;
+        }
+        Ok(actor)
     }
 
     /// Refresh the authenticated activity clock.
     pub fn actor_heartbeat(&self, proof: &ActorProof) -> Result<()> {
-        self.touch_joined_actor(proof, true)
+        self.actor_heartbeat_with_presence(proof, None)
+    }
+
+    pub fn actor_heartbeat_with_presence(
+        &self,
+        proof: &ActorProof,
+        presence: Option<&PresenceClaim>,
+    ) -> Result<()> {
+        self.touch_joined_actor_with_presence(proof, true, presence)
     }
 
     /// Count a proof-bearing call without extending any right or logging an event.
     pub(crate) fn touch_joined_actor(&self, proof: &ActorProof, required: bool) -> Result<()> {
+        self.touch_joined_actor_with_presence(proof, required, None)
+    }
+
+    pub(crate) fn touch_joined_actor_with_presence(
+        &self,
+        proof: &ActorProof,
+        required: bool,
+        presence: Option<&PresenceClaim>,
+    ) -> Result<()> {
         if !required && !self.is_joined_actor(&proof.actor_id)? {
             return Ok(());
         }
@@ -129,7 +160,12 @@ impl Store {
             if actor.closed_at.is_some() {
                 return Ok(());
             }
-            touch(tx, &actor)
+            touch(tx, &actor)?;
+            if let Some(claim) = presence {
+                super::report_presence_tx(tx, &actor, claim, "heartbeat")?;
+                crate::agent_orphans::clear_if_returned_tx(tx, &actor.actor_id)?;
+            }
+            Ok(())
         })
     }
 
@@ -138,22 +174,22 @@ impl Store {
     }
 
     pub fn set_actor_away_after(&self, proof: &ActorProof, seconds: i64) -> Result<()> {
-        self.apply_joined_mutation(proof, None, JoinedMutation::AwayAfter(seconds))
+        self.apply_joined_mutation(proof, None, JoinedMutation::AwayAfter(seconds), None)
     }
 
     /// Post a single line of status for this epoch. An empty line clears it.
     pub fn set_actor_status(&self, proof: &ActorProof, status: &str) -> Result<()> {
-        self.apply_joined_mutation(proof, None, JoinedMutation::Status(status))
+        self.apply_joined_mutation(proof, None, JoinedMutation::Status(status), None)
     }
 
     /// Declare work, or clear it. Repeating a declaration does not record progress.
     pub fn set_actor_work(&self, proof: &ActorProof, work: Option<&str>) -> Result<()> {
-        self.apply_joined_mutation(proof, None, JoinedMutation::Work(work))
+        self.apply_joined_mutation(proof, None, JoinedMutation::Work(work), None)
     }
 
     /// Record progress on declared work and refresh authenticated activity.
     pub fn actor_progress(&self, proof: &ActorProof) -> Result<()> {
-        self.apply_joined_mutation(proof, None, JoinedMutation::Progress)
+        self.apply_joined_mutation(proof, None, JoinedMutation::Progress, None)
     }
 
     /// A protocol mutation and its receipt commit together. A retry records
@@ -163,6 +199,7 @@ impl Store {
         proof: &ActorProof,
         request_id: Option<&str>,
         mutation: JoinedMutation<'_>,
+        presence: Option<&PresenceClaim>,
     ) -> Result<()> {
         let receipt = request_id
             .map(|id| fingerprint("joined_actor", &mutation).map(|hash| (id, hash)))
@@ -170,6 +207,10 @@ impl Store {
         self.write(|tx| {
             let actor = check_joined(tx, proof, tx.now)?;
             touch(tx, &actor)?;
+            if let Some(claim) = presence {
+                super::report_presence_tx(tx, &actor, claim, "joined_mutation")?;
+                crate::agent_orphans::clear_if_returned_tx(tx, &actor.actor_id)?;
+            }
             if let Some((id, hash)) = &receipt {
                 if replay::<()>(tx, &actor, id, hash)?.is_some() {
                     return Ok(());

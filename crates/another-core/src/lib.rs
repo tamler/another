@@ -8,6 +8,7 @@
 mod activity;
 mod actor_leases;
 mod agent_contract;
+mod agent_orphans;
 /// External subagent alerting (public beta): subscriptions and signed webhooks.
 pub mod alerts;
 mod board;
@@ -49,10 +50,12 @@ pub use activity::{
 };
 pub use actor_leases::{
     joined_actor_thresholds, ActorProof, ActorView, CheckoutRight, EditOutcome, EditReceipt,
-    JoinedActorView, LeaseRef, OperationView, OutboxSubmission, ParticipantProof, RegisteredActor,
-    RightLease, SubjectKind, DEFAULT_JOIN_HUNG_SECONDS, DEFAULT_JOIN_STALE_SECONDS, IDLE_REMINDER,
+    JoinedActorView, LeaseRef, OperationView, OutboxSubmission, ParticipantProof, PresenceClaim,
+    RegisteredActor, RightLease, SubjectKind, DEFAULT_JOIN_HUNG_SECONDS,
+    DEFAULT_JOIN_STALE_SECONDS, IDLE_REMINDER,
 };
 pub use agent_contract::{AgentEnvelope, AgentOperation, CompatibilityAction};
+pub use agent_orphans::{AgentHeldItem, AgentOrphanFlag, AgentOrphanState};
 pub use board::{
     Board, BoardAgent, BoardBlocked, BoardEdit, BoardHold, BoardProject, BoardQuery, BoardRequest,
     BOARD_EVENT_SCAN_CAP, BOARD_VIEW_SCAN_CAP, DEFAULT_BOARD_LIMIT, DEFAULT_BOARD_WINDOW_MS,
@@ -104,9 +107,10 @@ pub use oauth::{
 pub use plugins::{
     credential_path as plugin_credential_path, inspect as inspect_plugins, load_plugins,
     plugins_path, ApprovedPlugin, PluginFeedEvent, PluginFeedReadRequest, PluginFeedReadResult,
-    PluginPostGrant, PluginPostRequest, PluginPostResult, PluginReadGrant, PluginRef, PluginView,
-    PluginsReport, DEFAULT_FEED_LIMIT, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_POSTS_PER_MINUTE,
-    MAX_FEED_LIMIT, PLUGINS_DIR, PLUGINS_FILE, POSTABLE_EVENTS,
+    PluginHeldHold, PluginHeldLease, PluginPostGrant, PluginPostRequest, PluginPostResult,
+    PluginReadGrant, PluginRef, PluginView, PluginsReport, DEFAULT_FEED_LIMIT,
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_POSTS_PER_MINUTE, MAX_FEED_LIMIT, PLUGINS_DIR,
+    PLUGINS_FILE, POSTABLE_EVENTS,
 };
 pub use queue::{
     check_scope as validate_queue_scope, queue_stamp, AdmitItem, AuditFinding, DoneItem, EditItem,

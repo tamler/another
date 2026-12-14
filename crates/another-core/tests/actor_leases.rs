@@ -417,6 +417,7 @@ fn inbox_reads_leave_mail_unread_and_acknowledgement_is_actor_bound() {
             minor: 0,
             request_id: request_id.into(),
             required_features: vec!["mail_ack".into()],
+            presence: None,
             operation: AgentOperation::Compatibility {
                 actor: proof.clone(),
                 action: CompatibilityAction::Acknowledge {
@@ -578,6 +579,7 @@ fn contract_rejects_unknown_version_and_status_never_prints_proofs() {
         minor: 0,
         request_id: "status".into(),
         required_features: vec![],
+        presence: None,
         operation: AgentOperation::Status,
     };
     let before = f.store.events(500).unwrap().len();

@@ -88,6 +88,12 @@ pub struct Agent {
     pub status: String,
     pub created_at: String,
     pub last_seen_at: Option<String>,
+    pub presence_host: Option<String>,
+    pub presence_pid: Option<u32>,
+    /// The platform's opaque process-start token, rendered as text so JSON consumers do not
+    /// lose precision on Windows.
+    pub presence_started: Option<String>,
+    pub last_presence_at: Option<String>,
 }
 
 /// Longest agent description a local caller may register, in bytes (D99).
@@ -119,7 +125,8 @@ pub(crate) const AGENT_COLUMNS: &str =
     "a.agent_id, a.node_id, a.name, p.slug, a.program, a.model, \
      a.description, a.status, a.created_at, a.last_seen_at, a.address, \
      (SELECT CASE WHEN n.is_local = 1 THEN NULL ELSE n.display_name END \
-      FROM nodes n WHERE n.node_id = a.node_id)";
+      FROM nodes n WHERE n.node_id = a.node_id), \
+     a.presence_host, a.presence_pid, a.presence_started, a.last_presence_at";
 
 pub(crate) fn address(name: &str, slug: Option<&str>) -> String {
     match slug {
@@ -145,6 +152,10 @@ pub(crate) fn agent_from_row(r: &Row<'_>) -> rusqlite::Result<Agent> {
         status: r.get(7)?,
         created_at: fmt_ts(r.get(8)?),
         last_seen_at: fmt_opt(r.get(9)?),
+        presence_host: r.get(12)?,
+        presence_pid: r.get(13)?,
+        presence_started: r.get::<_, Option<i64>>(14)?.map(|n| n.to_string()),
+        last_presence_at: fmt_opt(r.get(15)?),
     })
 }
 

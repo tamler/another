@@ -42,6 +42,18 @@ pub const DELIVERY_FAILED_KIND: &str = "alert.delivery_failed";
 pub const ALERT_TYPES: &[(&str, &str)] = &[
     ("agent.done", "an agent's session ended"),
     (
+        "agent.presence",
+        "an approved actor reported a changed presence claim",
+    ),
+    (
+        "agent.orphaned",
+        "a same-machine approved actor appears orphaned while holds or resource leases remain",
+    ),
+    (
+        "agent.orphan_cleared",
+        "a previously orphaned actor reported presence again and the orphan flag cleared",
+    ),
+    (
         "agent.blocked",
         "an agent's session is blocked waiting for input (another needs: blocked)",
     ),
@@ -1178,6 +1190,9 @@ fn alert_of(conn: &Connection, row: &LogRow) -> Option<AlertEvent> {
     }
     let (event, status) = match row.kind.as_str() {
         "session.ended" => ("agent.done", None),
+        "agent.presence" => ("agent.presence", Some("live")),
+        "agent.orphaned" => ("agent.orphaned", Some("orphaned")),
+        "agent.orphan_cleared" => ("agent.orphan_cleared", Some("live")),
         "queue.proposed" => ("queue.proposed", None),
         "queue.admitted" => ("queue.admitted", None),
         "queue.claimed" => ("queue.claimed", None),
@@ -1192,6 +1207,31 @@ fn alert_of(conn: &Connection, row: &LogRow) -> Option<AlertEvent> {
     if row.actor != "owner" && row.actor != "system" {
         ev.agent = Some(row.actor.clone());
         ev.project = project_of(&row.actor);
+    } else if matches!(
+        event,
+        "agent.presence" | "agent.orphaned" | "agent.orphan_cleared"
+    ) {
+        let agent_id = s(&p, "agent_id")?;
+        ev.agent = Some(
+            conn.query_row(
+                "SELECT address FROM agents WHERE agent_id = ?1",
+                [&agent_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(agent_id),
+        );
+        ev.project = ev.agent.as_deref().and_then(project_of);
+        ev.summary = match event {
+            "agent.presence" => Some("agent presence updated".into()),
+            "agent.orphaned" => {
+                let reason = s(&p, "reason").unwrap_or_else(|| "process gone".into());
+                Some(format!("agent appears orphaned ({reason})"))
+            }
+            _ => Some("agent presence returned; orphan flag cleared".into()),
+        };
     }
     if event.starts_with("queue.") {
         let item_id = s(&p, "item_id")?;
@@ -2235,7 +2275,13 @@ impl Dispatcher<'_> {
             let mut native_targets = BTreeMap::<_, (&AlertChannel, Vec<&Subscription>)>::new();
             for sub in subs.iter().filter(|s| s.wants(ev)) {
                 for channel in &sub.channels {
-                    if matches!(channel, AlertChannel::Wake) && ev.source == "plugin" {
+                    if matches!(channel, AlertChannel::Wake)
+                        && (ev.source == "plugin"
+                            || matches!(
+                                ev.event.as_str(),
+                                "agent.presence" | "agent.orphaned" | "agent.orphan_cleared"
+                            ))
+                    {
                         continue;
                     }
                     if matches!(channel, AlertChannel::Webhook { .. }) {

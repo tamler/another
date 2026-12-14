@@ -117,11 +117,26 @@ elif cmd == "hook":
     hooks.parent.mkdir(parents=True, exist_ok=True)
     hooks.write_text('{"hooks":{"SessionStart":[]}}')
 elif cmd == "join":
-    addr = opt("--name") + "@ROOT"
-    path = os.path.join(home, "joined-" + opt("--name") + ".json")
-    open(path, "w").write(json.dumps({"actor": addr}))
-    db["actors"][path] = addr; save()
-    print(json.dumps({"actor": {"id": "ID", "name": addr}, "credential_path": path}))
+    if len(a) > 1 and a[1] == "grant":
+        import pathlib, sys
+        name = a[2]
+        if a[-1] != "--owner": fail("NO_OWNER", "owner flag required")
+        print("Type " + name + " to confirm", file=sys.stderr, flush=True)
+        if input().strip() != name: fail("OWNER_CONFIRMATION", "confirmation did not match")
+        path = os.path.join(home, "join-grant-" + name + ".json")
+        pathlib.Path(path).write_text(json.dumps({"approved_name": name}))
+        os.chmod(path, 0o600)
+        print(path)
+    else:
+        name = opt("--name")
+        grant = os.environ.get("ANOTHER_JOIN_GRANT_FILE")
+        if not grant or not os.path.isfile(grant): fail("JOIN_GRANT_REQUIRED", "join requires an owner grant")
+        if json.load(open(grant)).get("approved_name") != name: fail("JOIN_GRANT_NAME", "grant is for another name")
+        addr = name + "@ROOT"
+        path = os.path.join(home, "joined-" + name + ".json")
+        open(path, "w").write(json.dumps({"actor": addr}))
+        db["actors"][path] = addr; save()
+        print(json.dumps({"actor": {"id": "ID", "name": addr}, "credential_path": path}))
 elif cmd == "agent" and a[1] == "list":
     sessions = [SESSION]
     if os.environ.get("FAKE_HERDR_LAZY_JOIN"):
@@ -883,6 +898,7 @@ class Runner(unittest.TestCase):
         with patch.dict(os.environ, self.env):
             c = matrix.Cell("grok", "tmux", None, self.tmp.name)
             try:
+                c.setup()
                 dump = ["sh", "-c", 'env']
                 scrubbed = ("CMUX_UNEXPECTED", "HERDR_UNEXPECTED", "ANOTHER_UNEXPECTED",
                             "CLAUDE_CODE_ENTRYPOINT", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
@@ -894,6 +910,7 @@ class Runner(unittest.TestCase):
                     p = subprocess.run(argv, env=env, capture_output=True, text=True, check=True)
                     self.assertIn(f'HOME={self.env["HOME"]}\n', p.stdout)
                     self.assertIn(f"ANOTHER_HOME={c.ahome}\n", p.stdout)
+                    self.assertIn(f"ANOTHER_JOIN_GRANT_FILE={c.join_grants['grok']}\n", p.stdout)
                     self.assertIn("GROK_FOLDER_TRUST=0\n", p.stdout)
                     for name in scrubbed:
                         self.assertNotIn(f"{name}=", p.stdout)

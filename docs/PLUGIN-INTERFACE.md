@@ -1,6 +1,6 @@
 # Plugin interface proposal
 
-Status: the local CLI first slice is implemented in this source tree. The wider design below is still not a frozen contract.
+Status: the local CLI first slice is implemented in this source tree. It now includes read-only `agent.presence`, `agent.orphaned` and `agent.orphan_cleared` rows in `plugin feed read`, with node, pid, stored process-start token, liveness and bounded hold or resource-lease detail. The wider design below is still not a frozen contract.
 
 ## Why this exists
 
@@ -333,8 +333,9 @@ Plugin posts go through the same delivery system people already use for alerts: 
 Wake rule:
 
 - no `source: "plugin"` event is ever deliverable by wake
+- `agent.presence`, `agent.orphaned` and `agent.orphan_cleared` are also never deliverable by wake
 - this includes plugin posted `lane.done`, `lane.blocked`, `lane.needs_input`, `review.verdict`, `pr.ci_changed` and `pr.mergeable`
-- only webhook, inbox, hook and local MCP may carry plugin posted events
+- only webhook, inbox, hook and local MCP may carry plugin posted events and presence or orphan transitions
 
 Privacy rule:
 

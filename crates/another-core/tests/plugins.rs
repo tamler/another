@@ -7,6 +7,7 @@ use another_core::alerts::{
     AlertChannel, Dispatcher, NewSubscription, PostOutcome, RetryPolicy, SubscribeCaller,
     WebhookSender,
 };
+use another_core::detectors::{HostProbe, SystemProbe};
 use another_core::*;
 use serde_json::Value;
 
@@ -133,6 +134,47 @@ impl Fx {
             )
             .unwrap()
     }
+
+    fn current_claim(&self) -> PresenceClaim {
+        let process = SystemProbe
+            .processes()
+            .into_iter()
+            .find(|sample| sample.pid == std::process::id())
+            .unwrap();
+        PresenceClaim {
+            hostname: current_hostname(),
+            pid: Some(process.pid),
+            started: Some(process.started),
+        }
+    }
+
+    fn hold(&self, proof: &ActorProof, path: &str) {
+        let result = self
+            .store
+            .agent_contract(AgentEnvelope {
+                major: 1,
+                minor: 0,
+                request_id: format!("hold-{path}"),
+                required_features: vec![],
+                presence: None,
+                operation: AgentOperation::Compatibility {
+                    actor: proof.clone(),
+                    action: CompatibilityAction::Hold {
+                        project: "shop".into(),
+                        paths: vec![path.into()],
+                        ttl_seconds: Some(300),
+                    },
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            result["result"]["projection"]["granted"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -145,6 +187,41 @@ fn write_secret(path: &std::path::Path, secret: &str, mode: u32) {
 #[cfg(not(unix))]
 fn write_secret(path: &std::path::Path, secret: &str, _mode: u32) {
     std::fs::write(path, secret).unwrap();
+}
+
+fn current_hostname() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        std::str::from_utf8(&buf[..len])
+            .ok()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
 }
 
 #[test]
@@ -295,6 +372,170 @@ fn replay_cursor_and_filters_work_over_the_public_feed() {
 }
 
 #[test]
+fn plugin_feed_reads_presence_and_orphan_events_with_agent_and_node_filters() {
+    let fx = Fx::new();
+    let approved = fx
+        .store
+        .approve_plugin(
+            &fx.home,
+            "presence-watch",
+            Some(PluginReadGrant {
+                projects: Vec::new(),
+                projectless: true,
+                events: vec![
+                    "agent.presence".into(),
+                    "agent.orphaned".into(),
+                    "agent.orphan_cleared".into(),
+                ],
+                agents: Vec::new(),
+                nodes: vec![fx.store.node_id().to_string()],
+                statuses: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+    let credential = PathBuf::from(approved.credential_path);
+    let joined = fx
+        .store
+        .join_actor_with_presence(
+            "shell",
+            Some(&PresenceClaim {
+                hostname: current_hostname(),
+                pid: Some(4242),
+                started: Some(77),
+            }),
+        )
+        .unwrap();
+    fx.hold(&joined.proof, "src/lib.rs");
+    fx.store.observe_agent_orphans().unwrap();
+    fx.store
+        .actor_activity_with_presence(&joined.proof, Some(&fx.current_claim()))
+        .unwrap();
+
+    let filtered = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                replay: Some("from_start".into()),
+                agents: vec![joined.actor.name.clone()],
+                nodes: vec![fx.store.node_id().to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let events: Vec<_> = filtered
+        .events
+        .iter()
+        .map(|event| event.event.as_str())
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            "agent.presence",
+            "agent.orphaned",
+            "agent.presence",
+            "agent.orphan_cleared",
+        ]
+    );
+    let presence = &filtered.events[0];
+    assert_eq!(presence.agent.as_deref(), Some(joined.actor.name.as_str()));
+    assert_eq!(presence.node_id, fx.store.node_id());
+    assert_eq!(presence.pid, Some(4242));
+    assert_eq!(presence.process_started_at.as_deref(), Some("77"));
+    assert_eq!(presence.liveness.as_deref(), Some("live"));
+    assert!(presence.holds.is_empty(), "{presence:?}");
+    let orphaned = &filtered.events[1];
+    assert_eq!(orphaned.liveness.as_deref(), Some("orphaned"));
+    assert_eq!(orphaned.holds.len(), 1, "{orphaned:?}");
+    assert_eq!(orphaned.holds[0].project, "shop");
+    assert_eq!(orphaned.holds[0].pattern, "src/lib.rs");
+    assert_eq!(orphaned.holds_more, 0);
+    assert!(orphaned.leases.is_empty(), "{orphaned:?}");
+    let live_presence = &filtered.events[2];
+    assert_eq!(live_presence.liveness.as_deref(), Some("live"));
+    assert_eq!(
+        live_presence.agent.as_deref(),
+        Some(joined.actor.name.as_str())
+    );
+    let cleared = &filtered.events[3];
+    assert_eq!(cleared.liveness.as_deref(), Some("live"));
+    assert_eq!(cleared.agent.as_deref(), Some(joined.actor.name.as_str()));
+
+    let other = fx.store.join_actor("other").unwrap();
+    let narrowed = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                replay: Some("from_start".into()),
+                agents: vec![other.actor.name],
+                nodes: vec![fx.store.node_id().to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(narrowed.events.is_empty(), "{narrowed:?}");
+}
+
+#[test]
+fn plugin_without_feed_read_permission_is_denied_presence_events() {
+    let fx = Fx::new();
+    let approved = fx
+        .store
+        .approve_plugin(
+            &fx.home,
+            "post-only",
+            None,
+            Some(PluginPostGrant {
+                projects: vec!["shop".into()],
+                events: vec!["plugin.report".into()],
+                max_body_bytes: 64,
+                max_posts_per_minute: 5,
+            }),
+        )
+        .unwrap();
+    let credential = PathBuf::from(approved.credential_path);
+    let err = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                replay: Some("from_start".into()),
+                events: vec!["agent.presence".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Forbidden(_)), "{err}");
+    assert!(err.to_string().contains("no feed read permission"), "{err}");
+}
+
+#[test]
+fn plugin_posts_of_presence_types_are_refused() {
+    let fx = Fx::new();
+    let approved = fx.approve_reader_writer("reporter");
+    let credential = PathBuf::from(approved.credential_path);
+    let err = fx
+        .store
+        .plugin_feed_post(
+            &fx.home,
+            &credential,
+            PluginPostRequest {
+                event: "agent.orphaned".into(),
+                project: Some("shop".into()),
+                summary: Some("no".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Forbidden(_)), "{err}");
+}
+
+#[test]
 fn post_validation_limits_and_permissions_are_enforced() {
     let fx = Fx::new();
     let approved = fx
@@ -426,6 +667,75 @@ fn invalid_plugin_config_fails_closed_and_reports_to_doctor() {
 
     let report = another_core::inspect_plugins(&fx.home).unwrap();
     assert!(report.file_problem.is_some(), "{report:?}");
+}
+
+#[test]
+fn presence_and_orphan_events_are_never_delivered_by_wake() {
+    let fx = Fx::new();
+    let subscriber = fx.store.join_actor("wake-test").unwrap();
+    fx.store
+        .stamp_actor_transport_session(
+            &subscriber.proof,
+            "presence-session",
+            "herdr",
+            "test:p1",
+            "claude",
+            "/tmp/plugin-tests",
+        )
+        .unwrap();
+    fx.store
+        .subscribe(
+            &fx.home,
+            &SubscribeCaller::Owner,
+            NewSubscription {
+                label: "wake-presence".into(),
+                subscriber: Some(subscriber.actor.name.clone()),
+                events: vec!["agent.orphaned".into()],
+                scopes: vec!["all".into()],
+                channels: vec![AlertChannel::Wake],
+            },
+        )
+        .unwrap();
+    fx.store
+        .subscribe(
+            &fx.home,
+            &SubscribeCaller::Owner,
+            NewSubscription {
+                label: "webhook-presence".into(),
+                subscriber: Some("owner".into()),
+                events: vec!["agent.orphaned".into()],
+                scopes: vec!["all".into()],
+                channels: vec![fx.webhook()],
+            },
+        )
+        .unwrap();
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+
+    let orphan = fx
+        .store
+        .join_actor_with_presence(
+            "shell",
+            Some(&PresenceClaim {
+                hostname: current_hostname(),
+                pid: Some(4242),
+                started: Some(77),
+            }),
+        )
+        .unwrap();
+    fx.hold(&orphan.proof, "src/lib.rs");
+    fx.store.observe_agent_orphans().unwrap();
+    fx.pass(&sender);
+
+    assert!(
+        sender.wakes.borrow().is_empty(),
+        "{:?}",
+        sender.wakes.borrow()
+    );
+    assert_eq!(sender.sent.borrow().len(), 1);
+    let body: Value = serde_json::from_slice(&sender.sent.borrow()[0].2).unwrap();
+    assert_eq!(body["event"], "agent.orphaned");
+    assert_eq!(body["status"], "orphaned");
 }
 
 #[test]

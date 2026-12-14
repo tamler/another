@@ -32,6 +32,13 @@ fn json(mut command: Command, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn join(home: &Path, cwd: &Path, name: &str) -> Value {
+    let grant = another::join_grants::issue(home, name, 600).unwrap();
+    let mut command = command(home, cwd);
+    command.env("ANOTHER_JOIN_GRANT_FILE", grant);
+    json(command, &["join", "--name", name])
+}
+
 #[test]
 fn joined_actors_use_short_commands_and_incremental_mail() {
     let root = tempfile::tempdir().unwrap();
@@ -41,9 +48,9 @@ fn joined_actors_use_short_commands_and_incremental_mail() {
     std::fs::create_dir(&project).unwrap();
     std::fs::write(project.join("example[1].txt"), "").unwrap();
     let plain = || command(&home, &project);
-    let alice = json(plain(), &["join", "--name", "alice"]);
-    let bob = json(plain(), &["join", "--name", "bob"]);
-    let carol = json(plain(), &["join", "--name", "carol"]);
+    let alice = join(&home, &project, "alice");
+    let bob = join(&home, &project, "bob");
+    let carol = join(&home, &project, "carol");
     let as_actor = |onboard: &Value| {
         let mut command = plain();
         command.env(
@@ -181,7 +188,7 @@ fn joined_actors_use_short_commands_and_incremental_mail() {
 fn joined_heartbeat_reports_a_database_lock() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path();
-    let joined = json(command(home, home), &["join", "--name", "worker"]);
+    let joined = join(home, home, "worker");
     let mut heartbeat = command(home, home);
     heartbeat.env(
         "ANOTHER_CREDENTIAL",
@@ -219,7 +226,7 @@ fn hold_uses_nested_checkout_under_a_registered_project() {
     std::fs::write(parent.join("top.txt"), "").unwrap();
     std::fs::write(subdir.join("inner.txt"), "").unwrap();
 
-    let joined = json(command(&home, &parent), &["join", "--name", "worker"]);
+    let joined = join(&home, &parent, "worker");
     let credential = joined["credential_path"].as_str().unwrap();
     let actor = |cwd: &Path| {
         let mut command = command(&home, cwd);
@@ -234,7 +241,14 @@ fn hold_uses_nested_checkout_under_a_registered_project() {
 }
 
 fn hook(home: &Path, cwd: &Path, client: &str, session: &str, event: &str, native_event: &str) {
-    let mut callback = command(home, cwd)
+    let mut cmd = command(home, cwd);
+    if event == "session-start" {
+        cmd.env(
+            "ANOTHER_JOIN_GRANT_FILE",
+            another::join_grants::issue(home, client, 600).unwrap(),
+        );
+    }
+    let mut callback = cmd
         .args(["hook", "run", event, "--client", client])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
