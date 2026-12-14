@@ -198,6 +198,22 @@ pub struct PluginFeedReadResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PluginHeldLease {
+    pub lease_id: String,
+    pub kind: String,
+    pub name: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PluginHeldHold {
+    pub hold_id: String,
+    pub project: String,
+    pub pattern: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PluginFeedEvent {
     pub cursor: String,
     pub event_id: String,
@@ -220,6 +236,17 @@ pub struct PluginFeedEvent {
     pub summary: Option<String>,
     pub path: Option<String>,
     pub node_id: String,
+    pub pid: Option<u32>,
+    pub process_started_at: Option<String>,
+    pub liveness: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leases: Vec<PluginHeldLease>,
+    #[serde(default)]
+    pub leases_more: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<PluginHeldHold>,
+    #[serde(default)]
+    pub holds_more: usize,
     pub title: Option<String>,
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1118,6 +1145,13 @@ impl Store {
                 summary: s(&payload, "summary"),
                 path: None,
                 node_id,
+                pid: None,
+                process_started_at: None,
+                liveness: None,
+                leases: Vec::new(),
+                leases_more: 0,
+                holds: Vec::new(),
+                holds_more: 0,
                 title: None,
                 body: None,
                 refs: Vec::new(),
@@ -1147,6 +1181,13 @@ impl Store {
                 summary: s(&payload, "summary"),
                 path: None,
                 node_id,
+                pid: None,
+                process_started_at: None,
+                liveness: None,
+                leases: Vec::new(),
+                leases_more: 0,
+                holds: Vec::new(),
+                holds_more: 0,
                 title: s(&payload, "title"),
                 body: s(&payload, "body"),
                 refs: serde_json::from_value(
@@ -1157,6 +1198,66 @@ impl Store {
                 )
                 .unwrap_or_default(),
             }));
+        }
+        if matches!(
+            kind.as_str(),
+            "agent.presence" | "agent.orphaned" | "agent.orphan_cleared"
+        ) {
+            let agent_id = s(&payload, "agent_id").unwrap_or_default();
+            let agent = agent_address(self, &agent_id)?;
+            let mut feed = PluginFeedEvent {
+                cursor: encode_cursor(seq),
+                event_id,
+                ts: fmt_ts(ts_ms),
+                event: kind.clone(),
+                source: "another".into(),
+                emitted_by: None,
+                plugin: None,
+                project: project_of(&agent),
+                agent: Some(agent),
+                item: None,
+                scope: None,
+                lane: None,
+                pane: None,
+                pr: None,
+                head_sha: None,
+                status: None,
+                receipt_path: None,
+                subject: None,
+                summary: presence_summary(&kind, &payload),
+                path: None,
+                node_id,
+                pid: payload
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|pid| u32::try_from(pid).ok()),
+                process_started_at: payload.get("started").and_then(as_process_started),
+                liveness: s(&payload, "liveness").or_else(|| match kind.as_str() {
+                    "agent.presence" | "agent.orphan_cleared" => Some("live".into()),
+                    "agent.orphaned" => Some("orphaned".into()),
+                    _ => None,
+                }),
+                leases: plugin_leases(&payload),
+                leases_more: payload
+                    .get("leases_more")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                holds: plugin_holds(&payload),
+                holds_more: payload
+                    .get("holds_more")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                title: None,
+                body: None,
+                refs: Vec::new(),
+            };
+            if feed.project.is_none() {
+                feed.project = payload
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            return Ok(Some(feed));
         }
         let event = match kind.as_str() {
             "session.ended" => "agent.done",
@@ -1199,6 +1300,13 @@ impl Store {
             summary: s(&payload, "summary"),
             path: s(&payload, "path"),
             node_id,
+            pid: None,
+            process_started_at: None,
+            liveness: None,
+            leases: Vec::new(),
+            leases_more: 0,
+            holds: Vec::new(),
+            holds_more: 0,
             title: None,
             body: None,
             refs: Vec::new(),
@@ -1235,6 +1343,73 @@ impl Store {
 
 fn s(payload: &Value, key: &str) -> Option<String> {
     payload.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn as_process_started(value: &Value) -> Option<String> {
+    value
+        .as_u64()
+        .map(|value| value.to_string())
+        .or_else(|| value.as_i64().map(|value| value.to_string()))
+        .or_else(|| value.as_str().map(str::to_string))
+}
+
+fn plugin_leases(payload: &Value) -> Vec<PluginHeldLease> {
+    payload
+        .get("leases")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|lease| {
+            Some(PluginHeldLease {
+                lease_id: lease.get("lease_id")?.as_str()?.to_string(),
+                kind: lease.get("kind")?.as_str()?.to_string(),
+                name: lease.get("name")?.as_str()?.to_string(),
+                expires_at: fmt_ts(lease.get("expires_at")?.as_i64()?),
+            })
+        })
+        .collect()
+}
+
+fn plugin_holds(payload: &Value) -> Vec<PluginHeldHold> {
+    payload
+        .get("holds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|hold| {
+            Some(PluginHeldHold {
+                hold_id: hold.get("hold_id")?.as_str()?.to_string(),
+                project: hold.get("project")?.as_str()?.to_string(),
+                pattern: hold.get("pattern")?.as_str()?.to_string(),
+                expires_at: fmt_ts(hold.get("expires_at")?.as_i64()?),
+            })
+        })
+        .collect()
+}
+
+fn presence_summary(kind: &str, payload: &Value) -> Option<String> {
+    match kind {
+        "agent.presence" => Some("agent presence updated".into()),
+        "agent.orphaned" => {
+            let reason = s(payload, "reason").unwrap_or_else(|| "process gone".into());
+            Some(format!("agent appears orphaned ({reason})"))
+        }
+        "agent.orphan_cleared" => Some("agent presence returned; orphan flag cleared".into()),
+        _ => None,
+    }
+}
+
+fn agent_address(store: &Store, id: &str) -> Result<String> {
+    store.read(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT address FROM agents WHERE agent_id = ?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| id.to_string()))
+    })
 }
 
 fn project_of(address: &str) -> Option<String> {

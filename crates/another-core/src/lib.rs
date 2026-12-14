@@ -107,9 +107,10 @@ pub use oauth::{
 pub use plugins::{
     credential_path as plugin_credential_path, inspect as inspect_plugins, load_plugins,
     plugins_path, ApprovedPlugin, PluginFeedEvent, PluginFeedReadRequest, PluginFeedReadResult,
-    PluginPostGrant, PluginPostRequest, PluginPostResult, PluginReadGrant, PluginRef, PluginView,
-    PluginsReport, DEFAULT_FEED_LIMIT, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_POSTS_PER_MINUTE,
-    MAX_FEED_LIMIT, PLUGINS_DIR, PLUGINS_FILE, POSTABLE_EVENTS,
+    PluginHeldHold, PluginHeldLease, PluginPostGrant, PluginPostRequest, PluginPostResult,
+    PluginReadGrant, PluginRef, PluginView, PluginsReport, DEFAULT_FEED_LIMIT,
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_POSTS_PER_MINUTE, MAX_FEED_LIMIT, PLUGINS_DIR,
+    PLUGINS_FILE, POSTABLE_EVENTS,
 };
 pub use queue::{
     check_scope as validate_queue_scope, queue_stamp, AdmitItem, AuditFinding, DoneItem, EditItem,

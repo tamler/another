@@ -5,7 +5,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::agent_orphans::clear_if_returned_tx;
+use crate::agent_orphans::{
+    clear_if_returned_tx, live_hold_details, live_lease_details, HELD_DETAIL_LIMIT,
+};
 use crate::crypto::{request_nonce, sha256_hex};
 use crate::store::{new_id, Store, Tx};
 use crate::{checkout_ttl, Error, Result, DEFAULT_TTL_SECONDS};
@@ -850,6 +852,8 @@ fn report_presence_tx(
         ],
     )?;
     if changed {
+        let holds = live_hold_details(tx, &actor.actor_id, tx.now)?;
+        let leases = live_lease_details(tx, &actor.actor_id, tx.now)?;
         tx.emit(
             &actor.name,
             "agent.presence",
@@ -859,6 +863,21 @@ fn report_presence_tx(
                 "hostname": claim.hostname,
                 "pid": claim.pid,
                 "started": claim.started,
+                "liveness": "live",
+                "holds": holds.iter().take(HELD_DETAIL_LIMIT).map(|hold| json!({
+                    "hold_id": hold.hold_id,
+                    "project": hold.project,
+                    "pattern": hold.pattern,
+                    "expires_at": hold.expires_at,
+                })).collect::<Vec<_>>(),
+                "holds_more": holds.len().saturating_sub(HELD_DETAIL_LIMIT),
+                "leases": leases.iter().take(HELD_DETAIL_LIMIT).map(|lease| json!({
+                    "lease_id": lease.lease_id,
+                    "kind": lease.kind,
+                    "name": lease.name,
+                    "expires_at": lease.expires_at,
+                })).collect::<Vec<_>>(),
+                "leases_more": leases.len().saturating_sub(HELD_DETAIL_LIMIT),
                 "source": source,
                 "reported_at": tx.now,
             }),

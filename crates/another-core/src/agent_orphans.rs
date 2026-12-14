@@ -10,6 +10,24 @@ use crate::error::Result;
 use crate::store::{Store, Tx};
 use crate::time::fmt_opt;
 
+pub(crate) const HELD_DETAIL_LIMIT: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HeldHoldDetail {
+    pub hold_id: String,
+    pub project: String,
+    pub pattern: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HeldLeaseDetail {
+    pub lease_id: String,
+    pub kind: String,
+    pub name: String,
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentOrphanState {
@@ -133,6 +151,8 @@ fn observe_tx(tx: &Tx<'_>, only_agent_id: Option<&str>) -> Result<Vec<AgentOrpha
     let latest = last_event_states(tx, only_agent_id)?;
     for observation in &observations {
         let previous = latest.get(observation.row.agent_id.as_str()).copied();
+        let holds = live_hold_details(tx, &observation.row.agent_id, tx.now)?;
+        let leases = live_lease_details(tx, &observation.row.agent_id, tx.now)?;
         if let Some(flag) = observation.flag() {
             if flag.state == AgentOrphanState::Orphaned
                 && previous != Some(AgentOrphanState::Orphaned)
@@ -146,8 +166,13 @@ fn observe_tx(tx: &Tx<'_>, only_agent_id: Option<&str>) -> Result<Vec<AgentOrpha
                         "hostname": flag.host,
                         "pid": flag.pid,
                         "started": observation.row.started,
+                        "liveness": "orphaned",
                         "reason": flag.reason,
                         "held_items": flag.held_items,
+                        "holds": bounded_holds(&holds),
+                        "holds_more": holds.len().saturating_sub(HELD_DETAIL_LIMIT),
+                        "leases": bounded_leases(&leases),
+                        "leases_more": leases.len().saturating_sub(HELD_DETAIL_LIMIT),
                         "reported_at": tx.now,
                     }),
                 )?;
@@ -164,6 +189,11 @@ fn observe_tx(tx: &Tx<'_>, only_agent_id: Option<&str>) -> Result<Vec<AgentOrpha
                     "hostname": observation.row.host,
                     "pid": observation.row.pid,
                     "started": observation.row.started,
+                    "liveness": "live",
+                    "holds": bounded_holds(&holds),
+                    "holds_more": holds.len().saturating_sub(HELD_DETAIL_LIMIT),
+                    "leases": bounded_leases(&leases),
+                    "leases_more": leases.len().saturating_sub(HELD_DETAIL_LIMIT),
                     "reported_at": tx.now,
                 }),
             )?;
@@ -225,11 +255,13 @@ fn load_agents(conn: &Connection, only_agent_id: Option<&str>) -> Result<Vec<Age
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn held_items(conn: &Connection, agent_id: &str, now: i64) -> Result<Vec<AgentHeldItem>> {
-    let mut items = Vec::new();
-
+pub(crate) fn live_hold_details(
+    conn: &Connection,
+    agent_id: &str,
+    now: i64,
+) -> Result<Vec<HeldHoldDetail>> {
     let mut holds = conn.prepare(
-        "SELECT h.hold_id, p.slug, h.pattern
+        "SELECT h.hold_id, p.slug, h.pattern, h.expires_at
            FROM holds h
            JOIN projects p ON p.project_id = h.project_id
           WHERE h.agent_id = ?1
@@ -238,19 +270,23 @@ fn held_items(conn: &Connection, agent_id: &str, now: i64) -> Result<Vec<AgentHe
           ORDER BY h.created_at, h.hold_id",
     )?;
     let rows = holds.query_map(params![agent_id, now], |row| {
-        let hold_id: String = row.get(0)?;
-        let project: String = row.get(1)?;
-        let pattern: String = row.get(2)?;
-        Ok(AgentHeldItem {
-            kind: "hold".into(),
-            id: hold_id,
-            summary: format!("{project}:{pattern}"),
+        Ok(HeldHoldDetail {
+            hold_id: row.get(0)?,
+            project: row.get(1)?,
+            pattern: row.get(2)?,
+            expires_at: row.get(3)?,
         })
     })?;
-    items.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
 
+pub(crate) fn live_lease_details(
+    conn: &Connection,
+    agent_id: &str,
+    now: i64,
+) -> Result<Vec<HeldLeaseDetail>> {
     let mut leases = conn.prepare(
-        "SELECT l.lease_id, r.kind, r.name
+        "SELECT l.lease_id, r.kind, r.name, l.expires_at
            FROM resource_leases l
            JOIN resources r ON r.resource_id = l.resource_id
           WHERE l.agent_id = ?1
@@ -260,18 +296,67 @@ fn held_items(conn: &Connection, agent_id: &str, now: i64) -> Result<Vec<AgentHe
           ORDER BY l.created_at, l.lease_id",
     )?;
     let rows = leases.query_map(params![agent_id, now], |row| {
-        let lease_id: String = row.get(0)?;
-        let kind: String = row.get(1)?;
-        let name: String = row.get(2)?;
-        Ok(AgentHeldItem {
-            kind: "resource_lease".into(),
-            id: lease_id,
-            summary: format!("{kind}:{name}"),
+        Ok(HeldLeaseDetail {
+            lease_id: row.get(0)?,
+            kind: row.get(1)?,
+            name: row.get(2)?,
+            expires_at: row.get(3)?,
         })
     })?;
-    items.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
 
+fn held_items(conn: &Connection, agent_id: &str, now: i64) -> Result<Vec<AgentHeldItem>> {
+    let mut items = Vec::new();
+    items.extend(
+        live_hold_details(conn, agent_id, now)?
+            .into_iter()
+            .map(|hold| AgentHeldItem {
+                kind: "hold".into(),
+                id: hold.hold_id,
+                summary: format!("{}:{}", hold.project, hold.pattern),
+            }),
+    );
+    items.extend(
+        live_lease_details(conn, agent_id, now)?
+            .into_iter()
+            .map(|lease| AgentHeldItem {
+                kind: "resource_lease".into(),
+                id: lease.lease_id,
+                summary: format!("{}:{}", lease.kind, lease.name),
+            }),
+    );
     Ok(items)
+}
+
+fn bounded_holds(holds: &[HeldHoldDetail]) -> Vec<serde_json::Value> {
+    holds
+        .iter()
+        .take(HELD_DETAIL_LIMIT)
+        .map(|hold| {
+            json!({
+                "hold_id": hold.hold_id,
+                "project": hold.project,
+                "pattern": hold.pattern,
+                "expires_at": hold.expires_at,
+            })
+        })
+        .collect()
+}
+
+fn bounded_leases(leases: &[HeldLeaseDetail]) -> Vec<serde_json::Value> {
+    leases
+        .iter()
+        .take(HELD_DETAIL_LIMIT)
+        .map(|lease| {
+            json!({
+                "lease_id": lease.lease_id,
+                "kind": lease.kind,
+                "name": lease.name,
+                "expires_at": lease.expires_at,
+            })
+        })
+        .collect()
 }
 
 fn assess(
