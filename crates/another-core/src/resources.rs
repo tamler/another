@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::identity::{address, find_project, resolve_agent, AgentRef};
+use crate::identity::{find_project, resolve_agent, AgentRef};
 use crate::mail::touch;
 use crate::store::{new_id, Store, Tx};
 use crate::time::{fmt_opt, fmt_ts};
@@ -366,10 +366,9 @@ fn live_leases(
     observe_expiry: bool,
 ) -> Result<Vec<(String, String, String, Lease)>> {
     let mut stmt = conn.prepare(
-        "SELECT l.lease_id, l.agent_id, a.address, NULL, l.role, l.expires_at
+        "SELECT l.lease_id, l.agent_id, a.address, l.role, l.expires_at
          FROM resource_leases l
          JOIN agents a ON a.agent_id = l.agent_id
-         LEFT JOIN projects p ON p.project_id = a.project_id
          WHERE l.resource_id = ?1 AND l.released_at IS NULL
            AND (l.expires_at > ?2 OR (NOT ?3 AND
                 l.node_id = (SELECT node_id FROM nodes WHERE is_local = 1)))
@@ -378,20 +377,16 @@ fn live_leases(
     let rows = stmt.query_map(params![resource_id, now, observe_expiry], |r| {
         let lease_id: String = r.get(0)?;
         let agent_id: String = r.get(1)?;
-        let addr = address(
-            &r.get::<_, String>(2)?,
-            r.get::<_, Option<String>>(3)?.as_deref(),
-        );
-        let role: String = r.get(4)?;
+        let role: String = r.get(3)?;
         Ok((
             lease_id.clone(),
             agent_id,
             role.clone(),
             Lease {
                 lease_id,
-                agent: addr,
+                agent: r.get(2)?,
                 role,
-                expires_at: fmt_ts(r.get(5)?),
+                expires_at: fmt_ts(r.get(4)?),
             },
         ))
     })?;
