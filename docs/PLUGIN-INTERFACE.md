@@ -9,48 +9,54 @@ Another already has two extension stories:
 - `another <name>` runs an external command that the owner installed.
 - alert subscribers receive signed events through webhooks, inbox, hooks, wake or local MCP.
 
-The held work needs a third thing: approved external observers that can read Another's event feed, keep their own state, and post information back for people and agents to read.
+The held work needs a third thing: approved external observers that can read Another's public feed, keep their own state, and post bounded information back for people and agents to read.
 
-The interface should stay small. Another remains a communication and information channel only. It does not become a job runner, plugin host, scheduler or agent manager.
+The interface stays small. Another remains a communication and information channel only. It does not become a job runner, plugin host, scheduler or agent manager.
 
-## Goals
+## Hard boundary
 
-- Let an approved plugin read a stable public event envelope with a cursor.
-- Let a plugin replay history and filter by type, status and project.
-- Let a plugin post facts, reports, notes and summaries.
-- Reuse Another's existing event log, subscriptions and signed identities where possible.
-- Keep setup small enough that a plugin can be a normal script or service the owner starts outside Another.
+A plugin may observe and report. It may never:
 
-## Non goals
-
-- No plugin loader or PATH discovery beyond the existing `another <name>` command dispatch.
-- No process start, stop, restart, cleanup, chaining or scheduling hooks.
-- No command dispatch into queue, requests, holds, wakes, transport control, reaping or daemon control.
-- No policy engine and no raw database contract.
+- start, stop, restart, route or schedule work
+- propose, admit, claim, release or complete queue items
+- create, claim, release or complete requests
+- acquire, renew or release holds or leases
+- edit subscriptions, wake targets, transport state, daemon state or hook installs
+- execute a shell command through Another
+- turn a received event into authority
 
 Receiving an event never authorizes action.
+
+The boundary stays enforced by design:
+
+- reads are pull only
+- Another never loads or runs plugin code
+- plugin credentials grant only feed reads and bounded feed posts
+- there is no callback, scheduler or command dispatch surface
+- plugin posted events are always informational, never authority
 
 ## Model
 
 A plugin is an external program or service that the owner runs however they want. Another never starts it and never assumes it is present.
 
-Another only does three things for plugins:
+Another only does four things for plugins:
 
-1. approve a plugin identity;
-2. let that identity read the public event feed;
-3. let that identity post bounded information back into the feed.
+1. approve a plugin identity
+2. authenticate that identity
+3. expose read only feed and state queries to that identity
+4. accept bounded informational posts from that identity
 
 This keeps the boundary clear:
 
-- Another owns facts, identity, signing, storage and delivery.
-- The plugin owns polling, external API calls, comparison logic, summarization and presentation.
+- Another owns identity, signing, public projections, retention and delivery.
+- The plugin owns polling, outside API calls, correlation, comparison, summarization and presentation.
 - The owner owns process lifecycle.
 
 ## Registration and discovery
 
 Registration is approval of an identity, not discovery of an executable.
 
-Proposed owner record, stored in an owner-only file such as `plugins/plugins.json` and later editable by helper commands:
+Proposed owner record, stored in `plugins/plugins.json` and later editable by helper commands:
 
 ```json
 {
@@ -62,11 +68,36 @@ Proposed owner record, stored in an owner-only file such as `plugins/plugins.jso
       "paused": false,
       "read": {
         "projects": ["another"],
-        "events": ["lane.done", "lane.blocked", "lane.needs_input", "review.verdict"]
+        "projectless": true,
+        "events": [
+          "lane.done",
+          "lane.blocked",
+          "lane.needs_input",
+          "review.verdict",
+          "agent.presence",
+          "agent.orphaned",
+          "agent.orphan_cleared"
+        ],
+        "agents": ["codex@another"],
+        "nodes": ["mac-studio"],
+        "statuses": ["approve", "request_changes", "done"],
+        "liveness": ["live", "away", "hung", "gone", "orphaned"]
       },
       "post": {
-        "events": ["lane.done", "lane.blocked", "lane.needs_input", "review.verdict", "plugin.report"],
-        "projects": ["another"]
+        "projects": ["another"],
+        "events": [
+          "lane.done",
+          "lane.blocked",
+          "lane.needs_input",
+          "review.verdict",
+          "pr.ci_changed",
+          "pr.mergeable",
+          "plugin.note",
+          "plugin.summary",
+          "plugin.report"
+        ],
+        "max_body_bytes": 16384,
+        "max_posts_per_minute": 60
       }
     }
   ]
@@ -77,146 +108,240 @@ Rules:
 
 - Another does not search `PATH`, load shared libraries or execute a manifest.
 - A plugin name is a stable approved identity, for example `plugin:lane-watch`.
-- The owner can pause or revoke a plugin without touching the external process.
-- `another plugin list` and `another plugin show NAME` can later report approved identities. They do not promise the binary exists or is healthy.
+- Omitting `read` or `post`, or leaving either one empty, means deny that side of the interface.
+- `post.events` may include only the six existing public fact types and `plugin.note`, `plugin.summary`, `plugin.report`.
+- Core event families, including `agent.*`, `queue.*`, `process.*`, `host.*` and `alert.*`, are never grantable in `post.events`.
+- `projectless: true` grants access to machine wide events whose public `project` is `null`.
+- A broken or invalid `plugins/plugins.json` fails closed: plugin auth, reads and posts are refused until fixed, and `another doctor` reports the file and field.
 
-## Authentication
+## Authentication and transport
 
 A plugin authenticates as an approved identity.
 
-Smallest viable model:
+First slice wire surface:
 
-- the owner creates the identity;
-- Another prints a credential file path once, like `join` does today;
-- the credential is scoped to that plugin identity only;
-- only a hash or public verifier is stored;
-- the owner can revoke it at any time.
+- `another plugin feed read --json`
+- `another plugin feed post --json`
+- `another plugin presence snapshot --json`
+- `another plugin delivery-log read --json`
 
-Emitter keys are not enough because they can only post narrow external facts and do not authorize feed reads. `another join` is not right either because a joined actor looks like a worker with presence and session state.
+These are local only CLI JSON surfaces in slice 1. Loopback HTTP or MCP can wrap the same contract later, but are not required for the first agreement.
 
-A plugin identity is approved, authenticated, and read or post scoped, but it is never a claimant, worker or wake target.
+Credential model:
+
+- the owner creates a plugin identity and a random secret bound to that identity
+- Another prints the credential file path once
+- only a verifier or hash is stored by Another
+- revocation is immediate
+- on Unix, `plugins/` is `0700` and each credential file is `0600`
+- on Windows, the credential file must live under the private Another home and inherit that folder's ACL, the same rule alerts and adapter grants already use
+
+A plugin identity is approved, authenticated and scoped, but it is never a claimant, worker or wake target.
+
+## Public feed and state surfaces
+
+The plugin interface is not a raw view of the main `events` table. It reads from public projections.
+
+### `plugin.feed.read`
+
+Proposed request:
+
+`plugin.feed.read(cursor?, replay?, events?, statuses?, projects?, projectless?, agents?, nodes?, liveness?, limit?)`
+
+Behavior:
+
+- without a cursor, `replay=latest` returns no events and the current cursor
+- `replay=from_start` replays from the oldest retained feed row the plugin may read
+- with a cursor, read returns later matching events and the next cursor
+- filters are additive and server side
+- reads have no side effects and do not acknowledge anything
+- a plugin keeps its own checkpoint outside Another
+
+The cursor is over a persisted public projection, not over today's storage internals. The projection appends one ordered row for every feed visible event, including:
+
+- public log backed events such as `queue.*` and `agent.done`
+- public external facts such as `lane.done` and `pr.ci_changed`
+- plugin posts
+- synthetic attention changes such as `agent.blocked` and `agent.needs_owner`
+- detector transitions such as `agent.stale`, `agent.hung`, `process.runaway`, `process.duplicate`, `host.pressure`
+- presence and orphan transitions defined below
+- `alert.delivery_failed`, which is already a public event
+
+Successful and retried delivery log rows do not become feed events in slice 1. They stay in a separate read only state query so the feed remains decision oriented.
+
+### `plugin.presence.snapshot`
+
+Presence should not require replaying every heartbeat from the start. A plugin that needs current state can ask for a bounded snapshot:
+
+`plugin.presence.snapshot(projects?, projectless?, agents?, nodes?, liveness?, limit?)`
+
+It returns the current visible presence and orphan state for matching actors. This is the bootstrap path for a terminal viewer or Server Ops plugin.
+
+### `plugin.delivery-log.read`
+
+K needs retained delivery evidence, including successes and retries that are not public alert events today.
+
+`plugin.delivery-log.read(after_seq?, subscription?, event?, limit?)`
+
+This is read only operational state. It is local to the node, retained for a bounded window, and not wakeable.
 
 ## Event envelope
 
-The feed should expose the same public fields alert subscribers already receive, plus cursoring metadata. A plugin does not read raw event-log rows, message bodies, queue text, secrets or receipt contents.
+`plugin.feed.read` returns one public envelope shape for all feed rows. Fields that do not apply are `null` or omitted.
 
-Proposed envelope:
+Canonical core example:
 
 ```json
 {
   "cursor": "01M9...",
   "event_id": "01M9...",
   "ts": "2026-12-13T09:12:44.120Z",
-  "event": "pr.ci_changed",
+  "event": "agent.orphaned",
   "source": "another",
   "emitted_by": null,
   "plugin": null,
-  "project": "another",
-  "agent": null,
+  "project": null,
+  "agent": "codex@another",
   "item": null,
   "scope": null,
   "lane": null,
   "pane": null,
-  "pr": "tamler/another#387",
-  "head_sha": "40f2ef5",
-  "status": "success",
+  "pr": null,
+  "head_sha": null,
+  "status": "raised",
   "receipt_path": null,
-  "subject": null,
-  "summary": null,
-  "path": null
+  "subject": "codex@another",
+  "summary": "joined actor lost liveness while leases or holds remained",
+  "path": null,
+  "node_id": "mac-studio",
+  "actor_id": "act_01m9...",
+  "session_epoch": 7,
+  "pid": 43102,
+  "process_started_at": "2026-12-13T08:57:01.000Z",
+  "liveness": "orphaned",
+  "leases": [
+    {
+      "lease_id": "lease_01m9...",
+      "kind": "queue_claim",
+      "project": "another",
+      "key": "Q57",
+      "expires_at": "2026-12-13T09:14:00.000Z"
+    }
+  ],
+  "leases_more": 0,
+  "holds": [
+    {
+      "hold_id": "hold_01m9...",
+      "project": "another",
+      "pattern": "docs/PLUGIN-INTERFACE.md",
+      "expires_at": "2026-12-13T09:14:00.000Z"
+    }
+  ],
+  "holds_more": 1
 }
 ```
 
-Notes:
+Additive envelope rules:
 
-- `cursor` is opaque and monotonic on one node.
-- `event_id` stays stable for dedupe.
-- `source` is one of `another`, `external`, or `plugin`.
-- `emitted_by` carries `owner`, `emitter:<name>` or `plugin:<name>` where relevant.
-- `plugin` is only set on plugin-posted information.
-- Existing alert fields stay byte compatible where possible so webhook consumers and plugin readers see the same public shape.
+- `source` is one of `another`, `external` or `plugin`
+- `emitted_by` carries `owner`, `emitter:<name>` or `plugin:<name>` where relevant
+- `plugin` is set only on plugin posted events
+- `node_id`, `actor_id`, `session_epoch`, `pid`, `process_started_at`, `liveness`, `leases`, `leases_more`, `holds`, `holds_more` are read only additive fields for presence and orphan rows and may also appear on related core rows later
+- `leases` and `holds` are bounded lists; `leases_more` and `holds_more` report truncation so the envelope stays bounded
+- plugin posted content appears in the feed as optional `title`, `body` and `refs` fields, but not in alert webhook or hook payloads
 
-## Read API
+## Presence and orphan events
 
-The interface is pull only. Another never calls plugin code.
+Three new read only core event types are part of this design:
 
-Proposed operation:
+- `agent.presence`
+- `agent.orphaned`
+- `agent.orphan_cleared`
 
-`plugin.feed.read(cursor?, replay?, events?, statuses?, projects?, limit?)`
+Rules:
 
-Behavior:
+- only core emits them, always with `source: "another"`
+- plugins can subscribe to them and filter them, but can never post them
+- they never trigger queue, request, hold, lease, wake or cleanup actions
+- `agent.presence` reports current observed liveness for a joined actor or approved session
+- `agent.orphaned` reports that the actor is no longer live while leases or holds remain
+- `agent.orphan_cleared` reports that the orphan flag cleared because the actor resumed, the session ended cleanly, or the guarded resources expired or were released by an explicit human or core path
 
-- without a cursor, `replay=latest` returns no events and the current cursor;
-- `replay=from_start` replays from the oldest retained event the plugin may read;
-- with a cursor, read returns later matching events and the next cursor;
-- filters are additive and server-side;
-- reads have no side effects and do not acknowledge anything;
-- a plugin keeps its own checkpoint outside Another.
+Presence cadence in the feed:
 
-First-slice filters: exact `events`, `statuses` and `projects`.
+- emit on join or first observation
+- emit when `session_epoch`, `pid`, `process_started_at` or `liveness` changes
+- emit when the bounded lease or hold summary changes
+- emit at most one unchanged refresh every 5 minutes per live actor when a readable presence consumer exists
 
-## Post-information API
+This keeps the feed bounded while still letting cold readers prove continuity with `plugin.presence.snapshot`.
+
+Orphan detection availability:
+
+- orphan checks run whenever the node has an approved reader or subscriber for presence or orphan families
+- they do not depend on a webhook subscription in `alerts/subscriptions.json`
+- detecting an orphan records information only; it never reaps, kills, releases or wakes
+
+## Filters, permissions and subscriptions
+
+Read filters and permission scopes support:
+
+- `events`
+- `statuses`
+- `projects`
+- `projectless`
+- `agents`
+- `nodes`
+- `liveness`
+
+Subscription targeting keeps existing scopes and adds:
+
+- `plugin:NAME` for one plugin's posts
+- `node:NODE_ID` for machine specific presence, orphan and host events
+
+`agent.presence`, `agent.orphaned` and `agent.orphan_cleared` are subscribable through `another subscribe` with `all`, `agent:NAME`, `project:SLUG` and `node:NODE_ID` scopes. Presence delivery is for state transitions and bounded refreshes only, not raw heartbeats. None of these event types are delivered by wake.
+
+## Post API
 
 Plugins may post only bounded information. The post API is not general command execution.
 
-Two families are enough:
+Allowed event types:
 
-1. existing observed fact types, for source-style plugins:
-   - `lane.done`
-   - `lane.blocked`
-   - `lane.needs_input`
-   - `review.verdict`
-   - `pr.ci_changed`
-   - `pr.mergeable`
-2. plugin-native information types:
-   - `plugin.note`
-   - `plugin.summary`
-   - `plugin.report`
+- existing public fact types: `lane.done`, `lane.blocked`, `lane.needs_input`, `review.verdict`, `pr.ci_changed`, `pr.mergeable`
+- plugin native information types: `plugin.note`, `plugin.summary`, `plugin.report`
 
-Proposed operation:
+Proposed request:
 
 `plugin.feed.post(event, project?, scope?, lane?, pr?, head_sha?, status?, title?, summary?, body?, refs?, dedupe_key?)`
 
 Rules:
 
-- all fields are validated the same way `event emit` validates public facts today;
-- `body` is bounded plain text or Markdown, size capped;
-- `refs` is a bounded list of public pointers such as PR, commit, queue item, file path or URL;
-- `dedupe_key` is optional and idempotent per plugin identity;
-- a post is recorded as a signed event with `source: "plugin"` and `emitted_by: "plugin:<name>"`;
-- the post does not change queue, request, hold or transport state.
-
-The plugin post path is for information only. A posted `success`, `approve`, `done` or `merged` line is evidence for a human or another reader. It is never authority to merge, release, admit, claim, wake or clean up.
+- every plugin post is stored as `source: "plugin"` and `emitted_by: "plugin:<name>"`
+- posting never changes queue, request, hold, lease, transport or daemon state
+- `summary` is required, single line and at most 300 characters
+- `title`, when present, is single line and at most 200 characters
+- `body`, when present, is UTF 8 text up to 16 KiB after normalization, may be multi line, normalizes `CRLF` to `LF`, and rejects control and bidi override characters
+- `refs` is an optional list of at most 20 typed public pointers such as PR, commit, queue item or relative file path, each item at most 200 characters
+- raw URLs are out of scope in slice 1 so alert payloads never carry them by accident
+- secrets, tokens, message bodies, command lines and receipt contents are invalid everywhere in a plugin post
+- `dedupe_key` is optional, scoped to the plugin identity, retained for 7 days, and returns the existing event on exact replay; reusing the key with different normalized content fails with `CONFLICT`
 
 ## Delivery to subscribers
 
-Plugin posts should go through the same delivery system people already use for alerts: webhook, inbox, hook line and local MCP.
+Plugin posts go through the same delivery system people already use for alerts: webhook, inbox, hook line and local MCP.
 
-Subscriptions match by event type and existing scopes, plus one new optional scope form, `plugin:NAME`, for subscribers that want reports from one plugin only.
+Wake rule:
 
-First-slice restriction: `plugin.note`, `plugin.summary` and `plugin.report` are deliverable by webhook, inbox, hook and local MCP, but not by wake. That keeps plugin output informational.
+- no `source: "plugin"` event is ever deliverable by wake
+- this includes plugin posted `lane.done`, `lane.blocked`, `lane.needs_input`, `review.verdict`, `pr.ci_changed` and `pr.mergeable`
+- only webhook, inbox, hook and local MCP may carry plugin posted events
 
-## Permissions
+Privacy rule:
 
-Each approved plugin identity carries explicit permissions:
-
-- readable projects
-- readable event types
-- postable event types
-- postable projects
-- optional size caps lower than the global maximum
-
-Denied by design:
-
-- queue propose, admit, next, release, done
-- request create, claim, release, complete, cancel
-- hold acquire, renew, release
-- wake, transport, daemon, reap, setup, hook install, external command dispatch
-- subscription edits
-- detector, source or scheduler control
-- any process execution through Another
-
-A plugin can be very trusted by the owner as a local program. The interface still refuses these operations so the trust boundary stays simple and reviewable.
+- webhook, inbox, hook and wake style alert payloads stay metadata only
+- they may include `event`, `status`, routing fields, `plugin`, `event_id`, `ts` and the bounded `summary`
+- they do not include `title`, `body`, raw refs, URLs, secrets, queue text, command lines or receipt contents
+- a read capable plugin can fetch the full post later by `event_id` through `plugin.feed.read`
 
 ## Error behavior
 
@@ -224,66 +349,48 @@ Keep errors small and explicit.
 
 - `UNAUTHENTICATED`: missing, invalid or revoked credential
 - `FORBIDDEN`: filter, project or post type outside the plugin's approval
-- `CURSOR_GONE`: requested replay point is older than retained history
-- `INVALID`: malformed event, field, status, PR, SHA, path, body or dedupe key
-- `TOO_LARGE`: payload or reply would exceed the interface cap
+- `CURSOR_GONE`: requested replay point is older than retained feed history
+- `INVALID`: malformed field, status, PR, SHA, path, ref, body or scope
+- `CONFLICT`: reused `dedupe_key` with different normalized content
+- `TOO_LARGE`: request or reply would exceed the configured cap
 - `PAUSED`: plugin identity exists but is paused by the owner
-- `RATE_LIMITED`: write budget exceeded
-- `UNAVAILABLE`: local dispatcher or storage problem
+- `RATE_LIMITED`: write budget exceeded, default 60 posts per minute per plugin
+- `UNAVAILABLE`: local projection or storage problem
 
 Errors do not partially apply. A refused post appends nothing. A read either returns a stable batch and next cursor, or fails.
-
-## Hard boundary: what the interface refuses
-
-This interface refuses to:
-
-- run a plugin when an event arrives;
-- run any shell command on a plugin's behalf;
-- start or stop a lane, review or CI job;
-- schedule a follow-up run;
-- restart a failed session;
-- route mail or claims to a worker automatically;
-- chain one plugin's output into another command;
-- clean up worktrees, processes, resources or subscriptions.
-
-How it stays refused:
-
-- pull reads only, no callback execution path;
-- no plugin host inside the daemon;
-- no transport, wake, queue, request or hold permissions in a plugin credential;
-- no "on event do X" config surface;
-- plugin-posted information is never treated as authority by core commands.
 
 ## Rebuilding the held items as plugins
 
 | Held item | What it reads | What it posts | Why the interface is enough |
 |---|---|---|---|
-| E + F: lane or review files and GitHub PR state | External lane receipts, external review files, GitHub read-only API; optionally the feed for dedupe checkpoints | The six existing fact types: `lane.done`, `lane.blocked`, `lane.needs_input`, `review.verdict`, `pr.ci_changed`, `pr.mergeable` | All observation stays outside Another. Another only authenticates the source and records the public facts. No built-in source watcher is needed. |
-| G + H: job brief record, lifecycle, artifacts and gate reports | `queue.*`, lane facts, review verdicts, PR facts, and earlier `plugin.note` or `plugin.report` entries | `plugin.note` for the brief record, `plugin.summary` for lifecycle ticks, `plugin.report` for artifacts and gates | The plugin can correlate existing events and add its own bounded records. Core state stays unchanged. |
-| J: report display and grouped owner updates | `plugin.report`, `plugin.summary`, `agent.blocked`, `agent.needs_owner`, `queue.*` | `plugin.summary` rollups addressed by subscription scope, plus optional per-project owner digests | Grouping and presentation are plugin logic. Another already knows how to deliver subscribed information. |
-| K: compare signed delivery with FLE-43 | alert delivery events and logs exposed through the public feed, plus plugin-posted copies of watcher observations during the overlap window | `plugin.report` mismatch reports, pass or fail summaries, cutover evidence | Comparison is analysis, not orchestration. The plugin reads, compares and reports. Another takes no cutover action. |
-| L: document and exercise five owner handoffs | queue claim and release events, owner-facing reports, and explicit handoff notes posted through the same interface during the exercise | `plugin.note` checklist steps, `plugin.report` exercise results, and `plugin.summary` owner-facing recap | The exercise is recorded as information. No special handoff workflow needs to be wired into core commands. |
+| E + F: lane or review files and GitHub PR state | External lane receipts, external review files, GitHub read only API, plus the public feed for dedupe and presence | The six existing public fact types | All observation stays outside Another. Another only authenticates the source and records the public facts. |
+| G + H: job brief record, lifecycle, artifacts and gate reports | `queue.*`, lane facts, review verdicts, PR facts, presence and earlier plugin posts | `plugin.note`, `plugin.summary`, `plugin.report` | The plugin correlates existing facts and adds bounded records. Core workflow stays unchanged. |
+| J: report display and grouped owner updates | `plugin.report`, `plugin.summary`, `agent.blocked`, `agent.needs_owner`, `agent.presence`, `agent.orphaned`, `queue.*` | `plugin.summary` rollups addressed by subscription scope | Grouping and presentation stay in plugin logic. Another only delivers information. |
+| K: compare signed delivery with FLE-43 | public feed rows plus `plugin.delivery-log.read` | `plugin.report` mismatch reports and cutover summaries | Comparison is read and report only. No transport or cutover action comes from the plugin. |
+| L: document and exercise five owner handoffs | queue claim and release facts, presence, orphan flags, owner facing reports and explicit handoff notes | `plugin.note`, `plugin.summary`, `plugin.report` | The exercise is recorded as information. No special handoff command path is needed. |
 
 ## Why this serves the north star
 
 The north star is: agents working in the same repo or across machines can find each other, talk to each other, and stay out of each other's way, with almost no setup.
 
-This interface helps because plugins find the same signed feed other tools already use, talk back through the same event and subscription path, stay out of the way because they cannot claim or route work, and need only one approved identity and one credential.
+This interface helps because plugins find the same signed public information stream other tools already use, talk back through the same event and delivery path, stay out of the way because they cannot claim or route work, and need only one approved identity and one local credential.
 
 ## Proposed first implementation slice
 
-1. Owner-approved local plugin identities with revocable credential files.
-2. One pull read operation over the public event envelope with cursor, replay and filters for type, status and project.
-3. One post operation for the six existing fact types plus `plugin.report`.
-4. Subscription matching for plugin posts using existing scopes and the new `plugin:NAME` scope.
-5. No wake delivery, plugin loader, scheduler or remote auth in the first slice.
+1. Owner approved local plugin identities with revocable credentials and fail closed `plugins/plugins.json` validation.
+2. `plugin.feed.read` over one persisted public cursor with filters for event, status, project, projectless, agent, node and liveness.
+3. `plugin.presence.snapshot` for current state bootstrap.
+4. Read only core `agent.presence`, `agent.orphaned` and `agent.orphan_cleared` rows with the additive liveness, pid, process start, actor and bounded lease and hold fields.
+5. `plugin.feed.post` for the six existing public fact types plus `plugin.note`, `plugin.summary` and `plugin.report`, with bounded summary, title, body and refs.
+6. Subscription delivery for plugin posts and presence or orphan events by webhook, inbox, hook and local MCP, never by wake.
+7. `plugin.delivery-log.read` for bounded local delivery evidence needed by K.
 
-That slice is enough to move E and F out of core and to let G through L build on the same interface.
+That slice is enough to move E and F out of core and to let G through L build on the same informational surface.
 
 ## Open questions for Jacob
 
-1. Should plugin-posted events federate like ordinary information, or stay local like today's `external.*` and `alert.*` records?
-2. Is the first slice local-only by design, or should an owner-approved remote token be in scope from day one?
-3. Should `plugin.note` and `plugin.report` allow Markdown with links, or plain text only?
-4. Should plugins be allowed to post the six existing fact types directly, or should those remain exclusive to owner and emitter keys with plugins limited to `plugin.*`?
-5. Is `plugin:NAME` enough for subscriber targeting, or is a second scope such as `report:KIND` worth the added surface?
+1. Should plugin posted events federate like ordinary information, or stay local like today's `external.*` and `alert.*` records?
+2. Should `agent.presence` refresh rows federate to a hub, or should cross machine Server Ops rely on node local readers only in the first slice?
+3. Do we want successful and retried delivery log rows to stay in `plugin.delivery-log.read`, or should a later slice also project a public delivery summary feed?
+4. Is the CLI JSON surface enough for slice 1, or should loopback HTTP be part of the first implementation contract?
+5. Should full plugin post bodies and refs remain feed only forever, or do we eventually want a second authenticated fetch API for subscribers that do not have general feed read access?
