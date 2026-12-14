@@ -66,6 +66,9 @@ pub const ALERT_TYPES: &[(&str, &str)] = &[
     ("review.verdict", "emitted: a review verdict was written"),
     ("pr.ci_changed", "emitted: a pull request's CI state changed"),
     ("pr.mergeable", "emitted: a pull request's mergeable state"),
+    ("plugin.note", "plugin-posted informational note"),
+    ("plugin.summary", "plugin-posted informational summary"),
+    ("plugin.report", "plugin-posted informational report"),
     (
         "alert.test",
         "sent only by `another subscribe test`, to the one subscription",
@@ -155,6 +158,8 @@ pub enum AlertScope {
     Queue(String),
     /// One pull request: `owner/repo#N`, or `#N` for that number in any repository.
     Pr(String),
+    /// Plugin-posted events from one plugin identity.
+    Plugin(String),
 }
 
 impl AlertScope {
@@ -165,7 +170,7 @@ impl AlertScope {
         }
         let (kind, value) = raw.split_once(':').ok_or_else(|| {
             invalid(format!(
-                "invalid scope {raw:?}: use all, agent:NAME, project:SLUG, queue:SCOPE_ID or pr:OWNER/REPO#N"
+                "invalid scope {raw:?}: use all, agent:NAME, project:SLUG, queue:SCOPE_ID, pr:OWNER/REPO#N or plugin:NAME"
             ))
         })?;
         let value = value.trim();
@@ -177,8 +182,9 @@ impl AlertScope {
             "project" => Ok(AlertScope::Project(value.to_string())),
             "queue" => Ok(AlertScope::Queue(value.to_string())),
             "pr" => Ok(AlertScope::Pr(normalize_pr(value)?)),
+            "plugin" => Ok(AlertScope::Plugin(value.to_string())),
             _ => Err(invalid(format!(
-                "invalid scope {raw:?}: the kind must be agent, project, queue or pr"
+                "invalid scope {raw:?}: the kind must be agent, project, queue, pr or plugin"
             ))),
         }
     }
@@ -190,6 +196,7 @@ impl AlertScope {
             AlertScope::Project(v) => format!("project:{v}"),
             AlertScope::Queue(v) => format!("queue:{v}"),
             AlertScope::Pr(v) => format!("pr:{v}"),
+            AlertScope::Plugin(v) => format!("plugin:{v}"),
         }
     }
 
@@ -203,6 +210,7 @@ impl AlertScope {
             AlertScope::Project(p) => ev.project.as_deref() == Some(p.as_str()),
             AlertScope::Queue(s) => ev.scope.as_deref() == Some(s.as_str()),
             AlertScope::Pr(p) => ev.pr.as_deref().is_some_and(|pr| pr_matches(p, pr)),
+            AlertScope::Plugin(name) => ev.plugin.as_deref() == Some(name.as_str()),
         }
     }
 }
@@ -560,6 +568,7 @@ fn authorize_scopes(me: &crate::Agent, scopes: &[AlertScope]) -> Result<()> {
             }
             AlertScope::Project(p) => me.project.as_deref() == Some(p.as_str()),
             AlertScope::Queue(_) | AlertScope::Pr(_) => true,
+            AlertScope::Plugin(_) => false,
         };
         if !allowed {
             return Err(Error::Forbidden(format!(
@@ -1027,8 +1036,11 @@ pub struct AlertEvent {
     pub scope: Option<String>,
     /// `another`, or `external` for a fact emitted from outside.
     pub source: String,
-    /// Who emitted an external fact: `owner` or `emitter:NAME`.
+    /// Who emitted an external fact: `owner`, `emitter:NAME` or `plugin:NAME`.
     pub emitted_by: Option<String>,
+    /// Which plugin posted this informational event.
+    #[serde(default)]
+    pub plugin: Option<String>,
     /// What a detector alert is about: an agent, `pid N exe`, a job in a directory, or a
     /// host measure. Detector alerts only.
     #[serde(default)]
@@ -1060,6 +1072,8 @@ struct WebhookBody<'a> {
     scope: &'a Option<String>,
     source: &'a str,
     emitted_by: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin: &'a Option<String>,
     // Detector alerts only, and left out of every other body, so those bytes are as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     subject: &'a Option<String>,
@@ -1088,6 +1102,7 @@ pub fn webhook_body(sub_id: &str, ev: &AlertEvent) -> Vec<u8> {
         scope: &ev.scope,
         source: &ev.source,
         emitted_by: &ev.emitted_by,
+        plugin: &ev.plugin,
         subject: &ev.subject,
         summary: &ev.summary,
         path: &ev.path,
@@ -1132,8 +1147,33 @@ fn alert_of(conn: &Connection, row: &LogRow) -> Option<AlertEvent> {
         ev.head_sha = s(&p, "head_sha");
         ev.status = s(&p, "status");
         ev.receipt_path = s(&p, "receipt_path");
+        ev.summary = s(&p, "summary");
         ev.agent = s(&p, "lane").filter(|l| l.contains('@'));
-        ev.project = ev.agent.as_deref().and_then(project_of);
+        ev.project = s(&p, "project").or_else(|| ev.agent.as_deref().and_then(project_of));
+        return Some(ev);
+    }
+    if row.kind == "plugin.posted" {
+        let name = row
+            .actor
+            .strip_prefix("plugin:")
+            .unwrap_or(&row.actor)
+            .to_string();
+        let event = s(&p, "event")?;
+        if !is_alert_type(&event) {
+            return None;
+        }
+        ev.event = event;
+        ev.source = "plugin".into();
+        ev.emitted_by = Some(row.actor.clone());
+        ev.plugin = Some(name);
+        ev.project = s(&p, "project");
+        ev.scope = s(&p, "scope");
+        ev.lane = s(&p, "lane");
+        ev.pr = s(&p, "pr");
+        ev.head_sha = s(&p, "head_sha");
+        ev.status = s(&p, "status");
+        ev.receipt_path = s(&p, "receipt_path");
+        ev.summary = s(&p, "summary");
         return Some(ev);
     }
     let (event, status) = match row.kind.as_str() {
@@ -1947,7 +1987,8 @@ const WAKE_STARTED: &str = "wake submission started; delivery could not be confi
 /// One bounded, single-line notice for a hook or transport.
 pub fn native_line(body: &Value) -> String {
     let fields = [
-        "event", "status", "agent", "item", "pr", "lane", "subject", "summary", "event_id",
+        "event", "status", "plugin", "agent", "item", "pr", "lane", "subject", "summary",
+        "event_id",
     ];
     let details = fields
         .iter()
@@ -2194,6 +2235,9 @@ impl Dispatcher<'_> {
             let mut native_targets = BTreeMap::<_, (&AlertChannel, Vec<&Subscription>)>::new();
             for sub in subs.iter().filter(|s| s.wants(ev)) {
                 for channel in &sub.channels {
+                    if matches!(channel, AlertChannel::Wake) && ev.source == "plugin" {
+                        continue;
+                    }
                     if matches!(channel, AlertChannel::Webhook { .. }) {
                         let body = webhook_body(&sub.id, ev);
                         if AlertStore::enqueue_on(&tx, &sub.id, ev, channel.name(), &body, now)? {

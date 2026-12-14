@@ -169,7 +169,7 @@ The release includes [checkout-scoped file leases](docs/HOLDS.md),
 channel lets an authenticated agent claim ready work and record its result.
 External subagent alerting (subscriptions, signed webhooks, and detectors for
 stale agents, hung joined work, runaway and duplicate processes and host pressure)
-is on main for the public beta, with process and host detectors on Linux, macOS and Windows. A dedicated joined actor's away
+is on main for the public beta, with process and host detectors on Linux, macOS and Windows. A local plugin interface is also available in this source tree: the owner approves plugin identities, Another mints one private credential file per identity, plugins poll a public feed, and they may post bounded informational events back as `plugin.note`, `plugin.summary` or `plugin.report`. Plugin posts never wake an agent and do not grant queue, request, hold, transport or daemon rights. A dedicated joined actor's away
 webhook uses that actor's own threshold, the same one `another needs` uses (15
 minutes unless the actor set one). Hung declared work is delivered as `agent.hung`.
 Local agents can subscribe through joined stdio MCP and receive inbox messages,
@@ -293,6 +293,7 @@ without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 - [Resource registry and physical cleanup](docs/RESOURCES.md)
 - [Wake transports](docs/WAKE.md), [owner needs](docs/NEEDS.md)
 - [Alerts for subscribers (public beta)](docs/ALERTS.md)
+- [Local plugin identities and feed](docs/PLUGIN-INTERFACE.md), [plugin and external command guide](docs/PLUGINS.md)
 - [Glossary](docs/GLOSSARY.md), [decisions](docs/DECISIONS.md)
 - [Daemon](docs/DAEMON.md), [doctor and backups](docs/DOCTOR.md)
 - [Federation](docs/FEDERATION.md), [experimental remote peers](docs/REMOTE.md)
@@ -406,8 +407,9 @@ Logs go to stderr: `info` and above for `another serve`, `warn` and above for ev
 | Federation | `another pair invite\|join\|revoke\|readmit\|release-name`, `another peers`, `another sync [--watch]`, `another sync ack <event-id> --owner` (acknowledge an event that was skipped as too large to send; [docs/FEDERATION.md](docs/FEDERATION.md#an-event-that-is-too-large-to-send)), `another serve --federation` |
 | Wake and transports | `another wake [--agent X\|--all] [--dry-run]`, `another wake set\|clear\|list\|prune`, `another transport status [--attention]` ([docs/WAKE.md](docs/WAKE.md)) |
 | Alerts (public beta) | `another subscribe add --owner --label L --event T --scope S --webhook URL --secret-file PATH`, `another subscribe list\|show\|pause\|resume\|remove\|test\|log\|flush\|types`, `another event emit TYPE` (key in `$ANOTHER_EMIT_KEY`), `another event emitter add\|list\|remove`, `another serve --no-alerts` ([docs/ALERTS.md](docs/ALERTS.md)) |
+| Local plugins | `another plugin approve\|revoke --owner`, `another plugin list\|show`, `another plugin feed read\|post --credential PATH` ([docs/PLUGIN-INTERFACE.md](docs/PLUGIN-INTERFACE.md), [docs/PLUGINS.md](docs/PLUGINS.md)) |
 | Dashboard | `another dashboard` (loopback UI), or `GET /ui` on a loopback `another serve` |
-| External commands | `another <name> [args]` runs `another-<name>` from `PATH` when `<name>` is not built in, like git ([docs/PLUGINS.md](docs/PLUGINS.md)) |
+| External commands | `another <name> [args]` runs `another-<name>` from `PATH` when `<name>` is not built in, like git; built-in `another plugin` is the separate local plugin interface ([docs/PLUGINS.md](docs/PLUGINS.md)) |
 
 `resource register --meta KEY=VALUE` and `send --field KEY=VALUE` trim keys and require nonempty, unique keys. Missing `=`, empty keys and duplicate keys produce a usage error (exit 2). Metadata keys are stored in sorted order rather than argument order. Metadata values retain whitespace and further `=` characters; see [resources](docs/RESOURCES.md).
 
