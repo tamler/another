@@ -47,6 +47,9 @@ Names are stable. `another subscribe types` prints this list.
 | `review.verdict` | Emitted: a review verdict was written | `status` (for example `approve`), `pr`, `head_sha` |
 | `pr.ci_changed` | Emitted: a pull request's CI state changed | `pr`, `head_sha`, `status` |
 | `pr.mergeable` | Emitted: a pull request's mergeable state | `pr`, `head_sha`, `status` |
+| `plugin.note` | Posted by an approved local plugin | `plugin`, `project`, `summary`, optional `status` |
+| `plugin.summary` | Posted by an approved local plugin | `plugin`, `project`, `summary`, optional `status` |
+| `plugin.report` | Posted by an approved local plugin | `plugin`, `project`, `summary`, optional `status` |
 | `alert.test` | Sent only by `another subscribe test`, to that one subscription | |
 | `agent.stale` | Detector: an agent has been silent past its limit, or is back, or ended. A dedicated joined actor uses its own away threshold, the same one `another needs` uses | `agent`, `project`, `subject`, `summary`, `status: "raised"`, `"cleared"` or `"ended"` |
 | `agent.hung` | Detector: a dedicated joined actor's declared work has not progressed while the actor is still calling, or that episode recovered, or the actor ended | `agent`, `project`, `subject`, `summary`, `status: "raised"`, `"cleared"` or `"ended"` |
@@ -216,6 +219,7 @@ A hand-written entry needs `id`, `label`, `subscriber`, `events`, `scopes` and `
 | `project:SLUG` | Every event of one project |
 | `queue:SCOPE_ID` | Queue items with that scope id, for example `queue:M7` |
 | `pr:OWNER/REPO#N` | One pull request. `pr:#N` matches that number in any repository |
+| `plugin:NAME` | One plugin identity's posted events |
 
 A subscription matches when any of its scopes do. Authority follows [AGENT-CONTRACT.md](AGENT-CONTRACT.md): contract-minted actors authorize actions and names are selectors only.
 
@@ -230,7 +234,7 @@ Put `{"kind":"inbox"}`, `{"kind":"hook"}`, `{"kind":"wake"}` or `{"kind":"mcp"}`
 |---|---|
 | `inbox` | An unread inbox message with the alert JSON. It appears as a note to the agent from itself, with an `Another alert` subject |
 | `hook` | A one-line summary at the next supported native session start or prompt |
-| `wake` | A one-line alert through an idle, identified Herdr session. The subscribed actor's native hook binds the target at session start or prompt. Herdr can identify it by session ID or by matching the program and directory of the latest hook at that target. Unavailable targets retry. With `serve --no-wake`, wake deliveries stay queued. An uncertain submission is recorded as a failure and stops retrying to avoid typing the alert twice. For an agent whose session runs outside any pane and has a `resume` row ([WAKE.md](WAKE.md#resume-wake-and-notification-fallback)), the alert gives one desktop notification instead (at most one per agent every 5 minutes) and counts as delivered by it. An alert never starts a headless resume |
+| `wake` | A one-line alert through an idle, identified Herdr session. The subscribed actor's native hook binds the target at session start or prompt. Herdr can identify it by session ID or by matching the program and directory of the latest hook at that target. Unavailable targets retry. With `serve --no-wake`, wake deliveries stay queued. An uncertain submission is recorded as a failure and stops retrying to avoid typing the alert twice. For an agent whose session runs outside any pane and has a `resume` row ([WAKE.md](WAKE.md#resume-wake-and-notification-fallback)), the alert gives one desktop notification instead (at most one per agent every 5 minutes) and counts as delivered by it. An alert never starts a headless resume. Plugin-posted events are never delivered by wake |
 | `mcp` | Alert JSON through `another_alerts` on the subscribed actor's local stdio connection |
 
 Join with `another serve --stdio --join NAME`, or use the join tool on a joinable local stdio connection. Call `another_subscribe` with `label`, `events`, optional `scopes` and optional `channels`. For example, `{"label":"queue","events":["queue.admitted"],"scopes":["queue:M12"]}` selects MCP delivery. Omitted scopes select the calling actor. Omitted channels select `mcp`. Loopback HTTP, remote MCP and unjoined connections have no subscription authority.
@@ -353,6 +357,7 @@ With alerts pushed, a coordinator stops polling on a timer. A rare safety sweep 
 - **Each node alerts on its own log.** On a hub, events that federate from a spoke are in the log and can match; queue events, emitted facts and session attention are local to the node they happen on.
 - **Session alerts depend on the transport sweep.** `agent.blocked` and `agent.needs_owner` come from the same session rows as `another needs`, so they need the daemon's wake and sweep (not `--no-wake`) and a transport that can see the session.
 - **Webhook retries can repeat a POST.** A crash between a successful POST and recording it sends that alert again. Subscribers deduplicate on `event_id`.
+- **Plugin posts stay informational on delivery.** Webhook, inbox, hook and MCP deliveries of `plugin.note`, `plugin.summary` and `plugin.report` include metadata such as `plugin`, `project`, `status` and the bounded `summary`, but never a post body, refs, queue text, command lines or receipt contents. These events are never sent by wake.
 - **Delivered and failed rows and log lines are kept 7 days.**
 - **Process and host detectors run on Linux, macOS and Windows** and send nothing on other systems. Each system measures in its own way; see [Linux, macOS and Windows](#linux-macos-and-windows). `agent.stale` and `agent.hung` work everywhere. Linux CPU time is read in Linux's standard 100 ticks per second.
 - **Joined away and hung follow the actor.** A dedicated joined actor's `agent.stale` uses that actor's away threshold, the same threshold `another needs` shows as `joined_stale`. `agent.hung` uses the hung threshold on the same delivery routes. `stale_minutes` does not move either of those. Other agents still use `stale_minutes`.

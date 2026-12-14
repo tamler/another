@@ -117,6 +117,7 @@ pub fn run(inputs: &Inputs) -> Report {
         ),
     });
     checks.push(transports(&inputs.another_home, store.as_ref()));
+    checks.extend(plugins(&inputs.another_home));
     checks.extend(alerts(&inputs.another_home, another_core::now_ms()));
     checks.extend(orphan_scan(store.as_ref()));
 
@@ -936,6 +937,37 @@ fn transports(home: &Path, store: Option<&Store>) -> Check {
         Level::Ok,
         format!("herdr and {} from transports.json", names.join(", ")),
     )
+}
+
+/// Owner-approved local plugins (docs/PLUGIN-INTERFACE.md), read only: the approval file.
+/// No row when the home has no plugin file yet.
+pub(crate) fn plugins(home: &Path) -> Vec<Check> {
+    let path = another_core::plugins_path(home);
+    if !path.exists() {
+        return Vec::new();
+    }
+    match another_core::inspect_plugins(home) {
+        Ok(report) => {
+            if let Some(problem) = report.file_problem {
+                vec![check("plugins", Level::Fail, problem).fix(format!(
+                    "fix {} to restore plugin auth, reads and posts",
+                    path.display()
+                ))]
+            } else {
+                vec![check(
+                    "plugins",
+                    Level::Ok,
+                    format!("{} plugin identity(s) configured", report.configured),
+                )]
+            }
+        }
+        Err(e) => vec![check(
+            "plugins",
+            Level::Warn,
+            format!("cannot read plugin state: {e}"),
+        )
+        .fix("run another doctor again; see docs/PLUGIN-INTERFACE.md")],
+    }
 }
 
 /// External subagent alerting (docs/ALERTS.md), read only: the subscription file and

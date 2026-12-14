@@ -1,6 +1,6 @@
 # Plugin interface proposal
 
-Status: design only for the held E to L work. This is not an implemented or frozen contract.
+Status: the local CLI first slice is implemented in this source tree. The wider design below is still not a frozen contract.
 
 ## Why this exists
 

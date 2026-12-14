@@ -1,6 +1,11 @@
-# External commands: `another <name>`
+# Plugins and external commands
 
-`another <name> [args...]` runs an executable called `another-<name>` when `<name>` is not one of Another's own commands. It works the way `git <name>` finds `git-<name>`. This is the first, smallest extension point from roadmap #10: there is no plugin loader, no registry, no event feed and no policy hook.
+Another now has two separate plugin surfaces:
+
+- `another plugin ...` is the built-in local plugin interface for owner-approved identities that read the public feed and post bounded informational events. Another never runs plugin code. See [plugin interface](PLUGIN-INTERFACE.md).
+- `another <name> [args...]` still runs an executable called `another-<name>` when `<name>` is not one of Another's own commands. It works the way `git <name>` finds `git-<name>`.
+
+The rest of this guide is about the external command dispatch path.
 
 ## Write one
 
@@ -38,11 +43,40 @@ Save it as `another-busy` in a directory on your `PATH`, make it executable (`ch
 
 An external command is a program you chose to install. It runs with your user's permissions: it can read your files and credentials and use the network. It is not sandboxed, and Another does not check where it came from. Install only commands you have read or trust, in a directory only you can write to. Dispatch adds nothing beyond running the program yourself. One thing does differ: a directory on `PATH` that someone else can write to now also lets them add `another <name>` commands. Keep `PATH` to directories only you can write to.
 
+## Local plugin identities
+
+The built-in interface is local only in this slice. The owner approves identities and mints one credential file per plugin:
+
+```sh
+another plugin approve lane-watch --owner \
+  --read-project shop --read-projectless \
+  --read-event lane.done,queue.proposed,plugin.report \
+  --post-project shop --post-event plugin.report
+```
+
+Another prints only the credential file path. The file itself stays under the private Another home. On Unix, `plugins/` is `0700` and each credential file is `0600`.
+
+With that credential, a plugin can poll the feed or post a bounded informational event:
+
+```sh
+another plugin feed read --json --credential /path/to/.another/plugins/lane-watch.credential.json --replay latest
+another plugin feed post --json --credential /path/to/.another/plugins/lane-watch.credential.json \
+  --event plugin.report --project shop --summary "CI gate mismatch" --title "nightly check"
+```
+
+Reads are pull only and have no side effects. Posts are informational only. Plugins cannot claim queue work, edit holds, wake agents, edit subscriptions, or dispatch commands through Another. Plugin-posted events can match webhook, inbox, hook and local MCP subscriptions, but never wake delivery. `another doctor` reports an invalid `plugins/plugins.json` and the interface fails closed until the file is fixed.
+
+Revoke an identity and its credential file with:
+
+```sh
+another plugin revoke lane-watch --owner
+```
+
 ## Not in this step
 
-These are in the [plugins proposal](ROADMAP.md) and each needs its own spec:
+These still need their own follow-up design and review:
 
 - listing external commands (`another help` does not show them);
 - MCP tool add-ons;
-- event or webhook subscribers as plugins. Outbound alerting itself is built in as a public beta: subscriptions and signed webhooks, see [ALERTS.md](ALERTS.md);
+- plugin loaders, callbacks, schedulers or process execution;
 - hold and request policy hooks.

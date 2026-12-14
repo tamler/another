@@ -25,6 +25,7 @@ mod native_ready;
 pub mod needs;
 pub mod oauth_http;
 mod output;
+pub mod plugins_cli;
 pub mod publish;
 pub mod queue_cli;
 pub mod reap;
