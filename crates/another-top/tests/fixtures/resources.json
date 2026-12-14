@@ -1,0 +1,11 @@
+[
+  {
+    "kind": "model_server",
+    "name": "mlx@11434",
+    "status": "live",
+    "owner": "shell@shop",
+    "leases": [
+      { "lease_id": "lease-1" }
+    ]
+  }
+]

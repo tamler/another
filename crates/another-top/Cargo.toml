@@ -1,0 +1,22 @@
+[package]
+name = "another-top"
+description = "Read-only terminal viewer for Another"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "another-top"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crossterm = "0.28"
+
+[dev-dependencies]
+tempfile.workspace = true

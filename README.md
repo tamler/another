@@ -42,6 +42,15 @@ another --version
 
 Make sure Cargo's bin directory is on your `PATH` and follow the [agent contract](docs/AGENT-CONTRACT.md) for setup.
 
+The source tree also includes an optional read-only companion binary, `another-top`, which is found as the external command `another top` when `another-top` is on your `PATH`:
+
+```sh
+cargo install --path crates/another-top
+another top --help
+```
+
+`another-top` reads approved plugin-feed presence events together with existing read-only Another commands. It never claims work, wakes agents, releases holds, reaps anything or writes Another state. See [docs/guides/another-top.md](docs/guides/another-top.md).
+
 ## Quickstart
 
 For v0.1.1, follow the [archive walkthrough](docs/START-HERE.md). The examples below are for older name-based builds.
@@ -185,6 +194,9 @@ The release includes [checkout-scoped file leases](docs/HOLDS.md),
 [authenticated message handoffs](docs/HARNESS-INTEGRATION.md) and a
 [local work queue with owner admission](docs/QUEUE.md). The private adapter
 channel lets an authenticated agent claim ready work and record its result.
+An optional source-built companion, `another-top`, can also render a read-only
+terminal view of agents, holds, pending requests, leases and flagged orphans
+through approved plugin reads plus existing read-only commands.
 External subagent alerting (subscriptions, signed webhooks, and detectors for
 stale agents, hung joined work, runaway and duplicate processes and host pressure)
 is on main for the public beta, with process and host detectors on Linux, macOS and Windows. A local plugin interface is also available in this source tree: the owner approves plugin identities, Another mints one private credential file per identity, plugins poll a public feed, and they may post bounded informational events back as `plugin.note`, `plugin.summary` or `plugin.report`. That feed also carries read-only `agent.presence`, `agent.orphaned` and `agent.orphan_cleared` rows with node, pid, process-start token, liveness and bounded hold or lease details for approved readers. Plugin posts and those presence or orphan events never wake an agent and do not grant queue, request, hold, transport or daemon rights. A dedicated joined actor's away
@@ -314,6 +326,7 @@ without sending a `Hold free` notice. [Path holds](docs/HOLDS.md).
 - [Wake transports](docs/WAKE.md), [owner needs](docs/NEEDS.md)
 - [Alerts for subscribers (public beta)](docs/ALERTS.md)
 - [Local plugin identities and feed](docs/PLUGIN-INTERFACE.md), [plugin and external command guide](docs/PLUGINS.md)
+- [another-top guide](docs/guides/another-top.md)
 - [Glossary](docs/GLOSSARY.md), [decisions](docs/DECISIONS.md)
 - [Daemon](docs/DAEMON.md), [doctor and backups](docs/DOCTOR.md)
 - [Federation](docs/FEDERATION.md), [experimental remote peers](docs/REMOTE.md)
