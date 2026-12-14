@@ -1,0 +1,23 @@
+{
+  "orphans": [
+    {
+      "source": "lapsed_lease",
+      "target": "resource-1",
+      "pid": 501,
+      "port": 11434,
+      "command": "mlx-server"
+    }
+  ],
+  "agent_orphan_flags": [
+    {
+      "agent": "shell@shop",
+      "state": "orphaned",
+      "reason": "pid missing",
+      "host": "mac-mini",
+      "pid": 4242,
+      "held_items": [
+        { "summary": "hold src/lib.rs" }
+      ]
+    }
+  ]
+}

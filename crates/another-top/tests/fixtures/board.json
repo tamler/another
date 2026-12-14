@@ -1,0 +1,46 @@
+{
+  "node": "mac-studio",
+  "now": "2026-12-14T08:50:00Z",
+  "projects": [
+    {
+      "project": "shop",
+      "holds": [
+        {
+          "agent": "shell@shop",
+          "pattern": "src/lib.rs",
+          "expires_at": "2026-12-14T08:55:00Z"
+        }
+      ]
+    }
+  ],
+  "agents": [
+    {
+      "address": "shell@shop",
+      "presence": "live",
+      "unread": 1,
+      "requests": 1,
+      "holds": 1,
+      "work": "review plugin feed",
+      "presence_host": "mac-mini",
+      "presence_pid": 4242
+    },
+    {
+      "address": "away@shop",
+      "presence": "away",
+      "unread": 0,
+      "requests": 0,
+      "holds": 0,
+      "work": null,
+      "presence_host": null,
+      "presence_pid": null
+    }
+  ],
+  "requests": [
+    {
+      "request_id": "REQ123",
+      "title": "Check the companion binary",
+      "status": "open",
+      "owner": "shell@shop"
+    }
+  ]
+}

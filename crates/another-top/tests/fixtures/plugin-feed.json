@@ -1,0 +1,19 @@
+{
+  "next_cursor": "cursor-1",
+  "events": [
+    {
+      "ts": "2026-12-14T08:48:10Z",
+      "event": "agent.orphaned",
+      "agent": "shell@shop",
+      "summary": "agent appears orphaned (pid missing)",
+      "pid": 4242
+    },
+    {
+      "ts": "2026-12-14T08:49:10Z",
+      "event": "agent.orphan_cleared",
+      "agent": "shell@shop",
+      "summary": "agent presence returned; orphan flag cleared",
+      "pid": 4242
+    }
+  ]
+}
