@@ -507,6 +507,9 @@ pub enum Command {
     /// for subscriptions, and manage emitter keys (docs/ALERTS.md).
     #[command(subcommand)]
     Event(crate::alerts_cli::EventCmd),
+    /// Approve local plugin identities and use the local plugin feed.
+    #[command(subcommand)]
+    Plugin(crate::plugins_cli::PluginCmd),
     /// Install, remove or run client hook packs.
     #[command(subcommand)]
     Hook(HookCmd),
@@ -3035,6 +3038,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             crate::alerts_cli::run_subscribe(&store, &another_home()?, cmd, json)?
         }
         Command::Event(cmd) => crate::alerts_cli::run_event(&store, &another_home()?, cmd, json)?,
+        Command::Plugin(cmd) => {
+            crate::plugins_cli::run_plugin(&store, &another_home()?, cmd, json)?
+        }
         Command::Audit { limit } => {
             let entries = store.audit_log(limit)?;
             emit(json, &entries, |e| output::audit(e))
