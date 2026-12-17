@@ -1688,7 +1688,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{}", crate::adapter_stdio::call(&session()?)?);
             }
             _ => anyhow::bail!(
-                "use --credential with inbox, send, reply, ack, hold <paths>, hold release, heartbeat, leave or adapter call"
+                "use --credential with inbox, send, reply, ack, hold <paths>, hold release, heartbeat, decision ask, decision answer, leave or adapter call"
             ),
         }
         return Ok(ExitCode::SUCCESS);
@@ -2422,8 +2422,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     owner: true,
                 },
         } => {
-            crate::queue_cli::owner_terminal()?;
             let request = store.request(&request_id)?;
+            anyhow::ensure!(request.decision_to.is_some(), "unknown decision");
+            anyhow::ensure!(
+                request.status == RequestStatus::Open,
+                "decision already answered or timed out"
+            );
+            another_core::validate_decision_answer(&answer)?;
+            crate::queue_cli::owner_terminal()?;
             crate::queue_cli::owner_confirm(&format!(
                 "Answer decision {} from {} as the owner?\nQuestion: {}\nAnswer: {}",
                 request.request_id, request.created_by, request.title, answer

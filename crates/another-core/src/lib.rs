@@ -111,7 +111,8 @@ pub use queue::{
 };
 pub use repo::{git_root, link_for as repo_link_for, normalize_remote, resolve_existing, RepoLink};
 pub use requests::{
-    Request, RequestAction, RequestFilter, RequestStatus, RequestUpdate, MAX_REQUEST_NOTE_BYTES,
+    validate_decision_answer, Request, RequestAction, RequestFilter, RequestStatus, RequestUpdate,
+    MAX_REQUEST_NOTE_BYTES,
 };
 pub use resources::{
     derive_port, Lease, LeaseMode, LeaseOutcome, RegisterResource, Resource, ResourceFilter,

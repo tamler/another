@@ -6,6 +6,8 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 
+use another_core::Store;
+
 #[path = "common/cli.rs"]
 mod cli;
 
@@ -138,4 +140,53 @@ fn an_unknown_request_is_exit_1_with_a_hint() {
         );
         assert!(err.contains("another requests"), "{action}: {err}");
     }
+}
+
+#[test]
+fn owner_decision_answer_validates_before_terminal_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let shop = dir.path().join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let store = Store::open(&home).unwrap();
+    let worker = store.join_actor("worker").unwrap();
+    let bot = store.join_actor("bot").unwrap();
+    let request = store
+        .ask_decision(&worker.proof, &bot.actor.name, "Proceed?", None, None)
+        .unwrap();
+
+    let blank = another_cmd(&home)
+        .args([
+            "decision",
+            "answer",
+            &request.request_id,
+            "--answer",
+            " ",
+            "--owner",
+        ])
+        .current_dir(&shop)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let blank_err = String::from_utf8_lossy(&blank.stderr);
+    assert_eq!(blank.status.code(), Some(1), "{blank_err}");
+    assert!(
+        blank_err.contains("decision answer cannot be blank"),
+        "{blank_err}"
+    );
+    assert!(!blank_err.contains("terminal"), "{blank_err}");
+
+    let missing = another_cmd(&home)
+        .args(["decision", "answer", "nosuch", "--answer", "yes", "--owner"])
+        .current_dir(&shop)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let missing_err = String::from_utf8_lossy(&missing.stderr);
+    assert_eq!(missing.status.code(), Some(1), "{missing_err}");
+    assert!(
+        missing_err.contains("unknown request \"nosuch\""),
+        "{missing_err}"
+    );
+    assert!(!missing_err.contains("terminal"), "{missing_err}");
 }

@@ -263,8 +263,13 @@ pub fn requests(rs: &[Request]) -> String {
                 .as_deref()
                 .map(|d| format!(" due {d}"))
                 .unwrap_or_default();
+            let note = r
+                .note
+                .as_deref()
+                .map(|n| format!("  note: {}\n", another_core::display_line(n, usize::MAX)))
+                .unwrap_or_default();
             format!(
-                "{:<9} {:<16} {}  (from {}{due})  [{}]\n",
+                "{:<9} {:<16} {}  (from {}{due})  [{}]\n{note}",
                 r.status.as_str(),
                 owner,
                 r.title,

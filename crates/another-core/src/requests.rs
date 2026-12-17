@@ -14,6 +14,7 @@ use crate::store::{Store, Tx};
 use crate::time::{fmt_opt, fmt_ts, later_secs};
 
 mod decisions;
+pub use decisions::validate_decision_answer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]

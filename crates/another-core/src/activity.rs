@@ -65,7 +65,7 @@ impl ActivityKind {
     pub fn of_event(kind: &str) -> ActivityKind {
         match kind.split('.').next().unwrap_or_default() {
             "message" | "delivery" | "push" => ActivityKind::Mail,
-            "request" => ActivityKind::Request,
+            "request" | "decision" => ActivityKind::Request,
             "hold" => ActivityKind::Hold,
             "resource" | "orphan" => ActivityKind::Resource,
             "session" | "agent" => ActivityKind::Session,
@@ -363,6 +363,34 @@ pub(crate) fn item(conn: &Connection, row: EventRow) -> Result<ActivityItem> {
             (
                 text,
                 json!({ "request_id": rid, "message_id": s("message_id") }),
+            )
+        }
+        "decision.requested" => {
+            let rid = s("request_id");
+            (
+                format!(
+                    "{actor} asked {} for a decision: {}",
+                    s("agent"),
+                    request_title(conn, &rid)?
+                ),
+                json!({ "request_id": rid }),
+            )
+        }
+        "decision.answered" => {
+            let rid = s("request_id");
+            (
+                format!(
+                    "{actor} answered a decision: {}",
+                    request_title(conn, &rid)?
+                ),
+                json!({ "request_id": rid, "message_id": s("message_id") }),
+            )
+        }
+        "decision.timed_out" => {
+            let rid = s("request_id");
+            (
+                format!("decision timed out: {}", request_title(conn, &rid)?),
+                json!({ "request_id": rid }),
             )
         }
         "hold.acquired" | "hold.updated" => {
@@ -921,7 +949,7 @@ pub(crate) fn is_local_only(kind: &str) -> bool {
         kind.split('.').next().unwrap_or_default(),
         // Alerting's records and emitted external facts name local subscriptions, lanes
         // and files: they stay on the node that has the subscriptions.
-        "contract" | "actor" | "lease" | "edit" | "alert" | "external"
+        "contract" | "actor" | "lease" | "edit" | "alert" | "decision" | "external"
     ) || matches!(kind, "session.closed" | "session.resumed")
 }
 

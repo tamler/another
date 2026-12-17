@@ -1,5 +1,6 @@
 use another_core::{
-    AgentEnvelope, AgentOperation, Clock, CompatibilityAction, RequestStatus, Store,
+    test_support, AgentEnvelope, AgentOperation, Clock, CompatibilityAction, Perm, RequestStatus,
+    Store,
 };
 use std::sync::atomic::Ordering;
 
@@ -40,6 +41,20 @@ fn concurrent_answer_and_sweep_commit_one_terminal_event() {
             .count(),
         1
     );
+}
+
+#[test]
+fn self_addressed_decisions_are_refused() {
+    let (clock, _) = Clock::manual(1_800_000_000_000);
+    let store = Store::open_in_memory(clock).unwrap();
+    let worker = store.join_actor("worker").unwrap();
+    let err = store
+        .ask_decision(&worker.proof, &worker.actor.name, "Proceed?", None, None)
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid");
+    assert!(err
+        .to_string()
+        .contains("decision addressee must be another local actor or owner"));
 }
 
 #[test]
@@ -124,6 +139,98 @@ fn only_one_answer_is_mailed_and_ordinary_claims_cannot_take_over() {
     assert_eq!(reply.from, bot.actor.name);
     assert_eq!(reply.reply_to.as_ref(), Some(&request.message_id));
     assert_eq!(reply.thread_id, request.thread_id);
+}
+
+#[test]
+fn timeout_mails_the_worker_on_the_original_thread() {
+    let (clock, now) = Clock::manual(1_800_000_000_000);
+    let store = Store::open_in_memory(clock).unwrap();
+    let worker = store.join_actor("worker").unwrap();
+    let bot = store.join_actor("bot").unwrap();
+    let request = store
+        .ask_decision(
+            &worker.proof,
+            &bot.actor.name,
+            "Proceed?",
+            Some("hold"),
+            Some(1),
+        )
+        .unwrap();
+    now.fetch_add(1000, Ordering::SeqCst);
+    assert_eq!(store.expire_decisions().unwrap(), 1);
+    let request = store.request(&request.request_id).unwrap();
+    assert_eq!(request.status, RequestStatus::Cancelled);
+    assert_eq!(request.note.as_deref(), Some("hold"));
+    let inbox = store
+        .actor_inbox(&worker.proof, Default::default())
+        .unwrap();
+    assert_eq!(inbox.messages.len(), 1);
+    let reply = &inbox.messages[0].message;
+    assert_eq!(reply.from, bot.actor.name);
+    assert_eq!(reply.reply_to.as_deref(), Some(request.message_id.as_str()));
+    assert_eq!(reply.thread_id, request.thread_id);
+    assert!(
+        reply.body.contains("cancelled without approval"),
+        "{}",
+        reply.body
+    );
+    assert!(
+        reply.body.contains("Recorded default: hold"),
+        "{}",
+        reply.body
+    );
+}
+
+#[test]
+fn decision_events_never_leave_the_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = |name: &str| {
+        let (clock, now) = Clock::manual(1_800_000_000_000);
+        let store = Store::open_with_clock(&dir.path().join(name), clock).unwrap();
+        store.set_node_name(name).unwrap();
+        (store, now)
+    };
+    let (hub, _) = node("hub");
+    let (spoke, now) = node("spoke");
+    test_support::pair(&hub, &spoke, &[Perm::ReadFeed]);
+    let worker = spoke.join_actor("worker").unwrap();
+    let bot = spoke.join_actor("bot").unwrap();
+    let answered = spoke
+        .ask_decision(
+            &worker.proof,
+            &bot.actor.name,
+            "Which build?",
+            None,
+            Some(60),
+        )
+        .unwrap();
+    spoke
+        .answer_decision(Some(&bot.proof), &answered.request_id, "B")
+        .unwrap();
+    spoke
+        .ask_decision(&worker.proof, "owner", "Wait?", Some("hold"), Some(1))
+        .unwrap();
+    now.fetch_add(1000, Ordering::SeqCst);
+    assert_eq!(spoke.expire_decisions().unwrap(), 1);
+
+    let decision_events = spoke
+        .events(100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind.starts_with("decision."))
+        .count();
+    assert_eq!(decision_events, 4);
+
+    let (outbound, _) = spoke.outbound_events(0, 1000).unwrap();
+    let pulled = hub.pull_for(spoke.node_id(), 0, 1000).unwrap().events;
+    for events in [&outbound, &pulled] {
+        let leaked: Vec<&str> = events
+            .iter()
+            .filter(|e| e.kind.starts_with("decision."))
+            .map(|e| e.kind.as_str())
+            .collect();
+        assert!(leaked.is_empty(), "{leaked:?}");
+    }
 }
 
 #[test]

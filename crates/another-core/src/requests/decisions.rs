@@ -7,7 +7,7 @@ use crate::{ActorProof, Error, Result, Store};
 use rusqlite::{params, OptionalExtension};
 use serde_json::json;
 
-fn check_answer(text: &str) -> Result<()> {
+pub fn validate_decision_answer(text: &str) -> Result<()> {
     if text.trim().is_empty() {
         return Err(Error::Invalid("decision answer cannot be blank".into()));
     }
@@ -26,7 +26,7 @@ impl Store {
         timeout_seconds: Option<i64>,
     ) -> Result<Request> {
         if let Some(text) = default {
-            check_answer(text)?;
+            validate_decision_answer(text)?;
         }
         self.write(|tx| {
             let worker = acting_agent(tx, tx.now, tx.node_id, proof)?;
@@ -39,6 +39,11 @@ impl Store {
                     params![tx.node_id, to], |r| r.get(0),
                 ).optional()?.ok_or_else(|| Error::Invalid("use a local actor address or owner".into()))?)
             };
+            if target.as_deref() == Some(worker.id.as_str()) {
+                return Err(Error::Invalid(
+                    "a decision addressee must be another local actor or owner".into(),
+                ));
+            }
             let input = SendMessage {
                 subject: question.into(),
                 body: "Decision requested. Answer with another decision answer and the request ID.".into(),
@@ -51,7 +56,7 @@ impl Store {
             };
             let id = message.request_id.expect("request was opened");
             tx.emit(&worker.address, "decision.requested", json!({
-                "request_id": id, "agent": to, "status": "requested", "default": default
+                "request_id": id, "agent": to, "status": "requested"
             }))?;
             tx.execute("UPDATE requests SET decision_to = ?2, decision_default = ?3, owner_id = ?4
                         WHERE request_id = ?1", params![id, to, default, target])?;
@@ -66,7 +71,7 @@ impl Store {
         id: &str,
         answer: &str,
     ) -> Result<Request> {
-        check_answer(answer)?;
+        validate_decision_answer(answer)?;
         // Return the conflict outside the transaction so a late answer commits
         // the timeout even when there is no dispatcher running.
         self.write(|tx| {
@@ -148,7 +153,9 @@ impl Store {
 
 pub(super) fn expire_tx(tx: &Tx<'_>) -> Result<usize> {
     let mut stmt = tx.prepare(
-        "SELECT r.request_id, r.decision_to, a.address FROM requests r
+        "SELECT r.request_id, r.decision_to, a.address, r.created_by, r.message_id,
+                r.title, r.decision_default, r.owner_id
+         FROM requests r
          JOIN agents a ON a.agent_id = r.created_by
          WHERE r.node_id = ?1 AND r.status = 'open' AND r.due_at <= ?2
            AND r.decision_to IS NOT NULL",
@@ -159,10 +166,38 @@ pub(super) fn expire_tx(tx: &Tx<'_>) -> Result<usize> {
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, target, worker) in &due {
+    for (id, target, worker, worker_id, message_id, title, default, owner_id) in &due {
+        let body = match default {
+            Some(default) => format!(
+                "Decision timed out. No answer was recorded, so the request was cancelled without approval. Recorded default: {default}"
+            ),
+            None => "Decision timed out. No answer was recorded, so the request was cancelled without approval.".into(),
+        };
+        let input = SendMessage {
+            subject: format!(
+                "Decision {id} timed out: {}",
+                crate::mail::single_line(title, 267)
+            ),
+            body,
+            reply_to: Some(message_id.clone()),
+            ..Default::default()
+        };
+        match owner_id {
+            Some(bot_id) => {
+                send_by_id_tx(tx, bot_id, worker_id, &input, false)?;
+            }
+            None => {
+                owner_mail_tx(tx, worker_id, &input)?;
+            }
+        }
         tx.emit(
             "system",
             "decision.timed_out",
