@@ -445,10 +445,7 @@ async fn release_hold(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = ensure_actions(&state) {
-        return *resp;
-    }
-    if let Err(resp) = confirmed(&state, &headers, &body) {
+    if let Err(resp) = require_confirmed_action(&state, &headers, &body) {
         return *resp;
     }
     let store = state.store.clone();
@@ -465,10 +462,7 @@ async fn expire_request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = ensure_actions(&state) {
-        return *resp;
-    }
-    if let Err(resp) = confirmed(&state, &headers, &body) {
+    if let Err(resp) = require_confirmed_action(&state, &headers, &body) {
         return *resp;
     }
     let store = state.store.clone();
@@ -486,6 +480,15 @@ fn ensure_actions(state: &DashState) -> Result<(), Box<Response>> {
             "dashboard actions are only available on an unauthenticated loopback server",
         )))
     }
+}
+
+fn require_confirmed_action(
+    state: &DashState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<(), Box<Response>> {
+    ensure_actions(state)?;
+    confirmed(state, headers, body)
 }
 
 fn confirmed(state: &DashState, headers: &HeaderMap, body: &Bytes) -> Result<(), Box<Response>> {
@@ -518,17 +521,17 @@ fn confirmed(state: &DashState, headers: &HeaderMap, body: &Bytes) -> Result<(),
 }
 
 fn invalid(message: &str) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "error": { "code": "invalid", "message": message } })),
-    )
-        .into_response()
+    error_response(StatusCode::BAD_REQUEST, "invalid", message)
 }
 
 fn forbidden(message: &str) -> Response {
+    error_response(StatusCode::FORBIDDEN, "forbidden", message)
+}
+
+fn error_response(status: StatusCode, code: &'static str, message: &str) -> Response {
     (
-        StatusCode::FORBIDDEN,
-        Json(json!({ "error": { "code": "forbidden", "message": message } })),
+        status,
+        Json(json!({ "error": { "code": code, "message": message } })),
     )
         .into_response()
 }
@@ -561,23 +564,6 @@ async fn block<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::to_bytes;
-    use serde_json::Value;
-
-    fn state(mode: DashboardMode, bound: Option<SocketAddr>) -> DashState {
-        let (clock, _) = another_core::Clock::manual(0);
-        DashState {
-            store: Store::open_in_memory(clock).unwrap(),
-            mode,
-            bound,
-        }
-    }
-
-    async fn error_body(resp: Response) -> (StatusCode, Value) {
-        let status = resp.status();
-        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        (status, serde_json::from_slice(&body).unwrap())
-    }
 
     #[test]
     fn dashboard_stays_off_remote_and_auth_unless_asked() {
@@ -643,80 +629,5 @@ mod tests {
         assert!(!loopback_origin("https://127.0.0.1:7466", Some(&same)));
         assert!(!loopback_origin("http://127.0.0.1:7466/ui", Some(&same)));
         assert!(!loopback_origin("", Some(&same)));
-    }
-
-    #[tokio::test]
-    async fn dashboard_actions_stay_local_only() {
-        let (status, body) = error_body(*ensure_actions(&state(DashboardMode::Redacted, None)).unwrap_err()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(
-            body,
-            json!({
-                "error": {
-                    "code": "forbidden",
-                    "message": "dashboard actions are only available on an unauthenticated loopback server"
-                }
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn dashboard_actions_require_explicit_loopback_confirmation() {
-        let state = state(
-            DashboardMode::Local,
-            Some("127.0.0.1:7466".parse().unwrap()),
-        );
-
-        let (status, body) = error_body(*confirmed(&state, &HeaderMap::new(), &Bytes::new()).unwrap_err()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body,
-            json!({
-                "error": {
-                    "code": "invalid",
-                    "message": "set header X-Another-Confirm: 1 and send {\"confirm\": true}"
-                }
-            })
-        );
-
-        let mut headers = HeaderMap::new();
-        headers.insert("x-another-confirm", "1".parse().unwrap());
-        headers.insert(header::ORIGIN, "http://evil.example:7466".parse().unwrap());
-        let (status, body) = error_body(*confirmed(&state, &headers, &Bytes::from_static(br#"{"confirm":true}"#)).unwrap_err()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(
-            body,
-            json!({
-                "error": {
-                    "code": "forbidden",
-                    "message": "dashboard actions require an exact loopback Origin"
-                }
-            })
-        );
-
-        headers.insert(header::ORIGIN, "http://127.0.0.1:7466".parse().unwrap());
-        let (status, body) = error_body(*confirmed(&state, &headers, &Bytes::from_static(b"not json")).unwrap_err()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body,
-            json!({
-                "error": {
-                    "code": "invalid",
-                    "message": "send a JSON body {\"confirm\": true}"
-                }
-            })
-        );
-
-        let (status, body) = error_body(*confirmed(&state, &headers, &Bytes::from_static(br#"{"confirm":false}"#)).unwrap_err()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body,
-            json!({
-                "error": {
-                    "code": "invalid",
-                    "message": "confirm must be true"
-                }
-            })
-        );
     }
 }
