@@ -1239,6 +1239,18 @@ fn first_ready(
         .optional()?)
 }
 
+fn queue_item_rows<P: rusqlite::Params>(
+    conn: &Connection,
+    tail: &str,
+    params: P,
+) -> Result<Vec<ItemRow>> {
+    let mut stmt = conn.prepare(&format!("SELECT {ITEM_COLUMNS} FROM queue_items {tail}"))?;
+    let rows = stmt
+        .query_map(params, row_from)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 fn set_setting_tx(tx: &Tx<'_>, key: &str, value: i64, event_id: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO queue_settings (key, value, set_at, event_id) VALUES (?1, ?2, ?3, ?4)
@@ -1472,13 +1484,11 @@ fn notify_tx(
 
 /// Return a claim to `ready`, keeping the approval, the admission time and the priority.
 pub(crate) fn actor_ended_tx(tx: &Tx<'_>, actor_id: &str) -> Result<()> {
-    let mut stmt = tx.prepare(&format!(
-        "SELECT {ITEM_COLUMNS} FROM queue_items WHERE claimer_id = ?1 AND state = 'claimed'"
-    ))?;
-    let rows = stmt
-        .query_map([actor_id], row_from)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for row in rows {
+    for row in queue_item_rows(
+        tx,
+        "WHERE claimer_id = ?1 AND state = 'claimed'",
+        [actor_id],
+    )? {
         lapse_tx(
             tx,
             &row,
@@ -1505,11 +1515,11 @@ pub(crate) fn projection_ended_tx(tx: &Tx<'_>, item: &str) -> Result<()> {
 }
 
 pub(crate) fn discard_legacy_claims_tx(tx: &Tx<'_>) -> Result<()> {
-    let mut stmt = tx.prepare(&format!("SELECT {ITEM_COLUMNS} FROM queue_items WHERE state = 'claimed' AND NOT EXISTS (SELECT 1 FROM contract_actors a WHERE a.actor_id = queue_items.claimer_id)"))?;
-    let rows = stmt
-        .query_map([], row_from)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for row in rows {
+    for row in queue_item_rows(
+        tx,
+        "WHERE state = 'claimed' AND NOT EXISTS (SELECT 1 FROM contract_actors a WHERE a.actor_id = queue_items.claimer_id)",
+        [],
+    )? {
         lapse_tx(
             tx,
             &row,
@@ -1537,6 +1547,15 @@ fn unclaim_tx(
         params![row.item_id, for_agent, skip_agent, tx.now],
     )?;
     Ok(())
+}
+
+fn released_for_agent<'a>(row: &'a ItemRow, former: &str) -> (Option<&'a str>, Option<&'a str>) {
+    let cleared = row.for_agent.as_deref().filter(|f| *f == former);
+    let for_agent = match cleared {
+        Some(_) => None,
+        None => row.for_agent.as_deref(),
+    };
+    (cleared, for_agent)
 }
 
 /// The session id a hook call carries, when its client is one whose ids are relied on. An
@@ -1585,15 +1604,12 @@ pub(crate) fn session_ended_tx(
     if closed == 0 {
         return Ok(());
     }
-    let mut stmt = tx.prepare(&format!(
-        "SELECT {ITEM_COLUMNS} FROM queue_items
-         WHERE claimer_id = ?1 AND state = 'claimed' AND claim_session = ?2 AND node_id = ?3
-         ORDER BY claimed_at, seq"
-    ))?;
-    let rows = stmt
-        .query_map(params![agent_id, session, tx.node_id], row_from)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for row in rows {
+    for row in queue_item_rows(
+        tx,
+        "WHERE claimer_id = ?1 AND state = 'claimed' AND claim_session = ?2 AND node_id = ?3
+         ORDER BY claimed_at, seq",
+        params![agent_id, session, tx.node_id],
+    )? {
         lapse_tx(
             tx,
             &row,
@@ -1612,11 +1628,7 @@ fn lapse_tx(tx: &Tx<'_>, row: &ItemRow, reason: &str, words: &str, evidence: Val
     let (Some(former), Some(claimed_at)) = (row.claimer_id.as_deref(), row.claimed_at) else {
         return Ok(());
     };
-    let cleared = row.for_agent.as_deref().filter(|f| *f == former);
-    let for_agent = match cleared {
-        Some(_) => None,
-        None => row.for_agent.as_deref(),
-    };
+    let (cleared, for_agent) = released_for_agent(row, former);
     unclaim_tx(tx, row, for_agent, None)?;
     // The system has no agent: the notice comes from the former claimer's own address.
     let notice = notify_tx(
@@ -1666,17 +1678,14 @@ fn lapse_tx(tx: &Tx<'_>, row: &ItemRow, reason: &str, words: &str, evidence: Val
 pub(crate) fn queue_sweep_tx(tx: &Tx<'_>, calling_agent: Option<&str>) -> Result<QueueSweepReport> {
     let grace = grace_seconds(tx)?;
     let grace_ms = grace.saturating_mul(1000);
-    let mut stmt = tx.prepare(&format!(
-        "SELECT {ITEM_COLUMNS} FROM queue_items
-         WHERE state = 'claimed' AND claimer_id IS NOT NULL AND node_id = ?1
-           AND (?2 IS NULL OR claimer_id != ?2)
-         ORDER BY claimed_at, seq"
-    ))?;
-    let claimed = stmt
-        .query_map(params![tx.node_id, calling_agent], row_from)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut released_claims = Vec::new();
-    for row in claimed {
+    for row in queue_item_rows(
+        tx,
+        "WHERE state = 'claimed' AND claimer_id IS NOT NULL AND node_id = ?1
+           AND (?2 IS NULL OR claimer_id != ?2)
+         ORDER BY claimed_at, seq",
+        params![tx.node_id, calling_agent],
+    )? {
         if tx
             .query_row(
                 "SELECT 1 FROM lease_projections WHERE projection_id = ?1",
@@ -2394,11 +2403,7 @@ impl Store {
             }
             match &input.to {
                 None => {
-                    let cleared = row.for_agent.as_deref().filter(|f| *f == me.id);
-                    let for_agent = match cleared {
-                        Some(_) => None,
-                        None => row.for_agent.as_deref(),
-                    };
+                    let (cleared, for_agent) = released_for_agent(&row, &me.id);
                     record_tx(
                         tx,
                         &row,
@@ -2718,9 +2723,9 @@ impl Store {
             };
             let open_only = filter.state.is_none() && mine.is_none() && !filter.self_admitted;
             let limit = if filter.limit == 0 { 100 } else { filter.limit };
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {ITEM_COLUMNS} FROM queue_items
-                 WHERE node_id = ?1
+            queue_item_rows(
+                conn,
+                "WHERE node_id = ?1
                    AND (?2 IS NULL OR state = ?2)
                    AND (?3 = 0 OR state IN ('ready', 'claimed'))
                    AND (?4 IS NULL OR scope = ?4)
@@ -2729,23 +2734,20 @@ impl Store {
                  ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'ready' THEN 1
                             WHEN 'proposed' THEN 2 ELSE 3 END,
                           priority, coalesce(admitted_at, proposed_at), seq
-                 LIMIT ?7"
-            ))?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        self.node_id(),
-                        filter.state.map(QueueState::as_str),
-                        open_only,
-                        filter.scope,
-                        mine,
-                        filter.self_admitted,
-                        limit
-                    ],
-                    row_from,
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter().map(|r| to_item(conn, r, false)).collect()
+                 LIMIT ?7",
+                params![
+                    self.node_id(),
+                    filter.state.map(QueueState::as_str),
+                    open_only,
+                    filter.scope,
+                    mine,
+                    filter.self_admitted,
+                    limit
+                ],
+            )?
+            .into_iter()
+            .map(|r| to_item(conn, r, false))
+            .collect()
         })
     }
 
@@ -2765,16 +2767,13 @@ impl Store {
     /// to, oldest claim first. No limit: [`Store::queue_list`] stops at 100 rows. Read only.
     pub fn queue_claims(&self) -> Result<Vec<QueueClaimed>> {
         self.read(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {ITEM_COLUMNS} FROM queue_items
-                 WHERE node_id = ?1 AND state = 'claimed' AND claimer_id IS NOT NULL
-                 ORDER BY claimed_at, seq"
-            ))?;
-            let rows = stmt
-                .query_map([self.node_id()], row_from)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut claims = Vec::new();
-            for row in rows {
+            for row in queue_item_rows(
+                conn,
+                "WHERE node_id = ?1 AND state = 'claimed' AND claimer_id IS NOT NULL
+                 ORDER BY claimed_at, seq",
+                [self.node_id()],
+            )? {
                 let Some(claimer) = &row.claimer_id else {
                     continue;
                 };
@@ -2798,28 +2797,25 @@ impl Store {
         self.read(|conn| {
             let node = self.node_id();
             let items = |filter: &str, order: &str| -> Result<Vec<QueueItem>> {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {ITEM_COLUMNS} FROM queue_items WHERE node_id = ?1 AND {filter}
-                     ORDER BY {order}"
-                ))?;
-                let rows = stmt
-                    .query_map([node], row_from)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows.into_iter().map(|r| to_item(conn, r, false)).collect()
+                queue_item_rows(
+                    conn,
+                    &format!("WHERE node_id = ?1 AND {filter} ORDER BY {order}"),
+                    [node],
+                )?
+                .into_iter()
+                .map(|r| to_item(conn, r, false))
+                .collect()
             };
             let decide_now = items("state = 'proposed' AND kind != 'work'", "proposed_at, seq")?;
             let awaiting = items("state = 'proposed' AND kind = 'work'", "proposed_at, seq")?;
 
             let grace_ms = grace_seconds(conn)?.saturating_mul(1000);
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {ITEM_COLUMNS} FROM queue_items WHERE node_id = ?1 AND state = 'claimed'
-                 ORDER BY claimed_at, seq"
-            ))?;
-            let claimed = stmt
-                .query_map([node], row_from)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut quiet_claims = Vec::new();
-            for row in claimed {
+            for row in queue_item_rows(
+                conn,
+                "WHERE node_id = ?1 AND state = 'claimed' ORDER BY claimed_at, seq",
+                [node],
+            )? {
                 let (Some(claimer), Some(claimed_at)) = (&row.claimer_id, row.claimed_at) else {
                     continue;
                 };
@@ -2867,15 +2863,12 @@ impl Store {
                     seated.push((id, seen));
                 }
             }
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {ITEM_COLUMNS} FROM queue_items WHERE node_id = ?1 AND state = 'ready'
-                 ORDER BY seq"
-            ))?;
-            let ready = stmt
-                .query_map([node], row_from)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut nobody_can_take = Vec::new();
-            for row in ready {
+            for row in queue_item_rows(
+                conn,
+                "WHERE node_id = ?1 AND state = 'ready' ORDER BY seq",
+                [node],
+            )? {
                 let skip = match skip_holds(conn, &row, now)? {
                     true => row.skip_agent.as_deref(),
                     false => None,
@@ -3052,11 +3045,7 @@ fn admin_release_tx(
             state_words(tx, &row)?
         )));
     };
-    let cleared = row.for_agent.as_deref().filter(|f| *f == former);
-    let for_agent = match cleared {
-        Some(_) => None,
-        None => row.for_agent.as_deref(),
-    };
+    let (cleared, for_agent) = released_for_agent(&row, &former);
     unclaim_tx(tx, &row, for_agent, Some(&former))?;
     // The system has no agent: the notice comes from the delegate that released the claim,
     // or, when the owner did, from the former claimer itself.
