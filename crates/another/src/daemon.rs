@@ -8,6 +8,7 @@
 //! daemon sweeps expired holds and stale requests and wakes idle Herdr agents that have new
 //! mail. The same `install`, `uninstall`, `status` and `restart` verbs work everywhere.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -212,15 +213,20 @@ fn systemd_quote(s: &str) -> String {
     format!("\"{out}\"")
 }
 
-/// The systemd user unit.
-pub fn systemd_unit(env: &DaemonEnv) -> Result<String> {
+fn plain_paths(env: &DaemonEnv) -> Result<(Cow<'_, str>, Cow<'_, str>, String)> {
+    let log = env.log_path();
     let exe = env.exe.to_string_lossy();
     let home = env.another_home.to_string_lossy();
-    let log = env.log_path();
-    let log = log.to_string_lossy();
+    let log = log.to_string_lossy().into_owned();
     plain("the another binary path", &exe)?;
     plain("ANOTHER_HOME", &home)?;
     plain("the log path", &log)?;
+    Ok((exe, home, log))
+}
+
+/// The systemd user unit.
+pub fn systemd_unit(env: &DaemonEnv) -> Result<String> {
+    let (exe, home, log) = plain_paths(env)?;
     let mut environment = format!(
         "Environment={}\n",
         systemd_quote(&format!("ANOTHER_HOME={home}"))
@@ -268,20 +274,19 @@ pub fn task_xml(env: &DaemonEnv) -> Result<String> {
         .user
         .as_deref()
         .context("USERNAME is not set; the logon task needs the current user")?;
-    let exe = env.exe.to_string_lossy();
-    let home = env.another_home.to_string_lossy();
-    let log = env.log_path();
-    let log = log.to_string_lossy();
+    let (exe, home, log) = plain_paths(env)?;
     for (what, value) in [
         ("the another binary path", &*exe),
         ("ANOTHER_HOME", &*home),
         ("the log path", &*log),
-        ("the user name", user),
     ] {
-        plain(what, value)?;
         if value.contains('"') {
             bail!("{what} {value:?} contains a double quote; the daemon cannot record it");
         }
+    }
+    plain("the user name", user)?;
+    if user.contains('"') {
+        bail!("the user name {user:?} contains a double quote; the daemon cannot record it");
     }
     let arguments = format!(
         "--home {} serve --bind {} --log-file {}",
@@ -1239,21 +1244,20 @@ mod tests {
         (bind, server)
     }
 
-    #[test]
-    fn health_requires_this_homes_node() {
-        let (bind, server) = health_fixture(r#"{"ok":true,"node_id":"other-node"}"#);
-        let result = healthy(&bind, "this-node").is_ok();
-        server.join().unwrap();
-        assert!(
-            !result,
-            "a different node must not be healthy for this home"
-        );
+    fn tmp_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("another-tmp"))
+            .collect()
     }
 
     #[test]
     fn health_requires_a_matching_node_in_valid_json() {
         for (body, expected) in [
             (r#"{"ok":true,"node_id":"this-node"}"#, true),
+            (r#"{"ok":true,"node_id":"other-node"}"#, false),
             (r#"{"ok":true}"#, false),
             ("not json", false),
         ] {
@@ -1285,13 +1289,22 @@ mod tests {
     }
 
     #[test]
-    fn launchd_status_rejects_another_home() {
-        let text =
-            "job = {\n environment = {\n ANOTHER_HOME => /work/other home\n }\n pid = 4242\n}\n";
-        let (loaded, pid, detail) = launchd_state(text, Path::new("/work/current"));
-        assert!(!loaded, "another home's daemon is not loaded for this home");
-        assert_eq!(pid, None);
-        assert!(detail.unwrap().contains("different home"));
+    fn launchd_status_rejects_wrong_or_missing_home() {
+        for (text, detail) in [
+            (
+                "job = {\n environment = {\n ANOTHER_HOME => /work/other home\n }\n pid = 4242\n}\n",
+                "different home",
+            ),
+            (
+                "job = {\n default environment = {\n ANOTHER_HOME => /work/current\n }\n environment = {\n PATH => /bin\n }\n pid = 4242\n}\n",
+                "could not be verified",
+            ),
+        ] {
+            let (loaded, pid, reason) = launchd_state(text, Path::new("/work/current"));
+            assert!(!loaded);
+            assert_eq!(pid, None);
+            assert!(reason.unwrap().contains(detail));
+        }
     }
 
     #[test]
@@ -1309,15 +1322,6 @@ mod tests {
             ),
             (true, None, None)
         );
-    }
-
-    #[test]
-    fn launchd_status_requires_recorded_home() {
-        let text = "job = {\n default environment = {\n ANOTHER_HOME => /work/current\n }\n environment = {\n PATH => /bin\n }\n pid = 4242\n}\n";
-        let (loaded, pid, detail) = launchd_state(text, Path::new("/work/current"));
-        assert!(!loaded);
-        assert_eq!(pid, None);
-        assert!(detail.unwrap().contains("could not be verified"));
     }
 
     #[cfg(unix)]
@@ -1557,12 +1561,7 @@ mod tests {
             );
         }
 
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains("another-tmp"))
-            .collect();
+        let leftovers = tmp_leftovers(dir.path());
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 
@@ -1575,12 +1574,7 @@ mod tests {
 
         assert!(write_definition(&target, b"<plist/>").is_err());
 
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains("another-tmp"))
-            .collect();
+        let leftovers = tmp_leftovers(dir.path());
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 
