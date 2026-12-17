@@ -481,7 +481,9 @@ pub fn event(
     let (registered, native_outcome) = actor(store, env, client, event, input)?;
     let proof = &registered.proof;
     crate::join_grants::require(store, &proof.actor_id)?;
+    let presence = crate::presence::helper_session_claim();
     if event == HookEvent::SessionEnd {
+        store.note_actor_presence(proof, &presence, "hook")?;
         let id = input
             .raw
             .get("event_id")
@@ -499,6 +501,7 @@ pub fn event(
         });
     }
     if event == HookEvent::Idle && client != Client::Agy {
+        store.note_actor_presence(proof, &presence, "hook")?;
         return Ok(idle(store, client, &registered, input));
     }
     let patch = crate::native_patch::CodexPatch::parse(client, input);
@@ -600,7 +603,7 @@ pub fn event(
             return Ok(String::new());
         }
     }
-    let activity = store.actor_activity(proof)?;
+    let activity = store.actor_activity_with_presence(proof, Some(&presence))?;
     let setup_event = match (client, event) {
         (Client::Codex, HookEvent::SessionStart) => Some("SessionStart"),
         (Client::Codex, HookEvent::ChildStart) => Some("SubagentStart"),

@@ -145,7 +145,11 @@ fn cli_join_uses_one_actor_for_mail_holds_queue_status_and_leave() {
         .unwrap()
         .status
         .success());
-    assert_eq!(store.events(100).unwrap().len(), before);
+    let after = store.events(100).unwrap();
+    assert!(after.len() == before || after.len() == before + 1);
+    if after.len() == before + 1 {
+        assert_eq!(after.last().unwrap().kind, "agent.presence");
+    }
     assert_eq!(board()["agents"][0]["presence"], "live");
     assert!(!another(home)
         .args(["remove-joined", &actor.name])

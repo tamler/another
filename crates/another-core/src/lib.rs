@@ -48,8 +48,9 @@ pub use activity::{
 };
 pub use actor_leases::{
     joined_actor_thresholds, ActorProof, ActorView, CheckoutRight, EditOutcome, EditReceipt,
-    JoinedActorView, LeaseRef, OperationView, OutboxSubmission, ParticipantProof, RegisteredActor,
-    RightLease, SubjectKind, DEFAULT_JOIN_HUNG_SECONDS, DEFAULT_JOIN_STALE_SECONDS, IDLE_REMINDER,
+    JoinedActorView, LeaseRef, OperationView, OutboxSubmission, ParticipantProof, PresenceClaim,
+    RegisteredActor, RightLease, SubjectKind, DEFAULT_JOIN_HUNG_SECONDS,
+    DEFAULT_JOIN_STALE_SECONDS, IDLE_REMINDER,
 };
 pub use agent_contract::{AgentEnvelope, AgentOperation, CompatibilityAction};
 pub use board::{

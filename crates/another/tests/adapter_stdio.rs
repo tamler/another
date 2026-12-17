@@ -109,6 +109,26 @@ fn a_portable_adapter_reports_heartbeat_status_and_progress() {
     let mut adapter = AdapterProcess::start(&home, "plain-shell");
     let hello = adapter.read_value();
     let capabilities = hello["capabilities"].as_array().unwrap();
+    let store = Store::open(&home).unwrap();
+    let agent_id = hello["actor"]["id"].as_str().unwrap();
+    let present = || {
+        store
+            .agents()
+            .unwrap()
+            .into_iter()
+            .find(|agent| agent.agent_id == agent_id)
+            .unwrap()
+    };
+    assert!(present().presence_pid.is_some());
+    let presence_events = || {
+        store
+            .events(100)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "agent.presence")
+            .count()
+    };
+    assert_eq!(presence_events(), 1);
     for (id, operation) in [
         ("beat-1", json!({"op":"heartbeat"})),
         (
@@ -123,6 +143,7 @@ fn a_portable_adapter_reports_heartbeat_status_and_progress() {
         let reply = adapter.request(request(id, operation));
         assert_eq!(reply["ok"], true, "{reply}");
     }
+    assert_eq!(presence_events(), 1);
     adapter.close_stdin();
     assert!(adapter.wait().success());
 }

@@ -147,13 +147,32 @@ pub fn agents(agents: &[Agent]) -> String {
     agents
         .iter()
         .map(|a| {
-            format!(
-                "{:<24} {:<9} {:<8} last seen {}\n",
+            let mut line = format!(
+                "{:<24} {:<9} {:<8} last seen {}",
                 a.address,
                 a.program,
                 a.status,
                 a.last_seen_at.as_deref().unwrap_or("never")
-            )
+            );
+            if let Some(pid) = a.presence_pid {
+                let host = a.presence_host.as_deref().unwrap_or("unknown host");
+                let started = a.presence_started.as_deref().unwrap_or("unknown start");
+                let reported = a.last_presence_at.as_deref().unwrap_or("never");
+                let _ = write!(
+                    line,
+                    ", presence node {} host {} pid {} start {} reported {}",
+                    a.node_id, host, pid, started, reported
+                );
+            } else if let Some(host) = &a.presence_host {
+                let reported = a.last_presence_at.as_deref().unwrap_or("never");
+                let _ = write!(
+                    line,
+                    ", presence node {} host {} process unknown reported {}",
+                    a.node_id, host, reported
+                );
+            }
+            line.push('\n');
+            line
         })
         .collect()
 }
@@ -1020,6 +1039,27 @@ pub fn board(b: &another_core::Board) -> String {
         }
         if a.holds > 0 {
             bits.push(format!("{} hold(s)", a.holds));
+        }
+        if let Some(pid) = a.presence_pid {
+            let host = a.presence_host.as_deref().unwrap_or("unknown host");
+            let started = a.presence_started.as_deref().unwrap_or("unknown start");
+            let reported = a
+                .last_presence_at
+                .as_deref()
+                .map(|at| ago(at, now))
+                .unwrap_or_else(|| "unknown time".to_string());
+            bits.push(format!(
+                "presence host {host}, pid {pid}, start {started}, reported {reported}"
+            ));
+        } else if let Some(host) = &a.presence_host {
+            let reported = a
+                .last_presence_at
+                .as_deref()
+                .map(|at| ago(at, now))
+                .unwrap_or_else(|| "unknown time".to_string());
+            bits.push(format!(
+                "presence host {host}, process unknown, reported {reported}"
+            ));
         }
         if let Some(status) = &a.status {
             bits.push(format!(

@@ -288,6 +288,14 @@ Keep one pipe per agent and use fresh request IDs for fresh operations:
 
 Every authenticated call refreshes the actor's presence clock. A quiet agent
 can send a heartbeat, which updates only that clock.
+An approved actor also reports an optional machine and process claim on join and
+on later proof-bearing check-ins: this node id plus the host name, and the
+harness session pid with its start token. Joined stdio uses its own long-lived
+Another process as the session process. Hook and one-shot CLI helpers skip the
+short-lived wrapper or shell helper and report the first non-helper ancestor
+they can see. On Windows the claim can be partial or unknown. Another records
+that claim, compares the start token to distinguish pid reuse, and never
+starts, manages, kills or cleans up the process.
 Status is a short public line describing what the agent is doing.
 Declare work to start watching for stopped progress. Send a progress
 operation when that work advances and clear the work when it ends.

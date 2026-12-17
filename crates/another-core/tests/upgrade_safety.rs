@@ -666,7 +666,11 @@ fn schema_v16_upgrade_preserves_data_and_leaves_codex_inbox_disabled() {
         "DROP TABLE native_ready_policy;
          DROP TABLE native_codex_inbox_latest;
          DROP TABLE native_codex_inbox_policy;
-         ALTER TABLE resources DROP COLUMN pid_unverified;",
+         ALTER TABLE resources DROP COLUMN pid_unverified;
+         ALTER TABLE agents DROP COLUMN presence_host;
+         ALTER TABLE agents DROP COLUMN presence_pid;
+         ALTER TABLE agents DROP COLUMN presence_started;
+         ALTER TABLE agents DROP COLUMN last_presence_at;",
     )
     .unwrap();
     db.pragma_update(None, "user_version", 16).unwrap();
@@ -1268,6 +1272,10 @@ fn upgrade_drops_cross_checkout_blocks() {
         DROP TABLE contract_participants;
         DROP TABLE fed_request_nonces;
         ALTER TABLE resources DROP COLUMN pid_unverified;
+        ALTER TABLE agents DROP COLUMN presence_host;
+        ALTER TABLE agents DROP COLUMN presence_pid;
+        ALTER TABLE agents DROP COLUMN presence_started;
+        ALTER TABLE agents DROP COLUMN last_presence_at;
         ALTER TABLE project_repos DROP COLUMN checkout",
     )
     .unwrap();
@@ -1466,11 +1474,11 @@ fn upgrade_drops_cross_checkout_blocks() {
 /// security item that the v18 CHECK would have refused.
 #[test]
 fn a_v18_home_upgrades_and_a_delegate_can_admit_a_security_item() {
-    // v20 adds resources.pid_unverified and backfills data; the fixture below drops that
-    // column, so a v18 fixture built from a current home is still exact.
+    // v20 adds resources.pid_unverified and v21 adds agent presence columns. The fixture
+    // below drops both additions, so a v18 fixture built from a current home is still exact.
     assert_eq!(
         current(),
-        20,
+        21,
         "this test is the v18 upgrade through v19; recheck the schema number at merge"
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1593,6 +1601,10 @@ ALTER TABLE queue_items_v18 RENAME TO queue_items;
 CREATE INDEX queue_ready   ON queue_items(state, priority, admitted_at, seq);
 CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
 ALTER TABLE resources DROP COLUMN pid_unverified;
+ALTER TABLE agents DROP COLUMN presence_host;
+ALTER TABLE agents DROP COLUMN presence_pid;
+ALTER TABLE agents DROP COLUMN presence_started;
+ALTER TABLE agents DROP COLUMN last_presence_at;
 "#,
     )
     .unwrap();
@@ -1711,6 +1723,33 @@ fn home_at(home: &Path, version: i64) {
     let conn = Connection::open(home.join(DB_FILE)).unwrap();
     conn.pragma_update(None, "journal_mode", "WAL").unwrap();
     apply_schema(&conn, version).unwrap();
+}
+
+#[test]
+fn upgrade_from_the_previous_schema_adds_agent_presence_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    home_at(&home, current() - 1);
+    Store::open_as(&home, RELEASE).unwrap();
+    let db = Connection::open(home.join(DB_FILE)).unwrap();
+    let columns: Vec<String> = db
+        .prepare("PRAGMA table_info(agents)")
+        .unwrap()
+        .query_map([], |row| row.get(1))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for name in [
+        "presence_host",
+        "presence_pid",
+        "presence_started",
+        "last_presence_at",
+    ] {
+        assert!(
+            columns.iter().any(|column| column == name),
+            "missing {name}"
+        );
+    }
 }
 
 const RES: &str = "01RESOURCERESOURCERESOURC";
@@ -1835,7 +1874,7 @@ fn a_lease_live_at_cutover_starts_its_grace_at_the_upgrade() {
 /// the stamp is the upgrade's time and not that release (#336 review P1-1).
 #[test]
 fn an_already_upgraded_home_gets_a_conservative_lapsed_at() {
-    for from in 15..current() {
+    for from in 15..20 {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         home_at(&home, from);

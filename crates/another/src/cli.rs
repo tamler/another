@@ -2089,6 +2089,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 minor: 0,
                 request_id: "status".into(),
                 required_features: Vec::new(),
+                presence: None,
                 operation: another_core::AgentOperation::Status,
             },
         };

@@ -292,6 +292,28 @@ pub(crate) fn item(conn: &Connection, row: EventRow) -> Result<ActivityItem> {
                 json!({ "agent_id": s("agent_id"), "session_id": p.get("session_id") }),
             )
         }
+        "agent.presence" => {
+            let who = agent_address(conn, &s("agent_id"))?;
+            let host = p
+                .get("hostname")
+                .and_then(Value::as_str)
+                .map(|host| format!(" host {host}"))
+                .unwrap_or_default();
+            let process = match (
+                p.get("pid").and_then(Value::as_u64),
+                p.get("started").and_then(Value::as_u64),
+            ) {
+                (Some(pid), Some(started)) => format!(" pid {pid} start {started}"),
+                _ => " process unknown".to_string(),
+            };
+            (
+                format!(
+                    "{who} reported presence on node {}{host}{process}",
+                    s("node_id")
+                ),
+                json!({ "agent_id": s("agent_id") }),
+            )
+        }
         "message.sent" => {
             let kind = if p.get("request_id").is_some_and(|r| !r.is_null()) {
                 "request"
