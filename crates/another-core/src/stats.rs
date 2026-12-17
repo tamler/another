@@ -103,6 +103,18 @@ fn notice_fingerprint(mut message: Message) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+fn note_pushed_messages(
+    pushed: &mut Vec<(String, String, i64)>,
+    agent_id: &str,
+    messages: &[String],
+    ts: i64,
+) {
+    let agent_id = agent_id.to_string();
+    for message_id in messages {
+        pushed.push((agent_id.clone(), message_id.clone(), ts));
+    }
+}
+
 /// Give back the claims on `message_ids`, inside the caller's transaction.
 pub(crate) fn release_announcement_tx(
     tx: &crate::store::Tx<'_>,
@@ -347,9 +359,7 @@ impl Store {
                                 out.notices_mid_task += 1;
                             }
                             let agent_id = s("agent_id");
-                            for m in message_ids() {
-                                pushed.push((agent_id.clone(), m, ts));
-                            }
+                            note_pushed_messages(&mut pushed, &agent_id, &message_ids(), ts);
                         }
                         _ => out.notices_prompt += 1,
                     },
@@ -358,9 +368,7 @@ impl Store {
                         if s("outcome") == "sent" {
                             out.wakes_sent += 1;
                             let agent_id = s("agent_id");
-                            for m in &messages {
-                                pushed.push((agent_id.clone(), m.clone(), ts));
-                            }
+                            note_pushed_messages(&mut pushed, &agent_id, &messages, ts);
                         } else {
                             out.wakes_failed += 1;
                         }
@@ -383,9 +391,7 @@ impl Store {
                         if s("outcome") == "started" {
                             out.wakes_sent += 1;
                             let agent_id = s("agent_id");
-                            for m in &messages {
-                                pushed.push((agent_id.clone(), m.clone(), ts));
-                            }
+                            note_pushed_messages(&mut pushed, &agent_id, &messages, ts);
                         } else if p.get("failure").and_then(Value::as_bool) == Some(true) {
                             out.wakes_failed += 1;
                         }

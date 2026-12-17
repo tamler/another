@@ -120,6 +120,10 @@ impl Answer {
             None => "herdr was stopped by a signal".into(),
         }
     }
+
+    fn unreadable(&self, what: &str) -> String {
+        format!("{} and no readable {what}", self.exit())
+    }
 }
 
 /// One `AgentInfo` object as an observation.
@@ -174,10 +178,7 @@ fn map_wake(answer: &Answer) -> WakeResult {
                 format!("herdr: agent_prompted ({status})"),
             )
         } else {
-            WakeResult::new(
-                WakeOutcome::Unknown,
-                "herdr exited with exit status: 0 and no readable answer",
-            )
+            WakeResult::new(WakeOutcome::Unknown, answer.unreadable("answer"))
         };
     }
     if answer.code == Some(2) {
@@ -187,10 +188,7 @@ fn map_wake(answer: &Answer) -> WakeResult {
         );
     }
     let Some((code, message)) = answer.error() else {
-        return WakeResult::new(
-            WakeOutcome::Unknown,
-            format!("{} and no readable answer", answer.exit()),
-        );
+        return WakeResult::new(WakeOutcome::Unknown, answer.unreadable("answer"));
     };
     let outcome = match code.as_str() {
         "agent_prompt_stalled" => WakeOutcome::NotStarted,
@@ -217,10 +215,7 @@ fn map_status(answer: &Answer) -> Observation {
             bare(State::Gone, format!("herdr: {code}: {message}"))
         }
         Some((code, message)) => bare(State::NoAnswer, format!("herdr: {code}: {message}")),
-        None => bare(
-            State::NoAnswer,
-            format!("{} and no readable answer", answer.exit()),
-        ),
+        None => bare(State::NoAnswer, answer.unreadable("answer")),
     }
 }
 
@@ -233,7 +228,7 @@ fn map_list(answer: &Answer) -> ListResult {
     else {
         return ListResult::NoAnswer(match answer.error() {
             Some((code, message)) => format!("herdr: {code}: {message}"),
-            None => format!("{} and no readable list", answer.exit()),
+            None => answer.unreadable("list"),
         });
     };
     let mut sessions = Vec::new();

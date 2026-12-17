@@ -87,11 +87,7 @@ fn crate_cli() -> clap::Command {
 
 /// The file name for `<name>` on this platform.
 fn file_name(name: &str) -> String {
-    if cfg!(windows) {
-        format!("another-{name}.exe")
-    } else {
-        format!("another-{name}")
-    }
+    format!("another-{name}{}", if cfg!(windows) { ".exe" } else { "" })
 }
 
 /// Every `another-<name>` in an absolute `PATH` entry that looks runnable, in `PATH` order.

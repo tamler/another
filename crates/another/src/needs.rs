@@ -323,13 +323,7 @@ fn clean(text: &str) -> String {
 /// A value as one word of a printed command: as it is when it holds nothing a shell
 /// reads, in single quotes otherwise.
 fn word(text: &str) -> String {
-    let text = clean(text);
-    let plain = |c: char| c.is_ascii_alphanumeric() || "@._-:/+%".contains(c);
-    if !text.is_empty() && text.chars().all(plain) {
-        text
-    } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
-    }
+    another_core::shell_word(&clean(text))
 }
 
 /// Free text as one argument of a printed command, quoted once as a whole: in double
@@ -338,7 +332,7 @@ fn word(text: &str) -> String {
 fn phrase(text: &str) -> String {
     let text = clean(text);
     if text.chars().any(|c| "\"$`\\!".contains(c)) {
-        format!("'{}'", text.replace('\'', "'\\''"))
+        another_core::shell_word(&text)
     } else {
         format!("\"{text}\"")
     }
