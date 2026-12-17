@@ -265,6 +265,7 @@ mod tests {
         assert_eq!(info.command, identity.image);
         assert_eq!(Some(info.user), current_user());
         assert!(!info.command.is_empty());
+        assert!(identity.created_ticks > 0);
         assert!(alive_or_unknown(pid));
     }
 
@@ -276,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_creation_or_owner_is_not_authorized() {
+    fn changed_creation_owner_or_path_is_not_authorized() {
         let identity = ProcessIdentity {
             created_ticks: 10,
             owner: "S-1-1".into(),
@@ -286,7 +287,15 @@ mod tests {
         let mut changed = identity.clone();
         changed.created_ticks += 1;
         assert!(!authorized_identity(&changed, &identity, Some("S-1-1")));
+        let mut moved = identity.clone();
+        moved.image = r"C:\Other\worker.exe".into();
+        assert!(!authorized_identity(&moved, &identity, Some("S-1-1")));
         assert!(!authorized_identity(&identity, &identity, Some("S-1-2")));
         assert!(!authorized_identity(&identity, &identity, None));
+    }
+
+    #[test]
+    fn an_uninspectable_pid_stays_unknown_for_liveness() {
+        assert!(alive_or_unknown(u32::MAX));
     }
 }
