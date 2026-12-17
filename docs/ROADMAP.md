@@ -88,6 +88,31 @@ These features still need a spec and the owner's admission. The cross-node queue
 - **Queue view and "hub unreachable" banner on the dashboard** (scope N5).
 - **Rex adapter** (scope N2), once the owner has beta access.
 
+## Top-tier proposals (review, Dec 2026)
+
+Status: proposals awaiting Jacob's decision. None is approved or scheduled. They do not reorder approved work: core PRs, then the plugin interface, then FLE-63, then presence P1 to P5, then the held features as plugins. Each one is communication or information only. Full comparison, scores and the out-of-scope list: [TOP-TIER-REVIEW.md](TOP-TIER-REVIEW.md).
+
+Value is the sum of five 1 to 5 scores (reliability, latency, developer experience, security, docs). Priority is value divided by effort (S = 1, M = 1.5, L = 2.5).
+
+| Rank | Proposal | Value | Effort | Priority | PRD |
+|---|---|---|---|---|---|
+| 1 | Ordered inbox reads with a cursor and a wait | 18 | M | 12.0 | [ordered-inbox-wait.md](prd/ordered-inbox-wait.md) |
+| 2 | Message loop and burst guard | 12 | S | 12.0 | [message-loop-guard.md](prd/message-loop-guard.md) |
+| 3 | Current messages guide for joined agents | 12 | S | 12.0 | [joined-messages-guide.md](prd/joined-messages-guide.md) |
+| 4 | Faster cross-machine delivery (hub long-poll, push on write) | 15 | M | 10.0 | [fast-cross-machine-delivery.md](prd/fast-cross-machine-delivery.md) |
+| 5 | Ask and wait for a reply | 15 | M | 10.0 | [ask-and-wait.md](prd/ask-and-wait.md) |
+| 6 | Tailscale recipe for the hub | 10 | S | 10.0 | |
+| 7 | Sender-side delivery status (away, gone, unsynced, unread too long) | 13 | M | 8.7 | |
+| 8 | Message trace by ID | 13 | M | 8.7 | |
+| 9 | Error code catalog | 13 | M | 8.7 | |
+| 10 | Reachability check (`another ping`) | 12 | M | 8.0 | |
+| 11 | Agent card in the directory (partly planned in P1 and P4) | 12 | M | 8.0 | |
+| 12 | Inbound policy per actor | 11 | M | 7.3 | |
+| 13 | Message search | 8 | M | 5.3 | |
+| 14 | Per-actor message signatures | 8 | L | 3.2 | |
+
+Suggested fit, for Jacob to decide: the guide (3) can go any time as docs. Items 1, 2 and 5 touch core/mail.rs, so they fit after FLE-63. Item 4 touches federation and can run beside presence work.
+
 ## Changes to this page
 
 The ranked draft that was here before 17 Nov, and the table that mapped it to the v0.1.0 scope, are in this file's git history.
