@@ -581,6 +581,23 @@ fn load_projects(conn: &Connection, local: &str) -> Result<Vec<ProjectRow>> {
 
 /// The named project plus every local project of its checkout (another directory of the
 /// same working tree), from the link cache as it is.
+fn linked_project_ids(
+    conn: &Connection,
+    local: &str,
+    field: &'static str,
+    value: &str,
+) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT pr.project_id FROM project_repos pr
+         JOIN projects p ON p.project_id = pr.project_id
+         WHERE pr.{field} = ?1 AND p.node_id = ?2"
+    ))?;
+    let rows = stmt
+        .query_map(params![value, local], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
+}
+
 fn checkout_projects(conn: &Connection, local: &str, key: &str) -> Result<HashSet<String>> {
     let project = find_project(conn, local, key)?;
     let mut out = HashSet::from([project.project_id.clone()]);
@@ -588,16 +605,8 @@ fn checkout_projects(conn: &Connection, local: &str, key: &str) -> Result<HashSe
         .flatten()
         .map(|l| l.checkout)
         .unwrap_or_default();
-    if checkout.is_empty() {
-        return Ok(out);
-    }
-    let mut stmt = conn.prepare(
-        "SELECT pr.project_id FROM project_repos pr
-         JOIN projects p ON p.project_id = pr.project_id
-         WHERE pr.checkout = ?1 AND p.node_id = ?2",
-    )?;
-    for id in stmt.query_map(params![checkout, local], |r| r.get::<_, String>(0))? {
-        out.insert(id?);
+    if !checkout.is_empty() {
+        out.extend(linked_project_ids(conn, local, "checkout", &checkout)?);
     }
     Ok(out)
 }
@@ -623,14 +632,7 @@ fn project_scope(
         .optional()?;
     let mut scope = HashSet::from([project.project_id.clone()]);
     if let Some(repo_key) = repo_key {
-        let mut stmt = conn.prepare(
-            "SELECT pr.project_id FROM project_repos pr
-             JOIN projects p ON p.project_id = pr.project_id
-             WHERE pr.repo_key = ?1 AND p.node_id = ?2",
-        )?;
-        for id in stmt.query_map(params![repo_key, local], |r| r.get::<_, String>(0))? {
-            scope.insert(id?);
-        }
+        scope.extend(linked_project_ids(conn, local, "repo_key", &repo_key)?);
     }
     Ok(scope)
 }
