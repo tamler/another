@@ -30,7 +30,6 @@ pub const MAX_REF_BYTES: usize = 200;
 pub const MAX_FEED_LIMIT: u32 = 200;
 pub const DEFAULT_FEED_LIMIT: u32 = 100;
 
-const PLUGIN_POST_TYPES: &[&str] = &["plugin.note", "plugin.summary", "plugin.report"];
 pub const POSTABLE_EVENTS: &[&str] = &[
     "lane.done",
     "lane.blocked",
@@ -279,10 +278,12 @@ fn valid_name(name: &str) -> Result<()> {
 }
 
 fn valid_one_line(what: &str, value: &str, max: usize) -> Result<()> {
-    if value.is_empty() || value.len() > max || value.chars().any(crate::mail::is_unsafe_text_char)
+    if value.trim().is_empty()
+        || value.chars().count() > max
+        || value.chars().any(crate::mail::is_unsafe_text_char)
     {
         return Err(invalid(format!(
-            "invalid {what}: 1 to {max} bytes on one line, without control characters"
+            "invalid {what}: 1 to {max} characters on one line, without control characters"
         )));
     }
     Ok(())
@@ -321,8 +322,8 @@ fn normalize_body(text: &str, max_bytes: usize) -> Result<String> {
         ));
     }
     if out.len() > max_bytes {
-        return Err(invalid(format!(
-            "body is {} bytes; the limit is {max_bytes}",
+        return Err(Error::Invalid(format!(
+            "TOO_LARGE: body is {} bytes; the limit is {max_bytes}",
             out.len()
         )));
     }
@@ -351,6 +352,7 @@ fn validate_ref(reference: &mut PluginRef) -> Result<()> {
     valid_one_line("ref value", &reference.value, MAX_REF_BYTES)?;
     match reference.kind.as_str() {
         "pr" => reference.value = normalize_pr(&reference.value)?,
+        "commit" => reference.value = validate_sha(&reference.value)?,
         "queue" => {
             if !reference.value.starts_with('Q')
                 || reference.value.len() < 2
@@ -361,13 +363,21 @@ fn validate_ref(reference: &mut PluginRef) -> Result<()> {
         }
         "path" => {
             let path = Path::new(&reference.value);
-            if path.is_absolute() || reference.value.split('/').any(|part| part == "..") {
+            let has_drive_prefix = reference.value.len() >= 2
+                && reference.value.as_bytes()[1] == b':'
+                && reference.value.as_bytes()[0].is_ascii_alphabetic();
+            if has_drive_prefix
+                || reference.value.contains('\\')
+                || reference.value.contains("://")
+                || path.is_absolute()
+                || reference.value.split('/').any(|part| part == "..")
+            {
                 return Err(invalid(
                     "path refs must be relative paths inside the project",
                 ));
             }
         }
-        _ => {}
+        _ => return Err(invalid("ref kind must be one of pr, commit, queue or path")),
     }
     Ok(())
 }
@@ -814,6 +824,11 @@ impl Store {
             None if replay == "from_start" => 0,
             None => latest_seq,
         };
+        if request_cursor.is_some() && cursor > latest_seq {
+            return Err(Error::Forbidden(
+                "CURSOR_GONE: this cursor is not valid on this node".into(),
+            ));
+        }
         if request_cursor.is_none() && replay == "latest" {
             return Ok(PluginFeedReadResult {
                 plugin: plugin.name,
@@ -883,52 +898,7 @@ impl Store {
         })?;
         let stored = self.prepare_plugin_post(&plugin.name, &grant, &mut request)?;
         let actor = format!("plugin:{}", plugin.name);
-        if let Some(dedupe_key) = stored.dedupe_key.as_deref() {
-            let existing = self.read(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT event_id, json_extract(payload, '$.content_hash')
-                         FROM events
-                         WHERE actor = ?1 AND kind = ?2 AND ts >= ?3
-                           AND json_extract(payload, '$.dedupe_key') = ?4
-                         ORDER BY seq DESC LIMIT 1",
-                        params![actor, POST_KIND, self.now() - DEDUPE_RETAIN_MS, dedupe_key],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                            ))
-                        },
-                    )
-                    .optional()?)
-            })?;
-            if let Some((event_id, stored_hash)) = existing {
-                if stored_hash == stored.content_hash {
-                    return Ok(PluginPostResult {
-                        event_id,
-                        event: stored.event,
-                        created: false,
-                    });
-                }
-                return Err(Error::Conflict(
-                    "CONFLICT: dedupe_key was already used for different content".into(),
-                ));
-            }
-        }
-        let count: i64 = self.read(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM events WHERE actor = ?1 AND kind = ?2 AND ts >= ?3",
-                params![actor, POST_KIND, self.now() - 60_000],
-                |row| row.get(0),
-            )
-            .map_err(Error::from)
-        })?;
-        if count >= i64::from(grant.max_posts_per_minute) {
-            return Err(Error::Forbidden(format!(
-                "RATE_LIMITED: this plugin may post at most {} events per minute",
-                grant.max_posts_per_minute
-            )));
-        }
+        let event = stored.event.clone();
         let payload = json!({
             "event": stored.event,
             "project": stored.project,
@@ -945,12 +915,56 @@ impl Store {
             "dedupe_key": stored.dedupe_key,
             "content_hash": stored.content_hash,
         });
-        let event_id = self.write(|tx| tx.emit(&actor, POST_KIND, payload))?;
-        Ok(PluginPostResult {
-            event_id,
-            event: stored.event,
-            created: true,
-        })
+        let result = self.write(|tx| {
+            if let Some(dedupe_key) = stored.dedupe_key.as_deref() {
+                let existing = tx
+                    .query_row(
+                        "SELECT event_id, json_extract(payload, '$.content_hash')
+                         FROM events
+                         WHERE actor = ?1 AND kind = ?2 AND ts >= ?3
+                           AND json_extract(payload, '$.dedupe_key') = ?4
+                         ORDER BY seq DESC LIMIT 1",
+                        params![&actor, POST_KIND, tx.now - DEDUPE_RETAIN_MS, dedupe_key],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            ))
+                        },
+                    )
+                    .optional()?;
+                if let Some((event_id, stored_hash)) = existing {
+                    if stored_hash == stored.content_hash {
+                        return Ok(PluginPostResult {
+                            event_id,
+                            event: event.clone(),
+                            created: false,
+                        });
+                    }
+                    return Err(Error::Conflict(
+                        "CONFLICT: dedupe_key was already used for different content".into(),
+                    ));
+                }
+            }
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM events WHERE actor = ?1 AND kind = ?2 AND ts >= ?3",
+                params![&actor, POST_KIND, tx.now - 60_000],
+                |row| row.get(0),
+            )?;
+            if count >= i64::from(grant.max_posts_per_minute) {
+                return Err(Error::Forbidden(format!(
+                    "RATE_LIMITED: this plugin may post at most {} events per minute",
+                    grant.max_posts_per_minute
+                )));
+            }
+            let event_id = tx.emit(&actor, POST_KIND, payload)?;
+            Ok(PluginPostResult {
+                event_id,
+                event: event.clone(),
+                created: true,
+            })
+        })?;
+        Ok(result)
     }
 
     fn prepare_plugin_post(
@@ -973,9 +987,7 @@ impl Store {
         }
         if let Some(project) = request.project.as_deref() {
             validate_project_slug(project)?;
-            if !grant.projects.is_empty()
-                && !grant.projects.iter().any(|allowed| allowed == project)
-            {
+            if !grant.projects.iter().any(|allowed| allowed == project) {
                 return Err(Error::Forbidden(format!(
                     "FORBIDDEN: plugin:{plugin} may not post to project {project:?}"
                 )));
@@ -991,10 +1003,9 @@ impl Store {
             if !known {
                 return Err(invalid(format!("unknown project {project:?}")));
             }
-        } else if PLUGIN_POST_TYPES.contains(&request.event.as_str()) && !grant.projects.is_empty()
-        {
+        } else {
             return Err(Error::Forbidden(
-                "FORBIDDEN: plugin native posts must name an approved project".into(),
+                "FORBIDDEN: projectless plugin posts are not allowed in this slice".into(),
             ));
         }
         if let Some(scope) = request.scope.as_deref() {
@@ -1043,6 +1054,11 @@ impl Store {
             }
             "lane.done" | "lane.blocked" | "lane.needs_input" if request.lane.is_none() => {
                 return Err(invalid(format!("{} needs lane", request.event)));
+            }
+            "review.verdict" if request.status.is_none() => {
+                return Err(invalid(
+                    "review.verdict needs status (for example approve or request_changes)",
+                ));
             }
             _ => {}
         }
@@ -1124,12 +1140,19 @@ impl Store {
             }));
         }
         if kind == POST_KIND {
+            if node_id != self.node_id() {
+                return Ok(None);
+            }
+            let event = s(&payload, "event").unwrap_or_else(|| "plugin.report".into());
+            if !POSTABLE_EVENTS.contains(&event.as_str()) {
+                return Ok(None);
+            }
             let name = actor.strip_prefix("plugin:").unwrap_or(&actor).to_string();
             return Ok(Some(PluginFeedEvent {
                 cursor: encode_cursor(seq),
                 event_id,
                 ts: fmt_ts(ts_ms),
-                event: s(&payload, "event").unwrap_or_else(|| "plugin.report".into()),
+                event,
                 source: "plugin".into(),
                 emitted_by: Some(actor),
                 plugin: Some(name),
@@ -1207,7 +1230,15 @@ impl Store {
             feed.agent = Some(actor.clone());
             feed.project = project_of(&actor);
         }
+        if kind == "session.ended" {
+            feed.subject = None;
+            feed.summary = None;
+            feed.path = None;
+        }
         if feed.event.starts_with("queue.") {
+            feed.subject = None;
+            feed.summary = None;
+            feed.path = None;
             let item_id = s(&payload, "item_id").unwrap_or_default();
             if !item_id.is_empty() {
                 let found: Option<(i64, Option<String>)> = self.read(|conn| {
@@ -1256,9 +1287,15 @@ fn parse_cursor(cursor: &str) -> Result<i64> {
             "CURSOR_GONE: this cursor is not valid on this node".into(),
         ));
     };
-    value
-        .parse::<i64>()
-        .map_err(|_| Error::Forbidden("CURSOR_GONE: this cursor is not valid on this node".into()))
+    let parsed = value.parse::<i64>().map_err(|_| {
+        Error::Forbidden("CURSOR_GONE: this cursor is not valid on this node".into())
+    })?;
+    if parsed < 0 {
+        return Err(Error::Forbidden(
+            "CURSOR_GONE: this cursor is not valid on this node".into(),
+        ));
+    }
+    Ok(parsed)
 }
 
 struct ReadFilter<'a> {
@@ -1294,12 +1331,11 @@ impl<'a> ReadFilter<'a> {
             "status",
             validate_status,
         )?;
-        let projects = select_filter(
-            &grant.projects,
-            &request.projects,
-            "project",
-            validate_project_slug,
-        )?;
+        if request.projectless == Some(true) && !request.projects.is_empty() {
+            return Err(invalid(
+                "projectless reads may not also name explicit projects",
+            ));
+        }
         let projectless = match request.projectless {
             Some(true) if !grant.projectless => {
                 return Err(Error::Forbidden(
@@ -1309,6 +1345,16 @@ impl<'a> ReadFilter<'a> {
             Some(value) => value,
             None if !request.projects.is_empty() => false,
             None => grant.projectless,
+        };
+        let projects = if request.projectless == Some(true) {
+            BTreeSet::new()
+        } else {
+            select_filter(
+                &grant.projects,
+                &request.projects,
+                "project",
+                validate_project_slug,
+            )?
         };
         let agents = optional_filter(&grant.agents, &request.agents, "agent", |value| {
             valid_one_line("agent", value, 200)
@@ -1332,9 +1378,7 @@ impl<'a> ReadFilter<'a> {
             return false;
         }
         match event.project.as_deref() {
-            Some(project) if !self.projects.is_empty() && !self.projects.contains(project) => {
-                return false;
-            }
+            Some(project) if !self.projects.contains(project) => return false,
             None if !self.projectless => return false,
             _ => {}
         }
@@ -1409,5 +1453,65 @@ pub fn public_plugin_scope(scope: &AlertScope) -> Option<&str> {
     match scope {
         AlertScope::Plugin(name) => Some(name),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn map_public_event_ignores_remote_and_unpostable_plugin_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let local_node = store.node_id().to_string();
+        let remote_node = if local_node == "remote" {
+            "peer".to_string()
+        } else {
+            "remote".to_string()
+        };
+
+        let remote = store
+            .map_public_event((
+                1,
+                "evt_remote".into(),
+                remote_node,
+                0,
+                "plugin:lane-watch".into(),
+                POST_KIND.into(),
+                json!({"event": "plugin.report", "summary": "x"}).to_string(),
+            ))
+            .unwrap();
+        assert!(remote.is_none());
+
+        let unpostable = store
+            .map_public_event((
+                1,
+                "evt_bad".into(),
+                local_node.clone(),
+                0,
+                "plugin:lane-watch".into(),
+                POST_KIND.into(),
+                json!({"event": "queue.admitted", "summary": "x"}).to_string(),
+            ))
+            .unwrap();
+        assert!(unpostable.is_none());
+
+        let ok = store
+            .map_public_event((
+                1,
+                "evt_ok".into(),
+                local_node,
+                0,
+                "plugin:lane-watch".into(),
+                POST_KIND.into(),
+                json!({"event": "plugin.report", "summary": "x"}).to_string(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.event, "plugin.report");
+        assert_eq!(ok.source, "plugin");
+        assert_eq!(ok.plugin.as_deref(), Some("lane-watch"));
     }
 }

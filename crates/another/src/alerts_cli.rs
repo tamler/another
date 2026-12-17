@@ -52,8 +52,8 @@ pub enum SubscribeCmd {
         /// Event type (repeat or comma-separate; see `another subscribe types`).
         #[arg(long = "event", short = 'e', value_delimiter = ',', required = true)]
         events: Vec<String>,
-        /// all, agent:NAME, project:SLUG, queue:SCOPE_ID or pr:OWNER/REPO#N (repeat or
-        /// comma-separate). An agent defaults to itself.
+        /// all, agent:NAME, project:SLUG, queue:SCOPE_ID, plugin:NAME or pr:OWNER/REPO#N
+        /// (repeat or comma-separate). An agent defaults to itself.
         #[arg(long = "scope", value_delimiter = ',')]
         scopes: Vec<String>,
         /// Webhook URL: https, or http to a loopback host.

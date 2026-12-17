@@ -1,6 +1,22 @@
 # Plugin interface proposal
 
-Status: the local CLI first slice is implemented in this source tree. The wider design below is still not a frozen contract.
+Status: this source tree implements the local owner-approved identity flow plus `another plugin feed read` and `another plugin feed post`. The wider design below is still not a frozen contract.
+
+Current code today:
+
+- approves, revokes, lists and shows local plugin identities in `plugins/plugins.json`
+- authenticates one local credential file per plugin identity
+- reads the local public feed with cursor, replay, and filters for event, status, project, projectless, agent and node
+- posts bounded informational events back as `plugin.note`, `plugin.summary`, `plugin.report`, or the six existing public fact types, but only when the post names an approved project
+- fails closed on invalid plugin config and reports that in `another doctor`
+- keeps every `source: "plugin"` event local to the node and never wake-delivers it
+
+Still proposed, not implemented here:
+
+- `another plugin presence snapshot`
+- `another plugin delivery-log read`
+- presence and orphan feed rows and liveness filters
+- a persisted public feed projection beyond today's mapped local event rows
 
 ## Why this exists
 
@@ -56,7 +72,7 @@ This keeps the boundary clear:
 
 Registration is approval of an identity, not discovery of an executable.
 
-Proposed owner record, stored in `plugins/plugins.json` and later editable by helper commands:
+Current owner record shape in `plugins/plugins.json`, editable later by helper commands:
 
 ```json
 {
@@ -71,27 +87,19 @@ Proposed owner record, stored in `plugins/plugins.json` and later editable by he
         "projectless": true,
         "events": [
           "lane.done",
-          "lane.blocked",
-          "lane.needs_input",
+          "queue.proposed",
+          "queue.done",
           "review.verdict",
-          "agent.presence",
-          "agent.orphaned",
-          "agent.orphan_cleared"
+          "plugin.report"
         ],
         "agents": ["codex@another"],
         "nodes": ["mac-studio"],
-        "statuses": ["approve", "request_changes", "done"],
-        "liveness": ["live", "away", "hung", "gone", "orphaned"]
+        "statuses": ["approve", "request_changes", "done"]
       },
       "post": {
         "projects": ["another"],
         "events": [
-          "lane.done",
-          "lane.blocked",
-          "lane.needs_input",
           "review.verdict",
-          "pr.ci_changed",
-          "pr.mergeable",
           "plugin.note",
           "plugin.summary",
           "plugin.report"
@@ -112,20 +120,24 @@ Rules:
 - `post.events` may include only the six existing public fact types and `plugin.note`, `plugin.summary`, `plugin.report`.
 - Core event families, including `agent.*`, `queue.*`, `process.*`, `host.*` and `alert.*`, are never grantable in `post.events`.
 - `projectless: true` grants access to machine wide events whose public `project` is `null`.
+- In the current CLI slice, every plugin post must name an approved project. Projectless plugin posts are refused.
 - A broken or invalid `plugins/plugins.json` fails closed: plugin auth, reads and posts are refused until fixed, and `another doctor` reports the file and field.
 
 ## Authentication and transport
 
 A plugin authenticates as an approved identity.
 
-First slice wire surface:
+Implemented local CLI wire surface:
 
 - `another plugin feed read --json`
 - `another plugin feed post --json`
+
+Still proposed, not implemented in this tree:
+
 - `another plugin presence snapshot --json`
 - `another plugin delivery-log read --json`
 
-These are local only CLI JSON surfaces in slice 1. Loopback HTTP or MCP can wrap the same contract later, but are not required for the first agreement.
+The implemented surface is local only CLI JSON. Loopback HTTP or MCP can wrap the same contract later, but are not required for the first agreement.
 
 Credential model:
 
@@ -140,13 +152,13 @@ A plugin identity is approved, authenticated and scoped, but it is never a claim
 
 ## Public feed and state surfaces
 
-The plugin interface is not a raw view of the main `events` table. It reads from public projections.
+The implemented feed read is not a raw dump of the main `events` table, but it is also not yet the persisted public projection described later in this document. Today it maps the current local public event rows into one envelope and serves the subset that exists on this node now: public external facts, `plugin.posted`, `queue.*`, `agent.done` and `alert.delivery_failed`.
 
 ### `plugin.feed.read`
 
-Proposed request:
+Current request:
 
-`plugin.feed.read(cursor?, replay?, events?, statuses?, projects?, projectless?, agents?, nodes?, liveness?, limit?)`
+`plugin.feed.read(cursor?, replay?, events?, statuses?, projects?, projectless?, agents?, nodes?, limit?)`
 
 Behavior:
 
@@ -157,7 +169,7 @@ Behavior:
 - reads have no side effects and do not acknowledge anything
 - a plugin keeps its own checkpoint outside Another
 
-The cursor is over a persisted public projection, not over today's storage internals. The projection appends one ordered row for every feed visible event, including:
+Today the cursor advances over the local mapped feed rows above. A later persisted public projection could append one ordered row for every feed visible event, including:
 
 - public log backed events such as `queue.*` and `agent.done`
 - public external facts such as `lane.done` and `pr.ci_changed`
@@ -171,6 +183,8 @@ Successful and retried delivery log rows do not become feed events in slice 1. T
 
 ### `plugin.presence.snapshot`
 
+Not implemented in the current CLI slice.
+
 Presence should not require replaying every heartbeat from the start. A plugin that needs current state can ask for a bounded snapshot:
 
 `plugin.presence.snapshot(projects?, projectless?, agents?, nodes?, liveness?, limit?)`
@@ -178,6 +192,8 @@ Presence should not require replaying every heartbeat from the start. A plugin t
 It returns the current visible presence and orphan state for matching actors. This is the bootstrap path for a terminal viewer or Server Ops plugin.
 
 ### `plugin.delivery-log.read`
+
+Not implemented in the current CLI slice.
 
 K needs retained delivery evidence, including successes and retries that are not public alert events today.
 

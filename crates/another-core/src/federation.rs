@@ -3874,6 +3874,7 @@ mod tests {
         let o = "A";
         assert_eq!(classify("token.created", &json!({}), o), Share::Never);
         assert_eq!(classify("oauth.approved", &json!({}), o), Share::Never);
+        assert_eq!(classify("plugin.posted", &json!({}), o), Share::Never);
         for kind in [
             "push.woke",
             "push.notified",

@@ -10,13 +10,13 @@ use another_core::{
     PluginRef, PluginView, Store,
 };
 use anyhow::Context;
-use clap::{Args, Subcommand};
+use clap::Subcommand;
 
 use crate::cli::emit;
 
 pub const PLUGIN_CREDENTIAL_VAR: &str = "ANOTHER_PLUGIN_CREDENTIAL";
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum PluginCmd {
     /// Approve one local plugin identity and mint its private credential file (--owner only).
     Approve {
@@ -59,7 +59,7 @@ pub enum PluginCmd {
     Feed(FeedCmd),
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum FeedCmd {
     /// Read the public feed with a plugin credential.
     Read {
@@ -117,12 +117,6 @@ pub enum FeedCmd {
     },
 }
 
-#[derive(Debug, Args)]
-pub struct PluginCredentialArg {
-    #[arg(long, env = PLUGIN_CREDENTIAL_VAR)]
-    credential: PathBuf,
-}
-
 fn owner_only(owner: bool, what: &str) -> anyhow::Result<()> {
     if !owner {
         anyhow::bail!(
@@ -172,7 +166,7 @@ fn approved_line(plugin: &PluginView) -> String {
             "\n  post  events {}  projects {}  max body {} bytes  max {} per minute",
             post.events.join(","),
             if post.projects.is_empty() {
-                "(any projectless or explicit project)".to_string()
+                "(none)".to_string()
             } else {
                 post.projects.join(",")
             },

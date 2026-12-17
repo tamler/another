@@ -1153,13 +1153,16 @@ fn alert_of(conn: &Connection, row: &LogRow) -> Option<AlertEvent> {
         return Some(ev);
     }
     if row.kind == "plugin.posted" {
+        if !row.local {
+            return None;
+        }
         let name = row
             .actor
             .strip_prefix("plugin:")
             .unwrap_or(&row.actor)
             .to_string();
         let event = s(&p, "event")?;
-        if !is_alert_type(&event) {
+        if !crate::plugins::POSTABLE_EVENTS.contains(&event.as_str()) || !is_alert_type(&event) {
             return None;
         }
         ev.event = event;
@@ -1299,6 +1302,53 @@ pub struct EmitterKey {
     pub name: String,
     /// Shown once; only its hash is kept.
     pub key: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn alert_of_ignores_remote_and_unpostable_plugin_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+
+        let remote = LogRow {
+            seq: 1,
+            event_id: "evt_remote".into(),
+            local: false,
+            ts: 0,
+            actor: "plugin:lane-watch".into(),
+            kind: "plugin.posted".into(),
+            payload: json!({"event": "plugin.report", "summary": "x"}).to_string(),
+        };
+        assert!(alert_of(&conn, &remote).is_none());
+
+        let unpostable = LogRow {
+            seq: 1,
+            event_id: "evt_bad".into(),
+            local: true,
+            ts: 0,
+            actor: "plugin:lane-watch".into(),
+            kind: "plugin.posted".into(),
+            payload: json!({"event": "queue.admitted", "summary": "x"}).to_string(),
+        };
+        assert!(alert_of(&conn, &unpostable).is_none());
+
+        let ok = LogRow {
+            seq: 1,
+            event_id: "evt_ok".into(),
+            local: true,
+            ts: 0,
+            actor: "plugin:lane-watch".into(),
+            kind: "plugin.posted".into(),
+            payload: json!({"event": "plugin.report", "summary": "x"}).to_string(),
+        };
+        let event = alert_of(&conn, &ok).unwrap();
+        assert_eq!(event.event, "plugin.report");
+        assert_eq!(event.source, "plugin");
+        assert_eq!(event.plugin.as_deref(), Some("lane-watch"));
+    }
 }
 
 impl Store {
