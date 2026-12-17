@@ -192,6 +192,52 @@ fn approval_creates_a_private_credential_and_revocation_stops_it() {
 }
 
 #[test]
+fn plugins_fail_closed_without_matching_grants() {
+    let fx = Fx::new();
+    let approved = fx
+        .store
+        .approve_plugin(&fx.home, "deny-all", None, None)
+        .unwrap();
+    let credential = PathBuf::from(approved.credential_path);
+
+    let read = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                replay: Some("latest".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(read, Error::Forbidden(_)), "{read}");
+    assert!(
+        read.to_string().contains("no feed read permission"),
+        "{read}"
+    );
+
+    let post = fx
+        .store
+        .plugin_feed_post(
+            &fx.home,
+            &credential,
+            PluginPostRequest {
+                event: "plugin.report".into(),
+                project: Some("shop".into()),
+                summary: Some("denied".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(post, Error::Forbidden(_)), "{post}");
+    assert!(
+        post.to_string().contains("no feed post permission"),
+        "{post}"
+    );
+}
+
+#[test]
 fn replay_cursor_and_filters_work_over_the_public_feed() {
     let fx = Fx::new();
     let approved = fx.approve_reader_writer("feed-watch");
@@ -292,6 +338,161 @@ fn replay_cursor_and_filters_work_over_the_public_feed() {
         .map(|event| event.event.as_str())
         .collect();
     assert_eq!(filtered, vec!["queue.proposed", "plugin.report"]);
+}
+
+#[test]
+fn invalid_replay_values_cursors_and_denied_filters_are_refused() {
+    let fx = Fx::new();
+    let approved = fx
+        .store
+        .approve_plugin(
+            &fx.home,
+            "filter-watch",
+            Some(PluginReadGrant {
+                projects: Vec::new(),
+                projectless: true,
+                events: vec!["lane.done".into(), "lane.blocked".into()],
+                agents: Vec::new(),
+                nodes: vec![fx.store.node_id().to_string()],
+                statuses: vec!["done".into(), "blocked".into()],
+            }),
+            None,
+        )
+        .unwrap();
+    let credential = PathBuf::from(approved.credential_path);
+
+    for (event, status) in [("lane.done", "done"), ("lane.blocked", "blocked")] {
+        fx.store
+            .emit_external(
+                &fx.home,
+                &another_core::alerts::EmitCaller::Owner,
+                event,
+                another_core::alerts::ExternalFact {
+                    lane: Some(format!("{event}-lane")),
+                    status: Some(status.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    let blocked = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                replay: Some("from_start".into()),
+                events: vec!["lane.blocked".into()],
+                statuses: vec!["blocked".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(blocked.events.len(), 1, "{blocked:?}");
+    assert_eq!(blocked.events[0].event, "lane.blocked");
+    assert_eq!(blocked.events[0].status.as_deref(), Some("blocked"));
+
+    let bad_replay = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                replay: Some("middle".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(bad_replay, Error::Invalid(_)), "{bad_replay}");
+
+    let bad_cursor = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                cursor: Some("v1:not-a-seq".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(bad_cursor, Error::Forbidden(_)), "{bad_cursor}");
+    assert!(
+        bad_cursor.to_string().starts_with("CURSOR_GONE:"),
+        "{bad_cursor}"
+    );
+
+    let denied_event = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                replay: Some("from_start".into()),
+                events: vec!["plugin.report".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(denied_event, Error::Forbidden(_)),
+        "{denied_event}"
+    );
+    assert!(
+        denied_event.to_string().contains("may not read event"),
+        "{denied_event}"
+    );
+
+    let denied_status = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                replay: Some("from_start".into()),
+                statuses: vec!["needs-input".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(denied_status, Error::Forbidden(_)),
+        "{denied_status}"
+    );
+    assert!(
+        denied_status.to_string().contains("may not read status"),
+        "{denied_status}"
+    );
+}
+
+#[test]
+fn core_event_types_are_not_postable_by_plugins() {
+    let fx = Fx::new();
+    let approved = fx.approve_reader_writer("reporter");
+    let credential = PathBuf::from(approved.credential_path);
+
+    for event in [
+        "queue.proposed",
+        "queue.done",
+        "queue.claimed",
+        "agent.done",
+    ] {
+        let err = fx
+            .store
+            .plugin_feed_post(
+                &fx.home,
+                &credential,
+                PluginPostRequest {
+                    event: event.into(),
+                    project: Some("shop".into()),
+                    summary: Some("no".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Forbidden(_)), "{event}: {err}");
+    }
 }
 
 #[test]
