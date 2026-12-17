@@ -5,7 +5,7 @@ Another now has two separate plugin surfaces:
 - `another plugin ...` is the built-in local plugin interface for owner-approved identities that read the public feed and post bounded informational events. Another never runs plugin code. See [plugin interface](PLUGIN-INTERFACE.md).
 - `another <name> [args...]` still runs an executable called `another-<name>` when `<name>` is not one of Another's own commands. It works the way `git <name>` finds `git-<name>`.
 
-The rest of this guide is about the external command dispatch path.
+The rest of this guide is about the external command dispatch path, then the built-in local plugin interface.
 
 ## Write one
 
@@ -45,38 +45,125 @@ An external command is a program you chose to install. It runs with your user's 
 
 ## Local plugin identities
 
-The built-in interface is local only in this slice. The owner approves identities and mints one credential file per plugin:
+The built-in interface is local only in this slice. It is an identity and feed surface, not a loader or scheduler.
+
+### Approve one identity
+
+The owner approves one identity at a time and chooses its read and post grants:
 
 ```sh
 another plugin approve lane-watch --owner \
   --read-project shop --read-projectless \
-  --read-event lane.done,queue.proposed,plugin.report \
+  --read-event lane.done,queue.proposed,plugin.report,agent.presence,agent.orphaned,agent.orphan_cleared \
   --post-project shop --post-event plugin.report
 ```
 
-Another prints only the credential file path. The file itself stays under the private Another home. On Unix, `plugins/` is `0700` and each credential file is `0600`.
+What this does in the current build:
 
-With that credential, a plugin can poll the feed or post a bounded informational event:
+- writes the approval record to `ANOTHER_HOME/plugins/plugins.json`
+- mints one credential file at `ANOTHER_HOME/plugins/lane-watch.credential.json`
+- prints only the credential path, once
+
+On Unix, `plugins/` is `0700` and credential files are `0600`. On Windows, Another relies on the home directory ACL instead of Unix mode bits.
+
+`another plugin list` shows approved identities, and `another plugin show NAME` shows one approval record. Neither prints credential contents.
+
+### Read the feed
+
+Use the credential file with `feed read`:
 
 ```sh
-another plugin feed read --json --credential /path/to/.another/plugins/lane-watch.credential.json --replay latest
-another plugin feed post --json --credential /path/to/.another/plugins/lane-watch.credential.json \
-  --event plugin.report --project shop --summary "CI gate mismatch" --title "nightly check"
+another plugin feed read --json \
+  --credential /path/to/.another/plugins/lane-watch.credential.json \
+  --replay latest
 ```
 
-Reads are pull only and have no side effects. Posts are informational only. Plugins cannot claim queue work, edit holds, wake agents, edit subscriptions, or dispatch commands through Another. Plugin-posted events can match webhook, inbox, hook and local MCP subscriptions, but never wake delivery. `another doctor` reports an invalid `plugins/plugins.json` and the interface fails closed until the file is fixed.
+Useful filters that exist today:
 
-Revoke an identity and its credential file with:
+- `--cursor`
+- `--replay latest|from_start`
+- `--event`
+- `--status`
+- `--project`
+- `--projectless`
+- `--agent`
+- `--node`
+- `--limit`
+
+Current feed behavior:
+
+- The default limit is 100 rows. The maximum is 200.
+- With `--replay latest` and no cursor, Another returns no rows and the current cursor.
+- With `--replay from_start`, Another reads forward from the oldest stored row.
+- Reads have no side effects.
+- The cursor format is `v1:N` and is valid only on the node that produced it.
+
+The current feed maps public rows for:
+
+- external facts: `lane.done`, `lane.blocked`, `lane.needs_input`, `review.verdict`, `pr.ci_changed`, `pr.mergeable`
+- plugin posts: those same names when a plugin posts them, plus `plugin.note`, `plugin.summary`, `plugin.report`
+- core rows: `agent.done`, `queue.proposed`, `queue.admitted`, `queue.claimed`, `queue.done`, `queue.released`, `agent.presence`, `agent.orphaned`, `agent.orphan_cleared`, `alert.delivery_failed`
+
+Presence and orphan feed rows can include `node_id`, `pid`, `process_started_at`, `liveness`, bounded `holds` and bounded `leases`.
+
+There is no `another plugin presence snapshot` command and no `another plugin delivery-log read` command in this slice.
+
+### Post bounded information
+
+Use the same credential with `feed post`:
+
+```sh
+another plugin feed post --json \
+  --credential /path/to/.another/plugins/lane-watch.credential.json \
+  --event plugin.report \
+  --project shop \
+  --summary "CI gate mismatch" \
+  --title "nightly check" \
+  --ref pr:tamler/another#398
+```
+
+The current build accepts only these event names from plugins:
+
+- `lane.done`
+- `lane.blocked`
+- `lane.needs_input`
+- `review.verdict`
+- `pr.ci_changed`
+- `pr.mergeable`
+- `plugin.note`
+- `plugin.summary`
+- `plugin.report`
+
+Current limits that matter to callers:
+
+- `summary` is required, one line, and 1 to 300 bytes
+- `title`, when present, is one line and 1 to 200 bytes
+- `body`, when present, is normalized to LF line endings and checked against the grant's `max_body_bytes` limit, up to 16 KiB
+- at most 20 typed refs
+- optional `dedupe_key`, kept for 7 days per plugin identity
+- per-plugin rate limit from the grant's `max_posts_per_minute`
+
+Posts are informational only. They never move queue items, change holds or leases, edit subscriptions, wake agents or dispatch commands through Another.
+
+Plugin-posted rows can match webhook, inbox, hook and local MCP subscriptions, but never wake delivery. The same wake block applies to `agent.presence`, `agent.orphaned` and `agent.orphan_cleared`.
+
+### Revoke one identity
+
+Revoke an identity and remove its credential file with:
 
 ```sh
 another plugin revoke lane-watch --owner
 ```
 
+After revocation, the old credential is rejected.
+
 ## Not in this step
 
 These still need their own follow-up design and review:
 
-- listing external commands (`another help` does not show them);
-- MCP tool add-ons;
-- plugin loaders, callbacks, schedulers or process execution;
-- hold and request policy hooks.
+- listing external commands from `another help`
+- MCP tool add-ons for the external command dispatch path
+- plugin loaders, callbacks, schedulers or process execution
+- plugin HTTP or MCP surfaces
+- plugin presence snapshots or delivery-log reads
+- hold and request policy hooks
