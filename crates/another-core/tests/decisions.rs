@@ -127,6 +127,27 @@ fn only_one_answer_is_mailed_and_ordinary_claims_cannot_take_over() {
 }
 
 #[test]
+#[ignore = "known bug: a timed-out decision records the default in the request row, but it does not deliver a durable timeout notice back to the asker"]
+fn timed_out_decision_reaches_worker_inbox_for_later_read() {
+    let (clock, now) = Clock::manual(1_800_000_000_000);
+    let store = Store::open_in_memory(clock).unwrap();
+    let worker = store.join_actor("worker").unwrap();
+    let request = store
+        .ask_decision(&worker.proof, "owner", "Ship?", Some("wait"), Some(1))
+        .unwrap();
+    now.fetch_add(1000, Ordering::SeqCst);
+    assert_eq!(store.expire_decisions().unwrap(), 1);
+    let inbox = store
+        .actor_inbox(&worker.proof, Default::default())
+        .unwrap();
+    assert_eq!(inbox.messages.len(), 1);
+    let reply = &inbox.messages[0].message;
+    assert_eq!(reply.body, "wait");
+    assert_eq!(reply.reply_to.as_ref(), Some(&request.message_id));
+    assert_eq!(reply.thread_id, request.thread_id);
+}
+
+#[test]
 fn owner_is_not_an_actor_named_owner_and_can_also_answer_for_a_bot() {
     let (clock, _) = Clock::manual(1_800_000_000_000);
     let store = Store::open_in_memory(clock).unwrap();
