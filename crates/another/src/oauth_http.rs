@@ -16,7 +16,7 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use another_core::{
     canonical_resource, error_redirect, format_authority, is_loopback_host, redirect_matches,
     split_host_port, validate_cimd, AuthorizeInput, ClientProfile, ClientRegistration,
-    CodeExchange, OAuthAuthorityError, OAuthFail, RefreshExchange, Store,
+    CodeExchange, OAuthFail, RefreshExchange, Store,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -304,7 +304,8 @@ pub fn parse_public_url(raw: &str) -> anyhow::Result<OAuthConfig> {
     if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
         anyhow::bail!("--public-url is an origin with no path, query or userinfo");
     }
-    let (host, port) = split_host_port(rest).map_err(public_url_authority_error)?;
+    let (host, port) =
+        split_host_port(rest).map_err(|error| anyhow::anyhow!(error.describe("--public-url")))?;
     let loopback = is_loopback_host(&host);
     if scheme == "http" && !loopback {
         anyhow::bail!("--public-url must be https (http is only allowed for loopback tests)");
@@ -326,28 +327,6 @@ pub fn parse_public_url(raw: &str) -> anyhow::Result<OAuthConfig> {
         loopback,
         cimd: Arc::new(Mutex::new(HashMap::new())),
     })
-}
-
-fn public_url_authority_error(error: OAuthAuthorityError) -> anyhow::Error {
-    anyhow::anyhow!(match error {
-        OAuthAuthorityError::MissingHost => "--public-url is missing a host",
-        OAuthAuthorityError::InvalidHost => "invalid host in --public-url",
-        OAuthAuthorityError::UnbracketedIpv6 =>
-            "invalid host in --public-url; wrap IPv6 addresses in brackets",
-        OAuthAuthorityError::InvalidPort => "invalid port in --public-url",
-    })
-}
-
-fn client_metadata_authority_error(error: OAuthAuthorityError) -> String {
-    match error {
-        OAuthAuthorityError::MissingHost => "client metadata URL is missing a host",
-        OAuthAuthorityError::InvalidHost => "invalid host in client metadata URL",
-        OAuthAuthorityError::UnbracketedIpv6 => {
-            "invalid host in client metadata URL; wrap IPv6 addresses in brackets"
-        }
-        OAuthAuthorityError::InvalidPort => "invalid port in client metadata URL",
-    }
-    .to_string()
 }
 
 /// Split a `Host` header into a lowercase host and an optional port.
@@ -858,7 +837,7 @@ fn cimd_target(url: &str, allow_loopback: bool) -> Result<(String, String, u16),
         return Err("client_id URL must contain a path".into());
     }
     let (host, explicit_port) =
-        split_host_port(authority).map_err(client_metadata_authority_error)?;
+        split_host_port(authority).map_err(|error| error.describe("client metadata URL"))?;
     let https = scheme == "https";
     let loopback_http = scheme == "http" && allow_loopback && is_loopback_host(&host);
     if !https && !loopback_http {

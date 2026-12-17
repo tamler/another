@@ -409,6 +409,16 @@ async fn local_dashboard_shows_bodies_and_requires_confirm() {
         .await
         .unwrap();
     assert_eq!(denied.status(), 400);
+    let denied: Value = serde_json::from_str(&denied.text().await.unwrap()).unwrap();
+    assert_eq!(
+        denied,
+        serde_json::json!({
+            "error": {
+                "code": "invalid",
+                "message": "set header X-Another-Confirm: 1 and send {\"confirm\": true}"
+            }
+        })
+    );
 
     let cross = http
         .post(format!(
@@ -423,6 +433,55 @@ async fn local_dashboard_shows_bodies_and_requires_confirm() {
         .await
         .unwrap();
     assert_eq!(cross.status(), 403);
+    assert_eq!(cross.text().await.unwrap(), "origin is not allowed");
+
+    let invalid_json = http
+        .post(format!(
+            "{}/api/dash/requests/{request_id}/expire",
+            srv.server.base
+        ))
+        .header("content-type", "application/json")
+        .header("x-another-confirm", "1")
+        .header("origin", &srv.server.base)
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_json.status(), 400);
+    let invalid_json: Value = serde_json::from_str(&invalid_json.text().await.unwrap()).unwrap();
+    assert_eq!(
+        invalid_json,
+        serde_json::json!({
+            "error": {
+                "code": "invalid",
+                "message": "send a JSON body {\"confirm\": true}"
+            }
+        })
+    );
+
+    let confirm_false = http
+        .post(format!(
+            "{}/api/dash/requests/{request_id}/expire",
+            srv.server.base
+        ))
+        .header("content-type", "application/json")
+        .header("x-another-confirm", "1")
+        .header("origin", &srv.server.base)
+        .body(r#"{"confirm":false}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirm_false.status(), 400);
+    let confirm_false: Value = serde_json::from_str(&confirm_false.text().await.unwrap()).unwrap();
+    assert_eq!(
+        confirm_false,
+        serde_json::json!({
+            "error": {
+                "code": "invalid",
+                "message": "confirm must be true"
+            }
+        })
+    );
 
     let expired: Value = serde_json::from_str(
         &http
@@ -609,6 +668,16 @@ async fn auth_server_hides_the_dashboard_unless_explicit() {
         .await
         .unwrap();
     assert_eq!(act.status(), 403);
+    let act: Value = serde_json::from_str(&act.text().await.unwrap()).unwrap();
+    assert_eq!(
+        act,
+        serde_json::json!({
+            "error": {
+                "code": "forbidden",
+                "message": "dashboard actions are only available on an unauthenticated loopback server"
+            }
+        })
+    );
     assert_eq!(
         http.get(format!("{}/activity", redacted.server.base))
             .send()

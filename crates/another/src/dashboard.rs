@@ -445,10 +445,7 @@ async fn release_hold(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = ensure_actions(&state) {
-        return *resp;
-    }
-    if let Err(resp) = confirmed(&state, &headers, &body) {
+    if let Err(resp) = require_confirmed_action(&state, &headers, &body) {
         return *resp;
     }
     let store = state.store.clone();
@@ -465,10 +462,7 @@ async fn expire_request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = ensure_actions(&state) {
-        return *resp;
-    }
-    if let Err(resp) = confirmed(&state, &headers, &body) {
+    if let Err(resp) = require_confirmed_action(&state, &headers, &body) {
         return *resp;
     }
     let store = state.store.clone();
@@ -486,6 +480,15 @@ fn ensure_actions(state: &DashState) -> Result<(), Box<Response>> {
             "dashboard actions are only available on an unauthenticated loopback server",
         )))
     }
+}
+
+fn require_confirmed_action(
+    state: &DashState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<(), Box<Response>> {
+    ensure_actions(state)?;
+    confirmed(state, headers, body)
 }
 
 fn confirmed(state: &DashState, headers: &HeaderMap, body: &Bytes) -> Result<(), Box<Response>> {
@@ -518,17 +521,17 @@ fn confirmed(state: &DashState, headers: &HeaderMap, body: &Bytes) -> Result<(),
 }
 
 fn invalid(message: &str) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "error": { "code": "invalid", "message": message } })),
-    )
-        .into_response()
+    error_response(StatusCode::BAD_REQUEST, "invalid", message)
 }
 
 fn forbidden(message: &str) -> Response {
+    error_response(StatusCode::FORBIDDEN, "forbidden", message)
+}
+
+fn error_response(status: StatusCode, code: &'static str, message: &str) -> Response {
     (
-        StatusCode::FORBIDDEN,
-        Json(json!({ "error": { "code": "forbidden", "message": message } })),
+        status,
+        Json(json!({ "error": { "code": code, "message": message } })),
     )
         .into_response()
 }
