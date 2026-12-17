@@ -2208,6 +2208,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             unreachable!("handled above")
         }
         command @ (Command::Init | Command::Status { .. }) => {
+            let agent_orphan_flags = match command {
+                Command::Status { .. } => store.observe_agent_orphans()?,
+                Command::Init => Vec::new(),
+                _ => unreachable!(),
+            };
             let mut status = output::Status {
                 node: store.node()?,
                 db_path: store
@@ -2216,6 +2221,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     .unwrap_or_default(),
                 projects: store.projects()?,
                 agents: store.agents()?,
+                agent_orphan_flags,
                 actors: store.contract_actors()?,
                 leases: store.right_leases()?,
                 operations: store.actor_operations()?,

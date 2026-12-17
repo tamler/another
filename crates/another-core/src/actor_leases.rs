@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::agent_orphans::clear_if_returned_tx;
 use crate::crypto::{request_nonce, sha256_hex};
 use crate::store::{new_id, Store, Tx};
 use crate::{checkout_ttl, Error, Result, DEFAULT_TTL_SECONDS};
@@ -881,6 +882,7 @@ fn record_actor_activity(
     refresh_presence(tx, actor, source)?;
     if let Some(claim) = presence {
         report_presence_tx(tx, actor, claim, source)?;
+        clear_if_returned_tx(tx, &actor.actor_id)?;
     }
     Ok(())
 }

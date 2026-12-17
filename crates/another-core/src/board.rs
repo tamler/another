@@ -156,6 +156,10 @@ pub struct BoardAgent {
     pub presence_started: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_presence_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orphan_flag: Option<crate::AgentOrphanState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orphan_reason: Option<String>,
     /// The joined actor's self-reported status, available on local boards.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
@@ -223,6 +227,11 @@ impl Store {
     pub fn board(&self, query: BoardQuery) -> Result<Board> {
         let now = self.now();
         let since = query.since_ms.unwrap_or(now - DEFAULT_BOARD_WINDOW_MS);
+        let orphan_flags: HashMap<_, _> = self
+            .agent_orphan_flags()?
+            .into_iter()
+            .map(|flag| (flag.agent_id, (flag.state, flag.reason)))
+            .collect();
         let limit = match query.limit {
             0 => DEFAULT_BOARD_LIMIT,
             n => n.min(MAX_BOARD_LIMIT),
@@ -541,6 +550,8 @@ impl Store {
                     presence_pid: a.presence_pid,
                     presence_started: a.presence_started.map(|n| n.to_string()),
                     last_presence_at: fmt_opt(a.last_presence_at),
+                    orphan_flag: orphan_flags.get(&a.id).map(|(state, _)| *state),
+                    orphan_reason: orphan_flags.get(&a.id).map(|(_, reason)| reason.clone()),
                     status: joined.and_then(|actor| actor.status.clone()),
                     last_activity_at: fmt_opt(joined.map(|actor| actor.last_actor_activity_at)),
                     work: joined.and_then(|actor| actor.work.clone()),
