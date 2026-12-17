@@ -482,8 +482,8 @@ pub fn event(
     let proof = &registered.proof;
     crate::join_grants::require(store, &proof.actor_id)?;
     let presence = crate::presence::helper_session_claim();
-    store.note_actor_presence(proof, &presence, "hook")?;
     if event == HookEvent::SessionEnd {
+        store.note_actor_presence(proof, &presence, "hook")?;
         let id = input
             .raw
             .get("event_id")
@@ -501,6 +501,7 @@ pub fn event(
         });
     }
     if event == HookEvent::Idle && client != Client::Agy {
+        store.note_actor_presence(proof, &presence, "hook")?;
         return Ok(idle(store, client, &registered, input));
     }
     let patch = crate::native_patch::CodexPatch::parse(client, input);
