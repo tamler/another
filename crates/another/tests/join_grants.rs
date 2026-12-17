@@ -114,6 +114,54 @@ fn all_local_transports_reject_invalid_grants_and_replay() {
 }
 
 #[test]
+#[ignore = "known bug: a child in an invite-launched session inherits a consumed ANOTHER_JOIN_GRANT_FILE path, so registration refuses instead of creating a pending request"]
+fn consumed_root_invite_still_allows_child_pending_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let store = Store::open(home).unwrap();
+    let callback = |event, payload: Value, grant| {
+        let env = HookEnv {
+            home: home.into(),
+            another_home: home.into(),
+            exe: env!("CARGO_BIN_EXE_another").into(),
+            join_grant_file: grant,
+        };
+        hooks::run(
+            &store,
+            &env,
+            event,
+            Client::Grok,
+            HookInput::parse(&payload.to_string()),
+        )
+    };
+    let grant = issue(home, "grok", 600).unwrap();
+    callback(
+        HookEvent::SessionStart,
+        json!({"sessionId":"root","cwd":home}),
+        Some(grant.clone()),
+    )
+    .unwrap();
+    assert!(!grant.exists());
+    let child = callback(
+        HookEvent::ChildStart,
+        json!({"sessionId":"root","subagentId":"helper","cwd":home}),
+        Some(grant),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(child.contains("Pending join grant"));
+    let list: Value = serde_json::from_slice(
+        &command(home, None)
+            .args(["--json", "join", "grants"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(list["requests"][0]["name"], "child-c0fef1f9e5aa");
+}
+
+#[test]
 fn approved_root_does_not_approve_its_children() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
