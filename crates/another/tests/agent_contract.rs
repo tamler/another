@@ -3,7 +3,9 @@ use std::process::{Command, Stdio};
 
 use another_core::{
     AgentEnvelope, AgentOperation, CheckoutRight, Clock, RegisteredActor, Store, SubjectKind,
+    DB_FILE,
 };
+use rusqlite::Connection;
 use serde_json::{json, Value};
 
 fn event(home: &std::path::Path, request: &AgentEnvelope) -> (bool, Value) {
@@ -251,6 +253,62 @@ fn private_stdin_registration_checkout_and_public_status() {
         .unwrap()
         .contains("INCOMPATIBLE_VERSION"));
     assert_eq!(store.events(500).unwrap().len(), before);
+}
+
+#[test]
+fn legacy_register_without_presence_still_works_after_the_presence_schema_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let store = Store::open_with_clock(home, Clock::System).unwrap();
+    let participant = store.enroll_participant().unwrap();
+    drop(store);
+
+    let db = Connection::open(home.join(DB_FILE)).unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert!(version > 0, "unexpected schema version {version}");
+    db.execute_batch(
+        "ALTER TABLE agents DROP COLUMN presence_host;
+         ALTER TABLE agents DROP COLUMN presence_pid;
+         ALTER TABLE agents DROP COLUMN presence_started;
+         ALTER TABLE agents DROP COLUMN last_presence_at;",
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", version - 1).unwrap();
+    drop(db);
+
+    let (success, response, stderr) = event_json(
+        home,
+        json!({
+            "major": 1,
+            "minor": 0,
+            "request_id": "legacy-register",
+            "required_features": ["leases"],
+            "operation": {
+                "operation": "register",
+                "participant": participant,
+                "native_key": "native-root",
+                "label": "legacy",
+                "parent": Value::Null
+            }
+        }),
+    );
+    assert!(success, "{}", String::from_utf8_lossy(&stderr));
+    let response: Value = serde_json::from_slice(&response).unwrap();
+    let registered: RegisteredActor = serde_json::from_value(response["result"].clone()).unwrap();
+
+    let reopened = Store::open(home).unwrap();
+    let actor = reopened
+        .agents()
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.agent_id == registered.actor.actor_id)
+        .unwrap();
+    assert_eq!(actor.presence_host, None);
+    assert_eq!(actor.presence_pid, None);
+    assert_eq!(actor.presence_started, None);
+    assert_eq!(actor.last_presence_at, None);
 }
 
 #[test]
