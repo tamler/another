@@ -480,6 +480,40 @@ fn a_loopback_subscriber_receives_a_signed_alert_it_can_verify() {
 }
 
 #[test]
+fn subscribe_test_ignores_status_filters() {
+    let fx = Fx::new();
+    let (url, received) = listener(204);
+    let file = json!({"subscriptions": [{
+        "id": "sub_cfg1",
+        "label": "fleshapron",
+        "subscriber": "fleshapron",
+        "events": ["queue.done"],
+        "scopes": ["all"],
+        "statuses": {"queue.done": ["completed"]},
+        "channels": [{"kind": "webhook", "url": url, "secret_file": fx.secret}],
+    }]});
+    let dir = fx.home.join(ALERTS_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("subscriptions.json"),
+        serde_json::to_string_pretty(&file).unwrap(),
+    )
+    .unwrap();
+    let out = fx.ok(&["subscribe", "test", "fleshapron"]);
+    assert!(
+        out.contains("delivered") && out.contains("HTTP 204"),
+        "{out}"
+    );
+    let got = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body: Value = serde_json::from_slice(&got.body).unwrap();
+    assert_eq!(body["event"], "alert.test");
+    assert_eq!(
+        got.header("x-hub-signature-256").unwrap(),
+        format!("sha256={}", hmac_sha256_hex(SECRET.as_bytes(), &got.body))
+    );
+}
+
+#[test]
 fn subscribe_test_sends_one_signed_test_alert() {
     let fx = Fx::new();
     let (url, received) = listener(204);
