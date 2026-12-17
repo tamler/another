@@ -13,7 +13,7 @@ Preferred setup, stdio:
 1. Install `another` so the app can find it (`which another`).
 2. In the ChatGPT desktop app, open **Settings → MCP servers → Add server**.
 3. Name it `another`. Choose **STDIO**. Command `another`, arguments `serve` and `--stdio`.
-4. To join, issue a one-use invite for the intended label and set the server's `ANOTHER_JOIN_GRANT_FILE` to its private path, or connect without an invite to create a pending approval request. Save, then **Restart**. In the composer, `/mcp` lists connected servers. Call `another_join` with the approved label. The invite is consumed once. The actor's approval persists across reconnects until revoked.
+4. To join, issue a one-use invite for the intended label and set the server's `ANOTHER_JOIN_GRANT_FILE` to its private path, or connect without an invite to create a pending approval request. Save, then **Restart**. In the composer, `/mcp` lists connected servers. Call `another_join` with the approved label. The invite is consumed once. One stdio MCP connection is one actor. Closing that connection ends its epoch and removes its credential, so a later reconnect needs a fresh invite or a new pending approval. On the no-invite path, `another_join` returns a private receipt path. After the owner approves that request, restart with `ANOTHER_JOIN_GRANT_FILE` set to the receipt path and retry `another_join` with the same label.
 
 The same configuration in `~/.codex/config.toml`:
 

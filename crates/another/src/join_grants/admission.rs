@@ -49,8 +49,17 @@ pub(crate) fn require(store: &Store, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn clear_actor_approval(store: &Store, id: &str) -> Result<bool> {
+    match fs::remove_file(actor_path(store, id)?) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn revoke_actor(store: &Store, id: &str) -> Result<()> {
-    fs::remove_file(actor_path(store, id)?).context("no such approved actor")
+    ensure!(clear_actor_approval(store, id)?, "no such approved actor");
+    Ok(())
 }
 
 // A CLI request gets a fresh private receipt. Native and custom integrations
@@ -144,6 +153,18 @@ pub(crate) fn registration(
         require(store, &bound.actor.actor_id)?;
         return Ok(false);
     }
+    let file = match file {
+        Some(path)
+            if !path.try_exists()?
+                && store
+                    .contract_actors()?
+                    .into_iter()
+                    .any(|actor| actor.participant_id == participant.participant_id) =>
+        {
+            None
+        }
+        other => other,
+    };
     if file.is_some() {
         super::consume(store, name, file)?;
     } else {

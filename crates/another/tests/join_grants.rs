@@ -23,6 +23,54 @@ fn command(home: &Path, grant: Option<&Path>) -> Command {
     cmd
 }
 
+fn run_owner(home: &Path, args: &[&str], answer: &str) {
+    let mut cmd = Command::new("script");
+    let exe = env!("CARGO_BIN_EXE_another");
+    if cfg!(target_os = "linux") {
+        let mut line = format!("'{}'", exe.replace('\'', "'\\''"));
+        for arg in args {
+            line.push(' ');
+            line.push('\'');
+            line.push_str(&arg.replace('\'', "'\\''"));
+            line.push('\'');
+        }
+        cmd.args(["-qec", &line, "/dev/null"]);
+    } else {
+        cmd.args(["-q", "/dev/null", exe]);
+        cmd.args(args);
+    }
+    let mut child = cmd
+        .env("ANOTHER_HOME", home)
+        .env_remove("ANOTHER_CREDENTIAL")
+        .env("USER", "jacob")
+        .env("LOGNAME", "jacob")
+        .env("HOSTNAME", "personal")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "{answer}").unwrap();
+    assert!(
+        child.wait().unwrap().success(),
+        "owner command failed: {args:?}"
+    );
+}
+
+fn join(home: &Path, name: &str) -> Value {
+    let grant = issue(home, name, 600).unwrap();
+    let out = command(home, Some(&grant))
+        .args(["--json", "join", "--name", name])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
 #[test]
 fn no_invite_creates_only_a_pending_request() {
     let dir = tempfile::tempdir().unwrap();
@@ -111,6 +159,72 @@ fn all_local_transports_reject_invalid_grants_and_replay() {
         .success());
     assert!(register(None).status.success());
     assert_eq!(store.contract_actors().unwrap().len(), 2);
+}
+
+#[test]
+fn consumed_hook_invite_falls_back_to_pending_requests_for_children_and_later_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let store = Store::open(home).unwrap();
+    let grant = issue(home, "claude", 600).unwrap();
+    let env = HookEnv {
+        home: home.into(),
+        another_home: home.into(),
+        exe: env!("CARGO_BIN_EXE_another").into(),
+        join_grant_file: Some(grant.clone()),
+    };
+    hooks::run(
+        &store,
+        &env,
+        HookEvent::SessionStart,
+        Client::Claude,
+        HookInput::parse(&json!({"session_id":"root-a","cwd":home}).to_string()),
+    )
+    .unwrap();
+    assert!(!grant.exists(), "the invite should be consumed once");
+
+    let child = hooks::run(
+        &store,
+        &env,
+        HookEvent::ChildStart,
+        Client::Claude,
+        HookInput::parse(
+            &json!({"session_id":"root-a","agent_id":"helper","cwd":home}).to_string(),
+        ),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(child.contains("Pending join grant"), "{child}");
+
+    let later = hooks::run(
+        &store,
+        &env,
+        HookEvent::SessionStart,
+        Client::Claude,
+        HookInput::parse(&json!({"session_id":"root-b","cwd":home}).to_string()),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(later.contains("Pending join grant"), "{later}");
+
+    let out = command(home, None)
+        .args(["--json", "join", "grants"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let requests = list["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2, "{list}");
+    let names: Vec<_> = requests
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"claude"), "{names:?}");
+    let child_name = format!(
+        "child-{}",
+        &another_core::crypto::sha256_hex(b"helper")[..12]
+    );
+    assert!(names.contains(&child_name.as_str()), "{names:?}");
 }
 
 #[test]
@@ -277,6 +391,52 @@ fn owner_actions_require_a_terminal_and_confirmation() {
             .status
             .success());
     }
+}
+
+#[test]
+fn join_grants_text_marks_closed_actors_and_remove_joined_clears_only_that_actor_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let closed = join(home, "closed");
+    let closed_id = closed["actor"]["id"].as_str().unwrap().to_owned();
+    let closed_credential = closed["credential_path"].as_str().unwrap().to_owned();
+    let closed_approval = home.join("join-grants").join(format!("{closed_id}.actor"));
+    assert!(closed_approval.exists());
+    let closed_leave = command(home, None)
+        .env("ANOTHER_CREDENTIAL", &closed_credential)
+        .arg("leave")
+        .output()
+        .unwrap();
+    assert!(closed_leave.status.success());
+
+    let grants = command(home, None)
+        .args(["join", "grants"])
+        .output()
+        .unwrap();
+    assert!(grants.status.success());
+    let grants = String::from_utf8(grants.stdout).unwrap();
+    assert!(grants.contains(&closed_id), "{grants}");
+    assert!(grants.contains("approved, closed"), "{grants}");
+
+    let active = join(home, "active");
+    let active_id = active["actor"]["id"].as_str().unwrap().to_owned();
+    let active_name = active["actor"]["name"].as_str().unwrap().to_owned();
+    let active_credential = active["credential_path"].as_str().unwrap().to_owned();
+    let active_approval = home.join("join-grants").join(format!("{active_id}.actor"));
+    assert!(active_approval.exists());
+    run_owner(home, &["remove-joined", &active_name, "--owner"], "yes");
+    assert!(
+        !active_approval.exists(),
+        "removed actor approval file left behind"
+    );
+    assert!(
+        closed_approval.exists(),
+        "remove-joined cleaned another actor's approval file"
+    );
+    assert!(
+        !Path::new(&active_credential).exists(),
+        "remove-joined must revoke the removed credential"
+    );
 }
 
 #[test]

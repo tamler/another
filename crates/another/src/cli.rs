@@ -1703,6 +1703,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let store = open(home)?;
             let actor = store.agent(address)?;
             store.remove_joined_actor(address)?;
+            crate::join_grants::clear_actor_approval(&store, &actor.agent_id)?;
             let db = store
                 .db_path()
                 .and_then(Path::parent)

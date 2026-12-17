@@ -15,7 +15,7 @@ mod tests;
 pub use admission::approve_actor;
 #[cfg(not(feature = "test-support"))]
 pub(crate) use admission::approve_actor;
-pub(crate) use admission::{contract, registration, require};
+pub(crate) use admission::{clear_actor_approval, contract, registration, require};
 
 const REFUSED: &str = "A fresh join grant is required. Ask the owner to run another join grant NAME --owner and set ANOTHER_JOIN_GRANT_FILE to the returned path.";
 
@@ -331,7 +331,10 @@ fn run_with_confirmation(
                 let id = entry.file_name().to_string_lossy().into_owned();
                 if let Some((key, state @ ("request" | "accepted"))) = id.split_once('.') {
                     if crypto::is_request_nonce(key) {
-                        let req: admission::Request = read_private(&entry.path())?;
+                        let req: admission::Request = match read_private(&entry.path()) {
+                            Err(_) if !entry.path().try_exists()? => continue,
+                            other => other?,
+                        };
                         validate(&req.name)?;
                         requests.push(serde_json::json!({"id":key,"name":req.name,"kind":req.kind,"created_at":req.created_at,"approved":state=="accepted"}));
                     }
@@ -384,15 +387,17 @@ fn run_with_confirmation(
                 }
                 println!("Existing actors");
                 for row in actors {
+                    let status = match (row["approved"] == true, row["closed"] == true) {
+                        (true, true) => "approved, closed",
+                        (true, false) => "approved",
+                        (false, true) => "needs re-approval, closed",
+                        (false, false) => "needs re-approval",
+                    };
                     println!(
                         "{} {} {}",
                         row["id"].as_str().unwrap(),
                         row["name"].as_str().unwrap(),
-                        if row["approved"] == true {
-                            "approved"
-                        } else {
-                            "needs re-approval"
-                        }
+                        status,
                     );
                 }
             }
