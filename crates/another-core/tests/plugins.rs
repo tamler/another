@@ -295,6 +295,102 @@ fn replay_cursor_and_filters_work_over_the_public_feed() {
 }
 
 #[test]
+fn projectless_read_permissions_and_filters_stay_fail_closed() {
+    let fx = Fx::new();
+    let projectless = fx
+        .store
+        .approve_plugin(
+            &fx.home,
+            "projectless-only",
+            Some(PluginReadGrant {
+                projects: Vec::new(),
+                projectless: true,
+                events: vec!["lane.done".into(), "queue.proposed".into()],
+                agents: Vec::new(),
+                nodes: Vec::new(),
+                statuses: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+    let mixed = fx
+        .store
+        .approve_plugin(
+            &fx.home,
+            "mixed-reader",
+            Some(PluginReadGrant {
+                projects: vec!["shop".into()],
+                projectless: true,
+                events: vec!["lane.done".into(), "queue.proposed".into()],
+                agents: Vec::new(),
+                nodes: Vec::new(),
+                statuses: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+
+    fx.store
+        .emit_external(
+            &fx.home,
+            &another_core::alerts::EmitCaller::Owner,
+            "lane.done",
+            another_core::alerts::ExternalFact {
+                lane: Some("lane-a".into()),
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    fx.store
+        .queue_propose(
+            &QueueCaller::Agent {
+                agent: "ann".into(),
+                admit_key: None,
+            },
+            ProposeItem {
+                title: "Fix it".into(),
+                body: String::new(),
+                scope: Some("M7".into()),
+                done_when: Some("tests pass".into()),
+                kind: QueueKind::Work,
+            },
+        )
+        .unwrap();
+
+    let projectless_read = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &PathBuf::from(projectless.credential_path),
+            PluginFeedReadRequest {
+                replay: Some("from_start".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(projectless_read.events.len(), 1);
+    assert_eq!(projectless_read.events[0].event, "lane.done");
+    assert_eq!(projectless_read.events[0].project, None);
+
+    let projectless_only = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &PathBuf::from(mixed.credential_path),
+            PluginFeedReadRequest {
+                replay: Some("from_start".into()),
+                projectless: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(projectless_only.events.len(), 1);
+    assert_eq!(projectless_only.events[0].event, "lane.done");
+    assert_eq!(projectless_only.events[0].project, None);
+}
+
+#[test]
 fn post_validation_limits_and_permissions_are_enforced() {
     let fx = Fx::new();
     let approved = fx
@@ -367,6 +463,10 @@ fn post_validation_limits_and_permissions_are_enforced() {
         )
         .unwrap_err();
     assert!(matches!(too_large, Error::Invalid(_)), "{too_large}");
+    assert!(
+        too_large.to_string().starts_with("TOO_LARGE:"),
+        "{too_large}"
+    );
 
     let created = fx
         .store
@@ -401,6 +501,238 @@ fn post_validation_limits_and_permissions_are_enforced() {
         "{rate_limited}"
     );
     assert!(rate_limited.to_string().starts_with("RATE_LIMITED:"));
+}
+
+#[test]
+fn post_permissions_refs_and_review_status_stay_fail_closed() {
+    let fx = Fx::new();
+    let project_denied = fx
+        .store
+        .approve_plugin(
+            &fx.home,
+            "deny-projects",
+            None,
+            Some(PluginPostGrant {
+                projects: Vec::new(),
+                events: vec!["plugin.report".into(), "lane.done".into()],
+                max_body_bytes: 64,
+                max_posts_per_minute: 5,
+            }),
+        )
+        .unwrap();
+    let project_denied_credential = PathBuf::from(project_denied.credential_path);
+
+    let err = fx
+        .store
+        .plugin_feed_post(
+            &fx.home,
+            &project_denied_credential,
+            PluginPostRequest {
+                event: "plugin.report".into(),
+                project: Some("shop".into()),
+                summary: Some("report ready".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Forbidden(_)), "{err}");
+
+    let projectless = fx
+        .store
+        .plugin_feed_post(
+            &fx.home,
+            &project_denied_credential,
+            PluginPostRequest {
+                event: "lane.done".into(),
+                lane: Some("lane-a".into()),
+                summary: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(projectless, Error::Forbidden(_)), "{projectless}");
+
+    let reviewer = fx
+        .store
+        .approve_plugin(
+            &fx.home,
+            "reviewer",
+            None,
+            Some(PluginPostGrant {
+                projects: vec!["shop".into()],
+                events: vec!["review.verdict".into(), "plugin.report".into()],
+                max_body_bytes: 64,
+                max_posts_per_minute: 5,
+            }),
+        )
+        .unwrap();
+    let reviewer_credential = PathBuf::from(reviewer.credential_path);
+
+    let missing_status = fx
+        .store
+        .plugin_feed_post(
+            &fx.home,
+            &reviewer_credential,
+            PluginPostRequest {
+                event: "review.verdict".into(),
+                project: Some("shop".into()),
+                pr: Some("392".into()),
+                summary: Some("looks good".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(missing_status, Error::Invalid(_)),
+        "{missing_status}"
+    );
+    assert!(
+        missing_status
+            .to_string()
+            .contains("review.verdict needs status"),
+        "{missing_status}"
+    );
+
+    for reference in [
+        PluginRef {
+            kind: "url".into(),
+            value: "https://example.test/report".into(),
+        },
+        PluginRef {
+            kind: "path".into(),
+            value: "..\\secret.txt".into(),
+        },
+        PluginRef {
+            kind: "commit".into(),
+            value: "not-a-sha".into(),
+        },
+    ] {
+        let err = fx
+            .store
+            .plugin_feed_post(
+                &fx.home,
+                &reviewer_credential,
+                PluginPostRequest {
+                    event: "plugin.report".into(),
+                    project: Some("shop".into()),
+                    summary: Some("bad ref".into()),
+                    refs: vec![reference],
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{err}");
+    }
+}
+
+#[test]
+fn cursors_are_bounded_and_queue_result_text_stays_out_of_the_feed() {
+    let fx = Fx::new();
+    let approved = fx
+        .store
+        .approve_plugin(
+            &fx.home,
+            "queue-watch",
+            Some(PluginReadGrant {
+                projects: vec!["shop".into()],
+                projectless: true,
+                events: vec!["queue.done".into()],
+                agents: Vec::new(),
+                nodes: Vec::new(),
+                statuses: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+    let credential = PathBuf::from(approved.credential_path);
+
+    let proposed = fx
+        .store
+        .queue_propose(
+            &QueueCaller::Agent {
+                agent: "ann".into(),
+                admit_key: None,
+            },
+            ProposeItem {
+                title: "Fix it".into(),
+                body: String::new(),
+                scope: Some("M7".into()),
+                done_when: Some("tests pass".into()),
+                kind: QueueKind::Work,
+            },
+        )
+        .unwrap();
+    fx.store
+        .queue_admit(
+            &QueueCaller::Owner,
+            &proposed.label,
+            AdmitItem {
+                scope: None,
+                done_when: None,
+                priority: None,
+                for_agent: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    let claimed = fx.store.queue_next("ann").unwrap().claimed.unwrap();
+    fx.store
+        .queue_done(
+            "ann",
+            &claimed.label,
+            DoneItem {
+                summary: "secret completion text".into(),
+                pointer_kind: PointerKind::Commit,
+                pointer: "abc1234".into(),
+            },
+        )
+        .unwrap();
+
+    let negative = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                cursor: Some("v1:-5".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(negative, Error::Forbidden(_)), "{negative}");
+    assert!(
+        negative.to_string().starts_with("CURSOR_GONE:"),
+        "{negative}"
+    );
+
+    let too_new = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                cursor: Some("v1:999999999".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(too_new, Error::Forbidden(_)), "{too_new}");
+    assert!(too_new.to_string().starts_with("CURSOR_GONE:"), "{too_new}");
+
+    let read = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &credential,
+            PluginFeedReadRequest {
+                replay: Some("from_start".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(read.events.len(), 1);
+    assert_eq!(read.events[0].event, "queue.done");
+    assert_eq!(read.events[0].summary, None);
 }
 
 #[test]

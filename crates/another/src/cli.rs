@@ -1644,6 +1644,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             return Ok(result);
         }
     }
+    if let Command::Plugin(cmd) = &cli.command {
+        let plugin_home = home
+            .map(Path::to_path_buf)
+            .map_or_else(another_core::default_home, Ok)?;
+        let store = open(home)?;
+        return crate::plugins_cli::run_plugin(&store, &plugin_home, cmd.clone(), json);
+    }
     if let Some(path) = &cli.credential {
         use crate::adapter_stdio::Session;
         let home = home

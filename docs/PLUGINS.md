@@ -56,7 +56,7 @@ another plugin approve lane-watch --owner \
 
 Another prints only the credential file path. The file itself stays under the private Another home. On Unix, `plugins/` is `0700` and each credential file is `0600`.
 
-With that credential, a plugin can poll the feed or post a bounded informational event:
+With that credential, a plugin can poll the feed or post a bounded informational event. In the current CLI slice every post must name an approved project:
 
 ```sh
 another plugin feed read --json --credential /path/to/.another/plugins/lane-watch.credential.json --replay latest

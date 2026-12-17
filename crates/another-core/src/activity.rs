@@ -919,9 +919,10 @@ fn kind_matches(kinds: &[ActivityKind], kind: &str) -> bool {
 pub(crate) fn is_local_only(kind: &str) -> bool {
     matches!(
         kind.split('.').next().unwrap_or_default(),
-        // Alerting's records and emitted external facts name local subscriptions, lanes
-        // and files: they stay on the node that has the subscriptions.
-        "contract" | "actor" | "lease" | "edit" | "alert" | "external"
+        // Alerting's records, emitted external facts and local plugin posts name local
+        // subscriptions, lanes, files and approved plugin identities: they stay on the
+        // node that has the subscriptions.
+        "contract" | "actor" | "lease" | "edit" | "alert" | "external" | "plugin"
     ) || matches!(kind, "session.closed" | "session.resumed")
 }
 
@@ -1392,5 +1393,10 @@ mod tests {
             ActivityKind::Session
         );
         assert_eq!(ActivityKind::of_event("node.created"), ActivityKind::System);
+    }
+
+    #[test]
+    fn plugin_posts_are_local_only() {
+        assert!(is_local_only("plugin.posted"));
     }
 }
