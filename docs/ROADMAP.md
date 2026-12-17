@@ -1,6 +1,27 @@
 # Roadmap
 
+**Agents working in the same repo or across machines can find each other, talk to each other, and stay out of each other's way, with almost no setup.**
+
 Updated 8 Dec 2026. [VISION.md](VISION.md) describes the project. [V0.1.0-SCOPE.md](V0.1.0-SCOPE.md) records the approved release scope and acceptance conditions. [DECISIONS.md](DECISIONS.md) records the decisions behind it.
+
+## Plan split (Dec 13 2026)
+
+Core PRs to finish:
+- A (#389 join approval)
+- B (#385 outcome filters)
+- C (#386 setup and join matrix)
+- D (#390 notification-only wakes)
+- I (#388 decisions back to the asker)
+
+Held until plugin interface:
+- E+F (#387 lane and GitHub sources), held until plugin interface
+- G (job brief), held until plugin interface
+- H (lifecycle and gate reports), held until plugin interface
+- J (reports and owner rollup), held until plugin interface
+- K (signed delivery vs FLE-43), held until plugin interface
+- L (five owner handoffs), held until plugin interface
+
+v0.1.2 is tagged after A, #385 and #386. The code-reduction pass (FLE-63) follows the core PRs.
 
 ## What Another is
 
