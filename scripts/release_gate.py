@@ -24,7 +24,18 @@ def record_path(version, sha):
     return f"release-gate/{version}-{sha[:12]}.json"
 
 
+def unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate field in release record")
+        fields[key] = value
+    return fields
+
+
 def validate(record, version, sha):
+    if record.get("preset", "full") != "full":
+        raise ValueError("a diagnostic run cannot gate a release")
     if (type(record["schema"]) is not int or record["schema"] != 1 or record["kind"] != "live"
             or record["commit"] != sha or record["version"] != version):
         raise ValueError("record schema, kind, commit or version does not match")
@@ -72,7 +83,7 @@ def check_tag(tag):
     entry = git("ls-tree", tagged, "--", path)
     if not entry.startswith("100644 blob "):
         raise ValueError("release gate record must be a regular JSON file")
-    validate(json.loads(git("show", f"{tagged}:{path}")), version, tested)
+    validate(json.loads(git("show", f"{tagged}:{path}"), object_pairs_hook=unique_fields), version, tested)
 
 
 def check_override(tag, text):
