@@ -47,6 +47,8 @@ Names are stable. `another subscribe types` prints this list.
 | `review.verdict` | Emitted: a review verdict was written | `status` (for example `approve`), `pr`, `head_sha` |
 | `pr.ci_changed` | Emitted: a pull request's CI state changed | `pr`, `head_sha`, `status` |
 | `pr.mergeable` | Emitted: a pull request's mergeable state | `pr`, `head_sha`, `status` |
+| `health.down` | Emitted: a watched service or server is down, or back | `subject` (what is down), `summary`, `status: "down"` or `"cleared"` |
+| `publish.failed` | Emitted: a publishing job failed, or later went through | `subject` (the job or channel), `summary`, `status: "failed"` or `"cleared"` |
 | `plugin.note` | Posted by an approved local plugin | `plugin`, `project`, `summary`, optional `status` |
 | `plugin.summary` | Posted by an approved local plugin | `plugin`, `project`, `summary`, optional `status` |
 | `plugin.report` | Posted by an approved local plugin | `plugin`, `project`, `summary`, optional `status` |
@@ -63,17 +65,23 @@ The queue has no `blocked` state in v0.1.0. A blocked claimer shows as `agent.bl
 
 ### Emitting facts from outside
 
-Some facts start outside Another: a lane's receipt file, a review verdict, a pull request's CI state on GitHub. `another event emit` records them so subscriptions are told through the same path:
+Some facts start outside Another: a lane's receipt file, a review verdict, a pull request's CI state on GitHub, a server's health, a publishing job. `another event emit` records them so subscriptions are told through the same path:
 
 ```bash
 export ANOTHER_EMIT_KEY=...   # from `another event emitter add ci-watch --owner`, shown once
 another event emit pr.ci_changed --pr tamler/another#336 --head-sha 5b04c2e0 --status success
 another event emit lane.done --lane lane-a --receipt-path /home/me/.lanes/lane-a/DONE.md --status completed
+another event emit health.down --subject web-1 --status down --summary "https check failed 3 times"
+another event emit health.down --subject web-1 --status cleared
 ```
 
-- Only the six emitted types above can be emitted. Another's own types (`agent.*`, `queue.*`, `alert.*`, `process.*`, `host.*`) cannot: an emitted fact is stored as `external.<type>`, and the dispatcher reads only those six from that prefix. A row of any other `external.*` kind is ignored.
+A program that runs these commands on its own schedule is a source plugin; see [Source plugins](PLUGINS.md#source-plugins).
+
+- Only the eight emitted types above can be emitted. Another's own types (`agent.*`, `queue.*`, `alert.*`, `process.*`, `host.*`) cannot: an emitted fact is stored as `external.<type>`, and the dispatcher reads only those eight from that prefix. A row of any other `external.*` kind is ignored.
 - An emitted fact is attributed. With a key it is recorded as `emitter:<name>`; with `--owner` at a terminal, as `owner`. The webhook body carries it as `emitted_by` and `source: "external"`, so a subscriber can tell a fact Another observed from one an emitter reported.
-- Values are checked: one line each, no control characters, `--head-sha` 7 to 64 hex digits, `--status` one lowercase word, `--pr` as `OWNER/REPO#N`, `#N` or `N`. The whole fact is at most 4 KiB.
+- Values are checked: one line each, no control characters, `--head-sha` 7 to 64 hex digits, `--status` one lowercase word, `--pr` as `OWNER/REPO#N`, `#N` or `N`, `--subject` at most 200 bytes, `--summary` at most 300. The whole fact is at most 4 KiB.
+- `health.down` and `publish.failed` need `--subject` and a fixed status: `down` or `cleared` for `health.down`, `failed` or `cleared` for `publish.failed`. Any other status is refused. One type per problem carries both its start and its end, as the detectors' `raised` and `cleared` do, so one subscription to `health.down` hears that a service went down and that it came back. Another does not compare or deduplicate them: the emitter sends `cleared` when its own check passes again.
+- These two facts have no project or agent, like `host.pressure`: a subscription reaches them with the `all` scope, which only the owner may use.
 - Emitter keys are minted and removed by the owner (`another event emitter add|remove NAME --owner`) and read only from `$ANOTHER_EMIT_KEY`, never from a flag. Only a hash is kept.
 
 ## Detectors
@@ -274,7 +282,7 @@ The body (fields that do not apply are `null`):
 }
 ```
 
-A detector alert has three more fields at the end, `subject`, `summary` and `path`, which no other alert carries (other bodies are byte for byte as above):
+A detector alert has three more fields at the end, `subject`, `summary` and `path`. An emitted fact or plugin post that has a `subject` or `summary` carries those too. Other bodies leave them out and are byte for byte as above:
 
 ```json
 {

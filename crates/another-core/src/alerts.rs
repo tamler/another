@@ -66,6 +66,14 @@ pub const ALERT_TYPES: &[(&str, &str)] = &[
     ("review.verdict", "emitted: a review verdict was written"),
     ("pr.ci_changed", "emitted: a pull request's CI state changed"),
     ("pr.mergeable", "emitted: a pull request's mergeable state"),
+    (
+        "health.down",
+        "emitted: a watched service or server is down (status down), or back (cleared)",
+    ),
+    (
+        "publish.failed",
+        "emitted: a publishing job failed (status failed), or later went through (cleared)",
+    ),
     ("plugin.note", "plugin-posted informational note"),
     ("plugin.summary", "plugin-posted informational summary"),
     ("plugin.report", "plugin-posted informational report"),
@@ -104,6 +112,15 @@ pub const EMIT_TYPES: &[&str] = &[
     "review.verdict",
     "pr.ci_changed",
     "pr.mergeable",
+    "health.down",
+    "publish.failed",
+];
+
+/// Emitted types that name a problem and its end: each needs `--subject` (what is down or
+/// failing) and one of these statuses, the problem or `cleared`.
+pub const EMIT_STATUSES: &[(&str, &[&str])] = &[
+    ("health.down", &["down", "cleared"]),
+    ("publish.failed", &["failed", "cleared"]),
 ];
 
 /// Most subscriptions one home keeps.
@@ -1042,10 +1059,10 @@ pub struct AlertEvent {
     #[serde(default)]
     pub plugin: Option<String>,
     /// What a detector alert is about: an agent, `pid N exe`, a job in a directory, or a
-    /// host measure. Detector alerts only.
+    /// host measure. For an emitted fact, what the emitter named (a service, a job).
     #[serde(default)]
     pub subject: Option<String>,
-    /// One line with the measured value and the limit. Detector alerts only.
+    /// One line: a detector's measured value and limit, or an emitter's or plugin's line.
     #[serde(default)]
     pub summary: Option<String>,
     /// A directory the alert points at, when there is one. Detector alerts only.
@@ -1074,7 +1091,8 @@ struct WebhookBody<'a> {
     emitted_by: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plugin: &'a Option<String>,
-    // Detector alerts only, and left out of every other body, so those bytes are as before.
+    // Detector alerts and emitted facts that carry them only, and left out of every other
+    // body, so those bytes are as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     subject: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1147,6 +1165,7 @@ fn alert_of(conn: &Connection, row: &LogRow) -> Option<AlertEvent> {
         ev.head_sha = s(&p, "head_sha");
         ev.status = s(&p, "status");
         ev.receipt_path = s(&p, "receipt_path");
+        ev.subject = s(&p, "subject");
         ev.summary = s(&p, "summary");
         ev.agent = s(&p, "lane").filter(|l| l.contains('@'));
         ev.project = s(&p, "project").or_else(|| ev.agent.as_deref().and_then(project_of));
@@ -1230,7 +1249,8 @@ struct LogRow {
 // Emitting external facts
 // ---------------------------------------------------------------------------------------
 
-/// A fact from outside Another: a lane receipt, a review verdict, a pull request's CI.
+/// A fact from outside Another: a lane receipt, a review verdict, a pull request's CI, a
+/// service's health or a publishing job.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ExternalFact {
     pub lane: Option<String>,
@@ -1239,6 +1259,10 @@ pub struct ExternalFact {
     pub head_sha: Option<String>,
     pub status: Option<String>,
     pub receipt_path: Option<String>,
+    /// What the fact is about, for example a service or a publishing job.
+    pub subject: Option<String>,
+    /// One line for people.
+    pub summary: Option<String>,
 }
 
 /// Who emits: the owner at a terminal, or an emitter by key.
@@ -1260,6 +1284,8 @@ impl ExternalFact {
         line("lane", &self.lane, 200)?;
         line("pane", &self.pane, 200)?;
         line("receipt path", &self.receipt_path, 1024)?;
+        line("subject", &self.subject, 200)?;
+        line("summary", &self.summary, 300)?;
         if let Some(pr) = &self.pr {
             self.pr = Some(normalize_pr(pr)?);
         }
@@ -1291,6 +1317,21 @@ impl ExternalFact {
             return Err(invalid(
                 "review.verdict needs --status (for example approve or request_changes)",
             ));
+        }
+        if let Some((_, statuses)) = EMIT_STATUSES.iter().find(|(t, _)| *t == ty) {
+            if self.subject.is_none() {
+                return Err(invalid(format!("{ty} needs --subject")));
+            }
+            if !self
+                .status
+                .as_deref()
+                .is_some_and(|status| statuses.contains(&status))
+            {
+                return Err(invalid(format!(
+                    "{ty} needs --status {}",
+                    statuses.join(" or ")
+                )));
+            }
         }
         Ok(())
     }

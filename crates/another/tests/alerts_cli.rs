@@ -441,6 +441,34 @@ fn emitting_needs_a_key_and_cannot_write_internal_types() {
     assert!(!events.contains(&key));
     let list = fx.ok(&["event", "emitter", "list"]);
     assert!(list.contains("ci") && !list.contains(&key), "{list}");
+    let health = |status: &str| {
+        Command::new(env!("CARGO_BIN_EXE_another"))
+            .args([
+                "--json",
+                "event",
+                "emit",
+                "health.down",
+                "--subject",
+                "web-1",
+                "--status",
+                status,
+                "--summary",
+                "https check failed",
+            ])
+            .env("ANOTHER_HOME", &fx.home)
+            .env("ANOTHER_EMIT_KEY", &key)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let refused = health("up");
+    assert!(!refused.status.success());
+    let said = format!("{}{}", text(&refused.stdout), text(&refused.stderr));
+    assert!(said.contains("down or cleared"), "{said}");
+    let ok = health("cleared");
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    let events = fx.ok(&["--json", "events", "--limit", "5"]);
+    assert!(events.contains("external.health.down"), "{events}");
 }
 
 #[cfg(unix)]

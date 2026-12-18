@@ -1,8 +1,9 @@
 # Plugins and external commands
 
-Another now has two separate plugin surfaces:
+Another now has three separate plugin surfaces:
 
 - `another plugin ...` is the built-in local plugin interface for owner-approved identities that read the public feed and post bounded informational events. Another never runs plugin code. See [plugin interface](PLUGIN-INTERFACE.md).
+- A source plugin reads state outside Another and reports it with `another event emit` and an emitter key. See [Source plugins](#source-plugins).
 - `another <name> [args...]` still runs an executable called `another-<name>` when `<name>` is not one of Another's own commands. It works the way `git <name>` finds `git-<name>`.
 
 The rest of this guide is about the external command dispatch path.
@@ -71,6 +72,50 @@ Revoke an identity and its credential file with:
 ```sh
 another plugin revoke lane-watch --owner
 ```
+
+## Source plugins
+
+A source plugin is a program that reads state outside Another, such as lane receipts, a publishing tool or server health, and reports what it finds as facts. It is the same thing as a standalone script that calls `another event emit`: there is no new command, credential or daemon. The script keeps its event names, fields and emitter identity, and every fact it sends is recorded as `external.<type>`, attributed to `emitter:<name>`, and delivered to subscriptions like any other emitted fact ([ALERTS.md](ALERTS.md#emitting-facts-from-outside)).
+
+To turn a standalone script into a source plugin:
+
+1. The owner mints its key once: `another event emitter add server-ops --owner`. The script reads the key from `$ANOTHER_EMIT_KEY` and never puts it in argv or a log.
+2. The script emits one of the eight emitted types. `health.down` and `publish.failed` need `--subject` and a status: `down` or `failed` when the problem starts, `cleared` when it ends.
+3. The script keeps its own last state and emits only when it changes. Another records what it is sent; it does not compare, deduplicate or expire facts.
+4. The owner runs the script however they like: by hand, from cron, or from a systemd timer. Another never starts, schedules, watches or restarts it, and a fact it records never makes Another do anything. It is only delivered.
+
+Lane receipts, one `lane.done` per new receipt:
+
+```sh
+for receipt in "$LANES"/*/DONE.md; do
+  lane=$(basename "$(dirname "$receipt")")
+  [ -e "$STATE/$lane.done" ] && continue
+  another event emit lane.done --lane "$lane" --receipt-path "$receipt" --status completed \
+    && touch "$STATE/$lane.done"
+done
+```
+
+Server health, emitted only when the result changes:
+
+```sh
+if curl -fsS --max-time 10 https://web-1.example.com/health >/dev/null; then now=cleared; else now=down; fi
+last=$(cat "$STATE/web-1" 2>/dev/null || echo cleared)
+if [ "$now" != "$last" ]; then
+  another event emit health.down --subject web-1 --status "$now" --summary "https health check: $now" \
+    && echo "$now" > "$STATE/web-1"
+fi
+```
+
+Postiz publishing works the same way. The script asks Postiz for each post's state in its own code, then reports a change for that post:
+
+```sh
+another event emit publish.failed --subject "postiz:$post_id" --status failed --summary "LinkedIn rejected the post"
+another event emit publish.failed --subject "postiz:$post_id" --status cleared --summary "published on retry"
+```
+
+A summary is one line for people. Keep tokens, URLs with credentials and message bodies out of it.
+
+A source plugin that also wants to read the feed, for example to see what it last reported after a restart, can get a plugin identity with a read grant for those types. Reading and emitting stay separate: the emitter key cannot read, and a plugin credential cannot emit `external.*` facts.
 
 ## Not in this step
 
