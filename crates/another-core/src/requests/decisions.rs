@@ -1,7 +1,7 @@
 //! Directed requests. A timeout closes the request without approving anything.
 use super::{get_request, Request, RequestStatus, MAX_REQUEST_NOTE_BYTES};
 use crate::actor_leases::acting_agent;
-use crate::mail::{owner_mail_tx, send_by_id_tx, NewRequest, SendMessage};
+use crate::mail::{owner_mail_tx, send_by_id_tx, system_mail_tx, NewRequest, SendMessage};
 use crate::store::Tx;
 use crate::{ActorProof, Error, Result, Store};
 use rusqlite::{params, OptionalExtension};
@@ -181,10 +181,14 @@ pub(super) fn expire_tx(tx: &Tx<'_>) -> Result<usize> {
             ),
             None => "Decision timed out. No answer was recorded, so the request was cancelled without approval.".into(),
         };
+        let prefix = format!("Decision {id} timed out: ");
         let input = SendMessage {
             subject: format!(
-                "Decision {id} timed out: {}",
-                crate::mail::single_line(title, 267)
+                "{prefix}{}",
+                crate::mail::single_line(
+                    title,
+                    crate::mail::MAX_SUBJECT_CHARS.saturating_sub(prefix.chars().count())
+                )
             ),
             body,
             reply_to: Some(message_id.clone()),
@@ -195,7 +199,7 @@ pub(super) fn expire_tx(tx: &Tx<'_>) -> Result<usize> {
                 send_by_id_tx(tx, bot_id, worker_id, &input, false)?;
             }
             None => {
-                owner_mail_tx(tx, worker_id, &input)?;
+                system_mail_tx(tx, worker_id, &input)?;
             }
         }
         tx.emit(

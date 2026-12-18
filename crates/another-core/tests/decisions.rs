@@ -1,6 +1,6 @@
 use another_core::{
     test_support, AgentEnvelope, AgentOperation, Clock, CompatibilityAction, Perm, RequestStatus,
-    Store,
+    Store, MAX_SUBJECT_CHARS,
 };
 use std::sync::atomic::Ordering;
 
@@ -179,6 +179,68 @@ fn timeout_mails_the_worker_on_the_original_thread() {
         "{}",
         reply.body
     );
+}
+
+#[test]
+fn timeout_accepts_a_300_character_question() {
+    let (clock, now) = Clock::manual(1_800_000_000_000);
+    let store = Store::open_in_memory(clock).unwrap();
+    let worker = store.join_actor("worker").unwrap();
+    let bot = store.join_actor("bot").unwrap();
+    let question = "Q".repeat(MAX_SUBJECT_CHARS);
+    let request = store
+        .ask_decision(
+            &worker.proof,
+            &bot.actor.name,
+            &question,
+            Some("hold"),
+            Some(1),
+        )
+        .unwrap();
+
+    now.fetch_add(1000, Ordering::SeqCst);
+    assert_eq!(store.expire_decisions().unwrap(), 1);
+
+    let timed_out = store.request(&request.request_id).unwrap();
+    assert_eq!(timed_out.status, RequestStatus::Cancelled);
+    let inbox = store
+        .actor_inbox(&worker.proof, Default::default())
+        .unwrap();
+    let reply = &inbox.messages[0].message;
+    assert_eq!(reply.subject.chars().count(), MAX_SUBJECT_CHARS);
+    assert!(reply
+        .subject
+        .starts_with(&format!("Decision {} timed out: ", request.request_id)));
+}
+
+#[test]
+fn owner_timeout_mail_is_attributed_to_system() {
+    let (clock, now) = Clock::manual(1_800_000_000_000);
+    let store = Store::open_in_memory(clock).unwrap();
+    let worker = store.join_actor("worker").unwrap();
+    let request = store
+        .ask_decision(&worker.proof, "owner", "Proceed?", Some("hold"), Some(1))
+        .unwrap();
+
+    now.fetch_add(1000, Ordering::SeqCst);
+    assert_eq!(store.expire_decisions().unwrap(), 1);
+
+    let inbox = store
+        .actor_inbox(&worker.proof, Default::default())
+        .unwrap();
+    assert_eq!(inbox.messages.len(), 1);
+    let reply = &inbox.messages[0].message;
+    let timeout_event = store
+        .events(100)
+        .unwrap()
+        .into_iter()
+        .find(|event| {
+            event.kind == "message.sent"
+                && event.payload["subject"] == reply.subject
+                && event.payload["reply_to"] == request.message_id
+        })
+        .expect("timeout mail event");
+    assert_eq!(timeout_event.actor, "system");
 }
 
 #[test]

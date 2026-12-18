@@ -451,10 +451,27 @@ pub(crate) fn owner_mail_tx(tx: &Tx<'_>, worker_id: &str, input: &SendMessage) -
     }
 }
 
+pub(crate) fn system_mail_tx(tx: &Tx<'_>, worker_id: &str, input: &SendMessage) -> Result<Message> {
+    check_text(&input.subject, &input.body)?;
+    if input.request.is_some() {
+        return Err(Error::Invalid("system mail cannot open requests".into()));
+    }
+    let worker = agent_by_id(tx, worker_id)?;
+    deliver_tx(
+        tx,
+        input,
+        &worker,
+        std::slice::from_ref(&worker),
+        &[],
+        DeliverySource::System,
+    )
+}
+
 enum DeliverySource {
     Agent { touch_sender: bool },
     Alert(String),
     Owner,
+    System,
 }
 
 /// Store and deliver a message whose sender and recipients are already resolved.
@@ -470,6 +487,7 @@ fn deliver_tx(
         DeliverySource::Agent { touch_sender } => (new_id(), sender.address.as_str(), touch_sender),
         DeliverySource::Alert(id) => (id, "system", false),
         DeliverySource::Owner => (new_id(), "owner", false),
+        DeliverySource::System => (new_id(), "system", false),
     };
     let thread_id = match (&input.reply_to, &input.thread_id) {
         (Some(parent), given) => {
