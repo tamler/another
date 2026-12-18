@@ -144,7 +144,7 @@ fn native_channels_deliver_once_and_retry_a_down_wake_target() {
     complete("M10");
     let item = complete("M12");
     let first = fx.pass(&sender);
-    assert_eq!((first.queued, first.delivered, first.retried), (4, 3, 1));
+    assert_eq!((first.queued, first.delivered, first.retried), (4, 4, 0));
 
     let inbox = fx
         .store
@@ -180,15 +180,15 @@ fn native_channels_deliver_once_and_retry_a_down_wake_target() {
     }
     fx.advance(6000);
     let resumed = FakeSender::default();
-    assert_eq!(fx.pass(&resumed).delivered, 1);
+    assert_eq!(fx.pass(&resumed).delivered, 0);
     assert_eq!(fx.pass(&resumed).delivered, 0);
     assert!(fx
         .alerts()
-        .log(Some(&fallback.id), 10)
+        .log(None, 20)
         .unwrap()
         .iter()
         .any(|line| line.channel == "wake" && line.outcome == "delivered"));
-    let wakes = resumed.wakes.borrow();
+    let wakes = sender.wakes.borrow();
     assert_eq!(wakes.len(), 1);
     assert_eq!(wakes[0].0, actor.actor.name);
     assert!(wakes[0].1.contains(&item.label));

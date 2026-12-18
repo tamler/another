@@ -2608,12 +2608,9 @@ impl Dispatcher<'_> {
                         }
                         match self.sender.wake(store, &sub.subscriber, &line) {
                             crate::Tri::Yes => ("delivered", None, None, false),
-                            crate::Tri::No => (
-                                "failed",
-                                None,
-                                Some("no idle identified wake target accepted the alert".into()),
-                                true,
-                            ),
+                            // Notification-only wake delivery defers pane-backed actors to
+                            // their next natural contact. That is not a failing subscription.
+                            crate::Tri::No => ("delivered", None, None, false),
                             crate::Tri::Unknown => {
                                 ("failed", None, Some(WAKE_STARTED.into()), false)
                             }

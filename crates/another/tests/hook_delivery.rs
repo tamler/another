@@ -171,12 +171,10 @@ fn agy_delivers_pending_messages_through_native_envelopes() {
         f.send(&who, &subject);
         assert_eq!(stop(true), stopped);
         assert_eq!(hook("idle", "turn-completion", json!({})), stopped);
-        let continued = stop(false);
-        assert_eq!(continued["decision"], "continue");
-        assert!(continued["reason"].as_str().unwrap().contains(&subject));
         assert_eq!(stop(false), stopped);
-        f.send(&who, &subject);
         assert_eq!(stop(false), stopped);
+        assert!(envelope(&prompt()).contains(&subject));
+        assert_eq!(prompt(), json!({}));
     }
     f.send(&who, "past the continuation cap");
     assert_eq!(stop(false), stopped);
@@ -391,7 +389,7 @@ fn cap_and_truncation_keep_the_injection_short() {
 }
 
 #[test]
-fn stop_blocks_once_per_message_and_respects_the_loop_guard() {
+fn stop_leaves_mail_for_the_next_natural_turn() {
     for client in [Client::Claude, Client::Codex, Client::Grok] {
         let f = Fixture::new();
         f.event(client, HookEvent::SessionStart, payload(client, "s4"));
@@ -406,22 +404,20 @@ fn stop_blocks_once_per_message_and_respects_the_loop_guard() {
         };
         assert_eq!(stop(false), "", "{client:?}: no mail means no output");
         f.send(&who, "please review");
-        // The harness says a Stop hook already kept it going: never block, claim nothing.
+        // The harness says a Stop hook already kept it going: never claim at Stop.
         assert_eq!(stop(true), "", "{client:?}");
-        let blocked: Value = serde_json::from_str(&stop(false)).unwrap();
-        assert_eq!(blocked["decision"], "block", "{client:?}");
-        assert!(blocked["reason"]
-            .as_str()
-            .unwrap()
-            .contains("please review"));
+        assert_eq!(stop(false), "", "{client:?}");
+        assert_eq!(stop(false), "", "{client:?}: same message still waits");
+        let next = f.event(client, HookEvent::Prompt, payload(client, "s4"));
+        assert!(next.contains("please review"), "{client:?}: {next}");
         assert_eq!(
-            stop(false),
-            "",
-            "{client:?}: same message never blocks twice"
+            f.event(client, HookEvent::Prompt, payload(client, "s4")),
+            ""
         );
         f.send(&who, "second one");
-        let next: Value = serde_json::from_str(&stop(false)).unwrap();
-        assert!(next["reason"].as_str().unwrap().contains("second one"));
+        assert_eq!(stop(false), "", "{client:?}");
+        let next = f.event(client, HookEvent::Prompt, payload(client, "s4"));
+        assert!(next.contains("second one"), "{client:?}: {next}");
     }
 }
 
@@ -562,7 +558,7 @@ fn grok_failure_event_environment_leaves_messages_unannounced() {
 }
 
 #[test]
-fn suppressed_duplicates_do_not_use_message_slots_or_stop_continues() {
+fn suppressed_duplicates_do_not_use_prompt_slots_and_stop_claims_nothing() {
     let f = Fixture::new();
     let client = Client::Claude;
     let input = payload(client, "duplicates");
@@ -583,8 +579,7 @@ fn suppressed_duplicates_do_not_use_message_slots_or_stop_continues() {
     assert!(prompt.contains("unique 3"), "{prompt}");
 
     f.send(&who, "first stop");
-    let first = f.event(client, HookEvent::Idle, input.clone());
-    assert!(first.contains("first stop"), "{first}");
+    assert_eq!(f.event(client, HookEvent::Idle, input.clone()), "");
     for _ in 0..another_core::MAX_STOP_CONTINUES {
         f.send(&who, "first stop");
         assert_eq!(f.event(client, HookEvent::Idle, input.clone()), "");
@@ -592,11 +587,13 @@ fn suppressed_duplicates_do_not_use_message_slots_or_stop_continues() {
     for n in 1..another_core::MAX_STOP_CONTINUES {
         let subject = format!("later stop {n}");
         f.send(&who, &subject);
-        let out = f.event(client, HookEvent::Idle, input.clone());
-        assert!(out.contains(&subject), "{out}");
+        assert_eq!(f.event(client, HookEvent::Idle, input.clone()), "");
     }
     f.send(&who, "past the stop cap");
-    assert_eq!(f.event(client, HookEvent::Idle, input), "");
+    assert_eq!(f.event(client, HookEvent::Idle, input.clone()), "");
+    let prompt = f.event(client, HookEvent::Prompt, input);
+    assert!(prompt.contains("first stop"), "{prompt}");
+    assert!(prompt.contains("later stop 1"), "{prompt}");
 }
 
 #[test]
@@ -623,7 +620,7 @@ fn a_forged_proof_is_refused_with_or_without_waiting_mail() {
 }
 
 #[test]
-fn two_agents_answering_each_other_stop_after_the_continue_cap() {
+fn two_agents_answering_each_other_do_not_chain_on_stop() {
     let f = Fixture::new();
     let client = Client::Claude;
     f.event(client, HookEvent::SessionStart, payload(client, "ping"));
@@ -638,46 +635,28 @@ fn two_agents_answering_each_other_stop_after_the_continue_cap() {
     assert_eq!(names.len(), 2);
     let sessions = ["ping", "pong"];
     f.send(&names[0], "msg 0");
-    let mut blocks = [0u32; 2];
-    let mut sent = 1;
-    let mut last_round_blocked = true;
-    for _ in 0..30 {
-        last_round_blocked = false;
-        for i in 0..2 {
-            let out = f.event(
-                client,
-                HookEvent::Idle,
-                with(
-                    payload(client, sessions[i]),
-                    json!({"stop_hook_active":false}),
-                ),
-            );
-            if !out.is_empty() {
-                blocks[i] += 1;
-                last_round_blocked = true;
-                // The agent answers the other one, which would wake it again.
-                f.send(&names[1 - i], &format!("msg {sent}"));
-                sent += 1;
-            }
-        }
-        if !last_round_blocked {
-            break;
-        }
+    for session in sessions {
+        let out = f.event(
+            client,
+            HookEvent::Idle,
+            with(payload(client, session), json!({"stop_hook_active":false})),
+        );
+        assert_eq!(out, "");
     }
-    assert!(!last_round_blocked, "the loop never stopped: {blocks:?}");
-    let cap = another_core::MAX_STOP_CONTINUES;
-    assert!(blocks.iter().all(|b| *b <= cap), "{blocks:?}");
-    assert!(blocks.contains(&cap), "{blocks:?}");
+    let first = f.event(client, HookEvent::Prompt, payload(client, sessions[0]));
+    assert!(first.contains("msg 0"), "{first}");
+    f.send(&names[1], "msg 1");
+    let second = f.event(client, HookEvent::Prompt, payload(client, sessions[1]));
+    assert!(second.contains("msg 1"), "{second}");
 }
 
 #[test]
-fn the_stop_cap_holds_on_a_frozen_clock() {
+fn stop_never_claims_messages_on_a_frozen_clock() {
     let (clock, _handle) = Clock::manual(1_800_000_000_000);
     let f = Fixture::with_clock(clock);
     let client = Client::Claude;
     f.event(client, HookEvent::SessionStart, payload(client, "s1"));
     let who = f.recipient();
-    let mut blocks = 0;
     for n in 0..6 {
         f.send(&who, &format!("msg {n}"));
         let out = f.event(
@@ -685,11 +664,12 @@ fn the_stop_cap_holds_on_a_frozen_clock() {
             HookEvent::Idle,
             with(payload(client, "s1"), json!({"stop_hook_active":false})),
         );
-        if !out.is_empty() {
-            blocks += 1;
-        }
+        assert_eq!(out, "");
     }
-    assert_eq!(blocks, another_core::MAX_STOP_CONTINUES);
+    let prompt = f.event(client, HookEvent::Prompt, payload(client, "s1"));
+    assert!(prompt.contains("msg 4"), "{prompt}");
+    let rest = f.event(client, HookEvent::Prompt, payload(client, "s1"));
+    assert!(rest.contains("msg 5"), "{rest}");
 }
 
 #[test]

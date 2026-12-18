@@ -1,8 +1,10 @@
 # Waking agents through a transport
 
+Another is a communication and information channel only: it never starts or resumes a harness process. Delivery is notification-only (inbox storage, hook lines at a session's next natural turn, native channels, desktop notifications and signed webhooks). The transport wake commands below are owner planning and inspection commands, not automatic delivery.
+
 Participating actors exchange mail through the [private actor contract](AGENT-CONTRACT.md). Ordinary mail wake and delivery reservations still refuse for participating actors. The name-based mail wake examples below are for operator repair under `--unguarded-repair` only.
 
-[Native alert wake](ALERTS.md#local-delivery) is a separate subscription route on main. The daemon sends one alert line to an identified idle Herdr target bound by a supported native hook. A joined actor's away or hung state comes from authenticated activity and declared progress, independent of transport status.
+[Native alert wake](ALERTS.md#local-delivery) is a separate subscription route on main. It uses one desktop notification for a session outside every pane; it never types into Herdr or another transport. A joined actor's away or hung state comes from authenticated activity and declared progress, independent of transport status.
 
 ## Installed-build field check
 
@@ -59,7 +61,7 @@ A **transport** is a tool that runs agent sessions. Another talks to every trans
 
 Another never reads pane output and never sends keys. That stays inside the transport.
 
-This build has three kinds of transport. **Herdr** is built in, and so is **resume** (headless resume or a notification, see [Resume wake and notification fallback](#resume-wake-and-notification-fallback)). A **command transport** is one you describe in a config file, as the commands to run for the same three operations: that is how tmux, cmux or any other tool with a CLI is used (see [Command transports](#command-transports)). There is no built-in tmux or cmux adapter any more. The name `rex` is reserved for a transport that is not in this build.
+This build has three kinds of transport. **Herdr** is built in, and so is **resume** (notification-only fallback for sessions outside a pane, see [Resume wake and notification fallback](#resume-wake-and-notification-fallback)). A **command transport** is one you describe in a config file, as the commands to run for the same three operations: that is how tmux, cmux or any other tool with a CLI is used (see [Command transports](#command-transports)). There is no built-in tmux or cmux adapter any more. The name `rex` is reserved for a transport that is not in this build.
 
 ## What a wake can end as
 
@@ -95,43 +97,27 @@ A wake that was delivered but did not start work is a recorded failure, and it i
 
 ## Resume wake and notification fallback
 
-A session that runs outside every pane (no Herdr, no configured transport) is still reachable. Its hook records a `resume` row: the session id, the harness, the directory, and as the target the liveness evidence of its interactive process. While it runs the target is `pids:<a>,<b>,...`, the hook's ancestor processes. The session-end hook keeps the row and sets the target to `ended`. This transport is part of the build and needs no `transports.json` entry. The name `resume` is reserved: a `transports.json` entry with that name is refused.
+Another never starts or resumes a harness process. Headless resume through a harness CLI is disabled: sessions outside a terminal pane get notification-only delivery.
 
-Headless resume is off by default and opt-in per agent. A resumed turn runs with the harness's own default permissions and spends model quota with nobody watching, so the owner turns it on, per agent, with `another wake resume --agent NAME` (owner only: it needs a terminal and a typed yes, and `--off` turns it back off; the choice is kept in `resume-wake.json` in the home). Until then such a session only gets the desktop notification. Headless resume applies only to new-message wakes of a local, opted-in agent whose session scope is open and whose process is gone. Alerts never start a resume. Three more rules apply to every headless resume:
+A session that runs outside every pane (no Herdr, no configured transport) records a `resume` row when its hook runs: the session id, the harness, the directory, and process evidence (`pids:<a>,<b>,...` while running, `ended` after the session-end hook). This built-in route needs no `transports.json` entry, and the name `resume` remains reserved (a `transports.json` entry with that name is refused).
 
-- Local only. A message starts a resume only when the message and its sender belong to this node; a message whose sender or record belongs to another node (a federated peer) never does (it gets the notification at most). A peer that connects to this node's own service with a token acts as a local agent, so its messages count as local.
-- Rate limit. At most one headless resume per agent every 10 minutes, whatever arrives; the rest get the notification.
-- Hands off a session the owner may be resuming. An `ended` row is resumed only 2 minutes after it ended, and once a resume runs, its process is the row's liveness evidence (a hook of the resumed session replaces it), so a second resume never starts beside a running one. The resumed process sees `ANOTHER_RESUME_PARENT` (the daemon's pid), and its hooks leave the daemon out of the process chain they record. It does not inherit the daemon's pane or session identity: every `HERDR_*`, `TMUX*`, `CMUX_*` and `ANOTHER_*` variable (so also `ANOTHER_AGENT` and `ANOTHER_CREDENTIAL`), and the harness session ids `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `GROK_SESSION_ID`, are removed. The one exception is `ANOTHER_HOME`: it is set to the home of the store that started the resume (`--home` included), whatever the daemon's own environment holds, so the child's hooks and CLI calls use that home.
+When unannounced mail or an alert waits for a session outside a pane, the daemon sends one desktop notification and never spawns or resumes a harness:
 
-When the daemon finds unannounced messages for such a session, it decides from that evidence only:
+- Notifications use `osascript` on macOS and `notify-send` on Linux, with the text as an argument. Elsewhere, or if the program is missing, the daemon logs the notice.
+- Rate limit: at most one notification per message batch and at most one per agent every 5 minutes (same limit for alerts).
+- Messages are never lost: a desktop notification claims no announcement, so unread messages and decision requests stay in the inbox and are delivered on the session's next natural hook turn or inbox read.
+- Participating actors (sessions joined through native hooks, the normal case) record a `resume` row outside Herdr only when they have an active `wake` alert subscription. The message wake pass skips them; their alerts get one desktop notification, and hooks deliver messages in-session. Without a `wake` subscription the actor gets no row and no notification. `another transport status` shows `resume` rows as never observed on purpose, and does not treat a home with only `resume` rows as a stopped daemon.
+- Revoking a joined actor (`another remove-joined`) deletes all its wake rows, including ended `resume` rows.
+- `another wake` and `another wake --all` ignore `resume` rows.
 
-| Evidence | What happens |
-|---|---|
-| `ended`, or every recorded ancestor process is dead | The conversation is resumed headless through the harness's own CLI, in the session's directory, with the one safe wake line as a single argument. No shell, no terminal. |
-| Any ancestor alive, no evidence, or a harness with no resume flag (Cursor) | No resume. One desktop notification instead. |
+### Upgrading from headless resume opt-in
 
-Resume commands, from each tool's `--help` output. The Claude Code and Codex flags are in their public docs as well. The Grok CLI and agy flags come from `--help` only and have not been run live against a real session: treat them as unverified until a live run confirms them.
+Earlier builds let the owner opt an agent into headless resume with `another wake resume --agent NAME`, stored in `resume-wake.json` in the home. That configuration is now inert:
 
-Commands:
-
-| Harness | Command |
-|---|---|
-| Claude Code | `claude --resume <session> -p <line>` |
-| Codex | `codex exec resume <session> <line>` |
-| Grok CLI | `grok --resume <session> -p <line>` |
-| agy | `agy --conversation <session> -p <line>` |
-
-Resuming a conversation headless while its TUI is open can write to the same transcript from two processes. This build has not run that experiment (no model calls were spent), so it never does it: a live or unknown process only gets a notification. The check is conservative on purpose. A terminal multiplexer or login shell that outlives the harness keeps the row "live" until its session-end hook runs. PID reuse also reads as alive. Both fail toward a notification, never toward a second writer.
-
-The resume goes through the same identity check, row reservation, announcement claim and outcome record as a pane wake. Outcomes: `started` (the process was still running after 3 seconds), `unconfirmed` (it exited 0 at once), `refused_blocked` (a process turned out to be alive), `undelivered` (it could not start, exited non-zero, the directory is gone, or the id or line reads like an option). A resumed run is headless and asks no one: tools it needs must already be allowed in the harness's own settings, and the wake line summarizes the messages that triggered it (those messages are already marked announced); hooks of the resumed session deliver any messages that arrive later.
-
-Notifications use `osascript` on macOS and `notify-send` on Linux, with the text as an argument. Elsewhere, or if the program is missing, the daemon logs it. A message batch gets one, and at most one per agent every 5 minutes. An alert for an agent that has such a session gets one desktop notification too (same limit), and counts as delivered by it; an alert never starts a resume, whatever its source (closed-actor notices and federated or `queue.*` events included). A notification claims nothing: the next hook still delivers the messages.
-
-The resume wake is the daemon's; `another wake` and `wake --all` ignore `resume` rows.
-
-Participating actors (sessions joined through native hooks, the normal case) get the same row when they subscribe to the `wake` alert channel and run outside Herdr: the native hook records it at session start, and the session-end hook marks it `ended`. The message wake pass skips them, so they are never resumed headless: their alerts get the desktop notification, and hooks deliver messages in-session. Without a `wake` subscription the actor gets no row and no notification. `another transport status` shows resume rows as never observed on purpose, and does not call a home with only resume rows a stopped daemon.
-
-Revoking a joined actor (`another remove-joined`) deletes all its wake rows, ended resume rows included, and a retired actor is never resumed. After a headless resume the row holds the child's process id, so a later message wake can resume the session again once that process is gone and the rate limit allows. `another wake resume` refuses an empty or control-character name and a corrupt `resume-wake.json`, and writes the file privately.
+- Existing `resume-wake.json` entries never start or resume a harness process and never cause commands or the daemon to error.
+- `another wake resume --agent NAME` refuses to enable headless resume and reports that delivery is notification-only.
+- `another doctor` adds a `resume wake` row when `resume-wake.json` is present (`warn` if it lists agents or cannot be parsed, `info` if empty) with the command to remove it. `another serve` also logs a startup note when `resume-wake.json` exists.
+- Remove the file directly or clear inert entries with `another wake resume --agent NAME --off` (which removes `resume-wake.json` once empty).
 
 ## The Herdr transport
 
@@ -172,34 +158,21 @@ For participating actors in Herdr, installed native hooks bind a root-session ro
 
 One risk remains with a weak match: another agent of the same kind, started in the same directory in that same pane, is taken for this one and gets its wake line, mail subjects included. With default agent names that is the same Another agent. With `ANOTHER_AGENT` names it may not be.
 
-**Automatic wakes for weak matches are switched on in this build** (`HERDR_WAKES_WEAK_MATCH` in `crates/another/src/transport/herdr.rs`), as they were before this interface, when every idle Herdr pane was woken. They rest on Herdr reporting a Codex at an approval dialog as `blocked` and refusing the prompt, which has not been checked against a live Codex yet. If that check fails, the constant is switched off: the daemon and `another wake --all` then skip every weakly matched session and say why, and `another wake --agent` still reaches it.
+**Weak-match selection is still enabled in the transport planner** (`HERDR_WAKES_WEAK_MATCH` in `crates/another/src/transport/herdr.rs`), as it was before this interface, when every idle Herdr pane was woken. The current daemon and CLI are notification-only, so they do not submit prompts through that path. If the live Codex check fails, the constant is still switched off so planning skips every weakly matched session and says why.
 
-After an upgrade to this build, an idle session is not woken by the daemon until it has run one hook, because the hook is what makes its row.
+After an upgrade to this build, the daemon observes a session only after one hook has made its row.
 
 A weak match also compares the session's stored working directory with what the transport reports, after both have been resolved the way the filesystem does. A missing directory is now resolved through its existing physical parent (on Windows that can restore a verbatim prefix and on-disk letter case). A cwd stamped by an older process may therefore miss a weak match until the next hook restamps the row. This is not a schema change.
 
-## When the daemon wakes an agent
+## What the daemon does with waiting mail
 
-The daemon ([DAEMON.md](DAEMON.md)) asks each transport in use what it can see every 30 seconds and records it per session. Every 2 seconds it looks for agents with mail that no channel has announced yet, and for each one:
+The daemon ([DAEMON.md](DAEMON.md)) still asks each transport in use what it can see every 30 seconds and records it per session. Every 2 seconds it also looks for agents with mail that no channel has announced yet. It does not submit a transport wake for that mail. Instead:
 
-1. picks the agent's `idle` session whose hooks ran last, even while a sibling session is working. If every session is working, the mail stays available in the inbox;
-2. asks `status` for that pane, and goes on only if the answer is `idle` and identifies the session (by its session id, or by the weak match);
-3. reserves the session and claims the mail in one step that reads the session's row again, so an announcement claimed meanwhile prevents a duplicate, and two passes that overlap (two daemons on one home, or `another wake --all` beside the daemon) cannot both type into one pane;
-4. calls `wake`, and records the outcome.
+1. if the session is outside every pane and has a `resume` row, the daemon can show one desktop notification;
+2. if the session is in Herdr or another transport, the mail stays unread and unannounced until the session's next natural hook turn or inbox read;
+3. overlapping passes still share the same session rows and announcement records, so a hook or inbox read that claims delivery first prevents duplicates.
 
-| Outcome | The mail | The session |
-|---|---|---|
-| `started` | announced | ready for the next wake after 60 seconds |
-| `unconfirmed` | announced | no change |
-| `not_started`, `unknown` | released | **stopped**: not typed into again |
-| `refused_blocked`, `gone` | released | no change |
-| `undelivered` | released | tried again after 60 seconds; after three in a row, once per 10 minutes |
-
-**A line that was or may have been typed is never typed again by itself.** Typing blind into a menu can choose an option, and the input box may hold the earlier line. The stop on a session ends only when the transport sees it `working` or `blocked`, when a hook of that session runs, when you wake it by hand and it starts, or when you run `another wake clear`. The mail stays available in the inbox whether the wake keeps or releases the announcement claim. Releasing it makes unread mail eligible for another announcement or wake, subject to the session's stop and retry rules.
-
-The daemon wakes only sessions it can identify. A target set by hand, a bare Herdr agent name, and a session in a command transport are never woken automatically. A `blocked` agent is never prompted, and neither is one in any state other than `idle`.
-
-A pane id that Herdr lists becomes a session's target, so it is held to the rule for every target. If one listed pane id breaks that rule (empty, longer than 200 characters, starting with `-`, or holding a control character), the whole listing counts as no answer: every Herdr session reads `no_answer` and none is woken until a later check lists only usable ids. Dropping just the bad entry would make that session look gone.
+A pane id that Herdr lists becomes a session's target, so it is held to the rule for every target. If one listed pane id breaks that rule (empty, longer than 200 characters, starting with `-`, or holding a control character), the whole listing counts as no answer: every Herdr session reads `no_answer` until a later check lists only usable ids. Dropping just the bad entry would make that session look gone.
 
 ## What you see
 
@@ -265,12 +238,12 @@ another wake --all
 another wake --agent codex@shop --dry-run
 ```
 
-- **`--agent`** is a direct action by you. The target is, in order: `--target`; a target you set with `another wake set`; the agent's session whose hooks ran last; a pane that a hook of an earlier build captured from tmux or cmux; and with `--via herdr`, the agent's bare name. When the target comes from a Herdr session, Another first asks `status` and types nothing unless the pane still shows that session. A command transport cannot say which session is in a pane, so a session there is typed into as recorded, unless something Another knows says the pane may not hold that agent now; then the wake is refused until you name the pane yourself with `--target` or `another wake set` (see [What a command transport cannot do](#what-a-command-transport-cannot-do)). It does not require `idle` (Herdr itself refuses a blocked agent; a command transport refuses one where its `status` can say `blocked`), and it ignores a stop and the 60 second gap. The outcome is recorded.
+- **`--agent`** is notification-only. It still resolves the same target, in the same order: `--target`; a target you set with `another wake set`; the agent's session whose hooks ran last; a pane that a hook of an earlier build captured from tmux or cmux; and with `--via herdr`, the agent's bare name. It still validates the chosen transport and target, and dry-run still prints the transport commands, but the command never submits a prompt. Unread messages and requests wait for the next natural hook turn or inbox read.
 - `--via` takes `herdr` or the name of a configured command transport. Any other name is refused with what to set; `--via rex` answers "the rex transport is not in this build".
-- **`--all`** is one wake pass of the daemon, run from the command line, which makes it suitable for a cron job or a Herdr action when no daemon runs: the same choice of session, the same check, the same claim on the mail, the same stop and gap. It wakes for mail that no channel has announced yet, and skips mail another channel has already announced. It no longer wakes targets set by hand or bare Herdr names, and it never wakes a session in a command transport. It prints why it skipped each agent.
-- The default line is a one-line inbox summary: unread count, urgent count, open requests and up to three subjects. Message bodies are never included. With nothing unread and no open requests, `--agent` skips the agent unless you pass `--force`. That is all `--force` does: it does not override a refused wake. `--message` replaces the text, and `--agent` with `--message` wakes whether or not anything is unread.
-- `--dry-run` prints the transport's commands and runs nothing. A wake to a command transport that would be refused because the pane may not hold the agent is reported as refused, with no command printed and a non-zero exit, as the wake itself would end. A refusal that needs an answer from the transport (Herdr's check of who is in the pane, a `status` that says `blocked` or `gone`) is not foreseen by a dry run.
-- The command exits non-zero when a wake failed (see the table of outcomes) or could not be attempted. For each wake it prints what happened in the words of that table, and what the transport answered.
+- **`--all`** is also notification-only. It applies the daemon's row selection and skip reasons to show what mail is waiting and which session it belongs to, but it never submits a prompt, claims delivery, or records a wake. It prints why it skipped each agent.
+- The default line is a one-line inbox summary: unread count, urgent count, open requests and up to three subjects. Message bodies are never included. With nothing unread and no open requests, `--agent` skips the agent unless you pass `--force`. That is all `--force` does: it does not override a refused wake. `--message` replaces the planned text, and `--agent` with `--message` still stays notification-only.
+- `--dry-run` prints the transport's commands and runs nothing. A wake to a command transport that would be refused because the pane may not hold the agent is reported as refused, with no command printed and a non-zero exit, as the live command would end. A refusal that needs an answer from the transport (Herdr's check of who is in the pane, a `status` that says `blocked` or `gone`) is still not foreseen by a dry run.
+- The command exits non-zero only when target resolution or validation failed. For each wake it prints whether the agent was skipped, refused, or left notification-only, and what Another learned while planning it.
 
 **Nothing a sender chose is typed as a key press.** Before a line reaches any transport, control characters in it (line breaks, tabs, escape) become spaces, each subject is cut to 80 characters and the line to 1,000. Default wake subjects also use the hook quoting and invisible-character cleaning rules, preceded by the sentence identifying text written by other agents. `send` refuses a subject with control characters, and subjects arriving from another node are stored without them (D75). `--message` text is cleaned the same way.
 

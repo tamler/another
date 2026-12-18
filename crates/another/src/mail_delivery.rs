@@ -92,13 +92,10 @@ pub fn agy_inject(text: &str) -> String {
     json!({"injectSteps":[{"systemMessage":{"systemMessage":text}}]}).to_string()
 }
 
-/// agy `Stop` reply. Only formats: the caller checks `continuationActive` before it calls
-/// [`take`], so mail is never claimed and then dropped.
-pub fn agy_stop(text: Option<&str>) -> String {
-    match text {
-        Some(text) => json!({"decision":"continue","reason":text}).to_string(),
-        None => json!({"decision":"stop"}).to_string(),
-    }
+/// agy `Stop` reply. Delivery is notification-only: mail waits for the next natural
+/// contact instead of continuing the turn.
+pub fn agy_stop(_text: Option<&str>) -> String {
+    json!({"decision":"stop"}).to_string()
 }
 
 #[cfg(test)]
@@ -154,7 +151,7 @@ mod tests {
     fn envelopes() {
         assert_eq!(stop_block("t"), r#"{"decision":"block","reason":"t"}"#);
         assert!(agy_inject("t").contains(r#""systemMessage":{"systemMessage":"t"}"#));
-        assert!(agy_stop(Some("t")).contains("continue"));
+        assert!(agy_stop(Some("t")).contains("stop"));
         assert!(agy_stop(None).contains("stop"));
     }
 }

@@ -1119,7 +1119,7 @@ fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 }
 
 #[test]
-fn daemon_wakes_idle_herdr_agents_and_leaves_working_ones_to_hooks() {
+fn daemon_leaves_herdr_sessions_to_hooks_even_when_idle() {
     let env = Env::new();
     env.start("claude", &env.main, &[("HERDR_PANE_ID", "w7:p2")]);
     env.start("codex", &env.main, &[]);
@@ -1141,56 +1141,50 @@ fn daemon_wakes_idle_herdr_agents_and_leaves_working_ones_to_hooks() {
         env.herdr_calls()
     );
 
-    // Idle, as the next sweep (every 30 seconds) finds it: one prompt with the inbox
-    // summary (subjects, never bodies).
+    // Idle, as the next sweep (every 30 seconds) finds it: the daemon still leaves the
+    // message for the session's next natural hook turn.
     env.set_pane("w7:p2", Some("idle claude"));
+    std::thread::sleep(Duration::from_secs(35));
     assert!(
-        wait_for(Duration::from_secs(50), || env
-            .herdr_calls()
+        !env.herdr_calls()
             .iter()
-            .any(|c| c.starts_with("agent prompt w7:p2 "))),
-        "no wake: {:?}\n{}",
+            .any(|c| c.starts_with("agent prompt w7:p2 ")),
+        "unexpected prompt: {:?}\n{}",
         env.herdr_calls(),
         daemon.text()
     );
-    let prompt = env
-        .herdr_calls()
-        .into_iter()
-        .find(|c| c.starts_with("agent prompt"))
-        .unwrap();
-    assert!(prompt.contains("Rebase please"), "{prompt}");
-    assert!(!prompt.contains("secret body"));
 
-    // The wake counts as the announcement: the next tool hook stays quiet.
+    // The next tool hook announces the waiting mail.
     let after = tool(&env.main, "Bash", json!({}));
+    let post = env.hook("post-tool", "claude", &after);
+    assert!(post.contains("Rebase please"), "{post}");
+    assert!(!post.contains("secret body"));
     assert_eq!(env.hook("post-tool", "claude", &after), "");
 
-    // More mail right away does not cause a second prompt (debounced).
+    // More mail right away still does not cause a prompt.
     env.send("codex@shop", "claude@shop", "One more", false);
     std::thread::sleep(Duration::from_secs(4));
-    let prompts = env
+    assert!(
+        !env.herdr_calls()
+            .iter()
+            .any(|c| c.starts_with("agent prompt")),
+        "{:?}",
+        env.herdr_calls()
+    );
+
+    // Herdr is only ever called with a subcommand, and the daemon never prompts.
+    assert!(env
         .herdr_calls()
         .iter()
-        .filter(|c| c.starts_with("agent prompt"))
-        .count();
-    assert_eq!(prompts, 1);
-
-    // Herdr is only ever called with a subcommand.
-    assert!(env.herdr_calls().iter().all(|c| c == "agent list"
-        || c.starts_with("agent get ")
-        || c.starts_with("agent prompt ")));
-    daemon.wait_log("action=started", Duration::from_secs(5));
+        .all(|c| c == "agent list" || c.starts_with("agent get ")));
     let status = daemon.stop();
     assert!(status.success(), "clean exit on SIGTERM: {status:?}");
 
-    // The wake is countable: agent, pane and outcome.
+    // Hook delivery is still countable, and no wake was sent.
     let stats = env.json(&["stats", "--since", "1h"]);
-    assert_eq!(stats["wakes_sent"], 1, "{stats}");
+    assert_eq!(stats["wakes_sent"], 0, "{stats}");
     assert_eq!(stats["wakes_failed"], 0);
     assert_eq!(stats["messages_pushed"], 1);
-    assert_eq!(stats["wakes"][0]["agent"], "claude@shop");
-    assert_eq!(stats["wakes"][0]["target"], "w7:p2");
-    assert_eq!(stats["wakes"][0]["outcome"], "started");
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,9 +1302,10 @@ fn concurrent_hooks_announce_a_message_once() {
     assert_eq!(stats["messages_pushed"], 5);
 }
 
-/// F2: a hook that announces while the daemon is probing Herdr wins; no second prompt.
+/// F2: transport-backed sessions stay on the hook path only, even if a per-pane probe
+/// would stall.
 #[test]
-fn daemon_does_not_wake_for_mail_a_hook_announced_during_the_probe() {
+fn daemon_leaves_transport_mail_to_hooks_without_probing() {
     let env = Env::new();
     env.start("claude", &env.main, &[("HERDR_PANE_ID", "w7:p2")]);
     env.start("codex", &env.main, &[]);
@@ -1318,32 +1313,39 @@ fn daemon_does_not_wake_for_mail_a_hook_announced_during_the_probe() {
     std::fs::write(env.herdr_dir.join("slow"), "").unwrap();
     let daemon = Daemon::start(&env);
     env.send("codex@shop", "claude@shop", "Race me", false);
-    // The daemon has picked the message and is waiting on Herdr.
     assert!(wait_for(Duration::from_secs(15), || env
         .herdr_calls()
         .iter()
-        .any(|c| c == "agent get w7:p2")));
-    let notice = env.hook("post-tool", "claude", &tool(&env.main, "Bash", json!({})));
-    assert!(context(&notice).contains("Race me"));
-    std::fs::remove_file(env.herdr_dir.join("slow")).unwrap();
+        .any(|c| c == "agent list")));
     std::thread::sleep(Duration::from_secs(4));
+    assert!(
+        !env.herdr_calls().iter().any(|c| c == "agent get w7:p2"),
+        "unexpected per-pane probe: {:?}\n{}",
+        env.herdr_calls(),
+        daemon.text()
+    );
     assert!(
         !env.herdr_calls()
             .iter()
             .any(|c| c.starts_with("agent prompt")),
-        "{:?}",
-        env.herdr_calls()
+        "unexpected prompt: {:?}\n{}",
+        env.herdr_calls(),
+        daemon.text()
     );
+    let notice = env.hook("post-tool", "claude", &tool(&env.main, "Bash", json!({})));
+    assert!(context(&notice).contains("Race me"));
+    std::fs::remove_file(env.herdr_dir.join("slow")).unwrap();
     assert!(daemon.stop().success());
     let stats = env.json(&["stats", "--since", "1h"]);
     assert_eq!(stats["wakes_sent"], 0);
+    assert_eq!(stats["wakes_failed"], 0);
     assert_eq!(stats["notices_mid_task"], 1);
 }
 
-/// A daemon wake whose prompt fails gives the mail back to the hooks: the next tool hook
-/// still announces it, nothing claims it was delivered, and the failure is counted.
+/// F2: the mail path never attempts a transport prompt now, even when that prompt would
+/// fail. The next hook turn still delivers the notice.
 #[test]
-fn a_failed_daemon_wake_leaves_the_mail_to_the_hooks() {
+fn mail_delivery_never_attempts_a_transport_prompt_that_could_fail() {
     let env = Env::new();
     env.start("claude", &env.main, &[("HERDR_PANE_ID", "w7:p2")]);
     env.start("codex", &env.main, &[]);
@@ -1351,28 +1353,30 @@ fn a_failed_daemon_wake_leaves_the_mail_to_the_hooks() {
     std::fs::write(env.herdr_dir.join("fail-prompt"), "").unwrap();
     let daemon = Daemon::start(&env);
     env.send("codex@shop", "claude@shop", "Still there?", false);
+    assert!(wait_for(Duration::from_secs(15), || env
+        .herdr_calls()
+        .iter()
+        .any(|c| c == "agent list")));
+    std::thread::sleep(Duration::from_secs(4));
     assert!(
-        wait_for(Duration::from_secs(20), || env
-            .herdr_calls()
+        !env.herdr_calls()
             .iter()
-            .any(|c| c.starts_with("agent prompt w7:p2 "))),
-        "the daemon never tried: {:?}\n{}",
+            .any(|c| c.starts_with("agent prompt w7:p2 ")),
+        "unexpected prompt: {:?}\n{}",
         env.herdr_calls(),
         daemon.text()
     );
-    // An error code Another does not know: the line may have been typed, so `unknown`.
-    daemon.wait_log("action=unknown", Duration::from_secs(10));
 
     let notice = env.hook("post-tool", "claude", &tool(&env.main, "Bash", json!({})));
     assert!(
         context(&notice).contains("Still there?"),
-        "the hook announces what the failed wake did not deliver: {notice:?}"
+        "the hook announces mail the daemon left for the next natural turn: {notice:?}"
     );
     assert!(daemon.stop().success());
 
     let stats = env.json(&["stats", "--since", "1h"]);
     assert_eq!(stats["wakes_sent"], 0, "{stats}");
-    assert_eq!(stats["wakes_failed"], 1, "{stats}");
+    assert_eq!(stats["wakes_failed"], 0, "{stats}");
     assert_eq!(stats["notices_mid_task"], 1, "{stats}");
 }
 

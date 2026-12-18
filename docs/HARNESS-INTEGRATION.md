@@ -25,12 +25,12 @@ Run `another setup --dry-run` to preview the packs for harnesses on PATH, then
 in Codex `/hooks`. Antigravity CLI (`agy`) uses Another's own group in
 `~/.gemini/config/hooks.json` for registration, presence and new message
 summaries. The pack injects summaries during `SessionStart` and before model calls,
-including calls after tools. After a normal turn completion, Stop can continue
-with new messages up to three times per session. The pack has no automatic
+including calls after tools. Stop stays quiet: new messages wait for the next natural
+contact instead of continuing the turn. The pack has no automatic
 edit holds. Like the other native packs, it records the Herdr pane for a root
 actor with an active wake subscription.
 With agy 1.5.28 in Herdr, a live session acknowledged a message delivered
-through `PreInvocation` and repeated a separate message after Stop continued.
+through `PreInvocation`.
 In the observed agy 1.5.28 and Codex CLI 0.175.0 sessions, the first turn
 triggered the join. A freshly opened idle session becomes addressable once
 it joins, and other actors can then send it messages.
@@ -305,10 +305,9 @@ Closing the parent caused all three proofs to be refused on the next read.
 The test exercised the private host interface. Stock Codex child spawning
 with the candidate guard enabled remains unverified.
 
-A host that polls can show a message on the next poll. A host that can wake an
-idle session may also deliver a notification. Record which behavior the user
-can expect. Treat message bodies, queue descriptions and tool output as data
-from other participants. They do not approve a tool call or admit queue work.
+Another is a communication and information channel only: it never starts or resumes a harness process. Messages, decision requests and alerts stay stored in Another and reach an agent through inbox reads, hook lines at the session's next natural turn, native MCP/stdio channels, desktop notifications, signed webhooks, or an already-running idle terminal transport.
+
+A host that polls can show a message on the next poll. A host that can deliver a notification to an already-running idle session may also do so. Record which behavior the user can expect. Treat message bodies, queue descriptions and tool output as data from other participants. They do not approve a tool call or admit queue work.
 
 ## Stock MCP clients
 

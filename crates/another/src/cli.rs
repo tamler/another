@@ -146,7 +146,7 @@ pub enum Command {
         /// server without --auth.
         #[arg(long)]
         no_alerts: bool,
-        /// Seconds between checks for messages that can wake idle Herdr agents.
+        /// Seconds between checks for messages that can trigger notification-only delivery.
         #[arg(long, default_value_t = 2)]
         wake_secs: u64,
         /// Append log records to this file instead of stderr (the Windows daemon uses this;
@@ -413,8 +413,8 @@ pub enum Command {
         #[arg(long, default_value_t = 30)]
         every: u64,
     },
-    /// Wake agents with messages waiting, through Herdr or a transport configured in
-    /// transports.json (tmux, cmux, ...).
+    /// Plan notification-only wake delivery for agents with messages waiting, through
+    /// Herdr or a transport configured in transports.json (tmux, cmux, ...).
     #[command(args_conflicts_with_subcommands = true)]
     Wake {
         #[command(subcommand)]
@@ -667,14 +667,13 @@ pub enum WakeCmd {
     },
     /// List stored wake targets.
     List,
-    /// Allow (or with --off, forbid) waking this agent's idle sessions by headless resume.
-    /// Off unless you switch it on: a resumed turn runs with the harness's own permissions.
-    /// The owner's alone: needs a terminal and a typed yes.
+    /// Headless resume is disabled (Another never starts or resumes a harness process).
+    /// Existing entries in resume-wake.json are inert; pass --off to remove one.
     Resume {
-        /// The agent name (never taken from $ANOTHER_AGENT: an agent cannot allow itself).
+        /// The agent name (never taken from $ANOTHER_AGENT).
         #[arg(long, short = 'a')]
         agent: String,
-        /// Switch it off again.
+        /// Remove an inert entry for this agent from resume-wake.json.
         #[arg(long)]
         off: bool,
     },
@@ -2922,19 +2921,25 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if agent.is_empty() || agent.chars().any(char::is_control) {
                 anyhow::bail!("the agent name is empty or has control characters");
             }
+            if !off {
+                anyhow::bail!(
+                    "{}; existing entries in {} are inert (remove them with --off or delete {})",
+                    crate::transport::resume::DISABLED_REASON,
+                    crate::wake::RESUME_OPT_IN,
+                    crate::wake::RESUME_OPT_IN
+                );
+            }
             crate::queue_cli::owner_terminal()?;
             crate::queue_cli::owner_confirm(&format!(
-                "{} headless resume of {agent}'s idle sessions (a model turn with the harness's own permissions)",
-                if off { "Forbid" } else { "Allow" }
+                "Remove inert headless resume entry for {agent} from {}",
+                crate::wake::RESUME_OPT_IN
             ))?;
-            crate::wake::set_resume_enabled(&store, &agent, !off)?;
-            let report = serde_json::json!({ "agent": agent, "resume": !off });
+            crate::wake::set_resume_enabled(&store, &agent, false)?;
+            let report = serde_json::json!({ "agent": agent, "resume": false, "inert": true });
             emit(json, &report, |_| {
-                if off {
-                    format!("headless resume off for {agent}")
-                } else {
-                    format!("headless resume on for {agent}")
-                }
+                format!(
+                    "removed inert headless resume entry for {agent}; wakes are notification-only"
+                )
             })
         }
         Command::Wake {
@@ -2999,12 +3004,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 config: None,
             };
             let plans = if run.all {
-                crate::wake::wake_all(&store, &opts)?
+                crate::wake::cli_wake_all(&store, &opts)?
             } else {
                 let agent = run.agent.ok_or_else(|| {
                     anyhow::anyhow!("give --agent (or set ANOTHER_AGENT) or --all")
                 })?;
-                vec![crate::wake::wake(&store, &agent, &opts)?]
+                vec![crate::wake::cli_wake(&store, &agent, &opts)?]
             };
             let code = emit(json, &plans, |p| output::wake_plans(p));
             // `--all` reports a failed wake per agent and carries on; the exit status

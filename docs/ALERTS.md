@@ -1,6 +1,6 @@
 # External subagent alerting (public beta)
 
-Agents and outside bots can subscribe to Another's events. Outside subscribers receive signed HTTP webhooks. Local agents can receive inbox messages, hook lines, transport wakes and alerts through joined stdio MCP.
+Agents and outside bots can subscribe to Another's events. Outside subscribers receive signed HTTP webhooks. Local agents can receive inbox messages, hook lines, notification-only wakes and alerts through joined stdio MCP. Another never starts or resumes a harness process to deliver an alert.
 
 Alerting is on main for the upcoming v0.1.0 **public beta**. The event names, webhook body and signature are intended to stay stable. See the [beta limits](#beta-limits), [decision log](DECISIONS.md) and [release scope](V0.1.0-SCOPE.md).
 
@@ -249,7 +249,7 @@ Put `{"kind":"inbox"}`, `{"kind":"hook"}`, `{"kind":"wake"}` or `{"kind":"mcp"}`
 |---|---|
 | `inbox` | An unread inbox message with the alert JSON. It appears as a note to the agent from itself, with an `Another alert` subject |
 | `hook` | A one-line summary at the next supported native session start or prompt |
-| `wake` | A one-line alert through an idle, identified Herdr session. The subscribed actor's native hook binds the target at session start or prompt. Herdr can identify it by session ID or by matching the program and directory of the latest hook at that target. Unavailable targets retry. With `serve --no-wake`, wake deliveries stay queued. An uncertain submission is recorded as a failure and stops retrying to avoid typing the alert twice. For an agent whose session runs outside any pane and has a `resume` row ([WAKE.md](WAKE.md#resume-wake-and-notification-fallback)), the alert gives one desktop notification instead (at most one per agent every 5 minutes) and counts as delivered by it. An alert never starts a headless resume |
+| `wake` | One desktop notification for a subscribed actor whose session is outside every pane and has a `resume` row ([WAKE.md](WAKE.md#resume-wake-and-notification-fallback)). At most one per agent every 5 minutes, and only when the notifier reports success. A session in Herdr or another pane is not prodded: that wake-channel delivery is treated as deferred instead of failing, and the alert is left to other channels or the session's next natural contact. With `serve --no-wake`, wake deliveries stay queued. Another never starts or resumes a harness process |
 | `mcp` | Alert JSON through `another_alerts` on the subscribed actor's local stdio connection |
 
 Join with `another serve --stdio --join NAME`, or use the join tool on a joinable local stdio connection. Call `another_subscribe` with `label`, `events`, optional `scopes` and optional `channels`. For example, `{"label":"queue","events":["queue.admitted"],"scopes":["queue:M12"]}` selects MCP delivery. Omitted scopes select the calling actor. Omitted channels select `mcp`. Loopback HTTP, remote MCP and unjoined connections have no subscription authority.
@@ -257,6 +257,40 @@ Join with `another serve --stdio --join NAME`, or use the join tool on a joinabl
 The CLI and hand-written `subscriptions.json` support per-event status filters. MCP subscription arguments remain unchanged. MCP-created subscriptions receive events under their existing event and scope rules.
 
 Hook and MCP alerts wait in the outbox for up to seven days and are consumed in batches of up to 20. The read is recorded before returning the batch, so a repeated read cannot show it again. If the caller disconnects while receiving the result, use the delivery log to check what happened. The local channels use the existing private home and actor authentication. Webhook requests continue to carry their HMAC signature.
+
+### Quiet routing examples
+
+Subscriptions match only on event names and scopes. They do not filter on `status`, so quiet routing comes from choosing event types carefully:
+
+- Decisions go to Fleshapron by subscribing it to decision-worthy types such as `queue.proposed` and `review.verdict`.
+- Failures go to Fleshapron by subscribing it to failure types such as `lane.blocked` and `lane.needs_input`.
+- A finished job goes to the bot that owns that lane by subscribing that bot to `lane.done` with an `agent:<lane-name>` scope. Emitted lane facts match their `lane` field on `agent:` scopes.
+- Progress stays quiet by omission. For example, if non-failing CI changes are only progress for your setup, do not subscribe anyone to `pr.ci_changed`.
+
+One `subscriptions.json` sketch:
+
+```json
+{
+  "subscriptions": [
+    {
+      "label": "fleshapron-decisions-and-failures",
+      "subscriber": "fleshapron",
+      "events": ["queue.proposed", "review.verdict", "lane.blocked", "lane.needs_input"],
+      "scopes": ["all"],
+      "channels": [{"kind": "webhook", "url": "https://bot.example.net/another", "secret_file": "/home/me/.config/another/fleshapron.secret"}]
+    },
+    {
+      "label": "lane-alpha-done",
+      "subscriber": "alpha-bot@project",
+      "events": ["lane.done"],
+      "scopes": ["agent:lane-alpha"],
+      "channels": [{"kind": "inbox"}]
+    }
+  ]
+}
+```
+
+That sends decisions and failures to Fleshapron, sends only `lane.done` for `lane-alpha` to `alpha-bot@project`, and sends no progress updates at all.
 
 ## Webhook delivery
 
