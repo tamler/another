@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::adapter_stdio::{load_joined_credential, no_actor};
-use crate::cli::{body_arg, terminal_safe, Cli, Command, HoldCmd, EXIT_CONFLICT};
+use crate::cli::{body_arg, terminal_safe, Cli, Command, DecisionCmd, HoldCmd, EXIT_CONFLICT};
 
 const MAX_MAIL: u32 = 10;
 
@@ -32,6 +32,9 @@ pub(crate) fn handles(command: &Command) -> bool {
                 end: false,
                 keep: false,
                 ..
+            }
+            | Command::Decision {
+                command: DecisionCmd::Ask { .. } | DecisionCmd::Answer { owner: false, .. },
             }
     )
 }
@@ -90,6 +93,29 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
     };
 
     let result = match &cli.command {
+        Command::Decision {
+            command:
+                DecisionCmd::Ask {
+                    to,
+                    question,
+                    default,
+                    timeout,
+                },
+        } => {
+            let request = store.ask_decision(&proof, to, question, default.as_deref(), *timeout)?;
+            serde_json::to_value(request)?
+        }
+        Command::Decision {
+            command:
+                DecisionCmd::Answer {
+                    request_id,
+                    answer,
+                    owner: false,
+                },
+        } => {
+            let request = store.answer_decision(Some(&proof), request_id, answer)?;
+            serde_json::to_value(request)?
+        }
         Command::Inbox {
             new,
             unread,
@@ -120,6 +146,7 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
                     let created = another_core::parse_ts(&message.created_at).unwrap_or(now);
                     MailLine {
                         id: message.message_id,
+                        request_id: message.request_id,
                         from: preview(&message.from, 120),
                         age_seconds: now.saturating_sub(created).max(0) / 1000,
                         subject: preview(&message.subject, 120),
@@ -131,9 +158,14 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
                 println!("{}", serde_json::json!({"messages": messages}));
             } else {
                 for item in messages {
+                    let request = item
+                        .request_id
+                        .as_deref()
+                        .map(|id| format!(" request {id}"))
+                        .unwrap_or_default();
                     println!(
-                        "{} {} {}s {} | {}",
-                        item.id, item.from, item.age_seconds, item.subject, item.preview
+                        "{} {} {}s {}{} | {}",
+                        item.id, item.from, item.age_seconds, item.subject, request, item.preview
                     );
                 }
             }
@@ -276,6 +308,13 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
         .is_some_and(|items| !items.is_empty());
     if cli.json || conflict {
         println!("{result}");
+    } else if matches!(&cli.command, Command::Decision { .. }) {
+        println!(
+            "{}",
+            result["request_id"]
+                .as_str()
+                .context("missing decision ID")?
+        );
     } else if let Some(id) = result["message_id"].as_str() {
         println!("{id}");
     } else if let Some(ids) = result["released"].as_array() {
@@ -312,6 +351,8 @@ fn call(store: &Store, operation: AgentOperation) -> Result<Value> {
 #[derive(Serialize)]
 struct MailLine {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
     from: String,
     age_seconds: i64,
     subject: String,

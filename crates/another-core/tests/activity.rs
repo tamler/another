@@ -105,6 +105,51 @@ fn feed_summarizes_without_bodies() {
 }
 
 #[test]
+fn decision_events_use_request_activity_and_stay_local() {
+    let (store, clock) = setup();
+    let worker = store.join_actor("worker").unwrap();
+    let bot = store.join_actor("bot").unwrap();
+    let request = store
+        .ask_decision(
+            &worker.proof,
+            &bot.actor.name,
+            "Which build?",
+            Some("hold"),
+            Some(1),
+        )
+        .unwrap();
+    store
+        .answer_decision(Some(&bot.proof), &request.request_id, "B")
+        .unwrap();
+    let feed = store
+        .activity(ActivityQuery {
+            kinds: vec![ActivityKind::Request],
+            ..Default::default()
+        })
+        .unwrap();
+    let requested = feed
+        .items
+        .iter()
+        .find(|i| i.kind == "decision.requested")
+        .unwrap();
+    assert_eq!(requested.category, ActivityKind::Request);
+    assert!(requested.summary.contains("asked"), "{}", requested.summary);
+    let answered = feed
+        .items
+        .iter()
+        .find(|i| i.kind == "decision.answered")
+        .unwrap();
+    assert_eq!(answered.category, ActivityKind::Request);
+    assert!(
+        answered.summary.contains("answered a decision"),
+        "{}",
+        answered.summary
+    );
+
+    clock.fetch_add(1000, Ordering::SeqCst);
+}
+
+#[test]
 fn feed_filters_pages_and_limits() {
     let (store, clock) = setup();
     for i in 0..5 {

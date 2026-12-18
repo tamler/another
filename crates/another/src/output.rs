@@ -253,14 +253,23 @@ pub fn thread(t: &Thread) -> String {
 pub fn requests(rs: &[Request]) -> String {
     rs.iter()
         .map(|r| {
-            let owner = r.owner.as_deref().unwrap_or("-");
+            let owner = r
+                .owner
+                .as_deref()
+                .or(r.decision_to.as_deref())
+                .unwrap_or("-");
             let due = r
                 .due_at
                 .as_deref()
                 .map(|d| format!(" due {d}"))
                 .unwrap_or_default();
+            let note = r
+                .note
+                .as_deref()
+                .map(|n| format!("  note: {}\n", another_core::display_line(n, usize::MAX)))
+                .unwrap_or_default();
             format!(
-                "{:<9} {:<16} {}  (from {}{due})  [{}]\n",
+                "{:<9} {:<16} {}  (from {}{due})  [{}]\n{note}",
                 r.status.as_str(),
                 owner,
                 r.title,

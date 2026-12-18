@@ -251,6 +251,10 @@ impl Fx {
 
     /// A subscription the owner wrote into the config file by hand.
     fn configure(&self, url: &str, events: &[&str]) {
+        self.configure_scoped(url, events, &["all".into()]);
+    }
+
+    fn configure_scoped(&self, url: &str, events: &[&str], scopes: &[String]) {
         let dir = self.home.join(ALERTS_DIR);
         std::fs::create_dir_all(&dir).unwrap();
         let file = json!({"subscriptions": [{
@@ -258,7 +262,7 @@ impl Fx {
             "label": "fleshapron",
             "subscriber": "fleshapron",
             "events": events,
-            "scopes": ["all"],
+            "scopes": scopes,
             "channels": [{"kind": "webhook", "url": url, "secret_file": self.secret}],
         }]});
         std::fs::write(
@@ -308,7 +312,7 @@ fn status_filters_survive_reload_and_retry_only_matching_facts() {
         "--label",
         "quiet",
         "--event",
-        "lane.done,queue.done,agent.stale,agent.hung,agent.blocked",
+        "lane.done,lane.failed,queue.done,agent.stale,agent.hung,agent.blocked,decision.requested",
         "--webhook",
         &url,
         "--secret-file",
@@ -320,7 +324,9 @@ fn status_filters_survive_reload_and_retry_only_matching_facts() {
         "queue.done=",
         "queue.done=raised",
         "agent.stale=typo",
+        "decision.requested=answered",
         "lane.done=Bad",
+        "lane.failed=Bad",
         "review.verdict=approve",
         "agent.done=ended",
     ] {
@@ -339,6 +345,10 @@ fn status_filters_survive_reload_and_retry_only_matching_facts() {
                 "agent.stale=raised",
                 "--status",
                 "agent.hung=raised",
+                "--status",
+                "lane.failed=failed",
+                "--status",
+                "decision.requested=requested",
             ],
         ]
         .concat(),
@@ -351,6 +361,11 @@ fn status_filters_survive_reload_and_retry_only_matching_facts() {
     );
     assert_eq!(filters["queue.done"], serde_json::json!(["completed"]));
     assert_eq!(filters["agent.stale"], serde_json::json!(["raised"]));
+    assert_eq!(filters["lane.failed"], serde_json::json!(["failed"]));
+    assert_eq!(
+        filters["decision.requested"],
+        serde_json::json!(["requested"])
+    );
     for shown in [
         fx.ok(&["subscribe", "show", "quiet"]),
         fx.ok(&["subscribe", "list"]),
@@ -361,6 +376,11 @@ fn status_filters_survive_reload_and_retry_only_matching_facts() {
         );
         assert!(shown.contains("queue.done statuses completed"), "{shown}");
         assert!(shown.contains("agent.stale statuses raised"), "{shown}");
+        assert!(shown.contains("lane.failed statuses failed"), "{shown}");
+        assert!(
+            shown.contains("decision.requested statuses requested"),
+            "{shown}"
+        );
     }
     let flush =
         || -> Value { serde_json::from_str(&fx.ok(&["subscribe", "flush", "--json"])).unwrap() };
@@ -397,7 +417,12 @@ fn status_filters_survive_reload_and_retry_only_matching_facts() {
         ("agent.hung", Some("raised"), true),
         ("agent.hung", Some("cleared"), false),
         ("agent.blocked", Some("blocked"), true),
+        ("decision.requested", Some("requested"), true),
+        ("decision.requested", Some("answered"), false),
+        ("decision.requested", None, false),
         ("lane.done", Some("success"), true),
+        ("lane.failed", Some("failed"), true),
+        ("lane.failed", Some("blocked"), false),
     ] {
         let alert = another_core::alerts::AlertEvent {
             event: event.into(),
@@ -476,6 +501,56 @@ fn a_loopback_subscriber_receives_a_signed_alert_it_can_verify() {
     // A second flush delivers nothing again.
     let out = fx.ok(&["--json", "subscribe", "flush"]);
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["delivered"], 0);
+    assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+#[test]
+fn a_loopback_subscriber_receives_a_signed_decision_request_for_its_agent_scope() {
+    let fx = Fx::new();
+    let store = another_core::Store::open(&fx.home).unwrap();
+    let worker = store.join_actor("decision-worker").unwrap();
+    let bot = store.join_actor("decision-bot").unwrap();
+    let (url, received) = listener(200);
+    fx.configure_scoped(
+        &url,
+        &["decision.requested"],
+        &[format!("agent:{}", bot.actor.name)],
+    );
+    fx.ok(&["subscribe", "flush"]); // establish the cursor before the request
+    store
+        .ask_decision(&worker.proof, "owner", "Another question?", None, None)
+        .unwrap();
+
+    let request = store
+        .ask_decision(
+            &worker.proof,
+            &bot.actor.name,
+            "Proceed with this change?",
+            Some("pause"),
+            Some(60),
+        )
+        .unwrap();
+    let output = fx.ok(&["--json", "subscribe", "flush"]);
+    let report: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["delivered"], 1, "{report}");
+
+    let got = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(got.request_line, "POST /hook HTTP/1.1");
+    let expected = format!("sha256={}", hmac_sha256_hex(SECRET.as_bytes(), &got.body));
+    assert!(got.header("x-hub-signature-256") == Some(expected.as_str()));
+    let body: Value = serde_json::from_slice(&got.body).unwrap();
+    assert_eq!(body["event"], "decision.requested");
+    assert!(!String::from_utf8_lossy(&got.body).contains("pause"));
+    assert_eq!(body["agent"], bot.actor.name);
+    assert_eq!(body["item"], request.request_id);
+    assert_eq!(body["status"], "requested");
+    assert!(!String::from_utf8_lossy(&got.body).contains("Proceed with this change?"));
+
+    let output = fx.ok(&["--json", "subscribe", "flush"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap()["delivered"],
+        0
+    );
     assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
 }
 

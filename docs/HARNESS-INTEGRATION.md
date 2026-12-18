@@ -18,6 +18,18 @@ implemented here. [MCP architecture](https://modelcontextprotocol.io/docs/learn/
 [ACP overview](https://agentclientprotocol.com/get-started/introduction),
 [A2A overview](https://a2a-protocol.org/latest/topics/what-is-a2a/).
 
+## Asking for a decision
+
+Use the authenticated CLI from a joined or native session. The worker runs
+`another decision ask --to owner --question "Which build?" --timeout 600`.
+For a bot, replace `owner` with its exact local address. Subscribe the
+recipient to [decision.requested](ALERTS.md#decision-alerts). The bot can
+use the alert's `item` as the request ID for
+`another decision answer ID --answer "Build B"` under its own credential.
+The worker reads the reply with `another inbox`. A timeout is a separate
+event and never authorizes work. Another does not resume or drive the
+worker. See [decision requests](REQUESTS.md#decision-requests).
+
 ## Install stock hook packs
 
 Run `another setup --dry-run` to preview the packs for harnesses on PATH, then
@@ -839,7 +851,7 @@ another subscribe add --owner --label coordinator --subscriber coordinator \
 another subscribe test coordinator
 ```
 
-Repeated `--status EVENT=VALUE` options restrict one event to the listed values. This example skips rejected queue items and detector recoveries. Existing subscriptions without filters continue to receive all matching statuses. Decision requests and verified job outcomes are planned for follow-up work.
+Repeated `--status EVENT=VALUE` options restrict one event to the listed values. This example skips rejected queue items and detector recoveries. Existing subscriptions without filters continue to receive all matching statuses. Use separate decision and job-outcome subscriptions when different bots own those alerts.
 
 For an existing subscription, add a [`statuses` object](ALERTS.md#subscriptions) keyed by event type. Check `another subscribe show coordinator` and `another subscribe log` after a real event. The test alert bypasses filters. Remove `statuses` to restore the previous behavior.
 

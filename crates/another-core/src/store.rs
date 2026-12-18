@@ -1769,6 +1769,10 @@ UPDATE resources
    AND NOT EXISTS (SELECT 1 FROM resource_leases l
                    WHERE l.resource_id = resources.resource_id AND l.released_at IS NULL);
 "#,
+    r#"
+ALTER TABLE requests ADD COLUMN decision_to TEXT;
+ALTER TABLE requests ADD COLUMN decision_default TEXT;
+"#,
 ];
 
 /// Switch to WAL. While several connections convert a new database at once, SQLite answers
@@ -2172,6 +2176,7 @@ const CATALOGS: &[&str] = &[
     "9f839203f0aabbb8ee9623ebfe95624d0de61efc587fc0cd51ad171548e82292",
     // v20 adds resources.pid_unverified and stamps lapsed_at on resources v15 left without one.
     "faf9eead05a35a0046822a873f1dd1768882f1b96a887a5f584647a4d532a5ea",
+    "771c952ec35236678c8b8ff00799664752a91dacd6c76e60ce1b8b7093638bb0",
 ];
 
 /// The digest this build holds for schema `version`.
@@ -2635,6 +2640,8 @@ mod upgrade_tests {
              DROP TABLE contract_participants;
              DROP TABLE fed_request_nonces;
              ALTER TABLE project_repos DROP COLUMN checkout;
+             ALTER TABLE requests DROP COLUMN decision_default;
+             ALTER TABLE requests DROP COLUMN decision_to;
              ALTER TABLE resources DROP COLUMN pid_unverified;
              DROP TABLE transport_sessions;
              DROP TABLE queue_history;

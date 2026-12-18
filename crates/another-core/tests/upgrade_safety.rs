@@ -666,6 +666,8 @@ fn schema_v16_upgrade_preserves_data_and_leaves_codex_inbox_disabled() {
         "DROP TABLE native_ready_policy;
          DROP TABLE native_codex_inbox_latest;
          DROP TABLE native_codex_inbox_policy;
+         ALTER TABLE requests DROP COLUMN decision_default;
+         ALTER TABLE requests DROP COLUMN decision_to;
          ALTER TABLE resources DROP COLUMN pid_unverified;",
     )
     .unwrap();
@@ -1267,6 +1269,8 @@ fn upgrade_drops_cross_checkout_blocks() {
         DROP TABLE session_scopes;
         DROP TABLE contract_participants;
         DROP TABLE fed_request_nonces;
+        ALTER TABLE requests DROP COLUMN decision_default;
+        ALTER TABLE requests DROP COLUMN decision_to;
         ALTER TABLE resources DROP COLUMN pid_unverified;
         ALTER TABLE project_repos DROP COLUMN checkout",
     )
@@ -1466,11 +1470,10 @@ fn upgrade_drops_cross_checkout_blocks() {
 /// security item that the v18 CHECK would have refused.
 #[test]
 fn a_v18_home_upgrades_and_a_delegate_can_admit_a_security_item() {
-    // v20 adds resources.pid_unverified and backfills data; the fixture below drops that
-    // column, so a v18 fixture built from a current home is still exact.
+    // Remove both decision columns and resources.pid_unverified below to restore v18.
     assert_eq!(
         current(),
-        20,
+        21,
         "this test is the v18 upgrade through v19; recheck the schema number at merge"
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1592,6 +1595,8 @@ DROP TABLE queue_items;
 ALTER TABLE queue_items_v18 RENAME TO queue_items;
 CREATE INDEX queue_ready   ON queue_items(state, priority, admitted_at, seq);
 CREATE INDEX queue_claimed ON queue_items(claimer_id) WHERE state = 'claimed';
+ALTER TABLE requests DROP COLUMN decision_default;
+ALTER TABLE requests DROP COLUMN decision_to;
 ALTER TABLE resources DROP COLUMN pid_unverified;
 "#,
     )
@@ -1835,7 +1840,8 @@ fn a_lease_live_at_cutover_starts_its_grace_at_the_upgrade() {
 /// the stamp is the upgrade's time and not that release (#336 review P1-1).
 #[test]
 fn an_already_upgraded_home_gets_a_conservative_lapsed_at() {
-    for from in 15..current() {
+    // Only homes that have not yet run migration 20 receive its one-time backfill.
+    for from in 15..20 {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         home_at(&home, from);
@@ -1848,6 +1854,20 @@ fn an_already_upgraded_home_gets_a_conservative_lapsed_at() {
         assert_eq!(version(&home.join(DB_FILE)), current(), "from v{from}");
         assert_lapsed_from_upgrade_and_not_stoppable(&store, before_open, &format!("v{from}"));
     }
+}
+
+#[test]
+fn adding_decisions_does_not_repeat_the_resource_backfill() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    home_at(&home, 20);
+    let db = home.join(DB_FILE);
+    let renewed = wall_ms() - 20 * 60_000;
+    seed_resource(&db, renewed, 24 * 3_600_000, Some(renewed));
+    let store = Store::open_as(&home, RELEASE).unwrap();
+    assert_eq!(version(&db), current());
+    assert_eq!(lapsed_at(&db), None);
+    assert!(store.requests(Default::default()).unwrap().is_empty());
 }
 
 /// A resource registered with no pid also gets its stamp, and is not marked: there is no
