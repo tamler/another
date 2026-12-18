@@ -118,7 +118,7 @@ pub const EMIT_TYPES: &[&str] = &[
 
 /// Emitted types that name a problem and its end: each needs `--subject` (what is down or
 /// failing) and one of these statuses, the problem or `cleared`.
-pub const EMIT_STATUSES: &[(&str, &[&str])] = &[
+const EMIT_STATUSES: &[(&str, &[&str])] = &[
     ("health.down", &["down", "cleared"]),
     ("publish.failed", &["failed", "cleared"]),
 ];
@@ -1091,8 +1091,7 @@ struct WebhookBody<'a> {
     emitted_by: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plugin: &'a Option<String>,
-    // Detector alerts and emitted facts that carry them only, and left out of every other
-    // body, so those bytes are as before.
+    // Left out when empty, so a body without them is byte for byte as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     subject: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
