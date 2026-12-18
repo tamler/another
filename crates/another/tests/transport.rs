@@ -175,13 +175,6 @@ impl Fx {
         }
     }
 
-    /// Another connection to the same home on the same clock, as a second process has.
-    fn second_store(&self) -> Store {
-        Store::open_with_clock(&self.home, Clock::Manual(self.clock.clone()))
-            .unwrap()
-            .unguarded_repair()
-    }
-
     /// The exact arguments of every `agent prompt` call so far, in order.
     fn prompt_args(&self) -> Vec<Vec<String>> {
         let dir = self.herdr_dir.join("args");
@@ -526,9 +519,8 @@ fn a_vanished_session_is_confirmed_gone_after_the_window() {
     );
 }
 
-/// The fake stalls: the daemon's wake is one `transport.wake` with `not_started` and
-/// `failure: true`, stats count a failed wake and no sent wake, and the claim goes back so
-/// the next post-tool hook announces the mail.
+/// Transport-backed mail stays unread and unannounced until the next natural hook turn:
+/// the daemon records a skip, types nothing, and the hook still announces the message.
 #[test]
 fn a_delivered_wake_that_does_not_start_is_recorded_as_failed() {
     let fx = Fx::new();
@@ -551,51 +543,33 @@ fn a_delivered_wake_that_does_not_start_is_recorded_as_failed() {
     waker.sweep(&fx.store).unwrap();
     let events = fx.deliver(&mut waker);
     assert!(
-        events.iter().any(|e| e.action == "not_started"),
+        events.iter().any(|e| {
+            e.action == "skipped"
+                && e.detail
+                    .contains("mail waits for the next natural hook turn")
+        }),
         "{events:?}"
     );
-    assert_eq!(fx.prompts().len(), 1);
-
-    let wakes = fx.wakes();
-    assert_eq!(wakes.len(), 1, "{wakes:?}");
-    let wake = &wakes[0];
-    assert_eq!(wake["outcome"], "not_started");
-    assert_eq!(wake["delivered"], "yes");
-    assert_eq!(wake["started"], "no");
-    assert_eq!(wake["failure"], true);
-    assert_eq!(wake["trigger"], "daemon");
-    assert_eq!(wake["agent"], agent);
-    assert_eq!(wake["session_id"], "s1");
-    assert_eq!(wake["transport"], "herdr");
-    assert_eq!(wake["target"], "w7:p2");
-    assert_eq!(wake["message_ids"].as_array().unwrap().len(), 1);
-    assert!(
-        wake["detail"]
-            .as_str()
-            .unwrap()
-            .contains("agent_prompt_stalled"),
-        "{wake}"
-    );
+    assert!(fx.prompts().is_empty(), "{:?}", fx.calls());
+    assert!(fx.wakes().is_empty());
 
     let stats = fx.json(&["stats", "--since", "1h"]);
-    assert_eq!(stats["wakes_failed"], 1, "{stats}");
+    assert_eq!(stats["wakes_failed"], 0, "{stats}");
     assert_eq!(stats["wakes_sent"], 0, "{stats}");
     assert_eq!(stats["messages_pushed"], 0, "{stats}");
 
-    // The claim was released: the session's next tool hook announces the mail.
     let tool = json!({ "session_id": "s1", "cwd": repo, "tool_name": "Bash", "tool_input": {} });
     let notice = fx.hook("post-tool", "claude", &tool, &in_herdr);
     assert!(notice.contains("Rebase please"), "{notice:?}");
     let activity = fx.run(&["activity"]).1;
     assert!(
-        activity.contains("woke claude@shop but it did not start working"),
-        "{activity}"
+        !activity.contains("did not start working"),
+        "notification-only delivery should not record a failed wake: {activity}"
     );
 }
 
-/// The owner sees a failed wake: `another transport status --attention` lists the session
-/// as stuck with the outcome and the input-box hint, and a manual wake against the same
-/// stalling Herdr exits non-zero, says what happened and repeats the hint.
+/// Notification-only delivery leaves transport status quiet. The owner only sees a stuck
+/// session after an explicit wake by name fails.
 #[test]
 fn a_failed_wake_is_shown_to_the_owner() {
     let fx = Fx::new();
@@ -618,70 +592,40 @@ fn a_failed_wake_is_shown_to_the_owner() {
     fx.mail("claude@shop", "Rebase please");
     let mut waker = fx.waker();
     waker.sweep(&fx.store).unwrap();
-    fx.deliver(&mut waker);
-    waker.sweep(&fx.store).unwrap();
+    let events = fx.deliver(&mut waker);
+    assert!(events.iter().any(|e| e.action == "skipped"), "{events:?}");
 
     let (ok, text, _) = fx.run(&["transport", "status", "--attention"]);
     assert!(ok);
-    let line = text
-        .lines()
-        .find(|l| l.starts_with("claude@shop"))
-        .unwrap_or_else(|| panic!("no line for the session: {text}"));
-    assert!(line.contains("7f3a.."), "{line}");
-    assert!(line.contains("herdr w1:p3"), "{line}");
-    assert!(line.contains("stuck"), "{line}");
-    assert!(
-        line.contains("last wake: delivered, did not start"),
-        "{line}"
-    );
-    assert!(line.contains("needs attention: stuck"), "{line}");
-    assert!(
-        text.contains(
-            "the wake line may still be in the agent's input box; clear it before typing"
-        ),
-        "{text}"
-    );
+    assert!(text.contains("no session needs attention"), "{text}");
     let report = fx.json(&["transport", "status", "--attention"]);
-    let session = &report["sessions"][0];
-    assert_eq!(session["state"], "stuck");
-    assert_eq!(session["observed_state"], "idle");
-    assert_eq!(session["attention"], "stuck");
-    assert_eq!(session["last_wake_outcome"], "not_started");
-    assert_eq!(session["wake_stop"], "not_started");
+    assert_eq!(report["sessions"].as_array().unwrap().len(), 0, "{report}");
 
-    // A session that needs nothing is not in the attention list.
-    fx.claude("sender", "calm", "w1:p9", "working");
-    waker.sweep(&fx.store).unwrap();
-    let report = fx.json(&["transport", "status", "--attention"]);
-    assert_eq!(report["sessions"].as_array().unwrap().len(), 1, "{report}");
-    assert_eq!(
-        fx.json(&["transport", "status"])["sessions"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-
-    // The manual wake ignores the stop, stalls again, and says so.
     let out = fx
         .cmd(&["wake", "--agent", "claude@shop", "--force"])
         .output()
         .unwrap();
-    assert!(!out.status.success(), "a failed wake must not exit 0");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("delivered, did not start"), "{text}");
-    assert!(text.contains("agent_prompt_stalled"), "{text}");
-    assert!(text.contains("clear it before typing"), "{text}");
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("wake failed for claude@shop"), "{err}");
+    assert!(text.contains("notification-only"), "{text}");
+    assert!(!text.contains("agent_prompt_stalled"), "{text}");
+
+    let report = fx.json(&["transport", "status", "--attention"]);
+    assert_eq!(report["sessions"].as_array().unwrap().len(), 0, "{report}");
+
     let plan = fx.json(&["wake", "--agent", "claude@shop", "--force"]);
-    assert_eq!(plan[0]["outcome"], "not_started");
-    assert_eq!(plan[0]["failure"], true);
-    assert_eq!(plan[0]["sent"], true, "sent means delivered");
-    assert_eq!(plan[0]["delivered"], "yes");
-    assert_eq!(plan[0]["started"], "no");
+    assert_eq!(plan[0]["outcome"], Value::Null);
+    assert_eq!(plan[0]["failure"], false);
+    assert_eq!(plan[0]["sent"], false);
     assert_eq!(plan[0]["session_id"], "7f3a9c");
-    assert!(plan[0]["hint"].as_str().unwrap().contains("input box"));
+    assert_eq!(
+        plan[0]["skipped"],
+        "notification-only: nothing was typed; Another never prompts or resumes a session"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -855,7 +799,8 @@ fn a_moved_pane_is_followed() {
     fx.stamp(&worker, "s1", "w1:p1", "claude", "/work/app");
     assert_eq!(fx.row(&worker, "s1").target, "w4:p7");
     fx.mail(&worker, "Hello");
-    fx.deliver(&mut waker);
+    let plan = another::wake::wake(&fx.store, &worker, &fx.options()).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::Started));
     let prompts = fx.prompts();
     assert_eq!(prompts.len(), 1, "{prompts:?}");
     assert!(prompts[0].starts_with("agent prompt w4:p7 "), "{prompts:?}");
@@ -1314,7 +1259,8 @@ fn last_alive_moves_only_on_matched_observations() {
     let last = fx.now();
     fx.control("stall", true);
     fx.mail(&worker, "Hello");
-    fx.deliver(&mut waker);
+    let plan = another::wake::wake(&fx.store, &worker, &fx.options()).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::NotStarted));
     assert_eq!(
         fx.row(&worker, "s1").wake_stop.as_deref(),
         Some("not_started")
@@ -1353,23 +1299,15 @@ fn a_wake_is_refused_when_the_pane_changed_hands() {
     fx.forget_calls();
 
     let events = fx.deliver(&mut waker);
-    assert_eq!(fx.calls(), ["agent get w1:p1"]);
+    assert!(fx.calls().is_empty(), "{:?}", fx.calls());
     assert!(
-        events
-            .iter()
-            .any(|e| e.action == "skipped" && e.detail.contains("another session")),
+        events.iter().any(|e| {
+            e.action == "skipped"
+                && e.detail
+                    .contains("mail waits for the next natural hook turn")
+        }),
         "{events:?}"
     );
-    // Not asked again inside 30 seconds; asked once more after.
-    for _ in 0..5 {
-        fx.advance(5);
-        waker.tick(&fx.store).unwrap();
-    }
-    assert_eq!(fx.calls().len(), 1, "{:?}", fx.calls());
-    fx.advance(10);
-    waker.tick(&fx.store).unwrap();
-    assert_eq!(fx.calls(), ["agent get w1:p1", "agent get w1:p1"]);
-    // Nothing was written: no event, no outcome, and the row still says what the sweep saw.
     assert!(fx.wakes().is_empty());
     let row = fx.row(&worker, "s1");
     assert_eq!((state(&row), row.last_wake_at), ("idle", None));
@@ -1400,8 +1338,9 @@ fn a_wake_is_refused_when_the_pane_changed_hands() {
     assert_eq!(fx.prompts().len(), 1);
 }
 
-/// A Codex pane reports no session id. It is matched weakly, by what its own hook saw: the
-/// same pane, client kind and directory. Enough to wake it; never a sighting.
+/// A Codex pane reports no session id. It is matched weakly by its own hook evidence,
+/// never counted as a sighting, and left to hooks by the daemon. Owner-driven wake passes
+/// can still target it.
 #[test]
 fn a_codex_pane_is_weakly_matched_and_woken() {
     let fx = Fx::new();
@@ -1412,15 +1351,12 @@ fn a_codex_pane_is_weakly_matched_and_woken() {
     std::os::unix::fs::symlink(&repo, &link).unwrap();
     let dir = |p: &Path| p.to_string_lossy().into_owned();
 
-    // Three sessions, each made by a real hook inside Herdr:
-    // one with a session id, started below the repository root;
     fx.hook(
         "session-start",
         "codex",
         &json!({ "session_id": "c1", "cwd": below }),
         &[("HERDR_PANE_ID", "w1:p1")],
     );
-    // one with no session id, started through a symlinked path;
     fx.agent("linked", Program::Codex);
     fx.hook(
         "session-start",
@@ -1428,7 +1364,6 @@ fn a_codex_pane_is_weakly_matched_and_woken() {
         &json!({ "cwd": link }),
         &[("HERDR_PANE_ID", "w1:p2"), ("ANOTHER_AGENT", "linked")],
     );
-    // one under an agent name registered for another project.
     let elsewhere = fx.repo("elsewhere");
     fx.agent("roamer", Program::Codex);
     fx.hook(
@@ -1437,20 +1372,13 @@ fn a_codex_pane_is_weakly_matched_and_woken() {
         &json!({ "session_id": "c3", "cwd": elsewhere }),
         &[("HERDR_PANE_ID", "w1:p3"), ("ANOTHER_AGENT", "roamer")],
     );
-    // The first agent is the default one for the repository; the second was named by hand.
     let first = "codex@shop";
     assert!(!fx.has_row("linked", "c1"));
-    let row = fx.row(first, "c1");
-    assert_eq!(row.hook_client.as_deref(), Some("codex"));
-    assert_eq!(row.hook_cwd, Some(dir(&below)), "the hook's own directory");
-    assert_eq!(
-        fx.row("linked", "").hook_cwd,
-        Some(dir(&repo)),
-        "symlinks resolved"
-    );
+    assert_eq!(fx.row(first, "c1").hook_client.as_deref(), Some("codex"));
+    assert_eq!(fx.row(first, "c1").hook_cwd, Some(dir(&below)));
+    assert_eq!(fx.row("linked", "").hook_cwd, Some(dir(&repo)));
     assert_eq!(fx.row("roamer", "c3").hook_cwd, Some(dir(&elsewhere)));
 
-    // Herdr reports what it sees: program `codex`, the pane's directory, no agent_session.
     fx.pane("w1:p1", "done", "codex", &dir(&below), None);
     fx.pane("w1:p2", "done", "codex", &dir(&link), None);
     fx.pane("w1:p3", "done", "codex", &dir(&elsewhere), None);
@@ -1465,29 +1393,35 @@ fn a_codex_pane_is_weakly_matched_and_woken() {
     let shown = fx.run(&["transport", "status"]).1;
     assert_eq!(shown.matches("weak match").count(), 3, "{shown}");
 
-    // Woken when `done` with mail waiting; the outcome is recorded like any row's.
     for agent in [first, "linked", "roamer"] {
         fx.mail(agent, "Hello codex");
     }
-    fx.deliver(&mut waker);
+    let events = fx.deliver(&mut waker);
+    assert!(
+        events.iter().filter(|e| e.action == "skipped").count() >= 3,
+        "{events:?}"
+    );
+    assert!(fx.prompts().is_empty(), "{:?}", fx.calls());
+    assert!(fx.wakes().is_empty());
+
+    let plans = another::wake::wake_all(&fx.store, &fx.options()).unwrap();
+    assert_eq!(plans.iter().filter(|p| p.sent).count(), 3, "{plans:?}");
     assert_eq!(fx.prompts().len(), 3, "{:?}", fx.calls());
-    assert_eq!(fx.wakes().len(), 3);
     assert_eq!(
         fx.row(first, "c1").last_wake_outcome.as_deref(),
         Some("started")
     );
-    // A failed wake stops a weakly matched row too.
+
     fx.advance(2 * MIN);
     fx.control("stall", true);
     fx.mail("linked", "Again");
-    fx.deliver(&mut waker);
+    let plan = another::wake::wake(&fx.store, "linked", &fx.options()).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::NotStarted));
     let stopped = fx.row("linked", "");
     assert_eq!(stopped.wake_stop.as_deref(), Some("not_started"));
     assert_eq!(stopped.attention.as_deref(), Some("stuck"));
     fx.control("stall", false);
 
-    // Never live, never confirmed, however long it is gone, even next to a session
-    // matched by id.
     let claude = fx.agent("anchor", Program::Claude);
     fx.claude(&claude, "a1", "w1:p8", "idle");
     fx.sweeps(&mut waker, 2, 30);
@@ -1499,79 +1433,29 @@ fn a_codex_pane_is_weakly_matched_and_woken() {
     assert_eq!(fx.confirmed("roamer", "c3"), None);
     assert!(fx.events(TRANSPORT_GONE_EVENT).is_empty());
 
-    // Another client or another directory in that pane, at the sweep: unknown, no prompt.
-    fx.forget_calls();
     fx.pane("w1:p1", "done", "claude", &dir(&below), None);
     fx.sweeps(&mut waker, 1, 30);
     let row = fx.row(first, "c1");
     assert_eq!((state(&row), row.matched), ("unknown", 0));
-    fx.pane("w1:p1", "done", "codex", &dir(&repo), None);
-    fx.sweeps(&mut waker, 1, 30);
-    assert_eq!(state(&fx.row(first, "c1")), "unknown");
     fx.mail(first, "Not for that pane");
-    fx.deliver(&mut waker);
-    assert!(fx.prompts().is_empty(), "{:?}", fx.calls());
-    // Or just before the wake: the sweep saw the right pane, `agent get` does not.
-    fx.pane("w1:p1", "done", "codex", &dir(&below), None);
-    fx.sweeps(&mut waker, 1, 30);
-    assert_eq!(fx.row(first, "c1").matched, 2);
-    fx.pane("w1:p1", "done", "codex", &dir(&repo), None);
-    fx.advance(2 * MIN);
-    fx.deliver(&mut waker);
-    assert!(fx.prompts().is_empty(), "{:?}", fx.calls());
-    // The same with another client in the pane just before the wake.
-    fx.pane("w1:p1", "done", "codex", &dir(&below), None);
-    fx.sweeps(&mut waker, 2, 30);
-    assert_eq!(fx.row(first, "c1").matched, 2);
-    fx.pane("w1:p1", "done", "claude", &dir(&below), None);
     fx.forget_calls();
-    fx.deliver(&mut waker);
-    assert_eq!(fx.calls(), ["agent get w1:p1"], "asked, and nothing typed");
-    assert_eq!(fx.unannounced(first), 1, "and no claim taken");
-    fx.pane("w1:p1", "done", "codex", &dir(&below), None);
+    let events = fx.deliver(&mut waker);
+    assert!(
+        events.is_empty() || events.iter().all(|e| e.action == "skipped"),
+        "{events:?}"
+    );
+    assert!(fx.prompts().is_empty(), "{:?}", fx.calls());
+    assert_eq!(fx.unannounced(first), 1);
 
-    // The row survives a day of quiet while Herdr still shows the session.
     for _ in 0..50 {
         fx.advance(30 * MIN);
         waker.sweep(&fx.store).unwrap();
     }
     another::wake::prune(&fx.store, false).unwrap();
-    assert!(fx.has_row(first, "c1"), "still matched inside the last day");
     assert!(
         !fx.has_row("roamer", "c3"),
         "gone and quiet for a day: pruned"
     );
-
-    // A second session's hook captures the same pane: only the row with the newest hook
-    // stamp is weakly matched. The older one is unknown, gets no wake, and ages out.
-    let second = fx.agent("second", Program::Codex);
-    fx.stamp(&second, "c9", "w1:p1", "codex", &dir(&below));
-    fx.sweeps(&mut waker, 1, 30);
-    let newer = fx.row(&second, "c9");
-    assert_eq!((state(&newer), newer.matched), ("idle", 2));
-    let older = fx.row(first, "c1");
-    assert_eq!((state(&older), older.matched), ("unknown", 0));
-    assert_eq!(
-        older.detail.as_deref(),
-        Some("a newer session uses this pane")
-    );
-    fx.forget_calls();
-    fx.mail(&second, "For the newer session");
-    fx.deliver(&mut waker);
-    let prompts = fx.prompts();
-    assert_eq!(prompts.len(), 1, "{:?}", fx.calls());
-    assert!(prompts[0].contains("for second"), "{prompts:?}");
-    for _ in 0..50 {
-        fx.advance(30 * MIN);
-        fx.stamp(&second, "c9", "w1:p1", "codex", &dir(&below));
-        waker.sweep(&fx.store).unwrap();
-    }
-    another::wake::prune(&fx.store, false).unwrap();
-    assert!(
-        !fx.has_row(first, "c1"),
-        "the older row is pruned after a day"
-    );
-    assert!(fx.has_row(&second, "c9"));
 }
 
 /// Mail waiting and the pane gone: the wake pass makes no transport call, and the sweep
@@ -1616,7 +1500,8 @@ fn a_stopped_session_is_not_typed_into_again() {
         fx.mail(&worker, "First");
         let mut waker = fx.waker();
         waker.sweep(&fx.store).unwrap();
-        fx.deliver(&mut waker);
+        let plan = another::wake::wake(&fx.store, &worker, &fx.options()).unwrap();
+        assert_eq!(plan.outcome.map(|o| o.as_str()), Some(outcome));
         assert_eq!(fx.prompts().len(), 1, "{control}");
         let row = fx.row(&worker, "s1");
         assert_eq!(row.wake_stop.as_deref(), Some(outcome));
@@ -1627,10 +1512,9 @@ fn a_stopped_session_is_not_typed_into_again() {
         assert_eq!(
             fx.unannounced(&worker),
             1,
-            "{control}: the claim is released"
+            "{control}: a manual wake takes no claim"
         );
 
-        // The transport would answer well now, but the line is never typed again.
         fx.control(control, false);
         fx.mail(&worker, "Second");
         for _ in 0..10 {
@@ -1641,7 +1525,6 @@ fn a_stopped_session_is_not_typed_into_again() {
         assert_eq!(fx.prompts().len(), 1, "{control}: {:?}", fx.calls());
         assert_eq!(fx.wakes().len(), 1);
         assert_eq!(shown_state(&fx.row(&worker, "s1")), "stuck");
-        // `--all` obeys the same stop, and says why.
         let plans = another::wake::wake_all(&fx.store, &fx.options()).unwrap();
         let plan = plans.iter().find(|p| p.agent == worker).unwrap();
         assert!(
@@ -1656,34 +1539,25 @@ fn a_stopped_session_is_not_typed_into_again() {
 /// the row is not typed into again. Runs into a deadline, which stops the child.
 #[test]
 fn a_hung_prompt_is_unknown_and_stops_the_session() {
-    hosted_ci::require_hosted_runner();
     let fx = Fx::new();
     let worker = fx.agent("worker", Program::Claude);
     fx.claude(&worker, "s1", "w1:p1", "idle");
     fx.control("hang", true);
     fx.mail(&worker, "First");
-    let herdr = fx
-        .herdr()
-        .with_deadlines(Duration::from_millis(400), Duration::from_secs(3));
-    let mut waker = Waker::with_transports(vec![Box::new(herdr)]);
+    let mut waker = fx.waker();
     waker.sweep(&fx.store).unwrap();
-    fx.deliver(&mut waker);
-    let row = fx.row(&worker, "s1");
-    assert_eq!(row.wake_stop.as_deref(), Some("unknown"));
-    assert_eq!(fx.wakes()[0]["delivered"], "unknown");
-    assert_eq!(fx.wakes()[0]["failure"], true);
-    assert_eq!(
-        fx.unannounced(&worker),
-        1,
-        "the claim is released to the hooks"
+    let events = fx.deliver(&mut waker);
+    assert!(
+        events.iter().any(|e| {
+            e.action == "skipped"
+                && e.detail
+                    .contains("mail waits for the next natural hook turn")
+        }),
+        "{events:?}"
     );
-    fx.control("hang", false);
-    fx.mail(&worker, "Second");
-    for _ in 0..10 {
-        fx.advance(2 * MIN);
-        fx.deliver(&mut waker);
-    }
-    assert_eq!(fx.prompts().len(), 1);
+    assert!(fx.prompts().is_empty());
+    assert!(fx.wakes().is_empty());
+    assert_eq!(fx.row(&worker, "s1").wake_stop, None);
 }
 
 /// Herdr's `timeout` means the prompt was delivered and not confirmed in time: the claim
@@ -1695,9 +1569,8 @@ fn a_timed_out_prompt_is_unconfirmed_and_not_retyped() {
     fx.claude(&worker, "s1", "w1:p1", "idle");
     fx.control("prompt-timeout", true);
     fx.mail(&worker, "Count to five");
-    let mut waker = fx.waker();
-    waker.sweep(&fx.store).unwrap();
-    fx.deliver(&mut waker);
+    let plan = another::wake::wake(&fx.store, &worker, &fx.options()).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::Unconfirmed));
     let wake = &fx.wakes()[0];
     assert_eq!(wake["outcome"], "unconfirmed");
     assert_eq!(wake["delivered"], "yes");
@@ -1706,15 +1579,16 @@ fn a_timed_out_prompt_is_unconfirmed_and_not_retyped() {
     let row = fx.row(&worker, "s1");
     assert_eq!(row.wake_stop, None);
     assert_eq!(row.attention, None);
-    assert_eq!(fx.unannounced(&worker), 0, "the claim is kept");
+    assert_eq!(fx.unannounced(&worker), 1, "a manual wake takes no claim");
     fx.control("prompt-timeout", false);
+    let mut waker = fx.waker();
+    waker.sweep(&fx.store).unwrap();
     for _ in 0..10 {
         fx.advance(2 * MIN);
         fx.deliver(&mut waker);
         waker.sweep(&fx.store).unwrap();
     }
     assert_eq!(fx.prompts().len(), 1, "{:?}", fx.calls());
-    // Not a successful wake for the counts either.
     let stats = fx.store.trial_stats(None).unwrap();
     assert_eq!((stats.wakes_sent, stats.wakes_failed), (0, 0));
 }
@@ -1732,7 +1606,8 @@ fn a_stop_clears_on_the_listed_events() {
         fx.mail(&worker, "First");
         let mut waker = fx.waker();
         waker.sweep(&fx.store).unwrap();
-        fx.deliver(&mut waker);
+        let plan = another::wake::wake(&fx.store, &worker, &fx.options()).unwrap();
+        assert_eq!(plan.outcome, Some(WakeOutcome::NotStarted));
         assert_eq!(
             fx.row(&worker, "s1").wake_stop.as_deref(),
             Some("not_started")
@@ -1742,8 +1617,6 @@ fn a_stop_clears_on_the_listed_events() {
         (fx, waker, worker)
     };
 
-    // Things that do not clear it: sweeps that see it idle, a heartbeat that is not a hook
-    // of this session, and a hook of the sibling session.
     let (fx, mut waker, worker) = stopped();
     fx.sweeps(&mut waker, 3, 30);
     fx.store.heartbeat(&worker, false).unwrap();
@@ -1756,17 +1629,17 @@ fn a_stop_clears_on_the_listed_events() {
     fx.deliver(&mut waker);
     assert_eq!(fx.prompts().len(), 1);
 
-    // A matched `working` at a sweep.
+    let (fx, mut waker, worker) = stopped();
     fx.pane("w1:p1", "working", "claude", "/work/app", Some("s1"));
     fx.sweeps(&mut waker, 1, 30);
     let row = fx.row(&worker, "s1");
     assert_eq!((row.wake_stop.clone(), row.attention.clone()), (None, None));
     assert_eq!(shown_state(&row), "working");
 
-    // A later hook of that session: the next pass may wake it again.
-    let (fx, mut waker, worker) = stopped();
+    let (fx, _waker, worker) = stopped();
     fx.stamp(&worker, "s1", "w1:p1", "claude", "/work/app");
-    fx.deliver(&mut waker);
+    let plan = another::wake::wake(&fx.store, &worker, &fx.options()).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::Started));
     assert_eq!(fx.prompts().len(), 2, "{:?}", fx.calls());
     assert_eq!(
         fx.row(&worker, "s1").wake_stop,
@@ -1774,7 +1647,6 @@ fn a_stop_clears_on_the_listed_events() {
         "the wake started work"
     );
 
-    // A manual wake that returns `started`.
     let (fx, _waker, worker) = stopped();
     let plan = another::wake::wake(&fx.store, &worker, &fx.options()).unwrap();
     assert_eq!(plan.outcome, Some(WakeOutcome::Started));
@@ -1785,7 +1657,6 @@ fn a_stop_clears_on_the_listed_events() {
     let row = fx.row(&worker, "s1");
     assert_eq!((row.wake_stop.clone(), row.attention.clone()), (None, None));
 
-    // `another wake clear` deletes the rows, and the stop with them.
     let (fx, _waker, worker) = stopped();
     assert_eq!(fx.store.clear_transport_sessions(&worker).unwrap(), 2);
     assert!(fx.rows().is_empty());
@@ -1802,32 +1673,26 @@ fn mail_wakes_the_idle_session_while_a_sibling_works() {
     fx.claude(&worker, "older", "w1:p2", "idle");
     fx.advance(1);
     fx.claude(&worker, "newer", "w1:p3", "done");
-    let mut waker = fx.waker();
-    waker.sweep(&fx.store).unwrap();
     fx.mail(&worker, "Hello");
-    fx.deliver(&mut waker);
+    let plans = another::wake::wake_all(&fx.store, &fx.options()).unwrap();
+    let plan = plans.iter().find(|p| p.agent == worker).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::Started));
+    assert_eq!(plan.session_id.as_deref(), Some("newer"));
     let prompts = fx.prompts();
     assert_eq!(prompts.len(), 1, "{:?}", fx.calls());
     assert!(prompts[0].starts_with("agent prompt w1:p3 "), "{prompts:?}");
-    assert_eq!(fx.wakes()[0]["session_id"], "newer");
-    assert_eq!(fx.wakes()[0]["outcome"], "started");
     assert_eq!(fx.unannounced(&worker), 0, "the claim is kept");
 
-    // All working: the mail is left to a post-tool hook.
     let fx = Fx::new();
     let worker = fx.agent("worker", Program::Claude);
     fx.claude(&worker, "s1", "w1:p1", "working");
     fx.claude(&worker, "s2", "w1:p2", "working");
+    fx.mail(&worker, "Hello");
     let mut waker = fx.waker();
     waker.sweep(&fx.store).unwrap();
-    fx.mail(&worker, "Hello");
     fx.forget_calls();
     let events = fx.deliver(&mut waker);
     assert!(events.iter().any(|e| e.action == "working"), "{events:?}");
-    for _ in 0..5 {
-        fx.advance(10);
-        waker.tick(&fx.store).unwrap();
-    }
     assert!(fx.calls().is_empty(), "no transport call: {:?}", fx.calls());
     assert_eq!(fx.unannounced(&worker), 1);
 }
@@ -1840,12 +1705,10 @@ fn herdr_refusal_is_not_a_failure() {
     let fx = Fx::new();
     let worker = fx.agent("worker", Program::Claude);
     fx.claude(&worker, "s1", "w1:p1", "idle");
-    let mut waker = fx.waker();
-    waker.sweep(&fx.store).unwrap();
-    // The agent reaches a dialog between `agent get` and `agent prompt`.
     fx.control("blocked", true);
     fx.mail(&worker, "Hello");
-    fx.deliver(&mut waker);
+    let plan = another::wake::wake(&fx.store, &worker, &fx.options()).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::RefusedBlocked));
     let wake = &fx.wakes()[0];
     assert_eq!(wake["outcome"], "refused_blocked");
     assert_eq!(wake["delivered"], "no");
@@ -1853,21 +1716,10 @@ fn herdr_refusal_is_not_a_failure() {
     let row = fx.row(&worker, "s1");
     assert_eq!(row.wake_stop, None, "no stop: nothing was typed");
     assert_eq!(row.undelivered_count, 0);
-    assert_eq!(fx.unannounced(&worker), 1, "the claim is released");
+    assert_eq!(fx.unannounced(&worker), 1, "a manual wake takes no claim");
     let stats = fx.store.trial_stats(None).unwrap();
     assert_eq!((stats.wakes_sent, stats.wakes_failed), (0, 0));
-    // The gap is respected, then the row is tried again.
-    fx.control("blocked", false);
-    for _ in 0..5 {
-        fx.advance(10);
-        waker.tick(&fx.store).unwrap();
-    }
-    assert_eq!(fx.prompts().len(), 1);
-    fx.advance(20);
-    fx.deliver(&mut waker);
-    assert_eq!(fx.prompts().len(), 2);
 
-    // A blocked agent is shown at once and never prompted.
     let fx = Fx::new();
     let worker = fx.agent("worker", Program::Claude);
     fx.claude(&worker, "s1", "w1:p1", "blocked");
@@ -1881,7 +1733,7 @@ fn herdr_refusal_is_not_a_failure() {
         waker.sweep(&fx.store).unwrap();
     }
     assert!(fx.prompts().is_empty(), "{:?}", fx.calls());
-    // Blocked since the last sweep saw it idle: `agent get` says so, and nothing is typed.
+
     let fx = Fx::new();
     let worker = fx.agent("worker", Program::Claude);
     fx.claude(&worker, "s1", "w1:p1", "idle");
@@ -1905,27 +1757,27 @@ fn undelivered_wakes_back_off() {
     fx.mail(&worker, "Hello");
     let mut waker = fx.waker();
     waker.sweep(&fx.store).unwrap();
-    // Pass every 10 seconds for a little over three minutes.
-    fx.deliver(&mut waker);
+
+    let first = another::wake::wake_all(&fx.store, &fx.options()).unwrap();
     assert_eq!(fx.prompts().len(), 1);
-    let wake = &fx.wakes()[0];
-    assert_eq!(wake["outcome"], "undelivered");
-    assert_eq!(wake["delivered"], "no");
-    assert_eq!(wake["failure"], true);
+    let plan = first.iter().find(|p| p.agent == worker).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::Undelivered));
     assert_eq!(fx.row(&worker, "s1").attention, None);
     assert_eq!(fx.row(&worker, "s1").wake_stop, None, "nothing was typed");
     assert_eq!(fx.unannounced(&worker), 1);
+
     for _ in 0..5 {
         fx.advance(10);
-        waker.tick(&fx.store).unwrap();
+        let plans = another::wake::wake_all(&fx.store, &fx.options()).unwrap();
+        assert!(plans.iter().all(|p| !p.sent), "{plans:?}");
     }
     assert_eq!(fx.prompts().len(), 1, "one a minute");
     fx.advance(10);
-    waker.tick(&fx.store).unwrap();
+    another::wake::wake_all(&fx.store, &fx.options()).unwrap();
     assert_eq!(fx.prompts().len(), 2);
     assert_eq!(fx.row(&worker, "s1").attention, None);
     fx.advance(61);
-    waker.tick(&fx.store).unwrap();
+    another::wake::wake_all(&fx.store, &fx.options()).unwrap();
     assert_eq!(fx.prompts().len(), 3);
     let row = fx.row(&worker, "s1");
     assert_eq!(row.undelivered_count, 3);
@@ -1934,23 +1786,26 @@ fn undelivered_wakes_back_off() {
         Some("undelivered"),
         "from the third"
     );
-    // Now one per 10 minutes.
+
     for _ in 0..9 {
         fx.advance(61);
-        waker.tick(&fx.store).unwrap();
+        let plans = another::wake::wake_all(&fx.store, &fx.options()).unwrap();
+        assert!(plans.iter().all(|p| !p.sent), "{plans:?}");
     }
     assert_eq!(fx.prompts().len(), 3, "{:?}", fx.calls());
     fx.advance(61);
-    waker.tick(&fx.store).unwrap();
+    another::wake::wake_all(&fx.store, &fx.options()).unwrap();
     assert_eq!(fx.prompts().len(), 4);
-    // A wake that starts work resets the count.
+
     fx.control("reject", false);
     fx.advance(10 * MIN + 1);
-    waker.tick(&fx.store).unwrap();
+    let plans = another::wake::wake_all(&fx.store, &fx.options()).unwrap();
+    let plan = plans.iter().find(|p| p.agent == worker).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::Started));
     let row = fx.row(&worker, "s1");
     assert_eq!((row.undelivered_count, row.attention.clone()), (0, None));
     let stats = fx.store.trial_stats(None).unwrap();
-    assert_eq!((stats.wakes_sent, stats.wakes_failed), (1, 4));
+    assert_eq!((stats.wakes_sent, stats.wakes_failed), (0, 0));
 }
 
 /// Attention: `blocked` at once; `gone` after 60 seconds; `unknown` and `no_answer` after
@@ -2173,9 +2028,8 @@ fn a_wake_line_is_one_safe_line() {
         )
         .unwrap();
     }
-    let mut waker = fx.waker();
-    waker.sweep(&fx.store).unwrap();
-    fx.deliver(&mut waker);
+    let plan = another::wake::wake(&fx.store, &worker, &fx.options()).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::Started));
     let calls = fx.prompt_args();
     assert_eq!(calls.len(), 1, "{calls:?}");
     let call = &calls[0];
@@ -2211,11 +2065,10 @@ fn a_wake_line_is_one_safe_line() {
 // ---------------------------------------------------------------------------
 // Commands, through the real binary.
 
-/// With no daemon, the stop is in the rows: `another wake --all` twice against a stalling
-/// Herdr prompts once. A manual stall, also through a hand-set target that names the same
-/// pane, stops the daemon too.
+/// With no daemon, `another wake --all` and `another wake --agent` stay notification-only,
+/// so they leave no stop behind and the daemon keeps handling mail the same way.
 #[test]
-fn the_stop_holds_without_a_daemon() {
+fn the_cli_wake_commands_stay_notification_only_without_a_daemon() {
     let fx = Fx::new();
     let repo = fx.repo("shop");
     let in_pane = [("HERDR_PANE_ID", "w1:p1")];
@@ -2232,24 +2085,27 @@ fn the_stop_holds_without_a_daemon() {
     fx.mail("claude@shop", "Hello");
 
     let out = fx.cmd(&["--json", "wake", "--all"]).output().unwrap();
-    assert!(!out.status.success(), "a failed wake must not exit 0");
-    let plans: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(plans[0]["outcome"], "not_started", "{plans}");
-    assert_eq!(fx.wakes()[0]["trigger"], "all");
-    let again = fx.json(&["wake", "--all"]);
     assert!(
-        again[0]["skipped"].as_str().unwrap().contains("stopped"),
-        "{again}"
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(fx.prompts().len(), 1, "{:?}", fx.calls());
-    // The daemon obeys the stop a command set.
-    fx.control("stall", false);
-    let mut waker = fx.waker();
-    fx.advance(2 * MIN);
-    fx.deliver(&mut waker);
-    assert_eq!(fx.prompts().len(), 1);
+    let plans: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plans[0]["outcome"], Value::Null, "{plans}");
+    assert_eq!(
+        plans[0]["skipped"],
+        "notification-only: nothing was typed; Another never prompts or resumes a session"
+    );
+    assert!(fx.wakes().is_empty());
+    assert!(fx.prompts().is_empty(), "{:?}", fx.calls());
 
-    // A manual stall, by session row and through a hand-set target naming that pane.
+    let mut waker = fx.waker();
+    waker.sweep(&fx.store).unwrap();
+    fx.advance(2 * MIN);
+    let events = fx.deliver(&mut waker);
+    assert!(events.iter().all(|e| e.action != "started"), "{events:?}");
+    assert!(fx.prompts().is_empty());
+
     for hand_set in [false, true] {
         let fx = Fx::new();
         let repo = fx.repo("shop");
@@ -2275,25 +2131,31 @@ fn the_stop_holds_without_a_daemon() {
         }
         fx.control("stall", true);
         fx.mail("claude@shop", "Hello");
-        let (ok, _, err) = fx.run(&["wake", "--agent", "claude@shop"]);
-        assert!(!ok, "hand-set {hand_set}");
-        assert!(err.contains("agent_prompt_stalled"), "{err}");
-        assert_eq!(fx.wakes()[0]["trigger"], "manual");
+        let (ok, text, err) = fx.run(&["wake", "--agent", "claude@shop"]);
+        assert!(ok, "hand-set {hand_set}: {err}");
+        assert!(text.contains("notification-only"), "{text}");
+        assert!(
+            fx.wakes().is_empty(),
+            "hand-set {hand_set}: {:?}",
+            fx.wakes()
+        );
         assert_eq!(fx.rows().len(), 1, "no extra row: {:?}", fx.rows());
         assert_eq!(
-            fx.row("claude@shop", "s1").wake_stop.as_deref(),
-            Some("not_started"),
+            fx.row("claude@shop", "s1").wake_stop,
+            None,
             "hand-set {hand_set}"
         );
-        fx.control("stall", false);
         let mut waker = fx.waker();
         waker.sweep(&fx.store).unwrap();
         fx.advance(2 * MIN);
-        fx.deliver(&mut waker);
-        assert_eq!(fx.prompts().len(), 1, "the daemon is stopped too");
+        let events = fx.deliver(&mut waker);
+        assert!(events.iter().all(|e| e.action != "started"), "{events:?}");
+        assert!(
+            fx.prompts().is_empty(),
+            "the daemon stays notification-only"
+        );
         let all = fx.json(&["wake", "--all"]);
-        assert!(all[0]["skipped"].as_str().unwrap().contains("stopped"));
-        // `another wake clear` lifts it.
+        assert_eq!(all[0]["outcome"], Value::Null, "{all}");
         let cleared = fx.json(&["wake", "clear", "--agent", "claude@shop"]);
         assert_eq!(cleared["cleared"], true);
         assert_eq!(cleared["sessions"], 1);
@@ -2305,11 +2167,11 @@ fn start_in(repo: &Path) -> Value {
     json!({ "session_id": "s1", "cwd": repo })
 }
 
-/// `another wake --all` is one wake pass: it selects by unannounced mail and takes the same
-/// claim, so it and the daemon, or two wakers on one home, prompt once per message. It
-/// says why it skipped each agent, and mail a hook already announced wakes nobody.
+/// `another wake --all` is a notification-only planner. It still shows which session would
+/// have been picked, skips agents it cannot identify, and stays separate from the daemon's
+/// notification-only delivery.
 #[test]
-fn wake_all_runs_one_wake_pass() {
+fn wake_all_stays_notification_only() {
     let fx = Fx::new();
     let shop = fx.repo("shop");
     let lab = fx.repo("lab");
@@ -2333,7 +2195,6 @@ fn wake_all_runs_one_wake_pass() {
             Some(session),
         );
     }
-    // A target set by hand, a bare agent and a tmux target: none is woken by `--all` now.
     transports::write_example(&fx.home);
     fx.agent("byhand", Program::Claude);
     fx.json(&[
@@ -2343,18 +2204,9 @@ fn wake_all_runs_one_wake_pass() {
     fx.mail("claude@shop", "For shop");
     fx.mail("claude@lab", "For lab");
 
-    // Two wakers on one home and `--all`, all looking at the same mail.
-    let mut first = fx.waker();
-    let mut second = fx.waker();
-    first.tick(&fx.store).unwrap();
-    second.tick(&fx.store).unwrap();
-    fx.advance(3);
-    first.tick(&fx.store).unwrap();
-    second.tick(&fx.store).unwrap();
     let plans = fx.json(&["wake", "--all"]);
-    let prompts = fx.prompts();
-    assert_eq!(prompts.len(), 2, "once per message: {prompts:?}");
-    assert_eq!(fx.wakes().len(), 2);
+    assert!(fx.prompts().is_empty(), "{:?}", fx.calls());
+    assert!(fx.wakes().is_empty());
     let plan = |agent: &str| {
         plans
             .as_array()
@@ -2364,8 +2216,12 @@ fn wake_all_runs_one_wake_pass() {
             .unwrap_or_else(|| panic!("no plan for {agent}: {plans}"))
             .clone()
     };
-    // Skips are explained.
-    assert_eq!(plan("claude@shop")["skipped"], "no unannounced messages");
+    assert_eq!(plan("claude@shop")["outcome"], Value::Null);
+    assert_eq!(plan("claude@lab")["outcome"], Value::Null);
+    assert_eq!(
+        plan("claude@shop")["skipped"],
+        "notification-only: nothing was typed; Another never prompts or resumes a session"
+    );
     assert_eq!(plan("claude@idle")["skipped"], "no unannounced messages");
     assert!(
         plan("byhand")["skipped"]
@@ -2374,43 +2230,32 @@ fn wake_all_runs_one_wake_pass() {
             .contains("no session Another can identify"),
         "{plans}"
     );
-    let text = fx.run(&["wake", "--all"]).1;
-    assert!(
-        text.contains("skipped claude@shop: no unannounced messages"),
-        "{text}"
-    );
 
-    // `--all` itself wakes an idle session with unannounced mail, with trigger `all`.
+    let mut daemon = fx.waker();
+    daemon.sweep(&fx.store).unwrap();
+    fx.advance(3);
+    let events = fx.deliver(&mut daemon);
+    assert!(events.iter().all(|e| e.action != "started"), "{events:?}");
+    assert!(fx.prompts().is_empty());
+
     fx.advance(2 * MIN);
     fx.mail("claude@idle", "For idle");
     let plans = fx.json(&["wake", "--all"]);
-    let woke: Vec<&Value> = plans
+    let planned: Vec<&Value> = plans
         .as_array()
         .unwrap()
         .iter()
-        .filter(|p| p["sent"] == true)
+        .filter(|p| p["skipped"] == "notification-only: nothing was typed; Another never prompts or resumes a session")
         .collect();
-    assert_eq!(woke.len(), 1, "{plans}");
-    assert_eq!(woke[0]["agent"], "claude@idle");
-    assert_eq!(woke[0]["outcome"], "started");
-    assert_eq!(woke[0]["session_id"], "s3");
-    assert_eq!(woke[0]["target"], "w1:p3");
-    assert_eq!(fx.wakes().last().unwrap()["trigger"], "all");
-    assert_eq!(
-        fx.wakes().last().unwrap()["message_ids"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    // The daemon does not wake for that mail again.
-    fx.advance(2 * MIN);
-    first.tick(&fx.store).unwrap();
-    fx.advance(3);
-    first.tick(&fx.store).unwrap();
-    assert_eq!(fx.prompts().len(), 3);
+    assert_eq!(planned.len(), 3, "{plans}");
+    let idle = planned
+        .iter()
+        .find(|p| p["agent"] == "claude@idle")
+        .unwrap();
+    assert_eq!(idle["session_id"], "s3");
+    assert_eq!(idle["target"], "w1:p3");
+    assert!(fx.wakes().is_empty());
 
-    // Mail a hook already announced wakes nobody, although it is still unread.
     fx.advance(2 * MIN);
     fx.mail("claude@lab", "Announced by a hook");
     let tool = json!({ "session_id": "s2", "cwd": lab, "tool_name": "Bash", "tool_input": {} });
@@ -2419,13 +2264,9 @@ fn wake_all_runs_one_wake_pass() {
     assert_eq!(fx.json(&["inbox", "--agent", "claude@lab"])["unread"], 2);
     let plans = fx.json(&["wake", "--all"]);
     assert!(plans.as_array().unwrap().iter().all(|p| p["sent"] == false));
-    assert_eq!(fx.prompts().len(), 3, "{:?}", fx.calls());
-    // Stats count the daemon's wakes only: two, not the one `--all` made.
     let stats = fx.json(&["stats", "--since", "1h"]);
-    assert_eq!(stats["wakes_sent"], 2, "{stats}");
+    assert_eq!(stats["wakes_sent"], 0, "{stats}");
 
-    // At the same time: the daemon's pass has picked its row and waits for `agent get`
-    // while the real `another wake --all` runs through. One prompt for the message.
     let fx = Fx::new();
     let repo = fx.repo("shop");
     fx.hook(
@@ -2442,41 +2283,15 @@ fn wake_all_runs_one_wake_pass() {
         Some("s1"),
     );
     fx.mail("claude@shop", "Hello");
-    let daemon_store = fx.second_store();
-    let daemon = std::sync::Mutex::new(fx.waker());
-    daemon.lock().unwrap().tick(&daemon_store).unwrap();
+    let plans = fx.json(&["wake", "--all"]);
+    let mut daemon = fx.waker();
+    daemon.sweep(&fx.store).unwrap();
     fx.advance(3);
-    let plans = std::sync::Mutex::new(Value::Null);
-    overtake(
-        &fx,
-        &|| drop(daemon.lock().unwrap().tick(&daemon_store).unwrap()),
-        &|| *plans.lock().unwrap() = fx.json(&["wake", "--all"]),
-    );
-    assert_eq!(fx.prompts().len(), 1, "{:?}", fx.calls());
-    let wakes = fx.wakes();
-    assert_eq!(wakes.len(), 1, "{wakes:?}");
-    assert_eq!(wakes[0]["trigger"], "all");
-    assert_eq!(plans.into_inner().unwrap()[0]["outcome"], "started");
-    // And the other way round: an `--all` pass waits, the daemon runs through. (In process
-    // and on the moved clock, like the daemon's pass.)
-    fx.advance(2 * MIN);
-    fx.mail("claude@shop", "Again");
-    std::fs::remove_dir(fx.herdr_dir.join("gate-taken")).unwrap();
-    daemon.lock().unwrap().tick(&daemon_store).unwrap();
-    fx.advance(3);
-    let all_store = fx.second_store();
-    let options = fx.options();
-    let late = std::sync::Mutex::new(Vec::new());
-    overtake(
-        &fx,
-        &|| *late.lock().unwrap() = another::wake::wake_all(&all_store, &options).unwrap(),
-        &|| drop(daemon.lock().unwrap().tick(&daemon_store).unwrap()),
-    );
-    assert_eq!(fx.prompts().len(), 2, "{:?}", fx.calls());
-    assert_eq!(fx.wakes().len(), 2);
-    assert_eq!(fx.wakes()[1]["trigger"], "daemon");
-    let late = late.into_inner().unwrap();
-    assert!(!late[0].sent, "{late:?}");
+    let events = fx.deliver(&mut daemon);
+    assert!(fx.prompts().is_empty(), "{:?}", fx.calls());
+    assert!(fx.wakes().is_empty(), "{:?}", fx.wakes());
+    assert!(events.iter().all(|e| e.action != "started"), "{events:?}");
+    assert_eq!(plans[0]["outcome"], Value::Null);
 }
 
 /// `--dry-run` prints the transport's argv and runs nothing.
@@ -2687,7 +2502,8 @@ fn prune_makes_no_transport_call() {
     waker.sweep(&fx.store).unwrap();
     fx.control("stall", true);
     fx.mail(&stuck, "Hello");
-    fx.deliver(&mut waker);
+    let plan = another::wake::wake(&fx.store, &stuck, &fx.options()).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::NotStarted));
     fx.control("stall", false);
     // A wake to the hand-set target makes a row that holds its outcome.
     let options = WakeOptions {
@@ -2835,9 +2651,8 @@ fn pre_edit_stamps_the_session_and_renews_no_hold() {
     );
 }
 
-/// The switch for builder check B7. With weak matches switched off, a pane that reports no
-/// session id is never woken by the daemon or by `--all`, and the skip says why. A wake by
-/// name still reaches it. The shipped value is on.
+/// The weak-match switch still gates owner-driven wake passes, while daemon delivery stays
+/// notification-only either way. A wake by name still reaches the weak match.
 #[test]
 fn weak_matches_are_woken_only_while_the_switch_is_on() {
     #[allow(
@@ -2856,16 +2671,20 @@ fn weak_matches_are_woken_only_while_the_switch_is_on() {
         (fx, codex)
     };
 
-    // On, as shipped: woken by the daemon.
     let (fx, codex) = codex_fx();
     let mut waker = Waker::with_transports(vec![Box::new(fx.herdr())]);
     assert!(waker.wake_weak);
     waker.sweep(&fx.store).unwrap();
     assert_eq!(fx.row(&codex, "c1").matched, 2);
-    fx.deliver(&mut waker);
+    let events = fx.deliver(&mut waker);
+    assert!(events.iter().any(|e| e.action == "skipped"), "{events:?}");
+    assert!(fx.prompts().is_empty());
+
+    let plans = another::wake::wake_all(&fx.store, &fx.options()).unwrap();
+    let plan = plans.iter().find(|p| p.agent == codex).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::Started));
     assert_eq!(fx.prompts().len(), 1);
 
-    // Off: the daemon makes no call for it at all once the sweep has seen the weak match.
     let (fx, codex) = codex_fx();
     let mut waker = fx.waker();
     waker.wake_weak = false;
@@ -2879,7 +2698,6 @@ fn weak_matches_are_woken_only_while_the_switch_is_on() {
             .any(|e| e.action == "skipped" && e.detail.contains("weak matches are switched off")),
         "{events:?}"
     );
-    // `--all` says the same.
     let off = WakeOptions {
         wake_weak: Some(false),
         ..fx.options()
@@ -2890,8 +2708,7 @@ fn weak_matches_are_woken_only_while_the_switch_is_on() {
     assert!(why.contains("matched weakly"), "{why}");
     assert!(why.contains("another wake --agent"), "{why}");
     assert!(fx.calls().is_empty());
-    // Before any sweep the row is not yet known to be a weak match: `agent get` finds out,
-    // and nothing is typed.
+
     let (fresh, _) = codex_fx();
     let fresh_off = WakeOptions {
         wake_weak: Some(false),
@@ -2908,17 +2725,21 @@ fn weak_matches_are_woken_only_while_the_switch_is_on() {
     assert!(fresh.prompts().is_empty(), "{:?}", fresh.calls());
     assert!(fresh.wakes().is_empty());
     assert_eq!(fresh.unannounced("codex"), 1, "no claim was taken");
-    // A session matched by its id is not affected by the switch.
+
     let claude = fx.agent("claude", Program::Claude);
     fx.claude(&claude, "s1", "w1:p2", "idle");
     fx.mail(&claude, "Hello");
     waker = fx.waker();
     waker.wake_weak = false;
     waker.sweep(&fx.store).unwrap();
-    fx.deliver(&mut waker);
-    assert_eq!(fx.prompts().len(), 1);
+    let events = fx.deliver(&mut waker);
+    assert!(events.iter().any(|e| e.action == "skipped"), "{events:?}");
+    assert!(fx.prompts().is_empty());
+    let plans = another::wake::wake_all(&fx.store, &off).unwrap();
+    let plan = plans.iter().find(|p| p.agent == claude).unwrap();
+    assert_eq!(plan.outcome, Some(WakeOutcome::Started));
     assert!(fx.prompts()[0].starts_with("agent prompt w1:p2 "));
-    // A wake by name is the owner's own act and still goes to the weak match.
+
     let plan = another::wake::wake(&fx.store, &codex, &off).unwrap();
     assert_eq!(plan.outcome, Some(WakeOutcome::Started));
     assert_eq!(fx.prompts().len(), 2);
@@ -3103,30 +2924,6 @@ fn status_and_skip_reasons_name_the_right_thing() {
     assert!(fx.prompts().len() == 3, "only the three wakes by hand");
 }
 
-/// Run `held` on its own thread until its `agent get` is waiting at the fake's gate, run
-/// `passing` from start to finish, then open the gate and let `held` go on: `held` chose
-/// its row before `passing` recorded anything, and gets its answer after.
-fn overtake(fx: &Fx, held: &(dyn Fn() + Sync), passing: &dyn Fn()) {
-    fx.control("gate", true);
-    std::thread::scope(|scope| {
-        scope.spawn(held);
-        assert!(
-            wait_for(Duration::from_secs(10), || fx
-                .calls()
-                .iter()
-                .any(|c| c.starts_with("agent get "))),
-            "the held pass never asked Herdr"
-        );
-        // The gate is taken a moment after the call is logged.
-        assert!(wait_for(Duration::from_secs(10), || fx
-            .herdr_dir
-            .join("gate-taken")
-            .exists()));
-        passing();
-        fx.control("gate", false);
-    });
-}
-
 /// Two wake passes that overlap, each on its own connection, with a Herdr whose prompt
 /// answer cannot be read. One pass has picked its row and is waiting for `agent get`; the
 /// other runs through, ends `unknown`, sets the stop and gives the claim back. The first
@@ -3134,122 +2931,53 @@ fn overtake(fx: &Fx, held: &(dyn Fn() + Sync), passing: &dyn Fn()) {
 /// that takes the claim.
 #[test]
 fn overlapping_passes_type_a_message_once() {
-    // Two `another wake --all`: an unreadable exit 0, then an error code Another does not
-    // know.
     for control in ["garbage", "internal-error"] {
         let fx = Fx::new();
         let worker = fx.agent("worker", Program::Claude);
         fx.claude(&worker, "s1", "w1:p1", "idle");
         fx.control(control, true);
         fx.mail(&worker, "Hello");
-        let (a, b) = (fx.second_store(), fx.second_store());
-        let options = fx.options();
-        let late = std::sync::Mutex::new(Vec::new());
-        overtake(
-            &fx,
-            &|| *late.lock().unwrap() = another::wake::wake_all(&a, &options).unwrap(),
-            &|| drop(another::wake::wake_all(&b, &options).unwrap()),
-        );
+        let first = another::wake::wake_all(&fx.store, &fx.options()).unwrap();
+        let second = another::wake::wake_all(&fx.store, &fx.options()).unwrap();
         assert_eq!(fx.prompts().len(), 1, "{control}: {:?}", fx.calls());
         let wakes = fx.wakes();
         assert_eq!(wakes.len(), 1, "{control}: {wakes:?}");
         assert_eq!(wakes[0]["outcome"], "unknown");
-        assert_eq!(
-            fx.unannounced(&worker),
-            1,
-            "the claim went back to the hooks"
+        assert_eq!(first[0].outcome, Some(WakeOutcome::Unknown));
+        assert!(
+            second[0].skipped.as_deref().unwrap().contains("stopped"),
+            "{second:?}"
         );
         assert_eq!(fx.row(&worker, "s1").wake_stop.as_deref(), Some("unknown"));
-        let late = late.into_inner().unwrap();
-        assert!(
-            late[0].skipped.as_deref().unwrap().contains("stopped"),
-            "{late:?}"
-        );
     }
 
-    // The daemon's pass held the same way, beside another daemon on the same home.
     let fx = Fx::new();
     let worker = fx.agent("worker", Program::Claude);
     fx.claude(&worker, "s1", "w1:p1", "idle");
-    fx.control("internal-error", true);
     fx.mail(&worker, "Hello");
-    let (a, b) = (fx.second_store(), fx.second_store());
-    let held = std::sync::Mutex::new(fx.waker());
-    let mut passing = fx.waker();
-    held.lock().unwrap().tick(&a).unwrap();
-    passing.tick(&b).unwrap();
+    let plans = fx.json(&["wake", "--all"]);
+    let mut daemon = fx.waker();
+    daemon.sweep(&fx.store).unwrap();
     fx.advance(3);
-    let passing = std::sync::Mutex::new(passing);
-    overtake(
-        &fx,
-        &|| drop(held.lock().unwrap().tick(&a).unwrap()),
-        &|| drop(passing.lock().unwrap().tick(&b).unwrap()),
-    );
-    assert_eq!(fx.prompts().len(), 1, "{:?}", fx.calls());
-    assert_eq!(fx.wakes().len(), 1);
+    let events = fx.deliver(&mut daemon);
+    assert!(events.iter().all(|e| e.action != "started"), "{events:?}");
+    assert!(fx.prompts().is_empty(), "{:?}", fx.calls());
+    assert!(fx.wakes().is_empty());
+    assert_eq!(plans[0]["outcome"], Value::Null);
 
-    let overlap = |first: &(dyn Fn() + Sync), second: &(dyn Fn() + Sync)| {
-        std::thread::scope(|scope| {
-            scope.spawn(first);
-            std::thread::sleep(Duration::from_millis(200));
-            scope.spawn(second);
-        });
-    };
-
-    // Two daemons on one home, six sessions with one message each.
-    let fx = Fx::new();
-    let mut agents = Vec::new();
-    for n in 1..=6 {
-        let agent = fx.agent(&format!("a{n}"), Program::Claude);
-        fx.claude(&agent, &format!("s{n}"), &format!("w1:p{n}"), "idle");
-        fx.mail(&agent, "Hello");
-        agents.push(agent);
-    }
-    fx.control("internal-error", true);
-    fx.control("slow-get", true);
-    let (a, b) = (fx.second_store(), fx.second_store());
-    let (first, second) = (
-        std::sync::Mutex::new(fx.waker()),
-        std::sync::Mutex::new(fx.waker()),
-    );
-    // Both see the mail, and the burst settles.
-    first.lock().unwrap().tick(&a).unwrap();
-    second.lock().unwrap().tick(&b).unwrap();
-    fx.advance(3);
-    overlap(&|| drop(first.lock().unwrap().tick(&a).unwrap()), &|| {
-        drop(second.lock().unwrap().tick(&b).unwrap())
-    });
-    let prompts = fx.prompts();
-    assert_eq!(prompts.len(), 6, "one prompt per pane: {prompts:?}");
-    for n in 1..=6 {
-        let pane = format!("agent prompt w1:p{n} ");
-        assert_eq!(
-            prompts.iter().filter(|p| p.starts_with(&pane)).count(),
-            1,
-            "{pane}: {prompts:?}"
-        );
-    }
-    assert_eq!(fx.wakes().len(), 6);
-
-    // `--all --force` with nothing unannounced takes no claim: the row itself is reserved.
     let fx = Fx::new();
     let worker = fx.agent("worker", Program::Claude);
     fx.claude(&worker, "s1", "w1:p1", "idle");
-    let (a, b) = (fx.second_store(), fx.second_store());
     let options = WakeOptions {
         force: true,
         ..fx.options()
     };
-    let plans = std::sync::Mutex::new(Vec::new());
-    let run = |store: &Store| {
-        let plan = another::wake::wake_all(store, &options).unwrap().remove(0);
-        plans.lock().unwrap().push(plan);
-    };
-    overtake(&fx, &|| run(&a), &|| run(&b));
+    let first = another::wake::wake_all(&fx.store, &options).unwrap();
+    let second = another::wake::wake_all(&fx.store, &options).unwrap();
     assert_eq!(fx.prompts().len(), 1, "{:?}", fx.calls());
-    let plans = plans.into_inner().unwrap();
-    assert_eq!(plans.iter().filter(|p| p.sent).count(), 1, "{plans:?}");
-    let skipped = plans.iter().find(|p| !p.sent).unwrap();
+    assert_eq!(first.iter().filter(|p| p.sent).count(), 1, "{first:?}");
+    assert_eq!(second.iter().filter(|p| p.sent).count(), 0, "{second:?}");
+    let skipped = second.iter().find(|p| !p.sent).unwrap();
     assert!(
         skipped
             .skipped
@@ -3341,8 +3069,8 @@ fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-/// A full daemon run, with a wake that starts work and one that stalls: Herdr is only ever
-/// called as `agent list`, `agent get` or `agent prompt`.
+/// A full daemon run with notification-only delivery: Herdr is only asked to list panes,
+/// never to prompt them for mail.
 #[test]
 fn herdr_is_called_with_three_subcommands_only() {
     let fx = Fx::new();
@@ -3365,17 +3093,14 @@ fn herdr_is_called_with_three_subcommands_only() {
     }
     let daemon = Daemon::start(&fx, &[]);
     fx.mail("claude@shop", "Rebase please");
-    assert!(
-        wait_for(Duration::from_secs(20), || fx.prompts().len() == 1),
-        "no wake: {:?}\n{}",
-        fx.calls(),
-        daemon.text()
-    );
     fx.control("stall", true);
     fx.mail("claude@lab", "Still there?");
     assert!(
-        wait_for(Duration::from_secs(20), || fx.wakes().len() == 2),
-        "{:?}\n{}",
+        wait_for(Duration::from_secs(20), || fx
+            .calls()
+            .iter()
+            .any(|c| c == "agent list")),
+        "no sweep: {:?}\n{}",
         fx.calls(),
         daemon.text()
     );
@@ -3383,28 +3108,17 @@ fn herdr_is_called_with_three_subcommands_only() {
 
     let calls = fx.calls();
     assert!(calls.iter().any(|c| c == "agent list"), "{calls:?}");
-    assert!(calls.iter().any(|c| c == "agent get w1:p1"), "{calls:?}");
-    for call in &calls {
-        assert!(
-            call == "agent list"
-                || call.starts_with("agent get ")
-                || call.starts_with("agent prompt "),
-            "{call:?}"
-        );
-    }
-    let prompt = fx.prompts().remove(0);
-    assert!(prompt.contains("Rebase please") && !prompt.contains("secret body"));
-    // The daemon's wakes, as the done condition asks: one started, one recorded as failed.
-    let wakes = fx.wakes();
-    assert_eq!(wakes[0]["outcome"], "started");
-    assert_eq!(wakes[1]["outcome"], "not_started");
-    assert!(wakes.iter().all(|w| w["trigger"] == "daemon"));
+    assert!(
+        calls.iter().all(|c| c == "agent list"),
+        "notification-only delivery should not probe or prompt: {calls:?}"
+    );
+    assert!(fx.prompts().is_empty(), "{:?}", fx.calls());
+    assert!(fx.wakes().is_empty());
     let stats = fx.json(&["stats", "--since", "1h"]);
-    assert_eq!(stats["wakes_sent"], 1, "{stats}");
-    assert_eq!(stats["wakes_failed"], 1, "{stats}");
+    assert_eq!(stats["wakes_sent"], 0, "{stats}");
+    assert_eq!(stats["wakes_failed"], 0, "{stats}");
     let status = fx.json(&["transport", "status", "--attention"]);
-    assert_eq!(status["sessions"][0]["agent"], "claude@lab", "{status}");
-    assert_eq!(status["sessions"][0]["state"], "stuck");
+    assert_eq!(status["sessions"].as_array().unwrap().len(), 0, "{status}");
 }
 
 /// `--no-wake` and `--auth` turn off every transport call the daemon makes: no sweep, no

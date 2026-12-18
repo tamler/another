@@ -256,6 +256,22 @@ fn assert_transport_shape(via: &str, target: &str, calls: &[Vec<String>]) -> Str
     }
 }
 
+fn planned_text(via: &str, target: &str, commands: &Value) -> String {
+    let calls: Vec<Vec<String>> = commands
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| {
+            call.as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect();
+    assert_transport_shape(via, target, &calls)
+}
+
 const TRANSPORTS: [(&str, &str); 4] = [
     ("tmux", "%3"),
     ("cmux", "surface:1"),
@@ -284,10 +300,15 @@ fn every_transport_types_a_hostile_message_as_one_clean_line() {
             "--message",
             HOSTILE,
         ]);
-        assert_eq!(plan[0]["sent"], true, "{via} {target}: {plan}");
+        assert_eq!(plan[0]["sent"], false, "{via} {target}: {plan}");
         assert_eq!(plan[0]["message"], expected.as_str(), "{via} {target}");
+        assert_eq!(plan[0]["outcome"], Value::Null, "{via} {target}: {plan}");
         let calls = env.calls()[before..].to_vec();
-        let typed = assert_transport_shape(via, target, &calls);
+        assert!(
+            calls.is_empty(),
+            "{via}: notification-only wake runs nothing: {calls:?}"
+        );
+        let typed = planned_text(via, target, &plan[0]["commands"]);
         let want = if via.starts_with("cmux") {
             expected.replace('\\', "/")
         } else {
@@ -308,9 +329,18 @@ fn every_transport_cleans_a_stored_hostile_subject() {
     for (via, target) in TRANSPORTS {
         let before = env.calls().len();
         let plan = env.json(&["wake", "--agent", "codex", "--via", via, "--target", target]);
-        assert_eq!(plan[0]["sent"], true, "{via} {target}: {plan}");
+        assert_eq!(plan[0]["sent"], false, "{via} {target}: {plan}");
+        assert_eq!(plan[0]["outcome"], Value::Null, "{via} {target}: {plan}");
+        assert_eq!(
+            plan[0]["skipped"],
+            "notification-only: nothing was typed; Another never prompts or resumes a session"
+        );
         let calls = env.calls()[before..].to_vec();
-        let typed = assert_transport_shape(via, target, &calls);
+        assert!(
+            calls.is_empty(),
+            "{via}: notification-only wake runs nothing: {calls:?}"
+        );
+        let typed = planned_text(via, target, &plan[0]["commands"]);
         assert!(typed.starts_with("Another: 1 unread message(s)"), "{typed}");
         assert!(
             typed.contains("\"Lunch?"),
@@ -321,10 +351,10 @@ fn every_transport_cleans_a_stored_hostile_subject() {
     }
 }
 
-/// When the adapter fails, the wake fails loudly and nothing further is typed: tmux does
-/// not press Enter after text it could not type, and the mail stays unread for the hooks.
+/// Notification-only CLI wakes do not start adapters at all, even when the named target is
+/// gone, and the mail stays unread for the hooks.
 #[test]
-fn a_failing_adapter_is_reported_and_nothing_more_is_typed() {
+fn a_notification_only_wake_does_not_run_a_failing_adapter() {
     let env = Env::new();
     env.send("codex", "Rebase");
     for (via, target) in [
@@ -335,20 +365,23 @@ fn a_failing_adapter_is_reported_and_nothing_more_is_typed() {
         env.kill_pane(target);
         let before = env.calls().len();
         let out = env
-            .cmd(&["wake", "--agent", "codex", "--via", via, "--target", target])
+            .cmd(&[
+                "--json", "wake", "--agent", "codex", "--via", via, "--target", target,
+            ])
             .output()
             .unwrap();
         assert!(
-            !out.status.success(),
-            "{via}: a failed wake must not exit 0"
+            out.status.success(),
+            "{via}: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains(via) && err.contains("exited"), "{via}: {err}");
+        let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(plan[0]["sent"], false, "{via}: {plan}");
+        assert_eq!(plan[0]["outcome"], Value::Null, "{via}: {plan}");
         let calls = env.calls()[before..].to_vec();
-        assert_eq!(
-            calls.len(),
-            1,
-            "{via}: nothing after the failed call: {calls:?}"
+        assert!(
+            calls.is_empty(),
+            "{via}: notification-only wake runs nothing: {calls:?}"
         );
     }
     let inbox = env.json(&["inbox", "--agent", "codex"]);
@@ -396,39 +429,31 @@ fn wake_all_leaves_hand_set_targets_to_a_wake_by_name() {
     let text = String::from_utf8_lossy(&text);
     assert!(text.contains("skipped codex: no session"), "{text}");
 
-    // By name, each is woken through its stored target; tmux cannot confirm the start.
+    // By name, each is still planned through its stored target, but no pane is typed into.
     let plan = env.json(&["wake", "--agent", "codex"]);
-    assert_eq!(plan[0]["sent"], true, "{plan}");
-    assert_eq!(plan[0]["outcome"], "unconfirmed");
-    assert_eq!(plan[0]["delivered"], "yes");
-    assert_eq!(plan[0]["started"], "unknown");
-    assert_eq!(plan[0]["failure"], false);
-    assert!(
-        env.calls()
-            .iter()
-            .any(|c| c[..4] == ["tmux", "send-keys", "-t", "%7"]),
-        "codex's pane was typed into"
-    );
+    assert_eq!(plan[0]["sent"], false, "{plan}");
+    assert_eq!(plan[0]["outcome"], Value::Null);
+    assert_eq!(plan[0]["target"], "%7");
+    assert!(env.calls().is_empty(), "codex's pane was typed into");
     let out = env
         .cmd(&["--json", "wake", "--agent", "claude"])
         .output()
         .unwrap();
-    assert!(!out.status.success(), "a failed wake does not exit 0");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(plan[0]["outcome"], "undelivered", "{plan}");
+    assert_eq!(plan[0]["outcome"], Value::Null, "{plan}");
     assert_eq!(plan[0]["sent"], false);
-    assert_eq!(plan[0]["failure"], true);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("claude") && err.contains("exited"), "{err}");
 
-    // Each wake by name left its event and its outcome on a row.
+    // Notification-only CLI wakes leave no transport-wake row behind.
     let status = env.json(&["transport", "status"]);
-    let rows = status["sessions"].as_array().unwrap();
-    let row = |agent: &str| rows.iter().find(|r| r["agent"] == agent).unwrap().clone();
-    assert_eq!(row("codex")["transport"], "tmux");
-    assert_eq!(row("codex")["last_wake_outcome"], "unconfirmed");
-    assert_eq!(row("codex")["hook_made"], false);
-    assert_eq!(row("claude")["last_wake_outcome"], "undelivered");
+    assert!(
+        status["sessions"].as_array().unwrap().is_empty(),
+        "{status}"
+    );
     let human = env
         .cmd(&["wake", "--agent", "codex"])
         .output()
@@ -436,8 +461,7 @@ fn wake_all_leaves_hand_set_targets_to_a_wake_by_name() {
         .stdout;
     let human = String::from_utf8_lossy(&human);
     assert!(
-        human.contains("delivered, not confirmed")
-            && human.contains("tmux cannot report whether the agent started"),
+        human.contains("notification-only") && human.contains("nothing was typed"),
         "{human}"
     );
 }

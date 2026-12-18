@@ -1769,34 +1769,28 @@ fn an_upgraded_home_with_tmux_and_cmux_targets_works_once_the_example_is_in_plac
         }
     }
 
-    // The target set by hand: the two tmux commands of the old adapter, exactly.
+    // The target set by hand is still resolved, but the CLI stays notification-only.
     let plan = bin.json(&["wake", "--agent", "bob"]);
-    assert_eq!(plan[0]["outcome"], "unconfirmed", "{plan}");
+    assert_eq!(plan[0]["outcome"], Value::Null, "{plan}");
     assert_eq!(plan[0]["via"], "tmux");
     let line = plan[0]["message"].as_str().unwrap();
     assert!(line.starts_with("Another: 1 unread message(s)") && line.contains("\"Rebase\""));
     assert_eq!(
-        bin.calls(),
-        [
-            vec!["tmux", "send-keys", "-t", "%3", "-l", line],
-            vec!["tmux", "send-keys", "-t", "%3", "Enter"],
-        ]
+        plan[0]["skipped"],
+        "notification-only: nothing was typed; Another never prompts or resumes a session"
     );
+    assert!(bin.calls().is_empty(), "{:?}", bin.calls());
     let text = bin.text(&["wake", "--agent", "bob"]);
     assert!(
-        text.contains("delivered, not confirmed")
-            && text.contains("tmux cannot report whether the agent started"),
+        text.contains("notification-only") && text.contains("nothing was typed"),
         "{text}"
     );
-    // The pane an old hook captured is still reached by a wake by name.
+    // The pane an old hook captured is still planned, but never typed into.
     let plan = bin.json(&["wake", "--agent", "dave", "--force", "--message", "standup"]);
-    assert_eq!(plan[0]["outcome"], "unconfirmed", "{plan}");
-    let calls = bin.calls();
-    assert_eq!(
-        calls[calls.len() - 2],
-        ["tmux", "send-keys", "-t", "%7", "-l", "standup"]
-    );
-    // cmux `send`, with its one escape.
+    assert_eq!(plan[0]["outcome"], Value::Null, "{plan}");
+    assert_eq!(plan[0]["target"], "%7");
+    assert!(bin.calls().is_empty(), "{:?}", bin.calls());
+    // cmux planning keeps the escaped line in commands, but still types nothing.
     let plan = bin.json(&[
         "wake",
         "--agent",
@@ -1809,11 +1803,9 @@ fn an_upgraded_home_with_tmux_and_cmux_targets_works_once_the_example_is_in_plac
         "--message",
         "a\\nb",
     ]);
-    assert_eq!(plan[0]["outcome"], "unconfirmed", "{plan}");
-    assert_eq!(
-        bin.calls().last().unwrap(),
-        &["cmux", "send", "--surface", "surface:1", "a/nb\\n"]
-    );
+    assert_eq!(plan[0]["outcome"], Value::Null, "{plan}");
+    assert_eq!(plan[0]["commands"][0][4], "a/nb\\n");
+    assert!(bin.calls().is_empty(), "{:?}", bin.calls());
 
     // The cmux `notify` target is refused with what replaces it, and nothing runs.
     let ran = bin.calls().len();
@@ -1837,11 +1829,10 @@ fn an_upgraded_home_with_tmux_and_cmux_targets_works_once_the_example_is_in_plac
         "--target",
         "notify",
     ]);
-    bin.json(&["wake", "--agent", "carol", "--force", "--message", "ping"]);
-    assert_eq!(
-        bin.calls().last().unwrap(),
-        &["cmux", "notify", "--title", "Another", "--body", "ping"]
-    );
+    let plan = bin.json(&["wake", "--agent", "carol", "--force", "--message", "ping"]);
+    assert_eq!(plan[0]["outcome"], Value::Null, "{plan}");
+    assert_eq!(plan[0]["commands"][0][1], "notify");
+    assert!(bin.calls().is_empty(), "{:?}", bin.calls());
 
     // A hook inside tmux now gives the session a row, and stores no wake target.
     bin.hook("session-start", "s1", &[("TMUX_PANE", "%3")]);
@@ -2375,10 +2366,14 @@ fn a_wake_by_hand_types_nothing_into_a_pane_another_agent_may_hold() {
             "another wake set --agent=bea --via tmux --target=%6",
         ],
     );
-    // fay, whose hooks ran there last, is woken.
+    // fay, whose hooks ran there last, is still selected, but the CLI stays notification-only.
     let plan = bin.json(&["wake", "--agent", "fay"]);
-    assert_eq!(plan[0]["outcome"], "unconfirmed", "{plan}");
-    assert_eq!(sends(&bin).last().unwrap()[3], "%6");
+    assert_eq!(plan[0]["outcome"], Value::Null, "{plan}");
+    assert_eq!(plan[0]["target"], "%6", "{plan}");
+    assert_eq!(
+        plan[0]["skipped"],
+        "notification-only: nothing was typed; Another never prompts or resumes a session"
+    );
     // The other agent's name is printed as one safe line.
     let renamed = db()
         .execute(
@@ -2402,16 +2397,15 @@ fn a_wake_by_hand_types_nothing_into_a_pane_another_agent_may_hold() {
         );
         assert!(!all.contains("\nz"), "{all:?}");
     }
-    assert_eq!(sends(&bin).len(), 2, "{:?}", sends(&bin));
+    assert_eq!(sends(&bin).len(), 0, "{:?}", sends(&bin));
 
-    // An agent alone in its pane is woken: before the first check, and once it reads
-    // `present`.
+    // An agent alone in its pane is still selected before and after it reads `present`.
     bin.hook_as("cy", "session-start", "s-cy", &[("TMUX_PANE", "%8")]);
-    for round in 1..=2 {
+    for _round in 1..=2 {
         let plan = bin.json(&["wake", "--agent", "cy"]);
-        assert_eq!(plan[0]["outcome"], "unconfirmed", "{plan}");
+        assert_eq!(plan[0]["outcome"], Value::Null, "{plan}");
         assert_eq!(plan[0]["target"], "%8", "{plan}");
-        assert_eq!(sends(&bin).len(), 2 + round * 2);
+        assert_eq!(sends(&bin).len(), 0);
         observed("s-cy", "present", "tmux: present", 0);
     }
     // Two agents whose last hooks ran in the same pane in the same millisecond: neither is
@@ -2441,8 +2435,9 @@ fn a_wake_by_hand_types_nothing_into_a_pane_another_agent_may_hold() {
         .unwrap();
     assert_eq!(stored, 1);
     let plan = bin.json(&["wake", "--agent", "dave"]);
-    assert_eq!(plan[0]["outcome"], "unconfirmed", "{plan}");
-    assert_eq!(sends(&bin).len(), typed + 2);
+    assert_eq!(plan[0]["outcome"], Value::Null, "{plan}");
+    assert_eq!(plan[0]["target"], "%9", "{plan}");
+    assert_eq!(sends(&bin).len(), typed);
     bin.hook_as("ann", "session-start", "s-ann2", &[("TMUX_PANE", "%9")]);
     every_way(
         &bin,
@@ -2453,17 +2448,17 @@ fn a_wake_by_hand_types_nothing_into_a_pane_another_agent_may_hold() {
         ],
     );
 
-    // Naming the pane is the override: `--target` types, and so does a target set by hand.
+    // Naming the pane is still reflected in planning, but the CLI does not type.
     let plan = bin.json(&["wake", "--agent", "eve", "--via", "tmux", "--target", "%5"]);
-    assert_eq!(plan[0]["outcome"], "unconfirmed", "{plan}");
-    assert_eq!(sends(&bin).last().unwrap()[3], "%5");
+    assert_eq!(plan[0]["outcome"], Value::Null, "{plan}");
+    assert_eq!(plan[0]["target"], "%5");
     bin.json(&[
         "wake", "set", "--agent", "bea", "--via", "tmux", "--target", "%6",
     ]);
     let plan = bin.json(&["wake", "--agent", "bea"]);
-    assert_eq!(plan[0]["outcome"], "unconfirmed", "{plan}");
-    assert_eq!(sends(&bin).last().unwrap()[3], "%6");
-    assert_eq!(sends(&bin).len(), typed + 6);
+    assert_eq!(plan[0]["outcome"], Value::Null, "{plan}");
+    assert_eq!(plan[0]["target"], "%6");
+    assert_eq!(sends(&bin).len(), typed);
 }
 
 /// The two commands a refusal prints run as printed, pasted into a shell, also for an
@@ -2528,24 +2523,25 @@ fn the_commands_a_refusal_prints_run_as_printed() {
         );
     };
     paste(printed[0]);
-    let typed = bin.calls();
-    assert_eq!(typed.len(), 2, "{typed:?}");
-    assert_eq!(typed[0][..4], ["tmux", "send-keys", "-t", "=ls"]);
+    assert!(bin.calls().is_empty(), "{:?}", bin.calls());
     paste(printed[1]);
     let stored = bin.json(&["wake", "list"]);
     assert_eq!(stored[0]["agent"], "-lead", "{stored}");
     assert_eq!(stored[0]["target"], "=ls", "{stored}");
-    // With the target stored by hand, the plain wake types.
+    // With the target stored by hand, the plain wake still stays notification-only.
     let plan = bin.json(&["wake", "--agent=-lead"]);
-    assert_eq!(plan[0]["outcome"], "unconfirmed", "{plan}");
-    assert_eq!(bin.calls().len(), 4);
+    assert_eq!(plan[0]["outcome"], Value::Null, "{plan}");
+    assert_eq!(
+        plan[0]["skipped"],
+        "notification-only: nothing was typed; Another never prompts or resumes a session"
+    );
+    assert!(bin.calls().is_empty(), "{:?}", bin.calls());
 }
 
-/// The guard is for command transports only. A Herdr target in each state the guard
-/// refuses is handled as before it existed: Herdr is asked who is in the pane, or for a
-/// captured pane the line is sent, and no refusal of the guard is printed.
+/// The command-transport guard never reaches Herdr now: manual CLI wakes are
+/// notification-only and do not ask Herdr or submit a prompt.
 #[test]
-fn the_guard_leaves_herdr_wakes_as_they_were() {
+fn notification_only_cli_does_not_reach_herdr() {
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let bin = Bin::at(&root, &root.join("home"));
@@ -2609,30 +2605,23 @@ fn the_guard_leaves_herdr_wakes_as_they_were() {
     }
     drop(db);
 
-    for (agent, pane, asks) in [
-        ("gone", "w1:p1", "get"),
-        ("quiet", "w1:p2", "get"),
-        ("unsure", "w1:p3", "get"),
-        ("first", "w1:p4", "get"),
-        ("old", "w1:p9", "prompt"),
-    ] {
+    for agent in ["gone", "quiet", "unsure", "first", "old"] {
         let before = bin.calls().len();
         let out = bin.run(&["wake", "--agent", agent]);
+        assert!(
+            out.status.success(),
+            "{agent}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let said = [out.stdout, out.stderr].concat();
         let said = String::from_utf8(said).unwrap();
+        assert!(said.contains("notification-only"), "{agent}: {said}");
         assert!(!said.contains("may not hold this agent"), "{agent}: {said}");
         assert!(!said.contains("cannot say who is in it"), "{agent}: {said}");
         let calls = bin.calls()[before..].to_vec();
-        assert_eq!(
-            calls.first().map(|c| &c[..3]),
-            Some(&["herdr".to_string(), "agent".into(), asks.into()][..]),
-            "{agent}: Herdr was not asked first: {calls:?} {said}"
-        );
         assert!(
-            calls
-                .iter()
-                .all(|c| c[0] == "herdr" && c.contains(&pane.to_string())),
-            "{agent}: {calls:?}"
+            calls.is_empty(),
+            "{agent}: Herdr should not be called: {calls:?}"
         );
     }
 }

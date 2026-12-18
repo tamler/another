@@ -530,7 +530,7 @@ pub async fn serve_http(
         }
         spawn_waker(store.clone(), every, ct.clone());
         eprintln!(
-            "another: push delivery on: idle Herdr agents with new messages are woken (every {}s)",
+            "another: push delivery on: notification-only message checks every {}s",
             every.as_secs().max(1)
         );
     }

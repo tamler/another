@@ -140,13 +140,17 @@ fn wakes_only_with_something_waiting() {
     assert!(env.calls().is_empty(), "dry run runs nothing");
 
     let woke = env.json(&["wake", "--agent", "bob"]);
-    assert_eq!(woke[0]["sent"], true);
-    let calls = env.calls();
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert!(calls[0]
-        .starts_with("tmux [send-keys] [-t] [%3] [-l] [Another: 1 unread message(s) (1 urgent)"));
-    assert!(calls[0].contains("\"Rebase\""));
-    assert_eq!(calls[1], "tmux [send-keys] [-t] [%3] [Enter]");
+    assert_eq!(woke[0]["sent"], false);
+    assert_eq!(
+        woke[0]["skipped"],
+        "notification-only: nothing was typed; Another never prompts or resumes a session"
+    );
+    assert!(
+        env.calls().is_empty(),
+        "notification-only wake runs nothing"
+    );
+    assert!(woke[0]["commands"][0][0] == "tmux");
+    assert!(woke[0]["message"].as_str().unwrap().contains("\"Rebase\""));
 
     // Once read, there is nothing to wake for unless forced; --message overrides the text.
     env.json(&[
@@ -157,8 +161,12 @@ fn wakes_only_with_something_waiting() {
     ]);
     assert_eq!(env.json(&["wake", "--agent", "bob"])[0]["sent"], false);
     let forced = env.json(&["wake", "--agent", "bob", "--force", "--message", "standup"]);
-    assert_eq!(forced[0]["sent"], true);
-    assert_eq!(env.calls()[2], "tmux [send-keys] [-t] [%3] [-l] [standup]");
+    assert_eq!(forced[0]["sent"], false);
+    assert_eq!(
+        forced[0]["skipped"],
+        "notification-only: nothing was typed; Another never prompts or resumes a session"
+    );
+    assert!(env.calls().is_empty());
 }
 
 #[test]
@@ -177,8 +185,8 @@ fn adapters_and_targets() {
 
     // Herdr defaults to the agent's name; cmux sends to a surface; a notification is a
     // transport of its own.
-    env.json(&["wake", "--agent", "bob", "--via", "herdr"]);
-    env.json(&[
+    let herdr = env.json(&["wake", "--agent", "bob", "--via", "herdr"]);
+    let cmux = env.json(&[
         "wake",
         "--agent",
         "bob",
@@ -189,7 +197,7 @@ fn adapters_and_targets() {
         "--message",
         "ping",
     ]);
-    env.json(&[
+    let notify = env.json(&[
         "wake",
         "--agent",
         "bob",
@@ -200,16 +208,13 @@ fn adapters_and_targets() {
         "--message",
         "ping",
     ]);
-    let calls = env.calls();
     assert!(
-        calls[0].starts_with("herdr [agent] [prompt] [bob] [Another:"),
-        "{calls:?}"
+        env.calls().is_empty(),
+        "notification-only wake runs nothing"
     );
-    assert_eq!(calls[1], "cmux [send] [--surface] [surf-7] [ping\\n]");
-    assert_eq!(
-        calls[2],
-        "cmux [notify] [--title] [Another] [--body] [ping]"
-    );
+    assert!(herdr[0]["commands"][0][0] == "herdr");
+    assert_eq!(cmux[0]["commands"][0][0], "cmux");
+    assert_eq!(notify[0]["commands"][0][0], "cmux");
 
     // The old cmux target `notify` is refused with what to use, and nothing runs.
     let old = env
@@ -321,8 +326,14 @@ fn missing_adapter_binary_is_an_error() {
         .env("HERDR_BIN_PATH", Path::new("/nonexistent/herdr"))
         .output()
         .unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("is it installed"));
+    assert!(out.status.success());
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan[0]["sent"], false, "{plan}");
+    assert_eq!(
+        plan[0]["skipped"],
+        "notification-only: nothing was typed; Another never prompts or resumes a session"
+    );
+    assert!(env.calls().is_empty());
 }
 
 #[test]

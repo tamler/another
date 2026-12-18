@@ -1006,6 +1006,43 @@ fn wake_one_of_all(
     Ok(plan)
 }
 
+const CLI_WAKE_NOTIFICATION_ONLY: &str =
+    "notification-only: nothing was typed; Another never prompts or resumes a session";
+
+fn mark_notification_only(plan: &mut WakePlan) {
+    if matches!(plan.skipped.as_deref(), Some("dry run")) {
+        plan.skipped = Some(CLI_WAKE_NOTIFICATION_ONLY.into());
+    }
+}
+
+/// The manual CLI surface is notification-only. It plans the same target selection and
+/// validation as [`wake`], but never submits a prompt.
+pub fn cli_wake(store: &Store, agent: &str, opts: &WakeOptions) -> Result<WakePlan> {
+    if opts.dry_run {
+        return wake(store, agent, opts);
+    }
+    let mut preview = opts.clone();
+    preview.dry_run = true;
+    let mut plan = wake(store, agent, &preview)?;
+    mark_notification_only(&mut plan);
+    Ok(plan)
+}
+
+/// The manual CLI surface for `another wake --all`: same planning as [`wake_all`], but
+/// notification-only and never prompt-submitting.
+pub fn cli_wake_all(store: &Store, opts: &WakeOptions) -> Result<Vec<WakePlan>> {
+    if opts.dry_run {
+        return wake_all(store, opts);
+    }
+    let mut preview = opts.clone();
+    preview.dry_run = true;
+    let mut plans = wake_all(store, &preview)?;
+    for plan in &mut plans {
+        mark_notification_only(plan);
+    }
+    Ok(plans)
+}
+
 /// The transport this process runs in, and its target there: (transport name, target).
 /// The candidates are Herdr when `HERDR_PANE_ID` is set, and each configured transport
 /// whose `capture_env` variable is set. One candidate wins outright. With several

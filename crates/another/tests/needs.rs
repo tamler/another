@@ -1964,11 +1964,12 @@ fn no_printed_step_types_into_another_agents_pane() {
     let out = fx.run(&[&["wake", "--agent", "eve"][..], &message].concat());
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
     assert!(!log.exists(), "the refused wake ran the pane tool");
-    // The control: the pane tool does run when a wake types, here with the pane named.
+    // The control: the underlying planner still resolves the named pane, but the CLI stays
+    // notification-only and does not run the pane tool.
     let named = ["wake", "--agent", "eve", "--via", "fake", "--target", "%5"];
-    fx.run(&[&named[..], &message].concat());
-    let typed = std::fs::read_to_string(&log).unwrap_or_default();
-    assert!(typed.contains("send %5 Q1 has been quiet"), "{typed:?}");
+    let out = fx.run(&[&named[..], &message].concat());
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!log.exists(), "notification-only wake ran the pane tool");
 }
 
 #[test]

@@ -219,15 +219,10 @@ after a successful tool call or when the agent is about to stop.
 - **Short.** One line per message, `sender: subject`, at most 5 messages and 600
   characters in all. What does not fit is counted: `N more: another inbox`. Bodies
   are never injected. The line says the text was written by the sender.
-- **Stop continues the agent.** For Claude Code, Codex and Grok CLI the Stop hook
-  answers `{"decision":"block","reason":...}` when there are new messages, so the agent
-  carries on with them instead of going idle. Two guards stop a loop: it does not
-  block when the harness says a Stop hook already kept the agent going
-  (`stop_hook_active`), and a claimed message is never claimed again. A third
-  guard caps the loop two agents can start by answering each other: a session is
-  continued by Stop at most 3 times (`MAX_STOP_CONTINUES`). After that its new
-  messages still arrive at the next session start, prompt or tool call, but Stop
-  lets the agent go idle.
+- **Stop is quiet.** For Claude Code, Codex and Grok CLI the Stop hook never keeps a
+  turn running. When new messages are waiting, they stay unread until the next session
+  start, prompt or tool call, or an inbox read. A claimed message is never claimed again,
+  so the same summary is not injected twice.
 - **Fails open.** A missing or broken home, a locked database or an unknown
   session prints nothing and exits 0. Edit hooks still fail closed.
 - **Subagents** never claim the session's messages. Cursor has no Stop hook in the pack
@@ -247,19 +242,16 @@ require authenticated shell call context.
 Hooks that deliver messages share the same text format (`mail_delivery.rs`) and
 wrap it in the harness's own reply format.
 
-| Harness | Events used | Messages go in as | Stop can continue | Status |
+| Harness | Events used | Messages go in as | Stop behavior | Status |
 |---|---|---|---|---|
-| Claude Code | SessionStart, UserPromptSubmit, PostToolUse, Stop | stdout text at start and prompt; `additionalContext` after a tool; `decision: block` at Stop | yes, `stop_hook_active` guard | envelope matches the existing pack; Stop block per Claude Code's public hook docs; not run live here |
-| Codex | SessionStart, UserPromptSubmit, PostToolUse, Stop | `hookSpecificOutput.additionalContext`; `decision: block` at Stop | yes, `stop_hook_active` guard | Codex CLI 0.175.0 joined at the first turn in live Herdr runs. Requires `/hooks` trust. |
-| Grok CLI | SessionStart, UserPromptSubmit, PostToolUse, Stop | as Claude Code | yes, `stop_hook_active` (its docs say Claude's `decision` and `reason` work unchanged) | from Grok 1.0.104's own hook reference; not run live here |
+| Claude Code | SessionStart, UserPromptSubmit, PostToolUse, Stop | stdout text at start and prompt; `additionalContext` after a tool | quiet stop, no continuation | envelope matches the existing pack; not run live here |
+| Codex | SessionStart, UserPromptSubmit, PostToolUse, Stop | `hookSpecificOutput.additionalContext` | quiet stop, no continuation | Codex CLI 0.175.0 joined at the first turn in live Herdr runs. Requires `/hooks` trust. |
+| Grok CLI | SessionStart, UserPromptSubmit, PostToolUse, Stop | as Claude Code | quiet stop, no continuation | from Grok 1.0.104's own hook reference; not run live here |
 | Cursor | sessionStart, postToolUse | `additional_context` | no Stop in the pack | prompt hook claims nothing; not run live here |
-| agy | SessionStart, PreInvocation, Stop | `injectSteps` system messages at SessionStart and before model calls, `reason` at Stop | yes, on normal turn completion with `continuationActive: false` | agy 1.5.28 joins at the first turn. In Herdr it acknowledged a PreInvocation message and repeated a Stop message on continuation. |
+| agy | SessionStart, PreInvocation, Stop | `injectSteps` system messages at SessionStart and before model calls | quiet stop, no continuation | agy 1.5.28 joins at the first turn. |
 
 The agy pack returns `{}` at SessionStart and PreInvocation when no new
-summary is available. Stop can continue only with new messages, an explicit
-`terminationReason: "NO_TOOL_CALL"`, no reported error, and
-`continuationActive: false`. After three continuations in a session or when
-any condition fails, it returns `{"decision":"stop"}`. Messages waiting at
+summary is available. Stop always returns `{"decision":"stop"}`. Messages waiting at
 a canceled, failed, or otherwise abnormal Stop remain available to later hooks.
 The compatibility `turn-completion` callback also returns `{"decision":"stop"}`.
 

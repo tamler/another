@@ -96,8 +96,8 @@ esac
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
     let first = flush();
-    assert_eq!(first["delivered"], 0, "{first}");
-    assert_eq!(first["retried"], 1, "{first}");
+    assert_eq!(first["delivered"], 1, "{first}");
+    assert_eq!(first["retried"], 0, "{first}");
     let seen = std::fs::read_to_string(captures).unwrap_or_default();
     assert!(
         seen.lines().all(|line| !line.starts_with("prompt ")),

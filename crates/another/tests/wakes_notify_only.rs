@@ -10,12 +10,12 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use another::hooks::{self, Client, HookEnv, HookEvent, HookInput};
 use another::transport::resume::{Notifier, ResumeTransport};
-use another::transport::{Transport, WakeOutcome};
+use another::transport::{ListResult, Observation, State, Transport, WakeOutcome, WakeResult};
 use another::wake::{wake_alert_with, Waker};
 use another_core::alerts::{
     AlertChannel, EmitCaller, ExternalFact, NewSubscription, SubscribeCaller,
@@ -28,6 +28,61 @@ use another_core::{
 use serde_json::{json, Value};
 
 const WEBHOOK_SECRET: &str = "notify-only-test-secret-0123456789abcdef";
+
+#[derive(Clone, Default)]
+struct RecordingHerdr {
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingHerdr {
+    fn take(&self) -> Vec<String> {
+        let mut calls = self.calls.lock().unwrap();
+        std::mem::take(&mut *calls)
+    }
+
+    fn record(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+}
+
+impl Transport for RecordingHerdr {
+    fn name(&self) -> &str {
+        "herdr"
+    }
+
+    fn wake(
+        &self,
+        target: &str,
+        line: &str,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> WakeResult {
+        self.record(format!("wake {target} {line}"));
+        WakeResult::new(WakeOutcome::Started, "unexpected test wake")
+    }
+
+    fn status(&self, target: &str, _cancel: Option<&std::sync::atomic::AtomicBool>) -> Observation {
+        self.record(format!("status {target}"));
+        Observation {
+            state: State::Idle,
+            session_id: Some("test-session".into()),
+            program: Some("claude".into()),
+            cwd: Some("/work/test".into()),
+            detail: "test status".into(),
+        }
+    }
+
+    fn list(&self, _cancel: Option<&std::sync::atomic::AtomicBool>) -> ListResult {
+        self.record("list".into());
+        ListResult::Sessions(Vec::new())
+    }
+
+    fn wake_argv(&self, target: &str, line: &str) -> Vec<Vec<String>> {
+        vec![["herdr", "agent", "prompt", target, line]
+            .into_iter()
+            .map(str::to_string)
+            .collect()]
+    }
+}
 
 fn executable_path(dir: &Path, stem: &str) -> PathBuf {
     if cfg!(windows) {
@@ -208,7 +263,8 @@ fn prior_resume_opt_in_never_starts_harness_for_mail_decision_or_alert() {
     // Prior resume opt-in from an older build.
     write_legacy_resume_opt_in(&home, &["worker"]);
 
-    let mut waker = Waker::with_transports(Vec::new());
+    let herdr = RecordingHerdr::default();
+    let mut waker = Waker::with_transports(vec![Box::new(herdr.clone())]);
     waker.settle = Duration::ZERO;
     waker.resume_program = Some(sentinel.clone());
     waker.resume_window = Some(Duration::from_millis(200));
@@ -338,6 +394,10 @@ fn prior_resume_opt_in_never_starts_harness_for_mail_decision_or_alert() {
         inbox.requests.len(),
         2,
         "no decision request lost: {inbox:?}"
+    );
+    assert!(
+        herdr.take().is_empty(),
+        "notification-only flow must not call Herdr"
     );
 }
 
@@ -496,7 +556,8 @@ fn messages_decisions_and_alerts_deliver_via_inbox_hook_and_signed_webhook() {
         .unwrap();
 
     // Run waker tick and alert flush with sentinel binaries first on PATH.
-    let mut waker = Waker::with_transports(Vec::new());
+    let herdr = RecordingHerdr::default();
+    let mut waker = Waker::with_transports(vec![Box::new(herdr.clone())]);
     waker.settle = Duration::ZERO;
     waker.resume_program = Some(sentinel);
     waker.notifier.program = Some(notify_bin);
@@ -518,6 +579,10 @@ fn messages_decisions_and_alerts_deliver_via_inbox_hook_and_signed_webhook() {
     assert!(
         !marker.exists(),
         "harness sentinel must never start during wake or alert flush"
+    );
+    assert!(
+        herdr.take().is_empty(),
+        "notification-only flow must not call Herdr"
     );
 
     // 1. Verify signed webhooks arrived on loopback with valid HMAC-SHA256.
@@ -772,7 +837,8 @@ fn upgrade_from_home_with_resume_opt_in_does_not_start_or_error_and_doctor_warns
             ..Default::default()
         })
         .unwrap();
-    let mut waker = Waker::with_transports(Vec::new());
+    let herdr = RecordingHerdr::default();
+    let mut waker = Waker::with_transports(vec![Box::new(herdr.clone())]);
     waker.settle = Duration::ZERO;
     waker.resume_program = Some(sentinel);
     waker.notifier.program = Some(notify_bin);
@@ -812,6 +878,10 @@ fn upgrade_from_home_with_resume_opt_in_does_not_start_or_error_and_doctor_warns
         .output()
         .unwrap();
     assert!(doc_corrupt.status.success());
+    assert!(
+        herdr.take().is_empty(),
+        "notification-only flow must not call Herdr"
+    );
     let corrupt_report: Value = serde_json::from_slice(&doc_corrupt.stdout).unwrap();
     assert_eq!(corrupt_report["ok"], true, "{corrupt_report}");
     assert!(

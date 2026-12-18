@@ -5,8 +5,8 @@
 //! - Windows: a Task Scheduler task that starts at the user's logon.
 //!
 //! The service binds loopback only, and its log goes to `$ANOTHER_HOME/logs/serve.log`. The
-//! daemon sweeps expired holds and stale requests and wakes idle Herdr agents that have new
-//! mail. The same `install`, `uninstall`, `status` and `restart` verbs work everywhere.
+//! daemon sweeps expired holds and stale requests and makes notification-only delivery
+//! decisions for new mail. The same `install`, `uninstall`, `status` and `restart` verbs work everywhere.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

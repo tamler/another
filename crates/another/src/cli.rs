@@ -146,7 +146,7 @@ pub enum Command {
         /// server without --auth.
         #[arg(long)]
         no_alerts: bool,
-        /// Seconds between checks for messages that can wake idle Herdr agents.
+        /// Seconds between checks for messages that can trigger notification-only delivery.
         #[arg(long, default_value_t = 2)]
         wake_secs: u64,
         /// Append log records to this file instead of stderr (the Windows daemon uses this;
@@ -413,8 +413,8 @@ pub enum Command {
         #[arg(long, default_value_t = 30)]
         every: u64,
     },
-    /// Wake agents with messages waiting, through Herdr or a transport configured in
-    /// transports.json (tmux, cmux, ...).
+    /// Plan notification-only wake delivery for agents with messages waiting, through
+    /// Herdr or a transport configured in transports.json (tmux, cmux, ...).
     #[command(args_conflicts_with_subcommands = true)]
     Wake {
         #[command(subcommand)]
@@ -3004,12 +3004,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 config: None,
             };
             let plans = if run.all {
-                crate::wake::wake_all(&store, &opts)?
+                crate::wake::cli_wake_all(&store, &opts)?
             } else {
                 let agent = run.agent.ok_or_else(|| {
                     anyhow::anyhow!("give --agent (or set ANOTHER_AGENT) or --all")
                 })?;
-                vec![crate::wake::wake(&store, &agent, &opts)?]
+                vec![crate::wake::cli_wake(&store, &agent, &opts)?]
             };
             let code = emit(json, &plans, |p| output::wake_plans(p));
             // `--all` reports a failed wake per agent and carries on; the exit status
