@@ -22,6 +22,7 @@ impl Fixture {
         let home = dir.path().join("state");
         let store = Store::open_with_clock(&home, clock).unwrap();
         let env = HookEnv {
+            join_grant_file: None,
             home: dir.path().join("user"),
             another_home: home,
             exe: std::env::current_exe().unwrap(),
@@ -37,9 +38,25 @@ impl Fixture {
         if payload["cwd"].is_null() {
             payload["cwd"] = json!(self.dir.path());
         }
+        let mut env = self.env.clone();
+        let child = payload
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("subagentId").and_then(Value::as_str))
+            .or_else(|| payload.get("subagent_id").and_then(Value::as_str));
+        let label = child
+            .map(|child| {
+                format!(
+                    "child-{}",
+                    &another_core::crypto::sha256_hex(child.as_bytes())[..12]
+                )
+            })
+            .unwrap_or_else(|| client.as_str().to_owned());
+        env.join_grant_file =
+            Some(another::join_grants::issue(&env.another_home, &label, 600).unwrap());
         hooks::run(
             &self.store,
-            &self.env,
+            &env,
             event,
             client,
             HookInput::parse(&payload.to_string()),
@@ -205,18 +222,13 @@ fn edit_file(
     call: &str,
     file: &str,
 ) -> anyhow::Result<String> {
-    hooks::run(
-        &f.store,
-        &f.env,
-        HookEvent::PreEdit,
+    Ok(f.event(
         Client::Claude,
-        HookInput::parse(
-            &json!({"cwd":dir, "session_id":session, "tool_use_id":call,
-            "hook_event_name":"PreToolUse", "tool_name":"Write",
-            "tool_input":{"file_path":file}})
-            .to_string(),
-        ),
-    )
+        HookEvent::PreEdit,
+        json!({"cwd":dir, "session_id":session, "tool_use_id":call,
+        "hook_event_name":"PreToolUse", "tool_name":"Write",
+        "tool_input":{"file_path":file}}),
+    ))
 }
 
 fn check_sibling_warning(kind: &str) {

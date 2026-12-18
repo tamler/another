@@ -72,10 +72,26 @@ impl Fixture {
 
     fn spawn_hook(&self, event: &str, mut payload: Value) -> Child {
         payload["cwd"] = json!(self.project);
+        let child_id = payload
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("subagentId").and_then(Value::as_str));
+        let label = child_id.map_or_else(
+            || "codex".to_owned(),
+            |child| {
+                format!(
+                    "child-{}",
+                    &another_core::crypto::sha256_hex(child.as_bytes())[..12]
+                )
+            },
+        );
+        let grant = another::join_grants::issue(&self.home, &label, 600)
+            .expect("issue hook actor join grant");
         let mut child = Command::new(BIN)
             .arg("--home")
             .arg(&self.home)
             .args(["hook", "run", event, "--client", "codex"])
+            .env("ANOTHER_JOIN_GRANT_FILE", grant)
             .current_dir(&self.project)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -211,10 +227,13 @@ impl Fixture {
     }
 
     fn send(&self, recipient: &str, subject: &str, body: &str) -> Value {
+        let grant = another::join_grants::issue(&self.home, "codex-inbox-seeder", 600)
+            .expect("issue seed actor join grant");
         let mut child = Command::new(BIN)
             .arg("--home")
             .arg(&self.home)
             .args(["adapter", "stdio", "--label", "codex-inbox-seeder"])
+            .env("ANOTHER_JOIN_GRANT_FILE", grant)
             .current_dir(&self.project)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

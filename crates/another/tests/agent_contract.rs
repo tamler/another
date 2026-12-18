@@ -22,7 +22,15 @@ fn event(home: &std::path::Path, request: &AgentEnvelope) -> (bool, Value) {
 }
 
 fn event_json(home: &std::path::Path, request: Value) -> (bool, Vec<u8>, Vec<u8>) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_another"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_another"));
+    if request["operation"]["operation"] == "register" {
+        let label = request["operation"]["label"].as_str().unwrap();
+        command.env(
+            "ANOTHER_JOIN_GRANT_FILE",
+            another::join_grants::issue(home, label, 600).unwrap(),
+        );
+    }
+    let mut child = command
         .args(["--json", "adapter", "event"])
         .env("ANOTHER_HOME", home)
         .current_dir(home)
@@ -62,6 +70,9 @@ fn private_host_inbox_is_actor_scoped_readable_until_ack_and_revocable() {
     let sender = store
         .register_actor(&grant, "sender", "claude", None)
         .unwrap();
+    for actor in [&parent, &child_a, &child_b, &sender] {
+        another::join_grants::approve_actor(&store, &actor.actor.actor_id).unwrap();
+    }
 
     let call = |request: Value| {
         let (ok, stdout, stderr) = event_json(dir.path(), request);

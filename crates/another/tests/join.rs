@@ -15,9 +15,25 @@ fn another(home: &Path) -> Command {
         .arg(home)
         .env_remove("ANOTHER_AGENT")
         .env_remove("ANOTHER_CREDENTIAL")
+        .env_remove("ANOTHER_JOIN_GRANT_FILE")
         .env_remove("ANOTHER_JOIN_STALE_SECONDS")
         .env_remove("ANOTHER_JOIN_HUNG_SECONDS");
     command
+}
+
+#[test]
+fn cli_join_refuses_without_an_owner_issued_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let store = Store::open(home).unwrap();
+    let output = another(home)
+        .args(["join", "--name", "worker"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("grant"), "{error}");
+    assert!(store.joined_actors().unwrap().is_empty());
 }
 
 #[test]
@@ -29,8 +45,17 @@ fn cli_join_uses_one_actor_for_mail_holds_queue_status_and_leave() {
         .ensure_project("owner", home.to_str().unwrap())
         .unwrap();
     assert!(store.joined_actors().unwrap().is_empty());
+    let grant = another::join_grants::issue(home, "worker", 600).unwrap();
     let output = another(home)
-        .args(["join", "--name", "worker", "--away-after", "5"])
+        .args([
+            "join",
+            "--name",
+            "worker",
+            "--away-after",
+            "5",
+            "--grant-file",
+        ])
+        .arg(grant)
         .output()
         .unwrap();
     assert!(output.status.success());

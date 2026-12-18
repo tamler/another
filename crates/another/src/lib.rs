@@ -14,6 +14,7 @@ pub mod doctor;
 pub mod fed;
 pub mod hooks;
 mod http_client;
+pub mod join_grants;
 mod legacy_repair;
 pub mod mail_delivery;
 pub mod mcp;

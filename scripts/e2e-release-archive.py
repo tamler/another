@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -32,7 +33,10 @@ def fail(message: str) -> None:
     raise SystemExit(f"archive e2e: FAIL: {message}")
 
 
-def run(binary: Path, home: Path, cwd: Path, *args: str, expected: int = 0) -> str:
+def run(
+    binary: Path, home: Path, cwd: Path, *args: str, expected: int = 0,
+    join_grant: Path | None = None,
+) -> str:
     env = os.environ.copy()
     env["HOME"] = str(home.parent)
     env["USERPROFILE"] = str(home.parent)
@@ -42,6 +46,9 @@ def run(binary: Path, home: Path, cwd: Path, *args: str, expected: int = 0) -> s
     env.pop("ANOTHER_AGENT", None)
     env.pop("ANOTHER_LOG", None)
     env.pop("ANOTHER_CREDENTIAL", None)
+    env.pop("ANOTHER_JOIN_GRANT_FILE", None)
+    if join_grant is not None:
+        env["ANOTHER_JOIN_GRANT_FILE"] = str(join_grant)
     result = subprocess.run(
         [str(binary), *args], cwd=cwd, env=env, text=True, capture_output=True
     )
@@ -49,6 +56,39 @@ def run(binary: Path, home: Path, cwd: Path, *args: str, expected: int = 0) -> s
     if result.returncode != expected:
         fail(f"command failed: expected exit {expected}, got {result.returncode}")
     return output
+
+
+def issue_join_grant(binary: Path, home: Path, cwd: Path, label: str) -> Path:
+    """Mint a grant in the archive test home after the owner's terminal confirmation."""
+    import pty
+
+    env = os.environ.copy()
+    env["HOME"] = str(home.parent)
+    env["USERPROFILE"] = str(home.parent)
+    env["APPDATA"] = str(home.parent / "AppData" / "Roaming")
+    env["XDG_CONFIG_HOME"] = str(home.parent / ".config")
+    env["ANOTHER_HOME"] = str(home)
+    for key in ("ANOTHER_AGENT", "ANOTHER_LOG", "ANOTHER_CREDENTIAL", "ANOTHER_JOIN_GRANT_FILE"):
+        env.pop(key, None)
+    keyboard, terminal = pty.openpty()
+    try:
+        os.write(keyboard, (label + "\n").encode())
+        with subprocess.Popen(
+            [str(binary), "join", "grant", label, "--owner"], cwd=cwd, env=env,
+            stdin=terminal, stderr=terminal, stdout=subprocess.PIPE, text=True,
+        ) as child:
+            try:
+                output, _ = child.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                fail("join grant command timed out")
+    finally:
+        os.close(terminal)
+        os.close(keyboard)
+    path = Path(output.strip())
+    if child.returncode or not path.is_file() or home.resolve() not in path.resolve().parents:
+        fail("owner did not issue a private grant in the archive test home")
+    return path
 
 
 def contract_event(
@@ -59,6 +99,7 @@ def contract_event(
     operation: dict[str, object],
     *,
     expected: int = 0,
+    join_grant: Path | None = None,
 ) -> dict[str, object]:
     env = os.environ.copy()
     env["HOME"] = str(home.parent)
@@ -69,6 +110,9 @@ def contract_event(
     env.pop("ANOTHER_AGENT", None)
     env.pop("ANOTHER_LOG", None)
     env.pop("ANOTHER_CREDENTIAL", None)
+    env.pop("ANOTHER_JOIN_GRANT_FILE", None)
+    if join_grant is not None:
+        env["ANOTHER_JOIN_GRANT_FILE"] = str(join_grant)
     envelope = {
         "major": 1,
         "minor": 0,
@@ -97,12 +141,46 @@ def contract_event(
     return response
 
 
+def write_test_join_grant(home: Path, name: str) -> Path:
+    """Create the private one-use format only inside this archive test home."""
+    directory = home / "join-grants"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if os.name != "nt":
+        directory.chmod(0o700)
+    identifier = secrets.token_hex(16)
+    secret = secrets.token_hex(32)
+    ticket = directory / f"{identifier}.ticket"
+    record = directory / identifier
+    _write_private(ticket, {"id": identifier, "secret": secret})
+    try:
+        _write_private(record, {
+            "name": name,
+            "expires_at": time.time_ns() // 1_000_000 + 600_000,
+            "digest": hashlib.sha256(secret.encode()).hexdigest(),
+        })
+    except OSError:
+        ticket.unlink(missing_ok=True)
+        raise
+    return ticket
+
+
+def _write_private(path: Path, value: dict[str, object]) -> None:
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        json.dump(value, output)
+        output.flush()
+        os.fsync(output.fileno())
+
+
 def register_actor(binary: Path, home: Path, project: Path, label: str) -> dict[str, object]:
     enrollment = json.loads(run(binary, home, project, "--json", "adapter", "enroll"))
     grant_path = Path(enrollment["private_grant_path"])
     if enrollment.get("contract") != "another.agent/1" or not grant_path.is_file():
         fail("private actor enrollment did not produce its local grant")
     grant = json.loads(grant_path.read_text(encoding="utf-8"))
+    # Windows hosted runners lack a Unix PTY. The fixture owns this fresh home.
+    join_grant = (write_test_join_grant(home, label) if os.name == "nt"
+                  else issue_join_grant(binary, home, project, label))
     response = contract_event(
         binary,
         home,
@@ -115,6 +193,7 @@ def register_actor(binary: Path, home: Path, project: Path, label: str) -> dict[
             "label": label,
             "parent": None,
         },
+        join_grant=join_grant,
     )
     actor = response["result"]
     if not isinstance(actor, dict) or not isinstance(actor.get("proof"), dict):
@@ -372,7 +451,11 @@ def agent_cli_mail(binary: Path, home: Path, project: Path) -> None:
     # Mail goes through the agent CLI with a joined credential (Unix only).
     joined = {}
     for label in ("alice", "bob"):
-        info = json.loads(run(binary, home, project, "--json", "join", "--name", label))
+        join_grant = issue_join_grant(binary, home, project, label)
+        info = json.loads(run(
+            binary, home, project, "--json", "join", "--name", label,
+            join_grant=join_grant,
+        ))
         credential = info.get("credential_path")
         if not credential or not Path(credential).is_file() or not info["actor"]["name"].startswith(label + "@"):
             fail(f"join did not return a credential for {label}")

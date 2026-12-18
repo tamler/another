@@ -43,20 +43,26 @@ such as `CLAUDE.md` or `GEMINI.md`. MCP is optional.
 ## Try the dedicated process interface
 
 On macOS or Linux, first [build the candidate in a disposable directory](../README.md#install-and-inspect).
-In that same terminal, print the reviewer command and start the writer:
+In the first terminal, issue and confirm the writer invite, then start it:
 
 ```sh
-printf '"%s/tools/bin/another" --home "%s/state" adapter stdio --label reviewer\n' "$another_trial" "$another_trial"
-"$another_trial/tools/bin/another" --home "$another_trial/state" adapter stdio --label writer
+writer_grant=$("$another_trial/tools/bin/another" --home "$another_trial/state" join grant writer --owner)
+ANOTHER_JOIN_GRANT_FILE="$writer_grant" "$another_trial/tools/bin/another" --home "$another_trial/state" adapter stdio --label writer
 ```
 
-Copy the printed reviewer command into a second terminal. It includes the
-same executable and data directory, so you can run it from any directory.
+Start the reviewer in a second terminal with its grant file and the same
+executable and data directory. Issue and confirm its invite in that terminal:
+
+```sh
+reviewer_grant=$("$another_trial/tools/bin/another" --home "$another_trial/state" join grant reviewer --owner)
+ANOTHER_JOIN_GRANT_FILE="$reviewer_grant" "$another_trial/tools/bin/another" --home "$another_trial/state" adapter stdio --label reviewer
+```
 
 On Windows, use the full path to a candidate `another.exe` in both
 PowerShell windows. Give both commands the same empty temporary directory
-with `--home`, run `init` there once, then run `adapter stdio --label writer`
-in one window and `adapter stdio --label reviewer` in the other. Each process prints
+with `--home`, issue and confirm a grant for each label there, then run
+`adapter stdio --label writer` and `adapter stdio --label reviewer` with their
+matching `ANOTHER_JOIN_GRANT_FILE` values. Each process prints
 a JSON greeting containing its public `actor.name`, capabilities and limits.
 The label helps you recognize the session. Use the full name from the
 greeting to address it.
@@ -131,11 +137,81 @@ authority. The stdio adapter has no visibility into edits performed elsewhere.
 
 ### Onboard a local agent
 
-On macOS and Linux, run `another join --name reviewer`. Paste the single
-output line into the agent's instructions. It names the actor and gives
-the path to its local credential file, which is readable and writable only
-by the file owner (mode `0600`). Keep the file contents private. The
-credential acts for one actor on this node.
+The owner can issue a one-use invite before an agent joins. On the Mac or OVH
+host whose Another home the agent will use, run:
+
+```sh
+another join grant reviewer --owner
+```
+
+Type `reviewer` to confirm. The invite is for that exact name, expires after
+600 seconds and works once. Another stores a hash for verification and prints
+the private handoff file path. Share that file with the agent over a private
+channel. The agent consumes it once:
+
+```sh
+another join --name reviewer --grant-file /private/path/to/grant
+```
+
+The resulting onboarding line gives the actor credential path, readable and
+writable only by the file owner (mode `0600`). Keep both files private. The
+credential acts for one actor on this node. An agent may also ask to join
+without an invite. Its request stays pending without an actor or access. The
+CLI or stdio response provides a private receipt path. The owner runs
+`another join grants` to list invites, pending requests and actors with
+approval status. Approve a pending request ID with
+`another join approve ID --owner`, then type the ID at the terminal. Retry
+the CLI join with the receipt path set:
+
+```sh
+ANOTHER_JOIN_GRANT_FILE=/private/path/to/receipt another join --name reviewer
+```
+
+For stdio MCP, restart the server with that path in `ANOTHER_JOIN_GRANT_FILE`
+and call `another_join` again with the same name. Approval lasts until
+revoked. `another join revoke ID --owner`, confirmed by typing the ID,
+revokes an actor approval, invite or pending request.
+
+For Codex, agy and Claude Code, either set `ANOTHER_JOIN_GRANT_FILE` to the
+matching invite before the first session, or let the hook create a pending
+request and approve it. The next hook event in that session retries after
+approval. For each client, use the corresponding root label below.
+
+| Harness | Grant label | First session on Mac or OVH |
+| --- | --- | --- |
+| Codex | `codex` | Install and trust the hooks in `/hooks`, then start a session. Without an invite, approve its pending request ID. |
+| Antigravity (`agy`) | `agy` | Start a conversation. Without an invite, approve its pending request ID when the session hook registers. |
+| Claude Code | `claude` | Start a session. Without an invite, approve its pending request ID when the session hook registers. |
+
+On upgrade, run `another join grants` in each host's Another home. Approve
+every actor marked as needing approval with
+`another join approve ACTOR_ID --owner`, typing each ID. A currently running
+native session retries after approval. Otherwise start or prompt that same
+session again. Messages and history remain available. On shared OVH, only
+Jacob may issue invites or approve actors and requests.
+
+**Shared Linux setup.** On the OVH host named `agents`, grant, approve and
+revoke refuse to run until an administrator configures
+`/etc/another/join-owner.uid`. Put the decimal UID of Jacob's separate
+personal login in that file. Both the directory and the regular file must
+belong to root, with no symlinks or group or other write access. The file
+also enables this policy on other Linux hosts. Keep it in place if renaming
+the host. A missing audit login UID blocks changes.
+
+Jacob signs in through his own audited login and uses restricted sudo to run
+the trusted installed binary as the account that owns the Another home.
+For example, with a dedicated state account named `another-state`, use
+`sudo -u another-state -- /usr/local/bin/another --home /srv/another join approve ID --owner`.
+The kernel's `/proc/self/loginuid` must match the configured UID and differ
+from the effective UID. A worker login, an agent name, environment variables
+or a terminal alone cannot authorize an owner command. Keep bots out of
+Jacob's login session because child processes inherit its audit identity.
+
+On a personal Mac the owner terminal and account are trusted. On either
+host, anyone who can write the local database, approval files or executable
+can bypass CLI checks. For isolation keep these under a trusted account,
+restrict sudo and use authenticated remote connections for untrusted workers.
+Processes sharing one writable OS account cannot be isolated by Another.
 
 Run `another instructions` for the short command guide. Use the printed
 `ANOTHER_HOME` and `ANOTHER_CREDENTIAL` values for the agent CLI,
@@ -144,8 +220,10 @@ call accepts a single request on stdin in the JSON format below and prints
 the result. For example, send `{"major":1,"minor":0,"request_id":"check-1","operation":{"op":"inbox"}}`
 to fetch the actor's inbox. The same interface supports messages, status, holds
 and queue operations. `another leave` closes the actor and removes its
-credential. The local operator can revoke an actor with
-`another remove-joined <exact-address> --owner` and confirm at the terminal.
+credential. The owner can revoke access with
+`another join revoke ACTOR_ID --owner` and type the ID to confirm. After
+upgrading, existing actors are listed for reapproval. Approve each actor ID
+with `another join approve ACTOR_ID --owner`; messages and history are kept.
 
 ### Agent CLI
 
@@ -226,18 +304,27 @@ fallback away threshold and `ANOTHER_JOIN_HUNG_SECONDS` sets the hung threshold.
 
 Configure one local stdio server per agent with
 `another --home /path/to/state serve --stdio`. On macOS or Linux call
-`another_join` with `{"name":"reviewer"}`. It returns the same onboarding
-instruction and credential path as the CLI and binds the actor to the MCP
-connection. Call `another_ping` or send an MCP protocol ping during quiet periods and
-`another_identity` for the canonical address. The existing `serve --stdio
---join reviewer` form opens a process-scoped actor directly. Send operations
+`another_join` with `{"name":"reviewer"}`. Without an invite, it returns a
+pending request and private receipt path without creating an actor or giving
+access. The owner lists it with `another join grants` and approves its ID
+with `another join approve ID --owner`, typing the ID. Restart the stdio
+process with `ANOTHER_JOIN_GRANT_FILE` set to the receipt path, then retry
+`another_join` with the same name. For `another serve --stdio --join reviewer`
+and `another adapter stdio --label reviewer`, retry with the receipt path in
+that environment variable. Approval lasts until revoked. `another join grants`
+lists invites, pending requests and actor approval status. Use
+`another join revoke ID --owner` to revoke an actor approval, invite or
+pending request. Call `another_ping` or send an MCP
+protocol ping during quiet periods and
+`another_identity` for the canonical address. The `serve --stdio --join
+reviewer` form opens a process-scoped actor after approval. Send operations
 to `another_actor_event` on either form.
 
 The same tool accepts `status`, `work`, `progress`, `send`, `inbox`, and
 `acknowledge` events with the fields shown for the dedicated process above.
 Supply a request ID for a write you might retry, and reuse the same ID and
 arguments for that retry. One connection represents one actor. Closing the
-connection ends its epoch, and a new connection joins under a new address.
+connection ends its epoch. Each actor needs owner approval.
 
 `another board` shows local joined actors with status and activity freshness,
 including away actors. `another needs` lists away actors and actors whose
@@ -283,9 +370,11 @@ sidecar files from 432 KiB to 848 KiB.
 
 For a host with its own backend, `another adapter enroll` and
 `another adapter event` implement the versioned protocol. Enroll once for
-that integration, then register each root and child separately. Keep the
-grant and the returned actor proof in the backend. Provide canonical public
-actor addresses to agents so they can address a message. The backend supplies
+that integration, then register each root and child separately. A registration
+without an invite becomes a pending request. The owner approves it, then the
+adapter retries registration for the same session automatically. Keep the
+participant grant and returned actor proof in the backend. Provide canonical
+public actor addresses to agents so they can address a message. The backend supplies
 the sender's proof. A display name supplied by the model is never evidence
 of who issued a call. See [the protocol and retry rules](AGENT-CONTRACT.md).
 
