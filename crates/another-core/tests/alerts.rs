@@ -900,6 +900,89 @@ fn emitted_facts_are_attributed_validated_and_cannot_forge_internal_events() {
 }
 
 #[test]
+fn health_and_publish_facts_pair_a_problem_with_its_clearing() {
+    let fx = Fx::new();
+    let key = fx.alerts().add_emitter("server-ops", T0).unwrap();
+    let caller = || EmitCaller::Key(key.key.clone());
+    let fact = |subject: Option<&str>, status: Option<&str>| ExternalFact {
+        subject: subject.map(Into::into),
+        status: status.map(Into::into),
+        summary: Some("https check failed 3 times".into()),
+        ..Default::default()
+    };
+    // Unknown types, including a recovery type that does not exist, are refused.
+    for ty in ["health.up", "health.cleared", "publish.ok", "host.pressure"] {
+        let err = fx
+            .store
+            .emit_external(&fx.home, &caller(), ty, fact(Some("web-1"), Some("down")))
+            .unwrap_err();
+        assert!(matches!(err, Error::Forbidden(_)), "{ty}: {err}");
+    }
+    // Each type needs a subject and takes only its own two status values.
+    for (ty, subject, status) in [
+        ("health.down", Some("web-1"), None),
+        ("health.down", Some("web-1"), Some("failed")),
+        ("health.down", Some("web-1"), Some("up")),
+        ("health.down", None, Some("down")),
+        ("publish.failed", Some("postiz:post-42"), Some("down")),
+        ("publish.failed", None, Some("failed")),
+    ] {
+        let err = fx
+            .store
+            .emit_external(&fx.home, &caller(), ty, fact(subject, status))
+            .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{ty} {status:?}: {err}");
+    }
+    let mut long = fact(Some("web-1"), Some("down"));
+    long.summary = Some("x".repeat(301));
+    assert!(fx
+        .store
+        .emit_external(&fx.home, &caller(), "health.down", long)
+        .is_err());
+
+    fx.owner_sub("ops", &["health.down"], &["all"]);
+    fx.owner_sub(
+        "shop",
+        &["health.down", "publish.failed"],
+        &["project:shop"],
+    );
+    fx.pass(&FakeSender::default());
+    for (ty, subject, status) in [
+        ("health.down", "web-1", "down"),
+        ("health.down", "web-1", "cleared"),
+        ("publish.failed", "postiz:post-42", "failed"),
+    ] {
+        fx.store
+            .emit_external(&fx.home, &caller(), ty, fact(Some(subject), Some(status)))
+            .unwrap();
+    }
+    let emitted = fx.events("external.health.down");
+    assert_eq!(emitted.len(), 2);
+    assert!(emitted.iter().all(|e| e.actor == "emitter:server-ops"));
+    let sender = FakeSender::default();
+    fx.pass(&sender);
+    // Only the subscribed type is delivered; a project scope matches no machine-wide fact.
+    let bodies = sender.bodies();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    let statuses: Vec<&str> = bodies
+        .iter()
+        .map(|b| b["status"].as_str().unwrap())
+        .collect();
+    assert!(
+        statuses.contains(&"down") && statuses.contains(&"cleared"),
+        "{statuses:?}"
+    );
+    for b in &bodies {
+        assert_eq!(b["event"], "health.down");
+        assert_eq!(b["subject"], "web-1");
+        assert_eq!(b["summary"], "https check failed 3 times");
+        assert_eq!(b["source"], "external");
+        assert_eq!(b["emitted_by"], "emitter:server-ops");
+        assert_eq!(b["project"], Value::Null);
+    }
+}
+
+#[test]
 fn a_forged_external_row_of_an_internal_type_is_ignored() {
     let fx = Fx::new();
     fx.owner_sub("all", &["queue.done", "agent.done", "lane.done"], &["all"]);

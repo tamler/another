@@ -1130,7 +1130,7 @@ impl Store {
                 head_sha: s(&payload, "head_sha"),
                 status: s(&payload, "status"),
                 receipt_path: s(&payload, "receipt_path"),
-                subject: None,
+                subject: s(&payload, "subject"),
                 summary: s(&payload, "summary"),
                 path: None,
                 node_id,

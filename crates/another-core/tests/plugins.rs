@@ -295,6 +295,58 @@ fn replay_cursor_and_filters_work_over_the_public_feed() {
 }
 
 #[test]
+fn a_source_plugin_fact_reaches_feed_readers_with_its_subject() {
+    let fx = Fx::new();
+    let approved = fx
+        .store
+        .approve_plugin(
+            &fx.home,
+            "ops-view",
+            Some(PluginReadGrant {
+                projectless: true,
+                events: vec!["health.down".into(), "publish.failed".into()],
+                nodes: vec![fx.store.node_id().to_string()],
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+    fx.store
+        .emit_external(
+            &fx.home,
+            &another_core::alerts::EmitCaller::Owner,
+            "publish.failed",
+            another_core::alerts::ExternalFact {
+                subject: Some("postiz:post-42".into()),
+                status: Some("failed".into()),
+                summary: Some("channel token expired".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let read = fx
+        .store
+        .plugin_feed_read(
+            &fx.home,
+            &PathBuf::from(approved.credential_path),
+            PluginFeedReadRequest {
+                replay: Some("from_start".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(read.events.len(), 1, "{:?}", read.events);
+    let event = &read.events[0];
+    assert_eq!(event.event, "publish.failed");
+    assert_eq!(event.source, "external");
+    assert_eq!(event.emitted_by.as_deref(), Some("owner"));
+    assert_eq!(event.subject.as_deref(), Some("postiz:post-42"));
+    assert_eq!(event.status.as_deref(), Some("failed"));
+    assert_eq!(event.summary.as_deref(), Some("channel token expired"));
+    assert_eq!(event.project, None);
+}
+
+#[test]
 fn projectless_read_permissions_and_filters_stay_fail_closed() {
     let fx = Fx::new();
     let projectless = fx

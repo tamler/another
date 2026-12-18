@@ -10,6 +10,7 @@ Current code today:
 - posts bounded informational events back as `plugin.note`, `plugin.summary`, `plugin.report`, or the six existing public fact types, but only when the post names an approved project
 - fails closed on invalid plugin config and reports that in `another doctor`
 - keeps every `source: "plugin"` event local to the node and never wake-delivers it
+- accepts source plugins: outside programs that report outside state through `another event emit` with an emitter key, including `health.down` and `publish.failed`
 
 Still proposed, not implemented here:
 
@@ -67,6 +68,26 @@ This keeps the boundary clear:
 - Another owns identity, signing, public projections, retention and delivery.
 - The plugin owns polling, outside API calls, correlation, comparison, summarization and presentation.
 - The owner owns process lifecycle.
+
+## Source plugins
+
+A source plugin reads state outside Another and reports it. It has no feed credential of its own. It uses the existing emitter path:
+
+- the owner mints an emitter key with `another event emitter add NAME --owner`
+- the program calls `another event emit TYPE ...` with the key in `$ANOTHER_EMIT_KEY`
+- Another records the fact as `external.<type>` with actor `emitter:NAME`, and the feed and alerts show it with `source: "external"` and `emitted_by: "emitter:NAME"`
+
+Why the emitter path and not a new plugin post type:
+
+- A standalone status script already uses it. It becomes a source plugin without changing the event names, fields or identity it sends.
+- One fact has one attribution. A second identity for the same source would split one source's facts across `emitter:NAME` and `plugin:NAME`.
+- The emitter path already holds the fixed allowlist, the per-type field checks, the 4 KiB limit and the local-only rule. Nothing about it runs, schedules or calls back.
+
+Emitted types: `lane.done`, `lane.blocked`, `lane.needs_input`, `review.verdict`, `pr.ci_changed`, `pr.mergeable`, `health.down` and `publish.failed`. The last two describe a problem and its end with one type and a fixed status: `health.down` takes `down` or `cleared`, and `publish.failed` takes `failed` or `cleared`. Both need `subject`, which names the service or job, so a `cleared` pairs with its `down` or `failed`. They may carry a one-line `summary`. This follows the detectors (`host.pressure` with `raised` and `cleared`), so one subscription hears a problem and its end. A separate cleared type would double the allowlist and make a subscriber name two types for one problem.
+
+These two types are not in `post.events`. A plugin post must name an approved project, and health and publishing state is machine wide, so those facts come only through the emitter path. Plugins with a read grant for them can read them from the feed.
+
+The source plugin owns its schedule, its outside API calls and its last state. It emits only on a change. Another never starts it, never polls for it and takes no action on what it reports.
 
 ## Registration and discovery
 
@@ -380,6 +401,7 @@ Errors do not partially apply. A refused post appends nothing. A read either ret
 | Held item | What it reads | What it posts | Why the interface is enough |
 |---|---|---|---|
 | E + F: lane or review files and GitHub PR state | External lane receipts, external review files, GitHub read only API, plus the public feed for dedupe and presence | The six existing public fact types | All observation stays outside Another. Another only authenticates the source and records the public facts. |
+| Server Ops status collector | Lane receipts, Postiz publishing state, server health | `lane.*`, `health.down`, `publish.failed` through `another event emit` as a source plugin | The collector keeps its emitter key, event names and fields. Another records and delivers; it does not run or schedule the collector. |
 | G + H: job brief record, lifecycle, artifacts and gate reports | `queue.*`, lane facts, review verdicts, PR facts, presence and earlier plugin posts | `plugin.note`, `plugin.summary`, `plugin.report` | The plugin correlates existing facts and adds bounded records. Core workflow stays unchanged. |
 | J: report display and grouped owner updates | `plugin.report`, `plugin.summary`, `agent.blocked`, `agent.needs_owner`, `agent.presence`, `agent.orphaned`, `queue.*` | `plugin.summary` rollups addressed by subscription scope | Grouping and presentation stay in plugin logic. Another only delivers information. |
 | K: compare signed delivery with FLE-43 | public feed rows plus `plugin.delivery-log.read` | `plugin.report` mismatch reports and cutover summaries | Comparison is read and report only. No transport or cutover action comes from the plugin. |

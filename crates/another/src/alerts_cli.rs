@@ -130,11 +130,11 @@ impl From<NativeChannel> for AlertChannel {
 #[derive(Debug, Subcommand)]
 pub enum EventCmd {
     /// Record a fact from outside Another (a lane receipt, a review verdict, a pull
-    /// request's CI) so subscriptions can be told. Needs --owner, or an emitter key in
-    /// $ANOTHER_EMIT_KEY.
+    /// request's CI, a service's health, a publishing job) so subscriptions can be told.
+    /// Needs --owner, or an emitter key in $ANOTHER_EMIT_KEY.
     Emit {
-        /// lane.done, lane.blocked, lane.needs_input, review.verdict, pr.ci_changed or
-        /// pr.mergeable.
+        /// lane.done, lane.blocked, lane.needs_input, review.verdict, pr.ci_changed,
+        /// pr.mergeable, health.down or publish.failed.
         #[arg(value_name = "TYPE")]
         ty: String,
         #[arg(long)]
@@ -147,10 +147,18 @@ pub enum EventCmd {
         #[arg(long)]
         head_sha: Option<String>,
         /// One lowercase word, for example success, failure, approve or mergeable.
+        /// health.down takes down or cleared; publish.failed takes failed or cleared.
         #[arg(long)]
         status: Option<String>,
         #[arg(long)]
         receipt_path: Option<String>,
+        /// What the fact is about, for example a service or a publishing job. Needed by
+        /// health.down and publish.failed.
+        #[arg(long)]
+        subject: Option<String>,
+        /// One line for people, at most 300 bytes.
+        #[arg(long)]
+        summary: Option<String>,
         /// Emit as the owner (needs a terminal and a typed yes).
         #[arg(long)]
         owner: bool,
@@ -547,6 +555,8 @@ pub fn run_event(
             head_sha,
             status,
             receipt_path,
+            subject,
+            summary,
             owner,
         } => {
             let fact = ExternalFact {
@@ -556,6 +566,8 @@ pub fn run_event(
                 head_sha,
                 status,
                 receipt_path,
+                subject,
+                summary,
             };
             let caller = if owner {
                 crate::queue_cli::owner_terminal()?;
