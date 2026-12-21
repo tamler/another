@@ -74,21 +74,88 @@ impl Status {
     }
 }
 
-pub fn status(s: &Status) -> String {
+/// Default recency window for agents shown in concise `another status` (15 minutes,
+/// matching the default joined-actor away threshold).
+const STATUS_RECENT_AGENT_MS: i64 = 15 * 60 * 1000;
+
+pub fn status_text(s: &Status, all: bool) -> String {
+    let live_actors: Vec<&another_core::ActorView> = s
+        .actors
+        .iter()
+        .filter(|a| a.closed_at.is_none() && !a.unused_stale)
+        .collect();
+    let stale_actors = s
+        .actors
+        .iter()
+        .filter(|a| a.closed_at.is_none() && a.unused_stale)
+        .count();
+    let closed_actors = s.actors.iter().filter(|a| a.closed_at.is_some()).count();
+    let live_actor_ids: std::collections::BTreeSet<&str> =
+        live_actors.iter().map(|a| a.actor_id.as_str()).collect();
+
+    let recent_agents: Vec<&Agent> = s
+        .agents
+        .iter()
+        .filter(|a| {
+            a.status != "offline"
+                && (live_actor_ids.contains(a.agent_id.as_str())
+                    || a.last_seen_at
+                        .as_deref()
+                        .and_then(another_core::parse_ts)
+                        .is_some_and(|seen| {
+                            s.authority_now.saturating_sub(seen) <= STATUS_RECENT_AGENT_MS
+                        }))
+        })
+        .collect();
+    let live_leases: Vec<&another_core::RightLease> = s
+        .leases
+        .iter()
+        .filter(|l| l.release_reason.is_none() && l.expires_at > s.authority_now)
+        .collect();
+    let active_operations: Vec<&another_core::OperationView> = s
+        .operations
+        .iter()
+        .filter(|op| op.completed_at.is_none() && live_actor_ids.contains(op.actor_id.as_str()))
+        .collect();
+
+    let ended_leases = s.leases.len().saturating_sub(live_leases.len());
+    let hidden_agents = s.agents.len().saturating_sub(recent_agents.len());
+    let hidden_ops = s.operations.len().saturating_sub(active_operations.len());
+
     let mut out = format!(
-        "node      {} ({}, {})\ndatabase  {}\nprojects  {}\nagents    {}\n",
+        "node       {} ({}, {})\ndatabase   {}\nprojects   {}\nagents     {} active ({} total)\nactors     {} live, {} stale ({} closed)\nleases     {} live ({} ended)\noperations {} active ({} recorded)\n",
         s.node.node_id,
         s.node.display_name,
         s.node.role,
         s.db_path,
         s.projects.len(),
-        s.agents.len()
+        recent_agents.len(),
+        s.agents.len(),
+        live_actors.len(),
+        stale_actors,
+        closed_actors,
+        live_leases.len(),
+        ended_leases,
+        active_operations.len(),
+        s.operations.len()
     );
-    if !s.agents.is_empty() {
+
+    let shown_agents: Vec<Agent> = if all {
+        s.agents.clone()
+    } else {
+        recent_agents.into_iter().cloned().collect()
+    };
+    if !shown_agents.is_empty() {
         out.push('\n');
-        out.push_str(&agents(&s.agents));
+        out.push_str(&agents(&shown_agents));
     }
-    for actor in &s.actors {
+
+    let shown_actors: &[&another_core::ActorView] = if all {
+        &s.actors.iter().collect::<Vec<_>>()
+    } else {
+        &live_actors
+    };
+    for actor in shown_actors {
         let state = if actor.closed_at.is_some() {
             "closed"
         } else if actor.unused_stale {
@@ -105,7 +172,13 @@ pub fn status(s: &Status) -> String {
             let _ = writeln!(out, "{reminder}");
         }
     }
-    for lease in &s.leases {
+
+    let shown_leases: &[&another_core::RightLease] = if all {
+        &s.leases.iter().collect::<Vec<_>>()
+    } else {
+        &live_leases
+    };
+    for lease in shown_leases {
         let state = if let Some(reason) = &lease.release_reason {
             format!("released:{reason}")
         } else if lease.expires_at <= s.authority_now {
@@ -124,9 +197,13 @@ pub fn status(s: &Status) -> String {
             another_core::display_line(&lease.subject_key, 200)
         );
     }
-    let _ = writeln!(out, "Cursor: {}", another_core::CURSOR_COVERAGE);
-    let _ = writeln!(out, "Admission-time structured-edit coverage only; native permission delay may outlast a lease. Shell caller carriage is unavailable.");
-    for operation in &s.operations {
+
+    let shown_ops: &[&another_core::OperationView] = if all {
+        &s.operations.iter().collect::<Vec<_>>()
+    } else {
+        &active_operations
+    };
+    for operation in shown_ops {
         let _ = writeln!(
             out,
             "operation {} actor {} epoch {} targets {} completed {}",
@@ -139,6 +216,22 @@ pub fn status(s: &Status) -> String {
                 |at| at.to_string()
             )
         );
+    }
+
+    let omitted = !all
+        && (hidden_agents > 0
+            || stale_actors > 0
+            || closed_actors > 0
+            || ended_leases > 0
+            || hidden_ops > 0);
+    if omitted {
+        let _ = writeln!(
+            out,
+            "history omitted; run `another status --all` to show stale/offline agents, closed actors, ended leases and operation history"
+        );
+    }
+    if all {
+        let _ = writeln!(out, "Cursor: {}", another_core::CURSOR_COVERAGE);
     }
     out
 }

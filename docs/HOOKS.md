@@ -1,9 +1,11 @@
 # Hook packs
 
 Reference hooks call the Another CLI and its shared `another.agent/1` core.
-Installed packs never pass `--unguarded-repair`. The ordinary path is
-fail-closed for participating edits, including a missing home, incompatible
-schema, unavailable binary, malformed identity or exhausted lock budget.
+Installed packs never pass `--unguarded-repair`. Hooks are strictly fail-open
+communication and presence channels: Another never installs a `PreToolUse`
+enforcement gate and never denies tool execution, even when a session is closed,
+the database is locked, or the binary is unavailable. Path holds are explicit
+and advisory through the CLI or MCP (`another hold`).
 
 ## Install and trust
 
@@ -45,6 +47,7 @@ refused, as at install.
 `hook status` also reports drift: how an installed pack differs from what `hook install` would write now.
 - **What counts as drift:**
   - an event with no Another hook;
+  - an obsolete Another `PreToolUse` hook left by an older build (`another hook install` and `another hook uninstall` remove it while keeping any other `PreToolUse` hooks intact);
   - an Another entry whose command, timeout, matcher or label was changed;
   - a wrapper that is missing, is not a regular file, has a mode other than the 0755 that install sets (an execute bit for group or other does not let the owner run it), or calls a different `another` binary or home than the one running `status`;
   - a managed event whose config value is the wrong shape (for example a string where an array is required);
@@ -148,15 +151,12 @@ independent lifetime.
 
 | Event | Effect |
 |---|---|
-| Session/child start | Register or resolve under private adapter authority; record attributed presence |
-| Prompt/read/search | Record presence without renewing or releasing files. Hooks with message delivery show a short notice once per new message at session start, prompt or successful post-tool, where supported. |
-| Structured edit Pre | Atomically check out exact targets and store call references. A conflict in this checkout or an unknown identity denies the edit. After admission, matching live exclusive holds in sibling checkouts of the same repository can add a warning. |
-| Repeat Pre | Reuse the live lease without moving its deadline; completed/expired calls are not execution authority |
-| Successful Post | Complete the correlated call and renew only its exact, still-live generations |
-| Permission denial, unknown failure, missing Post | No file renewal; the existing deadline remains |
+| Session/child start | Register or resolve under private adapter authority; reopen a closed root session at the next epoch on `SessionStart` (`codex resume`, `claude --resume`); record attributed presence and show new mail |
+| Prompt | Record presence without renewing or releasing files. Show a short notice once per new message where supported. |
+| PostToolUse / PostToolUseFailure | Read-only actor lookup; debounce presence writes to at most once every 30 seconds to avoid SQLite lock contention; show a short notice once per new message on successful tool calls |
 | Stop | Claude Code, Codex, Grok CLI and agy can continue with new messages. An active continuation suppresses another. Another caps this at three continuations per session. |
 | Session end | Close the authenticated epoch and release its complete dependent scope tree immediately |
-| Late Post/failure | Record old outcome history without restoring released or expired rights |
+| Late Post/failure | Record old outcome history without restoring released or expired rights or reopening the session |
 
 Sibling checkout warnings appear in the PreToolUse notice and include the
 holder, checkout and machine when known. The lookup is local and best effort.
@@ -246,8 +246,8 @@ after a successful tool call or when the agent is about to stop.
   continued by Stop at most 3 times (`MAX_STOP_CONTINUES`). After that its new
   messages still arrive at the next session start, prompt or tool call, but Stop
   lets the agent go idle.
-- **Fails open.** A missing or broken home, a locked database or an unknown
-  session prints nothing and exits 0. Edit hooks still fail closed.
+- **Fails open.** A missing or broken home, a locked database, a closed session or an unknown
+  session prints nothing and exits 0. Installed hooks never deny tool execution.
 - **Subagents** never claim the session's messages. Cursor has no Stop hook in the pack
   and its prompt hook can only answer `continue`, so Cursor gets messages at session
   start and after tool calls.

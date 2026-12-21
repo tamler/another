@@ -846,34 +846,29 @@ fn participating_tool_hooks_deny_unavailable_authority_with_bounded_wait() {
         "Edit",
         json!({ "file_path": env.main.join("src/a.rs") }),
     );
-    // No database yet: silent, quick, and nothing is created.
+    // No database yet: silent, quick, never denies, and nothing is created.
     let (out, took) = run("post-tool", &edit);
     assert_eq!(out, "");
     assert!(took < Duration::from_secs(2), "{took:?}");
-    let (out, _) = run("pre-edit", &edit);
-    assert!(out.contains("\"deny\""));
+    let (out, took) = run("pre-edit", &edit);
+    assert_eq!(out, "");
+    assert!(took < Duration::from_secs(2), "{took:?}");
     assert!(!env.another_home.join("another.db").exists());
 
     env.start("claude", &env.main, &[]);
     env.start("codex", &env.main, &[]);
     env.send("codex@shop", "claude@shop", "While locked", false);
 
-    // A writer holding the lock: announcing needs the claim write, so the notice waits for
-    // the next tool call instead of risking a duplicate. Quiet and quick, never lost.
+    // A writer holding the lock: hooks fail open quickly without denying tool execution.
     let db = rusqlite::Connection::open(env.another_home.join("another.db")).unwrap();
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
     let after = tool(&env.main, "Bash", json!({}));
     let (out, took) = run("post-tool", &after);
     assert_eq!(out, "");
     assert!(took < Duration::from_secs(2), "{took:?}");
-    // The edit guard cannot write: it waits, then denies the edit and logs why.
     let (out, took) = run("pre-edit", &edit);
-    assert!(
-        out.contains("\"permissionDecision\":\"deny\"")
-            && out.contains("the hold database stayed locked for 3 seconds"),
-        "{out}"
-    );
-    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert_eq!(out, "");
+    assert!(took < Duration::from_secs(2), "{took:?}");
     db.execute_batch("ROLLBACK").unwrap();
     drop(db);
     let (out, _) = run("post-tool", &after);
@@ -892,23 +887,10 @@ fn participating_tool_hooks_deny_unavailable_authority_with_bounded_wait() {
     assert_eq!(out, "");
     assert!(took < Duration::from_secs(2), "{took:?}");
     let (out, took) = run("pre-edit", &edit);
-    assert!(
-        out.contains("\"permissionDecision\":\"deny\"")
-            && out.contains("the hold database stayed locked for 3 seconds"),
-        "{out}"
-    );
-    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert_eq!(out, "");
+    assert!(took < Duration::from_secs(2), "{took:?}");
     db.execute_batch("ROLLBACK").unwrap();
     drop(db);
-
-    let log = std::fs::read_to_string(env.another_home.join("logs/hooks.log")).unwrap();
-    assert!(log.contains("pre-edit --client claude"), "{log}");
-    assert!(
-        log.lines().any(
-            |l| l.contains("pre-edit --client claude") && l.contains("denied; could not check")
-        ),
-        "{log}"
-    );
 }
 
 impl Env {

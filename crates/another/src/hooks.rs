@@ -1,12 +1,11 @@
-//! Native hook installation and fail-closed participating edit admission.
+//! Native hook installation and fail-open communication and presence delivery.
 //! Private adapter grants bind native sessions to contract-minted actors.
-//! Presence never renews files. Only exact admitted edit operations do so.
-//! Routine events are quiet except conflicts and new mail, which session start, prompt,
-//! post-tool and stop hooks show once, short.
+//! Hooks never act as an execution gate and never deny tool calls.
+//! Routine events are quiet except new mail and subscribed alerts, which session start,
+//! prompt, post-tool and stop hooks show once, short.
 //! Legacy digest helpers are available only through explicit operator repair.
 
 use std::io::{IsTerminal, Read};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -140,12 +139,15 @@ impl Client {
                     spec("Stop", HookEvent::Idle, 5, None),
                     spec("PostToolUse", HookEvent::PostTool, 5, None),
                     spec("PostToolUseFailure", HookEvent::PostTool, 5, None),
-                    spec("PreToolUse", HookEvent::PreEdit, 5, None),
                 ]
             }
         }
     }
 }
+
+/// Hook event keys previously installed by older Another builds that are now removed on
+/// install and uninstall (leaving any non-Another hooks on those events intact).
+const REMOVED_HOOK_KEYS: &[&str] = &["PreToolUse"];
 
 /// Claude Code's file edit tools. Grok maps these names onto its own edit tools.
 pub const EDIT_TOOLS: &str = "Edit|Write|MultiEdit|NotebookEdit";
@@ -172,13 +174,13 @@ fn codex_status(event: HookEvent) -> &'static str {
 
 /// Top-level `description` for Codex's hooks.json, set only when the file has none.
 const CODEX_DESCRIPTION: &str =
-    "Another coordination hooks (toanother.one): messages and file holds between coding agents";
+    "Another coordination hooks (toanother.one): messages and presence between coding agents";
 
 /// Human trust is a Codex decision; finding config entries cannot establish coverage.
 /// Codex's `--dangerously-bypass-hook-trust` runs enabled hooks without persisted trust for
 /// one invocation, so the note describes the default flow and names the bypass without
 /// recommending it.
-pub const CODEX_TRUST_NOTE: &str = "Codex trust is not checked. In Codex's default trust flow, new or changed hooks provide no automatic message or edit-hold coverage until you review and trust them yourself in Codex /hooks. Codex's --dangerously-bypass-hook-trust runs enabled hooks without persisted trust for that one invocation; Another does not recommend it. Another does not grant trust.";
+pub const CODEX_TRUST_NOTE: &str = "Codex trust is not checked. In Codex's default trust flow, new or changed hooks provide no automatic message coverage until you review and trust them yourself in Codex /hooks. Codex's --dangerously-bypass-hook-trust runs enabled hooks without persisted trust for that one invocation; Another does not recommend it. Another does not grant trust.";
 
 /// One hook entry Another installs for a client.
 #[derive(Debug, Clone, Copy)]
@@ -240,15 +242,12 @@ impl HookEvent {
     }
 }
 
-/// First wait for the pre-edit hook to get a database lock.
+/// First wait for a legacy repair pre-edit hook to get a database lock.
 pub const PRE_EDIT_LOCK_WAIT: Duration = Duration::from_millis(300);
 /// Extra wait after the first attempt, if the database is still locked.
 pub const PRE_EDIT_LOCK_RETRY: Duration = Duration::from_millis(2_700);
-/// Total bound: first wait plus the extra. After this the hook denies the edit.
+/// Total bound: first wait plus the extra.
 pub const PRE_EDIT_LOCK_BOUND: Duration = Duration::from_millis(3_000);
-
-const PRE_EDIT_LOCK_DENY: &str = "Another stopped this edit: the hold database stayed locked for 3 seconds, so the edit was not allowed. Try again in a moment.";
-const PRE_EDIT_CHECK_DENY: &str = "Another stopped this edit: the hold check failed, so the edit was not allowed. Try again in a moment.";
 
 /// Locations used by install/uninstall.
 #[derive(Debug, Clone)]
@@ -353,11 +352,10 @@ fn sh_quote(s: &str) -> String {
 }
 
 fn script_text(env: &HookEnv) -> String {
-    let deny = crate::native_hooks::deny(Client::Claude, PRE_EDIT_CHECK_DENY);
     format!(
         "#!/bin/sh\n\
          # Another hook wrapper, written by `another hook install`; removed by `another hook uninstall`.\n\
-         # Admission denies on an unavailable binary or failed check.\n\
+         # Always exits 0 without denying tool execution, so a missing or failing another never blocks the agent.\n\
          ANOTHER_BIN={exe}\n\
          if [ ! -x \"$ANOTHER_BIN\" ]; then\n\
            ANOTHER_BIN=\n\
@@ -381,13 +379,10 @@ fn script_text(env: &HookEnv) -> String {
          fi\n\
          if [ \"$ANOTHER_RESULT\" = 0 ]; then\n\
          \x20 [ -z \"$ANOTHER_OUTPUT\" ] || printf '%s\\n' \"$ANOTHER_OUTPUT\"\n\
-         elif [ \"$1\" = pre-edit ]; then\n\
-         \x20 printf '%s\\n' {deny}\n\
          fi\n\
          exit 0\n",
         exe = sh_quote(&env.exe.to_string_lossy()),
         home = sh_quote(&env.another_home.to_string_lossy()),
-        deny = sh_quote(&deny),
     )
 }
 
@@ -533,7 +528,34 @@ fn install_into(client: Client, env: &HookEnv, root: &mut Map<String, Value>) ->
             !(hs.is_empty() && n > 0)
         });
     }
+    if !matches!(client, Client::Cursor | Client::Agy) {
+        for key in REMOVED_HOOK_KEYS {
+            remove_ours_from_event_key(client, hooks, key);
+        }
+    }
     Ok(())
+}
+
+fn remove_ours_from_event_key(client: Client, hooks: &mut Map<String, Value>, key: &str) {
+    let Some(groups) = hooks.get_mut(key).and_then(Value::as_array_mut) else {
+        return;
+    };
+    let before = groups.len();
+    if matches!(client, Client::Cursor | Client::Agy) {
+        groups.retain(|h| !is_ours(h));
+    } else {
+        groups.retain_mut(|g| {
+            let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let n = hs.len();
+            hs.retain(|h| !is_ours(h));
+            !(hs.is_empty() && n > 0)
+        });
+    }
+    if groups.is_empty() && before > 0 {
+        hooks.remove(key);
+    }
 }
 
 /// Remove our entries; drop groups and event lists only when we emptied them.
@@ -545,25 +567,11 @@ fn uninstall_from(client: Client, root: &mut Map<String, Value>) {
         return;
     };
     for spec in client.specs() {
-        let key = spec.key;
-        let Some(groups) = hooks.get_mut(key).and_then(Value::as_array_mut) else {
-            continue;
-        };
-        let before = groups.len();
-        if matches!(client, Client::Cursor | Client::Agy) {
-            groups.retain(|h| !is_ours(h));
-        } else {
-            groups.retain_mut(|g| {
-                let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) else {
-                    return true;
-                };
-                let n = hs.len();
-                hs.retain(|h| !is_ours(h));
-                !(hs.is_empty() && n > 0)
-            });
-        }
-        if groups.is_empty() && before > 0 {
-            hooks.remove(key);
+        remove_ours_from_event_key(client, hooks, spec.key);
+    }
+    if !matches!(client, Client::Cursor | Client::Agy) {
+        for key in REMOVED_HOOK_KEYS {
+            remove_ours_from_event_key(client, hooks, key);
         }
     }
     if client == Client::Agy && hooks.is_empty() {
@@ -679,6 +687,13 @@ fn wrapper_paths(client: Client, root: &Map<String, Value>) -> Vec<PathBuf> {
     for spec in client.specs() {
         if let Some(v) = hooks.get(spec.key) {
             walk(v, &mut out);
+        }
+    }
+    if !matches!(client, Client::Cursor | Client::Agy) {
+        for key in REMOVED_HOOK_KEYS {
+            if let Some(v) = hooks.get(*key) {
+                walk(v, &mut out);
+            }
         }
     }
     out
@@ -806,6 +821,16 @@ pub fn drift(env: &HookEnv, client: Client) -> Vec<String> {
                 out.push(format!("no Another hook for {}", spec.key));
             }
             Some(_) => {}
+        }
+    }
+    if !matches!(client, Client::Cursor | Client::Agy) {
+        for key in REMOVED_HOOK_KEYS {
+            if hooks_obj
+                .and_then(|h| h.get(*key))
+                .is_some_and(|v| mentions_ours(&v.to_string()))
+            {
+                out.push(format!("obsolete Another {key} hook is present"));
+            }
         }
     }
 
@@ -1463,9 +1488,9 @@ fn truncate(mut s: String, max: usize) -> String {
     s
 }
 
-/// Whether Another installs an edit guard for this client (see [`Client::specs`]).
+/// Whether legacy `--unguarded-repair` mode runs an edit hook for this client.
 fn has_edit_hook(client: Client) -> bool {
-    client.specs().iter().any(|s| s.event == HookEvent::PreEdit)
+    matches!(client, Client::Claude | Client::Codex | Client::Grok)
 }
 
 /// Longest subject or title a hook shows (the bound D75 set for wake lines).
@@ -1919,12 +1944,7 @@ fn run_event(
     client: Client,
     input: HookInput,
 ) -> Result<String> {
-    match crate::native_hooks::event(store, env, event, client, &input) {
-        Err(e) if event == HookEvent::PreEdit && !is_locked_anyhow(&e) => Ok(
-            crate::native_hooks::deny(client, &format!("Another refused this edit: {e}")),
-        ),
-        result => result,
-    }
+    crate::native_hooks::event(store, env, event, client, &input)
 }
 
 /// Largest hook log before it is rotated to `hooks.log.1`.
@@ -1972,151 +1992,16 @@ fn log_refusal_once(another_home: &Path, event: HookEvent, client: Client, reaso
     }
 }
 
-/// Whether a store error is a SQLite lock (`database is locked` / busy).
-fn is_db_locked(err: &another_core::Error) -> bool {
-    let mut cur: Option<&dyn std::error::Error> = Some(err);
-    while let Some(e) = cur {
-        if e.to_string().contains("database is locked") {
-            return true;
-        }
-        cur = e.source();
-    }
-    false
+/// Entry point for `pre-edit`: always fails open with empty output and never denies.
+pub fn run_pre_edit(
+    _home: Option<&Path>,
+    _env: anyhow::Result<HookEnv>,
+    _client: Client,
+) -> String {
+    String::new()
 }
 
-fn is_locked_anyhow(err: &anyhow::Error) -> bool {
-    err.chain()
-        .any(|e| e.to_string().contains("database is locked"))
-}
-
-/// Append one line for a pre-edit hook that denied because it could not check.
-fn log_hook_denied(another_home: &Path, event: HookEvent, client: Client, error: &str) {
-    use std::io::Write;
-    let dir = another_home.join("logs");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let path = dir.join("hooks.log");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_HOOK_LOG) {
-        let _ = std::fs::rename(&path, dir.join("hooks.log.1"));
-    }
-    let ms = another_core::now_ms();
-    let line = format!(
-        "{} {} --client {}: {} (denied; could not check)\n",
-        another_core::fmt_ts(ms),
-        event.as_str(),
-        client.as_str(),
-        error.replace('\n', " ")
-    );
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    if let Ok(mut f) = opts.open(&path) {
-        let _ = f.write_all(line.as_bytes());
-    }
-}
-
-/// Open and run a pre-edit hook with one lock budget, classifying the result.
-enum PreEditAttempt {
-    Ok(String),
-    /// The database was locked for the whole budget.
-    Locked(String),
-    /// The store could not be opened for a reason other than a lock (missing, old schema).
-    OpenFailed(String),
-    /// The store opened, but the hold check failed or panicked.
-    CheckFailed(String),
-}
-
-fn attempt_pre_edit(
-    home: &Path,
-    env: &HookEnv,
-    client: Client,
-    input: HookInput,
-    busy: Duration,
-) -> PreEditAttempt {
-    let deadline = std::time::Instant::now() + busy;
-    let store = match Store::open_quick(home, busy) {
-        Ok(store) => store.with_io_deadline(deadline),
-        Err(e) if is_db_locked(&e) => return PreEditAttempt::Locked(format!("{e:#}")),
-        Err(e) => return PreEditAttempt::OpenFailed(format!("{e:#}")),
-    };
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        run(&store, env, HookEvent::PreEdit, client, input)
-    }));
-    match outcome {
-        Ok(Ok(text)) => PreEditAttempt::Ok(text),
-        Ok(Err(e)) if is_locked_anyhow(&e) => PreEditAttempt::Locked(format!("{e:#}")),
-        Ok(Err(e)) => PreEditAttempt::CheckFailed(format!("{e:#}")),
-        Err(_) => PreEditAttempt::CheckFailed("the hold check panicked".into()),
-    }
-}
-
-/// Entry point for `pre-edit`: wait [`PRE_EDIT_LOCK_WAIT`], then [`PRE_EDIT_LOCK_RETRY`]
-/// if the database is still locked, and deny when that bound expires. A check that fails
-/// or panics is also a deny, including a missing database or old schema.
-pub fn run_pre_edit(home: Option<&Path>, env: anyhow::Result<HookEnv>, client: Client) -> String {
-    let input = HookInput::read_stdin();
-    let Some(home) = home else {
-        tracing::warn!("another pre-edit hook failed; denying");
-        return crate::native_hooks::deny(client, PRE_EDIT_CHECK_DENY);
-    };
-    let env = match env {
-        Ok(env) => env,
-        Err(e) => {
-            let error = format!("{e:#}");
-            tracing::warn!(error = %error, "another pre-edit hook failed; denying");
-            log_hook_error(home, HookEvent::PreEdit, client, &error);
-            return crate::native_hooks::deny(client, PRE_EDIT_CHECK_DENY);
-        }
-    };
-    match attempt_pre_edit(home, &env, client, input.clone(), PRE_EDIT_LOCK_WAIT) {
-        PreEditAttempt::Ok(text) => text,
-        PreEditAttempt::CheckFailed(error) => {
-            tracing::warn!(error = %error, "another pre-edit hook failed; denying");
-            log_hook_denied(home, HookEvent::PreEdit, client, &error);
-            crate::native_hooks::deny(client, PRE_EDIT_CHECK_DENY)
-        }
-        PreEditAttempt::OpenFailed(error) => {
-            tracing::warn!(error = %error, "another pre-edit hook failed; denying");
-            if let Some(reason) = Store::refusal(home) {
-                log_refusal_once(home, HookEvent::PreEdit, client, &reason);
-            } else {
-                log_hook_error(home, HookEvent::PreEdit, client, &error);
-            }
-            crate::native_hooks::deny(client, PRE_EDIT_CHECK_DENY)
-        }
-        PreEditAttempt::Locked(_) => {
-            match attempt_pre_edit(home, &env, client, input, PRE_EDIT_LOCK_RETRY) {
-                PreEditAttempt::Ok(text) => text,
-                PreEditAttempt::CheckFailed(error) => {
-                    tracing::warn!(error = %error, "another pre-edit hook failed; denying");
-                    log_hook_denied(home, HookEvent::PreEdit, client, &error);
-                    crate::native_hooks::deny(client, PRE_EDIT_CHECK_DENY)
-                }
-                PreEditAttempt::OpenFailed(error) => {
-                    tracing::warn!(error = %error, "another pre-edit hook failed; denying");
-                    if let Some(reason) = Store::refusal(home) {
-                        log_refusal_once(home, HookEvent::PreEdit, client, &reason);
-                    } else {
-                        log_hook_error(home, HookEvent::PreEdit, client, &error);
-                    }
-                    crate::native_hooks::deny(client, PRE_EDIT_CHECK_DENY)
-                }
-                PreEditAttempt::Locked(error) => {
-                    tracing::warn!(error = %error, "another pre-edit hook locked; denying");
-                    log_hook_denied(home, HookEvent::PreEdit, client, &error);
-                    crate::native_hooks::deny(client, PRE_EDIT_LOCK_DENY)
-                }
-            }
-        }
-    }
-}
-
-/// Lifecycle bookkeeping may fail quietly. Participating admission always denies.
+/// Lifecycle bookkeeping always fails open quietly and never denies tool execution.
 pub fn run_hook(
     store: Result<Store>,
     env: Result<HookEnv>,
@@ -2124,6 +2009,9 @@ pub fn run_hook(
     event: HookEvent,
     client: Client,
 ) -> String {
+    if event == HookEvent::PreEdit {
+        return String::new();
+    }
     let input = HookInput::read_stdin();
     let attempt = || -> Result<String> { run(&store?, &env?, event, client, input) };
     match attempt() {
@@ -2139,14 +2027,13 @@ pub fn run_hook(
                     log_refusal_once(home, event, client, &reason);
                 } else if event.is_tool_event() {
                     // Tool hooks run silently inside a task; leave a trace for whoever
-                    // wonders why an edit was not held or a notice did not arrive.
+                    // wonders why a notice did not arrive.
                     log_hook_error(home, event, client, &error);
                 }
             }
             match (event, client) {
                 (HookEvent::Idle, Client::Agy) => crate::mail_delivery::agy_stop(None),
                 (_, Client::Agy) => "{}".into(),
-                (HookEvent::PreEdit, _) => crate::native_hooks::deny(client, PRE_EDIT_CHECK_DENY),
                 (HookEvent::Prompt, Client::Cursor) => json!({ "continue": true }).to_string(),
                 _ => String::new(),
             }
@@ -2554,11 +2441,11 @@ mod tests {
                 specs.iter().any(|s| s.event == HookEvent::PostTool),
                 client != Client::Agy
             );
-            let guard = specs.iter().find(|s| s.event == HookEvent::PreEdit);
-            match client {
-                Client::Cursor | Client::Agy => assert!(guard.is_none()),
-                _ => assert_eq!(guard.unwrap().matcher, None),
-            }
+            assert!(
+                specs.iter().all(|s| s.event != HookEvent::PreEdit),
+                "Another never installs a PreToolUse enforcement hook for {:?}",
+                client
+            );
         }
     }
 

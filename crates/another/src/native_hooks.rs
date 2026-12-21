@@ -9,12 +9,14 @@ use another_core::{
     map_native_actor, EditOutcome, NativeProfile, ParticipantProof, RegisteredActor, Store,
 };
 use anyhow::{bail, Context, Result};
-#[cfg(unix)]
-use clap::Parser;
 use serde_json::{json, Value};
 
 use crate::hooks::{Client, HookEnv, HookEvent, HookInput};
 use crate::mail_delivery::{self, Moment};
+
+/// Minimum interval between PostTool presence writes (ms). Keeps presence fresh well inside
+/// the 120-second idle TTL without taking a SQLite write lock on every tool call.
+pub const POST_TOOL_ACTIVITY_DEBOUNCE_MS: i64 = 30_000;
 
 fn profile(client: Client) -> NativeProfile {
     match client {
@@ -115,18 +117,22 @@ fn binding_key(client: Client, root: &str, child: Option<&str>) -> String {
     serde_json::to_string(&(client.as_str(), root, child)).expect("string tuple")
 }
 
-fn retain_actor(
-    instance: &Path,
-    key: &str,
-    registered: RegisteredActor,
-) -> Result<RegisteredActor> {
-    let path = instance.join(format!(
+fn actor_record_path(instance: &Path, key: &str) -> std::path::PathBuf {
+    instance.join(format!(
         "{}.json",
         another_core::crypto::sha256_hex(key.as_bytes())
-    ));
-    if let Ok(meta) = fs::symlink_metadata(&path) {
+    ))
+}
+
+const MAX_ACTOR_RECORD_BYTES: u64 = 64 * 1024;
+
+fn validate_actor_record_path(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.is_file() || meta.file_type().is_symlink() {
             bail!("private native actor record must be a regular file");
+        }
+        if meta.len() > MAX_ACTOR_RECORD_BYTES {
+            bail!("private native actor record is too large");
         }
         #[cfg(unix)]
         {
@@ -136,10 +142,59 @@ fn retain_actor(
             }
         }
     }
+    Ok(())
+}
+
+/// Atomically write a private retained actor record using a process-unique temp file.
+/// Does not sweep sibling temp files, so concurrent hook processes never unlink each
+/// other's in-flight writes.
+fn write_retained_actor(instance: &Path, key: &str, registered: &RegisteredActor) -> Result<()> {
+    let path = actor_record_path(instance, key);
+    validate_actor_record_path(&path)?;
+    let hash = another_core::crypto::sha256_hex(key.as_bytes());
+    let nonce = another_core::crypto::request_nonce()?;
+    let tmp = instance.join(format!(".{hash}.tmp.{}.{nonce}", std::process::id()));
+    let bytes = serde_json::to_vec(registered)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_res = (|| -> Result<()> {
+        let mut file = options.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn retain_actor(
+    instance: &Path,
+    key: &str,
+    registered: RegisteredActor,
+) -> Result<RegisteredActor> {
+    let path = actor_record_path(instance, key);
+    validate_actor_record_path(&path)?;
     if path.is_file() {
-        // A callback without an epoch cannot borrow a newer run's proof.
-        return serde_json::from_slice(&fs::read(path)?)
-            .map_err(|_| anyhow::anyhow!("invalid private native actor record"));
+        // Keep the retained proof from disk, while pairing it with the live actor view
+        // from SQLite so closed_at, last_actor_activity_at and reminders stay current.
+        let cached: RegisteredActor = serde_json::from_slice(&fs::read(&path)?)
+            .map_err(|_| anyhow::anyhow!("invalid private native actor record"))?;
+        return Ok(RegisteredActor {
+            proof: cached.proof,
+            actor: registered.actor,
+        });
     }
     if registered.actor.session_epoch != 1 {
         bail!("NO_CALL_CONTEXT: a native callback cannot infer a resumed epoch without private carriage");
@@ -158,8 +213,12 @@ fn retain_actor(
             Ok(registered)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            serde_json::from_slice(&fs::read(path)?)
-                .map_err(|_| anyhow::anyhow!("native actor record is not ready"))
+            let cached: RegisteredActor = serde_json::from_slice(&fs::read(&path)?)
+                .map_err(|_| anyhow::anyhow!("native actor record is not ready"))?;
+            Ok(RegisteredActor {
+                proof: cached.proof,
+                actor: registered.actor,
+            })
         }
         Err(e) => Err(e.into()),
     }
@@ -203,7 +262,7 @@ fn actor(
         bail!("NO_ACTOR: dependent start has no child discriminator");
     }
     let grant_path = instance.join("participant.json");
-    // Late callbacks must not enroll a new participant.
+    // Late callbacks must not enroll a new participant or take a SQLite write lock.
     let participant = if matches!(
         event,
         HookEvent::Idle | HookEvent::PostTool | HookEvent::SessionEnd
@@ -214,36 +273,52 @@ fn actor(
         participant(store, &grant_path)?
     };
     let root_key = binding_key(client, &binding.root_session, None);
-    if event == HookEvent::Idle || (event == HookEvent::SessionEnd && client == Client::Agy) {
+    if matches!(
+        event,
+        HookEvent::Idle | HookEvent::PostTool | HookEvent::SessionEnd
+    ) {
         let key = binding_key(client, &binding.root_session, binding.child_id.as_deref());
         let registered = store.resolve_registered_actor(&participant, &key)?;
         return Ok((retain_actor(&instance, &key, registered)?, binding.outcome));
     }
-    if (matches!(event, HookEvent::PostTool | HookEvent::SessionEnd)
-        || (client == Client::Grok && event == HookEvent::PreEdit))
-        && !store.has_native_actor(&participant, &root_key)?
-    {
-        bail!("NO_ACTOR: native event has no registered root");
-    }
-    let root = retain_actor(
-        &instance,
-        &root_key,
-        store.register_actor(&participant, &root_key, client.as_str(), None)?,
-    )?;
+    let registered_root = store.register_actor(&participant, &root_key, client.as_str(), None)?;
+    // When a user resumes a previously closed session (e.g. `codex resume` or
+    // `claude --resume`), SessionStart reopens the root scope at the next epoch and
+    // refreshes the retained actor record on disk. Late Prompt/PreInvocation callbacks
+    // after SessionEnd must not reopen a closed session.
+    let root = if binding.child_id.is_none() && event == HookEvent::SessionStart {
+        let path = actor_record_path(&instance, &root_key);
+        // Validate the retained record path before mutating SQLite or reading disk.
+        validate_actor_record_path(&path)?;
+        if registered_root.actor.closed_at.is_some() {
+            let resumed = store.resume_actor(&registered_root.proof, None)?;
+            write_retained_actor(&instance, &root_key, &resumed)?;
+            resumed
+        } else if registered_root.actor.session_epoch > 1 {
+            let stale_cache = !path.is_file()
+                || fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<RegisteredActor>(&bytes).ok())
+                    .is_none_or(|cached| {
+                        cached.proof.session_epoch < registered_root.proof.session_epoch
+                    });
+            if stale_cache {
+                write_retained_actor(&instance, &root_key, &registered_root)?;
+                registered_root
+            } else {
+                retain_actor(&instance, &root_key, registered_root)?
+            }
+        } else {
+            retain_actor(&instance, &root_key, registered_root)?
+        }
+    } else {
+        retain_actor(&instance, &root_key, registered_root)?
+    };
     let outcome = binding.outcome;
     let Some(child) = binding.child_id.as_deref() else {
         return Ok((root, outcome));
     };
     let child_key = binding_key(client, &binding.root_session, Some(child));
-    if matches!(event, HookEvent::PostTool | HookEvent::SessionEnd) {
-        // Resolve retained proof even after the parent closed, without reopening it.
-        let child = retain_actor(
-            &instance,
-            &child_key,
-            store.resolve_registered_actor(&participant, &child_key)?,
-        )?;
-        return Ok((child, outcome));
-    }
     let label = format!(
         "child-{}",
         &another_core::crypto::sha256_hex(child.as_bytes())[..12]
@@ -288,123 +363,6 @@ pub fn deny(client: Client, reason: &str) -> String {
     }
 }
 
-/// Write tools whose every target is one of the fields `HookInput::edit_paths` reads:
-/// a single file path (Claude, Grok, Cursor edit tools) or the file headers of an
-/// `apply_patch` patch (Codex).
-fn known_write_tool(tool: &str) -> bool {
-    matches!(
-        tool,
-        "Edit"
-            | "Write"
-            | "MultiEdit"
-            | "NotebookEdit"
-            | "apply_patch"
-            | "search_replace"
-            | "StrReplace"
-            | "EditNotebook"
-    )
-}
-
-fn shell(tool: &str) -> bool {
-    matches!(
-        tool,
-        "Bash"
-            | "Shell"
-            | "exec_command"
-            | "run_terminal_command"
-            | "shell_command"
-            | "functions.exec"
-            | "functions.exec_command"
-            | "mcp__exec_command"
-    )
-}
-
-/// Parse only standalone literal words. Do not hand shell syntax to a shell parser:
-/// quoting is supported for paths and message bodies, while expansion is always refused.
-#[cfg(unix)]
-fn literal_shell_words(mut command: &str) -> Option<Vec<&str>> {
-    let space = |c| matches!(c, ' ' | '\t');
-    let mut words = Vec::new();
-    loop {
-        command = command.trim_start_matches(space);
-        let Some(first) = command.chars().next() else {
-            return Some(words);
-        };
-        let (word, rest) = if matches!(first, '\'' | '"') {
-            command[1..].split_once(first)?
-        } else {
-            let end = command.find(space).unwrap_or(command.len());
-            let (word, rest) = command.split_at(end);
-            if !word
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_./:@%+=,-".contains(&b))
-            {
-                return None;
-            }
-            (word, rest)
-        };
-        if !rest.is_empty() && !rest.starts_with(space) {
-            return None;
-        }
-        if word.chars().any(|c| {
-            c.is_control() || matches!(c, '$' | '`' | '\\' | ';' | '&' | '|' | '<' | '>' | '!')
-        }) {
-            return None;
-        }
-        words.push(word);
-        command = rest;
-    }
-}
-
-#[cfg(unix)]
-fn direct_agent_cli(input: &HookInput, env: &HookEnv) -> bool {
-    let Some(tool_input) = input.tool_input.as_ref() else {
-        return false;
-    };
-    if ["shell", "env", "environment"]
-        .iter()
-        .any(|key| !tool_input[*key].is_null())
-        || ["cmd", "script", "args", "argv"]
-            .iter()
-            .any(|key| tool_input.get(*key).is_some())
-    {
-        return false;
-    }
-    let Some(words) = tool_input["command"].as_str().and_then(literal_shell_words) else {
-        return false;
-    };
-    let [program, ..] = words.as_slice() else {
-        return false;
-    };
-    let path = Path::new(program);
-    let exe = &env.exe;
-    // A shell's startup can change PATH or define aliases and functions that the
-    // hook cannot inspect. Require the actual executable path in the tool call.
-    let exact = path.is_absolute()
-        && (path == exe || path.file_name().is_some_and(|name| name == "another"))
-        && path
-            .canonicalize()
-            .is_ok_and(|path| exe.canonicalize().is_ok_and(|exe| path == exe));
-    if !exact {
-        return false;
-    }
-    let Ok(cli) = crate::cli::Cli::try_parse_from(words) else {
-        return false;
-    };
-    let home_matches = cli.home.as_ref().is_none_or(|home| {
-        home.is_absolute()
-            && home.canonicalize().is_ok_and(|home| {
-                env.another_home
-                    .canonicalize()
-                    .is_ok_and(|active| home == active)
-            })
-    });
-    home_matches
-        && !cli.unguarded_repair
-        && !cli.dev_migrate
-        && crate::agent_cli::handles(&cli.command)
-}
-
 fn tool_context(event: HookEvent, text: String) -> String {
     let name = if event == HookEvent::PreEdit {
         "PreToolUse"
@@ -446,6 +404,10 @@ pub fn event(
     client: Client,
     input: &HookInput,
 ) -> Result<String> {
+    if event == HookEvent::PreEdit {
+        // PreToolUse is never an execution gate: fail open with no output.
+        return Ok(String::new());
+    }
     if client == Client::Agy && event == HookEvent::PostTool {
         // PostToolUse has no injection envelope. Leave messages for PreInvocation.
         return Ok("{}".into());
@@ -579,17 +541,27 @@ pub fn event(
             return Ok(String::new());
         }
     }
-    let activity = store.actor_activity(proof)?;
+    let activity = if event == HookEvent::PostTool {
+        if registered.actor.reminder.is_none()
+            && !registered.actor.unused_stale
+            && store
+                .now()
+                .saturating_sub(registered.actor.last_actor_activity_at)
+                < POST_TOOL_ACTIVITY_DEBOUNCE_MS
+        {
+            None
+        } else {
+            store.actor_activity_if_due(proof, POST_TOOL_ACTIVITY_DEBOUNCE_MS)?
+        }
+    } else {
+        store.actor_activity(proof)?
+    };
     let setup_event = match (client, event) {
         (Client::Codex, HookEvent::SessionStart) => Some("SessionStart"),
         (Client::Codex, HookEvent::ChildStart) => Some("SubagentStart"),
         (Client::Codex, HookEvent::Prompt) => Some("UserPromptSubmit"),
         _ => None,
     };
-    if setup_event.is_some() {
-        mail_context = crate::codex_inbox::setup(store, &env.another_home, &registered)
-            .unwrap_or_else(|_| Some("Another inbox unavailable. Ask the operator to check the private request directory.".into()));
-    }
     let session_callback = matches!(event, HookEvent::SessionStart | HookEvent::Prompt)
         && !(client == Client::Cursor && event == HookEvent::Prompt);
     if session_callback {
@@ -712,7 +684,7 @@ pub fn event(
         }
     }
     let setup_event = setup_event.filter(|_| mail_context.is_some());
-    let mut reminder = match (activity, mail_context) {
+    let reminder = match (activity, mail_context) {
         (Some(reminder), Some(mail)) => Some(format!("{reminder}\n{mail}")),
         (reminder, mail) => reminder.or(mail),
     };
@@ -721,142 +693,6 @@ pub fn event(
             if let Some(parent) = input.session_id.as_deref() {
                 remember_parent(&env.another_home.join("adapters/v1/cursor"), &child, parent)?;
             }
-        }
-    }
-    if event == HookEvent::PreEdit {
-        if client == Client::Cursor {
-            return Ok(deny(
-                client,
-                "NO_ACTOR: Cursor is unguarded and has no tested shell-proof route",
-            ));
-        }
-        let tool = input
-            .tool_name
-            .as_deref()
-            .context("NO_CALL_CONTEXT: missing native tool")?;
-        if shell(tool) {
-            #[cfg(unix)]
-            {
-                if direct_agent_cli(input, env) {
-                    return Ok(reminder
-                        .map(|text| tool_context(event, text))
-                        .unwrap_or_default());
-                }
-                if input
-                    .tool_input
-                    .as_ref()
-                    .and_then(|value| value["command"].as_str())
-                    .and_then(literal_shell_words)
-                    .is_some_and(|words| words.first() == Some(&"another"))
-                {
-                    return Ok(deny(
-                        client,
-                        &format!(
-                            "NO_CALL_CONTEXT: run one Another agent CLI command with literal arguments using {}",
-                            env.exe.display()
-                        ),
-                    ));
-                }
-            }
-            return Ok(deny(client, "NO_CALL_CONTEXT: guarded shell execution needs an authenticated exact-target call declaration; no native shell carriage is implemented"));
-        }
-        // Only a tool whose whole write set `edit_paths` is known to parse is admitted
-        // from its extracted paths. Any other tool that happens to carry a familiar
-        // path key may write elsewhere too, so it is refused, never guessed.
-        let paths = if known_write_tool(tool) {
-            match input.edit_paths() {
-                Ok(paths) => paths,
-                Err(reason) => return Ok(deny(client, reason)),
-            }
-        } else {
-            Vec::new()
-        };
-        if !paths.is_empty() {
-            let call_id = input
-                .call_id
-                .as_deref()
-                .context("NO_CALL_CONTEXT: edit has no native call id")?;
-            let cwd = input
-                .cwd
-                .as_ref()
-                .context("NO_CALL_CONTEXT: edit has no working directory")?;
-            let mut targets = Vec::new();
-            for path in paths {
-                for target in crate::hooks::edit_targets(&cwd.join(path)) {
-                    if target.is_dir() {
-                        bail!("exact file targets required");
-                    }
-                    let target = target.to_string_lossy().into_owned();
-                    if !targets.contains(&target) {
-                        targets.push(target);
-                    }
-                }
-            }
-            if let Some(write) = &outbox {
-                write.pre(store, proof)?;
-            } else if crate::native_outbox::targets_outbox(&env.another_home, &targets) {
-                // Any other writing tool on the outbox, from any client, is refused: only
-                // the recognized canonical write is checked against the grant.
-                return Ok(deny(
-                    client,
-                    if client == Client::Codex {
-                        "Outbox edits require one canonical Add or whole-line Update of the granted draft or submit file."
-                    } else {
-                        "Outbox edits require one Write of the whole granted draft or submit file at its exact path."
-                    },
-                ));
-            }
-            let admission = if let Some(read) = &inbox {
-                read.pre(store, proof, &targets)?;
-                read.admission.as_str()
-            } else {
-                if crate::native_patch::targets_directory(
-                    &env.another_home,
-                    crate::codex_inbox::DIRECTORY,
-                    &targets,
-                ) {
-                    return Ok(deny(client, "Inbox reads require one canonical whole-line Update to your own request file. For ready work, use the same file and the generation from the current setup."));
-                }
-                let admission = outbox_admission.as_deref().unwrap_or(call_id);
-                store.begin_actor_edit(proof, admission, &targets, None)?;
-                admission
-            };
-            store.check_actor_edit(proof, admission)?;
-            match store.sibling_hold_warnings(&proof.actor_id, &targets) {
-                Ok(warnings) if !warnings.is_empty() => {
-                    let text = warnings
-                        .into_iter()
-                        .map(|warning| {
-                            let quoted = |value| crate::hooks::quoted_to(value, 240);
-                            let machine = warning.machine.as_deref().map_or_else(String::new, |name| {
-                                format!(" on machine {}", quoted(name))
-                            });
-                            format!(
-                                "warning: {} overlaps an exclusive hold by {} in checkout {}{} (holds are checkout-local; coordinate)",
-                                quoted(&warning.path),
-                                quoted(&warning.holder),
-                                quoted(&warning.checkout),
-                                machine,
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    reminder = Some(match reminder {
-                        Some(context) => format!("{context}\n{text}"),
-                        None => text,
-                    });
-                }
-                Err(error) => tracing::debug!(%error, "could not check holds in other checkouts"),
-                _ => {}
-            }
-        } else if !matches!(
-            tool,
-            "Read" | "read_file" | "Glob" | "Grep" | "Search" | "list_dir" | "Task" | "Agent"
-        ) {
-            return Ok(deny(
-                client,
-                "NO_CALL_CONTEXT: unsupported tool with unknown write targets",
-            ));
         }
     }
     Ok(match (client, reminder) {

@@ -1,6 +1,6 @@
 //! Hook packs: install/uninstall against a temporary HOME, and `another hook run`.
 #[test]
-fn participating_pre_edit_refuses_an_unavailable_home() {
+fn participating_pre_edit_fails_open_on_unavailable_home() {
     let dir = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_another"))
         .args(["hook", "run", "pre-edit", "--client", "claude"])
@@ -9,8 +9,11 @@ fn participating_pre_edit_refuses_an_unavailable_home() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        out.stdout.is_empty(),
+        "pre-edit must fail open with empty stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     assert!(!dir.path().join("absent/another.db").exists());
 }
 use std::io::Write;
@@ -161,13 +164,14 @@ fn ours(v: &Value) -> usize {
         .count()
 }
 
-/// Entries Another installs in one client config: session start, prompt, session end and
-/// post-tool everywhere, plus the pre-edit guard except for Cursor.
+/// Entries Another installs in one client config: session start, prompt, session end,
+/// post-tool, plus child start, stop and post-tool failure for Claude, Codex and Grok.
+/// PreToolUse is never installed.
 fn installed(rel: &str) -> usize {
     if rel.contains(".cursor") {
         4
     } else {
-        8
+        7
     }
 }
 
@@ -202,16 +206,9 @@ fn claude_install_preserves_existing_config_and_is_idempotent() {
     let after = env.read(".claude/settings.json");
     assert_eq!(after["model"], "some-model");
     assert_eq!(after["permissions"], original["permissions"]);
-    // The user's own PreToolUse group is untouched and stays first; ours is appended with
-    // a matcher for the edit tools.
+    // The user's own PreToolUse group is untouched; Another installs no PreToolUse hook.
     let pre = after["hooks"]["PreToolUse"].as_array().unwrap();
-    assert_eq!(pre[0], original["hooks"]["PreToolUse"][0]);
-    assert_eq!(pre.len(), 2);
-    assert!(pre[1].get("matcher").is_none());
-    assert!(pre[1]["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .ends_with("pre-edit --client claude"));
+    assert_eq!(pre, original["hooks"]["PreToolUse"].as_array().unwrap());
     let post = after["hooks"]["PostToolUse"].as_array().unwrap();
     assert_eq!(post.len(), 1);
     assert!(
@@ -229,8 +226,8 @@ fn claude_install_preserves_existing_config_and_is_idempotent() {
     );
     assert_eq!(
         ours(&after),
-        8,
-        "SessionStart, UserPromptSubmit, SessionEnd, Stop, PostToolUse, PreToolUse"
+        7,
+        "SessionStart, SubagentStart, UserPromptSubmit, SessionEnd, Stop, PostToolUse, PostToolUseFailure"
     );
     assert!(commands(&after)
         .iter()
@@ -239,6 +236,10 @@ fn claude_install_preserves_existing_config_and_is_idempotent() {
     let script = env.another_home.join("hooks/another-hook.sh");
     let text = std::fs::read_to_string(&script).unwrap();
     assert!(text.starts_with("#!/bin/sh"));
+    assert!(
+        !text.contains("permissionDecision"),
+        "wrapper must never emit a deny decision: {text}"
+    );
     assert!(
         !text.contains("command -v another"),
         "PATH search can pick a hijacked another"
@@ -309,21 +310,26 @@ fn installs_every_client_format() {
         .any(|n| n.as_str().unwrap().contains("/hooks")));
 
     let codex = env.read(".codex/hooks.json");
-    assert_eq!(ours(&codex), 8);
+    assert_eq!(ours(&codex), 7);
     assert!(codex["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
         .ends_with("prompt --client codex"));
-    // Codex edits files through apply_patch.
-    assert_eq!(codex["hooks"]["PreToolUse"][0]["matcher"], Value::Null);
+    assert!(
+        codex["hooks"].get("PreToolUse").is_none(),
+        "no PreToolUse enforcement hook for Codex"
+    );
 
     let grok = env.read(".grok/hooks/another.json");
-    assert_eq!(ours(&grok), 8);
+    assert_eq!(ours(&grok), 7);
     assert_eq!(
         grok["hooks"]["SessionEnd"][0]["hooks"][0]["type"],
         "command"
     );
-    assert_eq!(grok["hooks"]["PreToolUse"][0]["matcher"], Value::Null);
+    assert!(
+        grok["hooks"].get("PreToolUse").is_none(),
+        "no PreToolUse enforcement hook for Grok"
+    );
 
     let cursor = env.read(".cursor/hooks.json");
     assert_eq!(cursor["version"], 1);
@@ -638,7 +644,7 @@ fn setup_detects_runnable_harnesses_and_plans_before_writing() {
     std::fs::write(&trust, prior).unwrap();
     assert!(setup(&[]).status.success());
     assert_eq!(ours(&env.read(".gemini/config/hooks.json")), 5);
-    assert_eq!(ours(&env.read(".codex/hooks.json")), 8);
+    assert_eq!(ours(&env.read(".codex/hooks.json")), 7);
     assert!(!env.home.join(".cursor").exists());
     let repeat = setup(&[]);
     assert!(repeat.status.success());
@@ -1488,18 +1494,17 @@ fn install_and_uninstall_clean_up_pre_rename_hooks() {
     assert!(!env.home.join(".grok/hooks/wyres.json").exists());
 }
 
-const CODEX_LABELS: [(&str, &str); 8] = [
+const CODEX_LABELS: [(&str, &str); 7] = [
     ("Stop", "Another: checking for new messages"),
     ("SessionStart", "Another: registering this session"),
     ("UserPromptSubmit", "Another: recording actor presence"),
     ("PostToolUse", "Another: recording the tool outcome"),
-    ("PreToolUse", "Another: checking file holds before an edit"),
     ("SessionEnd", "Another: closing this session"),
     ("SubagentStart", "Another: registering this child"),
     ("PostToolUseFailure", "Another: recording the tool outcome"),
 ];
 const CODEX_DESCRIPTION: &str =
-    "Another coordination hooks (toanother.one): messages and file holds between coding agents";
+    "Another coordination hooks (toanother.one): messages and presence between coding agents";
 
 /// Another's handler for one event in a matcher-group config.
 fn our_handler(config: &Value, event: &str) -> Value {
@@ -1549,7 +1554,7 @@ fn codex_install_and_status_distinguish_configuration_from_trust() {
     let before = std::fs::read(env.home.join(".codex/hooks.json")).unwrap();
     let status = env.ok(&["hook", "status"]);
     assert!(status.contains("Codex trust is not checked"));
-    assert!(status.contains("no automatic message or edit-hold coverage"));
+    assert!(status.contains("no automatic message coverage"));
     assert!(status.contains("--dangerously-bypass-hook-trust"));
     let json: Value = serde_json::from_str(&env.ok(&["--json", "hook", "status"])).unwrap();
     let codex = json
@@ -1813,7 +1818,7 @@ fn codex_fresh_install_writes_labels_and_description() {
     let env = Env::new();
     assert_eq!(install_changes(&env, "codex"), ["create"]);
     let after = env.read(".codex/hooks.json");
-    assert_eq!(ours(&after), 8);
+    assert_eq!(ours(&after), 7);
     for (event, label) in CODEX_LABELS {
         assert_eq!(our_handler(&after, event)["statusMessage"], label);
     }
@@ -1862,7 +1867,7 @@ fn codex_refresh_labels_hooks_installed_before_labels() {
     assert!(!has_key(&old, "statusMessage"));
     assert_eq!(install_changes(&env, "codex"), ["update"]);
     let after = env.read(".codex/hooks.json");
-    assert_eq!(ours(&after), 8);
+    assert_eq!(ours(&after), 7);
     for (event, label) in CODEX_LABELS {
         assert_eq!(our_handler(&after, event)["statusMessage"], label);
     }
@@ -1927,14 +1932,14 @@ fn status_reports_drift_and_reinstall_repairs_it() {
     claude["hooks"]
         .as_object_mut()
         .unwrap()
-        .remove("PreToolUse");
+        .remove("PostToolUse");
     env.write(".claude/settings.json", &claude);
     let mut codex = env.read(".codex/hooks.json");
-    codex["hooks"]["PreToolUse"][0]["matcher"] = json!("Edit");
+    codex["hooks"]["PostToolUse"][0]["matcher"] = json!("Edit");
     env.write(".codex/hooks.json", &codex);
     let d = drift(&env, "claude");
     assert!(
-        d.iter().any(|l| l == "no Another hook for PreToolUse"),
+        d.iter().any(|l| l == "no Another hook for PostToolUse"),
         "{d:?}"
     );
     assert!(d
@@ -1945,7 +1950,7 @@ fn status_reports_drift_and_reinstall_repairs_it() {
     assert!(d.iter().any(|l| l.contains("differ from what")), "{d:?}");
     let text = env.ok(&["hook", "status"]);
     assert!(
-        text.contains("out of date") && text.contains("no Another hook for PreToolUse"),
+        text.contains("out of date") && text.contains("no Another hook for PostToolUse"),
         "{text}"
     );
     assert!(drift(&env, "grok").is_empty(), "not installed is not drift");
@@ -2155,16 +2160,16 @@ fn status_reports_a_malformed_event_value_and_does_not_call_it_current() {
     let env = Env::new();
     env.ok(&["hook", "install", "--client", "claude"]);
     let mut claude = env.read(".claude/settings.json");
-    let command = claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    let command = claude["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
         .to_string();
-    claude["hooks"]["PreToolUse"] = json!(command);
+    claude["hooks"]["PostToolUse"] = json!(command);
     env.write(".claude/settings.json", &claude);
     let d = drift(&env, "claude");
     assert!(
         d.iter()
-            .any(|l| l.contains("hooks.PreToolUse is not an array")),
+            .any(|l| l.contains("hooks.PostToolUse is not an array")),
         "{d:?}"
     );
     assert!(d.iter().any(|l| l.contains("fix the config")), "{d:?}");
@@ -2176,12 +2181,12 @@ fn status_reports_a_malformed_event_value_and_does_not_call_it_current() {
 
     // The same invalid shape without the wrapper marker also has to name the
     // prerequisite fix: install refuses either way.
-    claude["hooks"]["PreToolUse"] = json!("not-an-array");
+    claude["hooks"]["PostToolUse"] = json!("not-an-array");
     env.write(".claude/settings.json", &claude);
     let d = drift(&env, "claude");
     assert!(
         d.iter()
-            .any(|l| l.contains("hooks.PreToolUse is not an array")),
+            .any(|l| l.contains("hooks.PostToolUse is not an array")),
         "{d:?}"
     );
     assert!(d.iter().any(|l| l.contains("fix the config")), "{d:?}");
@@ -2209,7 +2214,7 @@ fn status_reports_foreign_home_event_and_mode_drift_and_quotes_the_home() {
     claude["hooks"]
         .as_object_mut()
         .unwrap()
-        .remove("PreToolUse");
+        .remove("PostToolUse");
     env.write(".claude/settings.json", &claude);
     let script = used_home.join("hooks/another-hook.sh");
     set_mode(&script, 0o644);
@@ -2245,7 +2250,7 @@ fn status_reports_foreign_home_event_and_mode_drift_and_quotes_the_home() {
         text.contains(&used),
         "drift does not say the hooks use {used}: {text}"
     );
-    assert!(text.contains("no Another hook for PreToolUse"), "{text}");
+    assert!(text.contains("no Another hook for PostToolUse"), "{text}");
     assert!(text.contains("has mode 0644"), "{text}");
     let quoted = format!("ANOTHER_HOME='{}'", used.replace('\'', r"'\''"));
     assert!(
@@ -2311,11 +2316,11 @@ fn status_reports_malformed_foreign_home_pack_without_a_reinstall_command() {
         String::from_utf8_lossy(&out.stderr)
     );
     let mut claude = env.read(".claude/settings.json");
-    let command = claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    let command = claude["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
         .to_string();
-    claude["hooks"]["PreToolUse"] = json!(command);
+    claude["hooks"]["PostToolUse"] = json!(command);
     env.write(".claude/settings.json", &claude);
 
     let other = env.home.join("status-home");
@@ -2343,7 +2348,7 @@ fn status_reports_malformed_foreign_home_pack_without_a_reinstall_command() {
         .filter_map(Value::as_str)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("hooks.PreToolUse is not an array"), "{text}");
+    assert!(text.contains("hooks.PostToolUse is not an array"), "{text}");
     // The follow-up after the hand fix names the home the hooks use: a bare install from
     // the status home would move them there (Codex review of 63836cec).
     let used = used_home.to_string_lossy().into_owned();
@@ -2387,7 +2392,7 @@ fn status_reports_stale_foreign_wrapper_contents_and_a_lost_execute_bit() {
     claude["hooks"]
         .as_object_mut()
         .unwrap()
-        .remove("PreToolUse");
+        .remove("PostToolUse");
     env.write(".claude/settings.json", &claude);
     let script = used_home.join("hooks/another-hook.sh");
     std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
@@ -2418,7 +2423,69 @@ fn status_reports_stale_foreign_wrapper_contents_and_a_lost_execute_bit() {
         .filter_map(Value::as_str)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("no Another hook for PreToolUse"), "{text}");
+    assert!(text.contains("no Another hook for PostToolUse"), "{text}");
     assert!(text.contains("different another binary or home"), "{text}");
     assert!(text.contains("has mode 0644"), "{text}");
+}
+
+#[test]
+fn install_and_uninstall_remove_obsolete_pre_tool_use_and_preserve_user_hooks() {
+    let env = Env::new();
+    let script_cmd = format!(
+        "'{}' pre-edit --client claude",
+        env.another_home.join("hooks/another-hook.sh").display()
+    );
+    env.write(
+        ".claude/settings.json",
+        &json!({
+            "hooks": {
+                "PreToolUse": [
+                    { "matcher": "Bash", "hooks": [{ "type": "command", "command": "guard.sh" }] },
+                    { "hooks": [{ "type": "command", "command": script_cmd }] }
+                ]
+            }
+        }),
+    );
+    let codex_cmd = format!(
+        "'{}' pre-edit --client codex",
+        env.another_home.join("hooks/another-hook.sh").display()
+    );
+    env.write(
+        ".codex/hooks.json",
+        &json!({
+            "hooks": {
+                "PreToolUse": [
+                    { "hooks": [{ "type": "command", "command": codex_cmd }] }
+                ]
+            }
+        }),
+    );
+
+    // Status flags obsolete PreToolUse as drift.
+    let d_claude = drift(&env, "claude");
+    assert!(
+        d_claude
+            .iter()
+            .any(|l| l.contains("obsolete Another PreToolUse")),
+        "{d_claude:?}"
+    );
+    let d_codex = drift(&env, "codex");
+    assert!(
+        d_codex
+            .iter()
+            .any(|l| l.contains("obsolete Another PreToolUse")),
+        "{d_codex:?}"
+    );
+
+    // Install strips Another's PreToolUse while preserving Claude's guard.sh.
+    env.ok(&["hook", "install", "--client", "claude,codex"]);
+    let claude = env.read(".claude/settings.json");
+    assert_eq!(
+        claude["hooks"]["PreToolUse"],
+        json!([{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "guard.sh" }] }])
+    );
+    let codex = env.read(".codex/hooks.json");
+    assert!(codex["hooks"].get("PreToolUse").is_none());
+    assert!(drift(&env, "claude").is_empty());
+    assert!(drift(&env, "codex").is_empty());
 }

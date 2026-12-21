@@ -1004,6 +1004,7 @@ impl Store {
             tx.execute("UPDATE session_scopes SET epoch = epoch + 1, closed_at = NULL, opened_at = ?2, parent_epoch = ?3 WHERE scope_id = ?1",
                 params![actor.session_scope_id, tx.now, parent.as_ref().map(|p| p.session_epoch)])?;
             tx.execute("UPDATE contract_actors SET last_actor_activity_at = ?2, reminded_activity_at = NULL WHERE actor_id = ?1", params![actor.actor_id, tx.now])?;
+            tx.execute("UPDATE agents SET status = 'active', updated_at = ?2, last_seen_at = ?2 WHERE agent_id = ?1", params![actor.actor_id, tx.now])?;
             let actor = actor_view(tx, &actor.actor_id, tx.now)?;
             tx.emit(&actor.name, "session.resumed", json!({"session_scope_id": actor.session_scope_id, "session_epoch": actor.session_epoch}))?;
             Ok(RegisteredActor { proof: ActorProof { session_epoch: actor.session_epoch, ..proof.clone() }, actor })
@@ -1100,6 +1101,34 @@ impl Store {
         call_id: &str,
         outcome: EditOutcome,
     ) -> Result<EditReceipt> {
+        // Common PostTool calls have no admitted edit operation: check read-only first so
+        // non-edit tool calls never contend for the SQLite write lock.
+        if let Some(existing) = self.read(|conn| {
+            let actor = authenticate_actor(conn, proof, self.now())?;
+            if proof.session_epoch <= 0 || proof.session_epoch > actor.session_epoch {
+                return Err(Error::Forbidden(
+                    "STALE_EPOCH: unknown completion epoch".into(),
+                ));
+            }
+            let saved: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT result FROM actor_operations WHERE actor_id = ?1 AND session_epoch = ?2 AND call_id = ?3",
+                    params![actor.actor_id, proof.session_epoch, call_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match saved {
+                None => Err(Error::Forbidden(
+                    "NO_CALL_CONTEXT: completion has no admitted targets".into(),
+                )),
+                Some(Some(result)) => serde_json::from_str(&result)
+                    .map(Some)
+                    .map_err(|e| Error::Invalid(e.to_string())),
+                Some(None) => Ok(None),
+            }
+        })? {
+            return Ok(existing);
+        }
         self.write(|tx| {
             let mut actor = authenticate_actor(tx, proof, tx.now)?;
             if proof.session_epoch <= 0 || proof.session_epoch > actor.session_epoch {
@@ -1245,6 +1274,33 @@ impl Store {
     pub fn actor_activity(&self, proof: &ActorProof) -> Result<Option<String>> {
         self.write(|tx| {
             let actor = check_actor(tx, proof, tx.now, true)?;
+            let reminder = actor.reminder.clone();
+            record_actor_activity(
+                tx,
+                &actor,
+                "attributed_activity",
+                reminder.as_ref().map(|_| actor.last_actor_activity_at),
+            )?;
+            Ok(reminder)
+        })
+    }
+
+    /// Record attributed activity only when at least `min_interval_ms` has elapsed since
+    /// the actor's last recorded activity, or when an idle reminder is due. Re-checks
+    /// inside the write transaction so concurrent tool callbacks serialize to one write.
+    pub fn actor_activity_if_due(
+        &self,
+        proof: &ActorProof,
+        min_interval_ms: i64,
+    ) -> Result<Option<String>> {
+        self.write(|tx| {
+            let actor = check_actor(tx, proof, tx.now, true)?;
+            if actor.reminder.is_none()
+                && !actor.unused_stale
+                && tx.now.saturating_sub(actor.last_actor_activity_at) < min_interval_ms
+            {
+                return Ok(None);
+            }
             let reminder = actor.reminder.clone();
             record_actor_activity(
                 tx,

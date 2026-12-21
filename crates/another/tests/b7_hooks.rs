@@ -5,7 +5,8 @@ use std::sync::{
 
 use another::hooks::{self, Client, HookEnv, HookEvent, HookInput};
 use another_core::{
-    AcquireHolds, Clock, InboxQuery, Program, RegisterAgent, SendMessage, Store, SubjectKind,
+    CheckoutRight, Clock, InboxQuery, Program, RegisterAgent, RegisteredActor, SendMessage, Store,
+    SubjectKind,
 };
 use serde_json::{json, Value};
 
@@ -15,6 +16,7 @@ struct Fixture {
     env: HookEnv,
     now: Arc<AtomicI64>,
 }
+
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -33,6 +35,7 @@ impl Fixture {
             now,
         }
     }
+
     fn event(&self, client: Client, event: HookEvent, mut payload: Value) -> String {
         if payload["cwd"].is_null() {
             payload["cwd"] = json!(self.dir.path());
@@ -46,15 +49,70 @@ impl Fixture {
         )
         .unwrap()
     }
-    fn pre(&self, session: &str, child: Option<&str>, call: &str, file: &str) -> String {
-        self.event(Client::Claude, HookEvent::PreEdit, json!({"session_id":session, "agent_id":child, "tool_use_id":call, "hook_event_name":"PreToolUse", "tool_name":"Write", "tool_input":{"file_path":file}}))
+
+    fn start_root(&self, client: Client, session: &str) -> String {
+        let payload = match client {
+            Client::Grok => json!({"sessionId": session}),
+            Client::Cursor => {
+                json!({"session_id": session, "conversation_id": session, "hook_event_name": "sessionStart"})
+            }
+            _ => json!({"session_id": session, "hook_event_name": "SessionStart"}),
+        };
+        self.event(client, HookEvent::SessionStart, payload)
+    }
+
+    fn start_child(&self, client: Client, session: &str, child: &str) -> String {
+        let payload = match client {
+            Client::Grok => json!({"sessionId": session, "subagentId": child}),
+            _ => {
+                json!({"session_id": session, "agent_id": child, "hook_event_name": "SubagentStart"})
+            }
+        };
+        self.event(client, HookEvent::ChildStart, payload)
+    }
+
+    fn retained_actor(&self, client: Client, actor_id: &str) -> RegisteredActor {
+        let dir = self
+            .env
+            .another_home
+            .join("adapters/v1")
+            .join(client.as_str());
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|path| {
+                serde_json::from_slice::<RegisteredActor>(&std::fs::read(path).ok()?).ok()
+            })
+            .find(|rec| rec.actor.actor_id == actor_id)
+            .unwrap_or_else(|| panic!("retained actor record not found for {actor_id}"))
+    }
+
+    fn checkout_file(
+        &self,
+        client: Client,
+        actor_id: &str,
+        name: &str,
+    ) -> another_core::RightLease {
+        let rec = self.retained_actor(client, actor_id);
+        let path = self.dir.path().join(name).to_string_lossy().into_owned();
+        self.store
+            .checkout_right(
+                &rec.proof,
+                &format!("checkout-{actor_id}-{name}"),
+                CheckoutRight {
+                    subject_kind: SubjectKind::File,
+                    subject_key: path,
+                    ttl_seconds: None,
+                },
+            )
+            .unwrap()
     }
 
     fn inbox_marker(&self) -> std::path::PathBuf {
         let directory = self.env.another_home.join("native-mail");
         std::fs::create_dir_all(&directory).unwrap();
-        // create_dir_all applies the process umask. Set the mode after
-        // create so verify_directory accepts this directory on every host.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -67,15 +125,13 @@ impl Fixture {
 
     fn deliver(&self, recipient: &str, body: &str) -> String {
         let repair = self.store.clone().unguarded_repair();
-        repair
-            .register_agent(RegisterAgent {
-                name: "native-inbox-test-sender".into(),
-                program: Program::Claude,
-                project: None,
-                model: None,
-                description: None,
-            })
-            .unwrap();
+        let _ = repair.register_agent(RegisterAgent {
+            name: "native-inbox-test-sender".into(),
+            program: Program::Claude,
+            project: None,
+            model: None,
+            description: None,
+        });
         repair
             .send_message(SendMessage {
                 from: "native-inbox-test-sender".into(),
@@ -101,9 +157,13 @@ impl Fixture {
             Client::Claude,
             HookEvent::PostTool,
             json!({
-                "session_id":session, "agent_id":child, "tool_use_id":call,
-                "hook_event_name":"PostToolUse", "tool_name":"Read",
-                "tool_input":input, "tool_response":response
+                "session_id": session,
+                "agent_id": child,
+                "tool_use_id": call,
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "tool_input": input,
+                "tool_response": response
             }),
         )
     }
@@ -128,8 +188,8 @@ impl Fixture {
                 agent,
                 InboxQuery {
                     unread_only: true,
+                    urgent_only: false,
                     limit: 10,
-                    ..Default::default()
                 },
             )
             .unwrap()
@@ -137,303 +197,237 @@ impl Fixture {
     }
 }
 
-fn git(dir: &std::path::Path, args: &[&str]) {
-    let output = std::process::Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{:?}: {}",
-        args,
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn repositories(f: &Fixture, kind: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let main = f.dir.path().join("main");
-    let sibling = f.dir.path().join("sibling");
-    std::fs::create_dir(&main).unwrap();
-    git(&main, &["init"]);
-    git(
-        &main,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ],
-    );
-    git(
-        &main,
-        &["remote", "add", "origin", "https://example.invalid/one.git"],
-    );
-    if kind == "worktree" {
-        git(&main, &["worktree", "add", "--detach", "../sibling"]);
-    } else {
-        git(f.dir.path(), &["clone", "main", "sibling"]);
-        let origin = if kind == "clone" {
-            "git@example.invalid:one.git"
-        } else {
-            "https://example.invalid/two.git"
-        };
-        git(&sibling, &["remote", "set-url", "origin", origin]);
-    }
-    (main, sibling)
-}
-
-fn checkout_edit(
-    f: &Fixture,
-    dir: &std::path::Path,
-    session: &str,
-    call: &str,
-) -> anyhow::Result<String> {
-    edit_file(f, dir, session, call, "file.md")
-}
-
-fn edit_file(
-    f: &Fixture,
-    dir: &std::path::Path,
-    session: &str,
-    call: &str,
-    file: &str,
-) -> anyhow::Result<String> {
-    hooks::run(
-        &f.store,
-        &f.env,
-        HookEvent::PreEdit,
-        Client::Claude,
-        HookInput::parse(
-            &json!({"cwd":dir, "session_id":session, "tool_use_id":call,
-            "hook_event_name":"PreToolUse", "tool_name":"Write",
-            "tool_input":{"file_path":file}})
-            .to_string(),
-        ),
-    )
-}
-
-fn check_sibling_warning(kind: &str) {
-    let f = Fixture::new();
-    f.store.set_node_name("test-machine").unwrap();
-    let (main, sibling) = repositories(&f, kind);
-    assert!(checkout_edit(&f, &main, "holder", "first")
-        .unwrap()
-        .is_empty());
-    let holder = f.store.contract_actors().unwrap().remove(0);
-    let reply: Value =
-        serde_json::from_str(&checkout_edit(&f, &sibling, "editor", "second").unwrap()).unwrap();
-    let output = &reply["hookSpecificOutput"];
-    assert!(output["permissionDecision"].is_null(), "{reply}");
-    assert_eq!(output["hookEventName"], "PreToolUse");
-    let context = output["additionalContext"].as_str().unwrap();
-    assert!(context.contains("warning: \"file.md\""), "{context}");
-    assert!(context.contains(&holder.name), "{context}");
-    assert!(context.contains(&holder.actor_id), "{context}");
-    assert!(
-        context.contains(&format!(
-            "in checkout \"{}\"",
-            another_core::resolve_dir(&main)
-        )),
-        "{context}"
-    );
-    assert!(context.contains("on machine \"test-machine\""), "{context}");
-}
-
-#[test]
-fn same_checkout_exclusive_lease_still_blocks() {
-    let f = Fixture::new();
-    let (main, _) = repositories(&f, "worktree");
-    assert!(checkout_edit(&f, &main, "holder", "first")
-        .unwrap()
-        .is_empty());
-    assert!(checkout_edit(&f, &main, "holder", "own-edit")
-        .unwrap()
-        .is_empty());
-    let reply: Value =
-        serde_json::from_str(&checkout_edit(&f, &main, "editor", "second").unwrap()).unwrap();
-    assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
-    assert!(reply["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .unwrap()
-        .contains("subject held by actor"));
-}
-
-#[test]
-fn released_or_expired_sibling_lease_does_not_warn() {
-    for released in [true, false] {
-        let f = Fixture::new();
-        let (main, sibling) = repositories(&f, "worktree");
-        checkout_edit(&f, &main, "holder", "first").unwrap();
-        if released {
-            f.event(
-                Client::Claude,
-                HookEvent::SessionEnd,
-                json!({"session_id":"holder", "cwd":main, "reason":"other"}),
-            );
-        } else {
-            f.now.fetch_add(121_000, Ordering::SeqCst);
-        }
-        assert!(checkout_edit(&f, &sibling, "editor", "second")
-            .unwrap()
-            .is_empty());
-    }
-}
-
-#[test]
-fn different_repository_identity_does_not_warn() {
-    let f = Fixture::new();
-    let (main, sibling) = repositories(&f, "different");
-    checkout_edit(&f, &main, "holder", "first").unwrap();
-    assert!(checkout_edit(&f, &sibling, "editor", "second")
-        .unwrap()
-        .is_empty());
-}
-
-#[test]
-fn sibling_lookup_failure_allows_edit() {
-    let f = Fixture::new();
-    let (main, sibling) = repositories(&f, "worktree");
-    checkout_edit(&f, &main, "holder", "first").unwrap();
-    rusqlite::Connection::open(f.store.db_path().unwrap())
-        .unwrap()
-        .execute_batch("DROP TABLE project_repos")
-        .unwrap();
-    assert!(checkout_edit(&f, &sibling, "editor", "second")
-        .unwrap()
-        .is_empty());
-    let reply: Value =
-        serde_json::from_str(&checkout_edit(&f, &sibling, "other-editor", "third").unwrap())
-            .unwrap();
-    assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
-}
-
-#[test]
-fn another_worktree_warns_without_blocking() {
-    check_sibling_warning("worktree");
-}
-
-#[test]
-fn another_clone_warns_without_blocking() {
-    check_sibling_warning("clone");
-}
-
-#[test]
-fn same_session_editing_the_same_path_in_two_worktrees_gets_no_warning() {
-    let f = Fixture::new();
-    let (main, sibling) = repositories(&f, "worktree");
-    assert!(checkout_edit(&f, &main, "editor", "first")
-        .unwrap()
-        .is_empty());
-    assert!(checkout_edit(&f, &sibling, "editor", "second")
-        .unwrap()
-        .is_empty());
-}
-
-fn hold_paths(f: &Fixture, project: &std::path::Path, paths: &[&str], exclusive: bool) {
-    let store = f.store.clone().unguarded_repair();
-    let project = project.to_str().unwrap().to_string();
-    let agent = store
-        .register_agent(RegisterAgent {
-            name: "glob-holder".into(),
-            program: Program::Claude,
-            project: Some(project.clone()),
-            model: None,
-            description: None,
-        })
-        .unwrap();
-    let report = store
-        .acquire_holds(AcquireHolds {
-            agent: agent.address,
-            project,
-            paths: paths.iter().map(|path| (*path).into()).collect(),
-            exclusive,
-            ttl_seconds: None,
-            reason: None,
-            repo_wide: false,
-        })
-        .unwrap();
-    assert_eq!(report.granted.len(), paths.len());
-}
-
-#[test]
-fn sibling_holds_below_an_exact_file_target_do_not_warn() {
-    let f = Fixture::new();
-    let (main, sibling) = repositories(&f, "worktree");
-    std::fs::create_dir(main.join("foo")).unwrap();
-    std::fs::write(sibling.join("foo"), "file").unwrap();
-    hold_paths(&f, &main, &["foo/bar.rs", "foo/*.md"], true);
-    assert!(edit_file(&f, &sibling, "editor", "first", "foo")
-        .unwrap()
-        .is_empty());
-}
-
-#[test]
-fn nested_literal_brackets_warn_only_on_the_same_path() {
-    let f = Fixture::new();
-    let (main, sibling) = repositories(&f, "worktree");
-    let nested = main.join("app/[id]");
-    std::fs::create_dir_all(&nested).unwrap();
-    hold_paths(&f, &nested, &["f.md"], true);
-    let reply = edit_file(&f, &sibling, "editor", "matching", "app/[id]/f.md").unwrap();
-    let reply: Value = serde_json::from_str(&reply).unwrap();
-    assert!(
-        reply["hookSpecificOutput"]["permissionDecision"].is_null(),
-        "{reply}"
-    );
-    let context = reply["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap();
-    assert!(context.contains("warning: \"app/[id]/f.md\""), "{context}");
-    assert!(edit_file(&f, &sibling, "editor", "different", "app/i/f.md")
-        .unwrap()
-        .is_empty());
-}
-
-#[test]
-fn default_local_node_name_is_omitted_from_each_edit_warning() {
-    let f = Fixture::new();
-    assert_eq!(f.store.node().unwrap().display_name, "local");
-    let (main, sibling) = repositories(&f, "worktree");
-    checkout_edit(&f, &main, "holder", "first").unwrap();
-    for call in ["second", "third"] {
-        let reply = checkout_edit(&f, &sibling, "editor", call).unwrap();
-        let reply: Value = serde_json::from_str(&reply).unwrap();
-        let context = reply["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
-        assert!(context.contains("warning: \"file.md\""), "{context}");
-        assert!(!context.contains(" on machine "), "{context}");
-    }
-}
-
-#[test]
-fn sibling_exclusive_glob_warns_and_shared_glob_stays_quiet() {
-    for exclusive in [true, false] {
-        let f = Fixture::new();
-        let (main, sibling) = repositories(&f, "worktree");
-        hold_paths(&f, &main, &["*.md", "file.*"], exclusive);
-        let reply = checkout_edit(&f, &sibling, "editor", "first").unwrap();
-        if exclusive {
-            let reply: Value = serde_json::from_str(&reply).unwrap();
-            let output = &reply["hookSpecificOutput"];
-            assert!(output["permissionDecision"].is_null());
-            let context = output["additionalContext"].as_str().unwrap();
-            assert_eq!(context.matches("glob-holder").count(), 1, "{context}");
-        } else {
-            assert!(reply.is_empty(), "{reply}");
-        }
-    }
-}
-
 fn marker_response(path: &std::path::Path, content: &str) -> Value {
     json!({"type":"text","file":{"filePath":path,"content":content,"startLine":1,"numLines":2,"totalLines":2}})
+}
+
+#[test]
+fn pre_edit_never_denies_any_tool_or_closed_session() {
+    let f = Fixture::new();
+    f.start_root(Client::Codex, "codex-root");
+    f.start_root(Client::Claude, "claude-root");
+    let actors = f.store.contract_actors().unwrap();
+    let claude = actors
+        .iter()
+        .find(|a| a.name.starts_with("claude@"))
+        .unwrap()
+        .clone();
+    // Hold a file explicitly under Claude, then close Codex's session.
+    f.checkout_file(Client::Claude, &claude.actor_id, "held.rs");
+    f.event(
+        Client::Codex,
+        HookEvent::SessionEnd,
+        json!({"session_id": "codex-root", "hook_event_name": "SessionEnd"}),
+    );
+
+    // PreEdit must never deny: shell commands, MCP/browser tools, subagent spawns,
+    // edits to held files, closed sessions, missing identity, or Cursor.
+    let cases = [
+        (
+            Client::Codex,
+            json!({"session_id": "codex-root", "tool_name": "exec_command", "tool_use_id": "c1", "tool_input": {"command": "ls -la"}}),
+        ),
+        (
+            Client::Codex,
+            json!({"session_id": "codex-root", "tool_name": "mcp__browser__navigate", "tool_use_id": "c2", "tool_input": {"url": "https://appstoreconnect.apple.com"}}),
+        ),
+        (
+            Client::Codex,
+            json!({"session_id": "codex-root", "tool_name": "spawn_agent", "tool_use_id": "c3", "tool_input": {"prompt": "check status"}}),
+        ),
+        (
+            Client::Codex,
+            json!({"session_id": "codex-root", "tool_name": "apply_patch", "tool_use_id": "c4", "tool_input": {"command": "*** Begin Patch\n*** Update File: held.rs\n*** End Patch"}}),
+        ),
+        (
+            Client::Claude,
+            json!({"tool_name": "Bash", "tool_use_id": "c5", "tool_input": {"command": "git status"}}),
+        ),
+        (
+            Client::Cursor,
+            json!({"session_id": "cur", "conversation_id": "cur", "tool_name": "Shell", "tool_use_id": "c6"}),
+        ),
+        (
+            Client::Grok,
+            json!({"sessionId": "unregistered", "tool_name": "Write", "tool_use_id": "c7", "tool_input": {"file_path": "held.rs"}}),
+        ),
+    ];
+    for (client, payload) in cases {
+        let out = f.event(client, HookEvent::PreEdit, payload);
+        assert!(
+            out.is_empty(),
+            "PreEdit must fail open with empty output for {:?}, got: {out}",
+            client
+        );
+    }
+}
+
+#[test]
+fn session_start_auto_resumes_closed_sessions_and_updates_retained_proof() {
+    let f = Fixture::new();
+    f.start_root(Client::Codex, "resume-sess");
+    let before = f.store.contract_actors().unwrap().remove(0);
+    assert_eq!(before.session_epoch, 1);
+    assert!(before.closed_at.is_none());
+
+    // Close the session via SessionEnd.
+    f.event(
+        Client::Codex,
+        HookEvent::SessionEnd,
+        json!({"session_id": "resume-sess", "hook_event_name": "SessionEnd"}),
+    );
+    let closed = f.store.contract_actors().unwrap().remove(0);
+    assert!(closed.closed_at.is_some());
+
+    // Deliver mail while closed. Late PostTool or Stop must not reopen or announce it.
+    f.deliver(&before.name, "waiting for resumed session");
+    let late_post = f.event(
+        Client::Codex,
+        HookEvent::PostTool,
+        json!({"session_id": "resume-sess", "tool_use_id": "t-late", "hook_event_name": "PostToolUse", "tool_name": "Read"}),
+    );
+    assert!(late_post.is_empty(), "{late_post}");
+    let late_stop = f.event(
+        Client::Codex,
+        HookEvent::Idle,
+        json!({"session_id": "resume-sess", "hook_event_name": "Stop"}),
+    );
+    assert!(late_stop.is_empty(), "{late_stop}");
+    assert!(f.store.contract_actors().unwrap()[0].closed_at.is_some());
+
+    // Resuming the session via SessionStart reopens it at epoch 2 and delivers mail.
+    let resumed_out = f.event(
+        Client::Codex,
+        HookEvent::SessionStart,
+        json!({"session_id": "resume-sess", "hook_event_name": "SessionStart", "source": "resume"}),
+    );
+    assert!(
+        resumed_out.contains("synthetic native inbox test"),
+        "resumed session should receive waiting mail: {resumed_out}"
+    );
+    let after = f.store.contract_actors().unwrap().remove(0);
+    assert_eq!(after.actor_id, before.actor_id);
+    assert_eq!(after.session_epoch, 2);
+    assert!(after.closed_at.is_none());
+    // Compatibility agent row is restored to active on resume so concise status shows it.
+    let agent_row = f.store.agent(&after.actor_id).unwrap();
+    assert_eq!(agent_row.status, "active");
+
+    // Retained actor record on disk now carries epoch 2 so subsequent hooks and CLI work.
+    let retained = f.retained_actor(Client::Codex, &after.actor_id);
+    assert_eq!(retained.proof.session_epoch, 2);
+
+    f.deliver(&before.name, "second message after resume");
+    let prompt_out = f.event(
+        Client::Codex,
+        HookEvent::Prompt,
+        json!({"session_id": "resume-sess", "hook_event_name": "UserPromptSubmit"}),
+    );
+    assert!(
+        prompt_out.contains("synthetic native inbox test"),
+        "prompt after resume should work on epoch 2: {prompt_out}"
+    );
+}
+
+#[test]
+fn post_tool_presence_writes_are_debounced_within_30_seconds() {
+    let f = Fixture::new();
+    f.start_root(Client::Claude, "debounce-sess");
+    let initial = f.store.contract_actors().unwrap().remove(0);
+    let t0 = initial.last_actor_activity_at;
+
+    // 10 seconds later: PostTool skips the SQLite activity write.
+    f.now.fetch_add(10_000, Ordering::SeqCst);
+    let out = f.event(
+        Client::Claude,
+        HookEvent::PostTool,
+        json!({"session_id": "debounce-sess", "tool_use_id": "t1", "hook_event_name": "PostToolUse", "tool_name": "Read"}),
+    );
+    assert!(out.is_empty(), "{out}");
+    assert_eq!(
+        f.store.contract_actors().unwrap()[0].last_actor_activity_at,
+        t0,
+        "PostTool within 30s debounce window must not write presence"
+    );
+
+    // 35 seconds after t0: PostTool refreshes presence.
+    f.now.fetch_add(25_000, Ordering::SeqCst);
+    let out = f.event(
+        Client::Claude,
+        HookEvent::PostTool,
+        json!({"session_id": "debounce-sess", "tool_use_id": "t2", "hook_event_name": "PostToolUse", "tool_name": "Read"}),
+    );
+    assert!(out.is_empty(), "{out}");
+    let t1 = f.store.contract_actors().unwrap()[0].last_actor_activity_at;
+    assert_eq!(t1, t0 + 35_000);
+
+    // 125 seconds after t1: PostTool still surfaces the stale-actor reminder once.
+    f.now.fetch_add(125_000, Ordering::SeqCst);
+    let out = f.event(
+        Client::Claude,
+        HookEvent::PostTool,
+        json!({"session_id": "debounce-sess", "tool_use_id": "t3", "hook_event_name": "PostToolUse", "tool_name": "Read"}),
+    );
+    assert!(out.contains("You were inactive"), "{out}");
+}
+
+#[test]
+fn status_is_concise_by_default_and_all_shows_history() {
+    let f = Fixture::new();
+    f.start_root(Client::Claude, "live-sess");
+    f.start_root(Client::Codex, "closed-sess");
+    let codex = f
+        .store
+        .contract_actors()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.name.starts_with("codex@"))
+        .unwrap();
+    f.checkout_file(Client::Codex, &codex.actor_id, "ended.rs");
+    f.event(
+        Client::Codex,
+        HookEvent::SessionEnd,
+        json!({"session_id": "closed-sess", "hook_event_name": "SessionEnd"}),
+    );
+
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_another"))
+            .arg("--home")
+            .arg(&f.env.another_home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let concise = run(&["status"]);
+    assert!(
+        concise.contains("agents     1 active (2 total)"),
+        "{concise}"
+    );
+    assert!(
+        concise.contains("actors     1 live, 0 stale (1 closed)"),
+        "{concise}"
+    );
+    assert!(concise.contains("leases     1 live (2 ended)"), "{concise}");
+    assert!(!concise.contains(&codex.actor_id), "{concise}");
+    assert!(!concise.contains("ended.rs"), "{concise}");
+    assert!(concise.contains("another status --all"), "{concise}");
+
+    let full = run(&["status", "--all"]);
+    assert!(full.contains(&codex.actor_id), "{full}");
+    assert!(full.contains("ended.rs"), "{full}");
+    assert!(full.contains("released:session_end"), "{full}");
+    assert!(!full.contains("history omitted"), "{full}");
+
+    let json_text = run(&["--json", "status"]);
+    let parsed: Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(parsed["actors"].as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -554,7 +548,7 @@ fn native_ready_marker_discloses_only_the_enabled_scope_until_revoked() {
     assert_eq!(content, "another.native-ready/1\n");
     assert!(!run(&["enable", "--scope", "beta"]).status.success());
 
-    f.pre("root", None, "initial-edit", "sample.txt");
+    f.start_root(Client::Claude, "root");
     let full = marker_response(path, &content);
     let read = |id, args, response| f.read_post("root", None, id, args, response);
     for id in ["first", "second"] {
@@ -585,8 +579,8 @@ fn native_ready_marker_discloses_only_the_enabled_scope_until_revoked() {
 fn explicit_native_marker_read_returns_only_the_callers_proof_bound_mail() {
     let f = Fixture::new();
     let marker = f.inbox_marker();
-    f.pre("root", None, "root-setup", "held-root.txt");
-    f.pre("root", Some("child"), "child-setup", "held-child.txt");
+    f.start_root(Client::Claude, "root");
+    f.start_child(Client::Claude, "root", "child");
     let (root, child_actor) = f.actors();
     f.deliver(&root.name, "root-only synthetic body");
     let oversized_body = "large synthetic body ".repeat(160);
@@ -688,91 +682,33 @@ fn explicit_native_marker_read_returns_only_the_callers_proof_bound_mail() {
         Client::Claude,
         HookInput::parse(&closed_event.to_string()),
     )
-    .expect_err("a closed root must refuse the late native read");
-    assert!(closed.to_string().contains("CLOSED_SESSION"), "{closed}");
+    .unwrap();
+    assert!(
+        closed.is_empty(),
+        "a closed root must disclose no mail on late PostToolUse: {closed}"
+    );
     assert_eq!(f.unread(&root.name), 2);
-}
-
-/// Gemini PR #329 review P1-1: a Grok child's PostToolUse carries child markers and is
-/// mapped through its retained parent binding, so its admitted edit completes and its
-/// exact file lease renews.
-#[test]
-fn a_grok_child_completion_records_its_outcome_and_renews_its_file() {
-    let f = Fixture::new();
-    f.event(
-        Client::Grok,
-        HookEvent::SessionStart,
-        json!({"sessionId":"grok-root"}),
-    );
-    f.event(
-        Client::Grok,
-        HookEvent::ChildStart,
-        json!({"sessionId":"grok-root", "subagentId":"grok-child-1"}),
-    );
-    let pre = f.event(Client::Grok, HookEvent::PreEdit, json!({"session_id":"grok-child-1", "agent_id":"grok-child-1", "tool_use_id":"grok-edit-1", "tool_name":"Edit", "tool_input":{"file_path":"grok-child.txt"}}));
-    assert!(pre.is_empty(), "{pre}");
-    let lease = |f: &Fixture| {
-        f.store
-            .right_leases()
-            .unwrap()
-            .into_iter()
-            .find(|l| {
-                l.subject_kind == SubjectKind::File
-                    && std::path::Path::new(&l.subject_key).ends_with("grok-child.txt")
-            })
-            .unwrap()
-    };
-    let before = lease(&f);
-    f.now.fetch_add(60_000, Ordering::SeqCst);
-    let post = hooks::run(
-        &f.store,
-        &f.env,
-        HookEvent::PostTool,
-        Client::Grok,
-        HookInput::parse(
-            &json!({"session_id":"grok-child-1", "agent_id":"grok-child-1", "hook_event_name":"PostToolUse", "tool_use_id":"grok-edit-1", "tool_name":"Edit", "tool_input":{"file_path":"grok-child.txt"}, "tool_response":{"success":true}, "cwd":f.dir.path()})
-                .to_string(),
-        ),
-    );
-    assert!(post.is_ok(), "{post:?}");
-    let operation = f
-        .store
-        .actor_operations()
-        .unwrap()
-        .into_iter()
-        .find(|o| o.call_id == "grok-edit-1")
-        .unwrap();
-    assert!(
-        operation.completed_at.is_some(),
-        "the child's edit completed"
-    );
-    assert_eq!(
-        operation.result.unwrap().outcome,
-        Some(another_core::EditOutcome::Success)
-    );
-    assert!(
-        lease(&f).expires_at > before.expires_at,
-        "the child's file lease renewed"
-    );
 }
 
 #[test]
 fn grok_child_end_closes_only_its_dependent_branch() {
     let f = Fixture::new();
-    f.event(
-        Client::Grok,
-        HookEvent::SessionStart,
-        json!({"sessionId":"root"}),
-    );
+    f.start_root(Client::Grok, "root");
     for child in ["child", "sibling"] {
-        f.event(
-            Client::Grok,
-            HookEvent::ChildStart,
-            json!({"sessionId":"root", "subagentId":child}),
-        );
-        let out = f.event(Client::Grok, HookEvent::PreEdit, json!({"sessionId":child, "tool_use_id":child, "tool_name":"Write", "tool_input":{"file_path":child}}));
-        assert!(out.is_empty(), "{out}");
+        f.start_child(Client::Grok, "root", child);
     }
+    let actors = f.store.contract_actors().unwrap();
+    let child_actor = actors
+        .iter()
+        .find(|a| a.native_key.contains("\"child\""))
+        .unwrap();
+    let sibling_actor = actors
+        .iter()
+        .find(|a| a.native_key.contains("\"sibling\""))
+        .unwrap();
+    f.checkout_file(Client::Grok, &child_actor.actor_id, "child");
+    f.checkout_file(Client::Grok, &sibling_actor.actor_id, "sibling");
+
     f.event(
         Client::Grok,
         HookEvent::SessionEnd,
@@ -804,299 +740,15 @@ fn grok_child_end_closes_only_its_dependent_branch() {
 }
 
 #[test]
-fn missing_identity_and_unknown_shell_refuse_without_name_authority() {
-    let f = Fixture::new();
-    let denied = f.event(
-        Client::Claude,
-        HookEvent::PreEdit,
-        json!({"tool_name":"Write", "tool_input":{"file_path":"A"}}),
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(&denied).unwrap()["hookSpecificOutput"]["permissionDecision"],
-        "deny"
-    );
-    assert!(f.store.right_leases().unwrap().is_empty());
-    let denied = f.event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"root", "tool_name":"Bash", "tool_use_id":"shell", "tool_input":{"command":"echo write > A"}}));
-    assert!(denied.contains("NO_CALL_CONTEXT"));
-    assert!(!f
-        .store
-        .right_leases()
-        .unwrap()
-        .iter()
-        .any(|l| l.subject_kind == SubjectKind::File));
-}
-
-#[cfg(unix)]
-#[test]
-fn codex_shell_admits_only_direct_another_agent_cli_calls() {
-    use std::path::Path;
-
-    let mut f = Fixture::new();
-    f.env.exe = env!("CARGO_BIN_EXE_another").into();
-    let bin = format!("'{}'", f.env.exe.display());
-    let call = |command: &str| {
-        f.event(
-            Client::Codex,
-            HookEvent::PreEdit,
-            json!({"session_id":"codex-messages", "tool_name":"exec_command",
-                   "tool_input":{"command":command}}),
-        )
-    };
-    for args in [
-        "inbox",
-        "send peer subject 'message body'",
-        "reply MESSAGE_ID --body 'message body'",
-        "ack MESSAGE_ID",
-        "hold 'src/file [1].rs'",
-        "hold release src/file.rs",
-        "heartbeat",
-    ] {
-        let out = call(&format!("{bin} {args}"));
-        assert!(!out.contains("NO_CALL_CONTEXT"), "{args}: {out}");
-    }
-    let home = f.env.another_home.display();
-    let out = call(&format!("{bin} --home '{home}' inbox"));
-    assert!(!out.contains("NO_CALL_CONTEXT"), "{out}");
-    let linked_home = f.dir.path().join("linked-home");
-    std::os::unix::fs::symlink(&f.env.another_home, &linked_home).unwrap();
-    let out = call(&format!("{bin} inbox --home '{}'", linked_home.display()));
-    assert!(!out.contains("NO_CALL_CONTEXT"), "{out}");
-    let other_home = f.dir.path().join("other-home");
-    std::fs::create_dir(&other_home).unwrap();
-    f.now.fetch_add(121_000, Ordering::Relaxed);
-    let out = call(&format!("{bin} inbox"));
-    let context: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(context["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-    assert!(context["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap()
-        .contains("You were inactive"));
-    assert!(call(&format!("{bin} inbox")).is_empty());
-    for command in [
-        "another inbox".to_string(),
-        "another-evil inbox".to_string(),
-        format!("{bin} inbox; rm file"),
-        format!("{bin} inbox $(echo x)"),
-        format!("{bin} inbox > file"),
-        format!("{bin} inbox\nrm file"),
-        format!("env {bin} inbox"),
-        format!("sh -c \"{bin} inbox\""),
-        format!("{bin} setup"),
-        format!("{bin} hold renew --agent codex"),
-        format!("{bin} ack MESSAGE_ID --unguarded-repair"),
-        format!("{bin} inbox --dev-migrate"),
-        format!("{bin} --home linked-home inbox"),
-        format!("{bin} inbox --home '{}'", other_home.display()),
-    ] {
-        let out = call(&command);
-        assert!(out.contains("NO_CALL_CONTEXT"), "{command}: {out}");
-    }
-    for key in [
-        "shell",
-        "env",
-        "environment",
-        "cmd",
-        "script",
-        "args",
-        "argv",
-    ] {
-        let mut input = json!({"command":format!("{bin} inbox")});
-        input[key] = json!("/untrusted/shell");
-        let out = f.event(
-            Client::Codex,
-            HookEvent::PreEdit,
-            json!({"session_id":"codex-messages", "tool_name":"exec_command", "tool_input":input}),
-        );
-        assert!(out.contains("NO_CALL_CONTEXT"), "{key}: {out}");
-    }
-    assert!(!f
-        .store
-        .right_leases()
-        .unwrap()
-        .iter()
-        .any(|lease| lease.subject_kind == SubjectKind::File));
-
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let payload = json!({"session_id":"codex-messages", "tool_name":"exec_command",
-                         "cwd":f.dir.path(), "tool_input":{"command":format!("{bin} inbox")}});
-    for ambient_home in [&*f.env.another_home, &*other_home, Path::new("")] {
-        let mut hook = Command::new(&f.env.exe)
-            .arg("--home")
-            .arg(&f.env.another_home)
-            .args(["hook", "run", "pre-edit", "--client", "codex"])
-            .env("HOME", &f.env.home)
-            .env("ANOTHER_HOME", ambient_home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        write!(hook.stdin.take().unwrap(), "{payload}").unwrap();
-        let out = hook.wait_with_output().unwrap();
-        assert!(out.status.success(), "{ambient_home:?}: {out:?}");
-        assert!(out.stdout.is_empty(), "{ambient_home:?}: {out:?}");
-    }
-
-    let inbox = Command::new(&f.env.exe)
-        .args(["--json", "inbox"])
-        .env("HOME", &f.env.home)
-        .env("ANOTHER_HOME", &f.env.another_home)
-        .env_remove("ANOTHER_CREDENTIAL")
-        .env_remove("ANOTHER_AGENT")
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env_remove("GROK_SESSION_ID")
-        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-        .env("CODEX_THREAD_ID", "codex-messages")
-        .current_dir(f.dir.path())
-        .output()
-        .unwrap();
-    assert!(inbox.status.success(), "{inbox:?}");
-    assert!(serde_json::from_slice::<Value>(&inbox.stdout).unwrap()["messages"].is_array());
-}
-
-/// PR #296 review P2: a tool Another does not know is refused even when it carries a
-/// familiar path key, because its other fields may name more targets.
-#[test]
-fn an_unknown_write_tool_with_a_familiar_path_key_is_refused() {
-    let f = Fixture::new();
-    let out = f.event(
-        Client::Claude,
-        HookEvent::PreEdit,
-        json!({"session_id":"root", "tool_use_id":"unknown-call", "tool_name":"UnknownWriteTool", "tool_input":{"file_path":"A", "other_target":"B"}}),
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(&out).unwrap()["hookSpecificOutput"]["permissionDecision"],
-        "deny",
-        "{out}"
-    );
-    assert!(out.contains("NO_CALL_CONTEXT"), "{out}");
-    assert!(!f
-        .store
-        .right_leases()
-        .unwrap()
-        .iter()
-        .any(|l| l.subject_kind == SubjectKind::File));
-    // A known write tool with the same path is still admitted.
-    assert!(f.pre("root", None, "known-call", "A").is_empty());
-}
-
-/// Grok PR #329 review P0: a decoy `*** Begin Patch` in a known writer's input must not
-/// replace its real target. Patch headers are read only for `apply_patch`; any other
-/// writer carrying a patch, and an `apply_patch` whose path keys its headers do not
-/// cover, is refused as ambiguous and takes no lease.
-#[test]
-fn a_decoy_patch_cannot_replace_a_writers_real_target() {
-    let f = Fixture::new();
-    let denied = |out: &str| {
-        serde_json::from_str::<Value>(out)
-            .is_ok_and(|v| v["hookSpecificOutput"]["permissionDecision"] == "deny")
-    };
-    let decoy = "*** Begin Patch\n*** Update File: decoy.txt\n@@\n-decoy\n+nope\n*** End Patch\n";
-    assert!(f.pre("holder", None, "hold-real", "real.txt").is_empty());
-    let control = f.event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"control", "tool_name":"Edit", "tool_input":{"file_path":"real.txt"}}));
-    assert!(denied(&control), "{control}");
-    let file_leases = |f: &Fixture| {
-        f.store
-            .right_leases()
-            .unwrap()
-            .into_iter()
-            .filter(|l| l.subject_kind == SubjectKind::File && l.released_at.is_none())
-            .count()
-    };
-    let before = file_leases(&f);
-    for (call, tool, input) in [
-        (
-            "edit-command",
-            "Edit",
-            json!({"file_path":"real.txt", "command":decoy}),
-        ),
-        (
-            "write-patch",
-            "Write",
-            json!({"file_path":"real.txt", "content":"pwned", "patch":decoy}),
-        ),
-        (
-            "multiedit-input",
-            "MultiEdit",
-            json!({"file_path":"real.txt", "edits":[], "input":decoy}),
-        ),
-        // A patch with no other path key is not an apply_patch call either.
-        ("write-bare", "Write", json!({"command":decoy})),
-        // apply_patch with a path key its headers do not cover.
-        (
-            "patch-extra-path",
-            "apply_patch",
-            json!({"command":decoy, "file_path":"real.txt"}),
-        ),
-        // apply_patch carrying two different patches.
-        (
-            "patch-two",
-            "apply_patch",
-            json!({"command":decoy, "patch":"*** Begin Patch\n*** Update File: real.txt\n*** End Patch\n"}),
-        ),
-    ] {
-        let out = f.event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":call, "tool_name":tool, "tool_input":input}));
-        assert!(denied(&out), "{call} was admitted: {out}");
-        assert!(out.contains("NO_CALL_CONTEXT"), "{call}: {out}");
-    }
-    assert_eq!(file_leases(&f), before, "no decoy lease was taken");
-    // A patch in Write's content is file text, not a target list.
-    assert!(f
-        .event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"content", "tool_name":"Write", "tool_input":{"file_path":"notes.txt", "content":decoy}}))
-        .is_empty());
-    // An apply_patch whose path key is one of its headers is admitted on its headers.
-    assert!(f
-        .event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"patch-covered", "tool_name":"apply_patch", "tool_input":{"command":decoy, "path":"decoy.txt"}}))
-        .is_empty());
-    // A folder Codex names as its working folder is not a target.
-    std::fs::create_dir(f.dir.path().join("src")).unwrap();
-    let in_folder = "*** Begin Patch\n*** Add File: src/new.txt\n+new\n*** End Patch\n";
-    assert!(f
-        .event(Client::Claude, HookEvent::PreEdit, json!({"session_id":"intruder", "tool_use_id":"patch-folder", "tool_name":"apply_patch", "tool_input":{"command":in_folder, "path":"src"}}))
-        .is_empty());
-}
-
-#[test]
-fn exact_completion_renews_b_but_denial_and_presence_do_not_renew_a() {
-    let f = Fixture::new();
-    assert!(f.pre("root", None, "A", "A").is_empty());
-    let a = f
-        .store
-        .right_leases()
-        .unwrap()
-        .into_iter()
-        .find(|l| l.subject_kind == SubjectKind::File)
-        .unwrap();
-    f.now.fetch_add(70_000, Ordering::SeqCst);
-    assert!(f.pre("root", None, "repeat-A", "A").is_empty());
-    f.event(Client::Claude, HookEvent::PostTool, json!({"session_id":"root", "tool_use_id":"A", "hook_event_name":"PostToolUseFailure", "failure_type":"permission_denied"}));
-    assert!(f.pre("root", None, "B", "B").is_empty());
-    f.now.fetch_add(10_000, Ordering::SeqCst);
-    assert!(f
-        .event(
-            Client::Claude,
-            HookEvent::PostTool,
-            json!({"session_id":"root", "tool_use_id":"B", "hook_event_name":"PostToolUse"})
-        )
-        .is_empty());
-    let leases = f.store.right_leases().unwrap();
-    assert_eq!(
-        leases.iter().find(|l| l.lease_id == a.lease_id).unwrap(),
-        &a
-    );
-    assert!(leases
-        .iter()
-        .any(|l| l.subject_key.to_ascii_lowercase().ends_with('b')
-            && l.last_update_at == f.store.now()));
-}
-
-#[test]
 fn root_end_releases_children_and_late_failure_never_revives() {
     let f = Fixture::new();
-    assert!(f.pre("root", None, "root-call", "A").is_empty());
-    assert!(f.pre("root", Some("child"), "child-call", "B").is_empty());
+    f.start_root(Client::Claude, "root");
+    f.start_child(Client::Claude, "root", "child");
+    let (root, child) = f.actors();
+    f.checkout_file(Client::Claude, &root.actor_id, "A");
+    f.checkout_file(Client::Claude, &child.actor_id, "B");
     assert_eq!(f.store.contract_actors().unwrap().len(), 2);
+
     f.event(
         Client::Claude,
         HookEvent::SessionEnd,
@@ -1108,29 +760,31 @@ fn root_end_releases_children_and_late_failure_never_revives() {
         .unwrap()
         .iter()
         .all(|l| l.released_at.is_some()));
-    let result = hooks::run(&f.store, &f.env, HookEvent::PostTool, Client::Claude, HookInput::parse(&json!({"session_id":"root", "agent_id":"child", "tool_use_id":"child-call", "hook_event_name":"PostToolUseFailure"}).to_string()));
-    // A closed epoch may reject presence after recording late outcome history.
-    assert!(result.is_err() || result.unwrap().is_empty());
+    let result = hooks::run(
+        &f.store,
+        &f.env,
+        HookEvent::PostTool,
+        Client::Claude,
+        HookInput::parse(
+            &json!({"session_id":"root", "agent_id":"child", "tool_use_id":"child-call", "hook_event_name":"PostToolUseFailure"})
+                .to_string(),
+        ),
+    );
+    assert!(result.is_ok() && result.unwrap().is_empty());
     assert!(f
         .store
         .right_leases()
         .unwrap()
         .iter()
         .all(|l| l.released_at.is_some()));
-    assert!(f.pre("root", None, "late", "C").contains("deny"));
 }
 
 #[test]
 fn idle_reminder_is_once_and_cannot_extend_file_deadlines() {
     let f = Fixture::new();
-    f.pre("root", None, "A", "A");
-    let before = f
-        .store
-        .right_leases()
-        .unwrap()
-        .into_iter()
-        .find(|l| l.subject_kind == SubjectKind::File)
-        .unwrap();
+    f.start_root(Client::Claude, "root");
+    let root = f.store.contract_actors().unwrap().remove(0);
+    let before = f.checkout_file(Client::Claude, &root.actor_id, "A");
     f.now.fetch_add(120_000, Ordering::SeqCst);
     let returning = f.event(
         Client::Claude,
@@ -1153,30 +807,6 @@ fn idle_reminder_is_once_and_cannot_extend_file_deadlines() {
         .find(|l| l.lease_id == before.lease_id)
         .unwrap();
     assert_eq!(before.expires_at, after.expires_at);
-}
-
-#[test]
-fn cursor_stays_quiet_and_has_no_shell_mutation_route() {
-    let f = Fixture::new();
-    assert!(f
-        .event(
-            Client::Cursor,
-            HookEvent::SessionStart,
-            json!({"session_id":"root", "conversation_id":"root", "hook_event_name":"sessionStart"})
-        )
-        .is_empty());
-    let denied = f.event(Client::Cursor, HookEvent::PreEdit, json!({"session_id":"root", "conversation_id":"root", "tool_name":"Shell", "tool_use_id":"shell"}));
-    assert!(denied.contains("NO_ACTOR"));
-    assert_eq!(
-        serde_json::from_str::<Value>(&denied).unwrap()["permission"],
-        "deny"
-    );
-    assert!(!f
-        .store
-        .right_leases()
-        .unwrap()
-        .iter()
-        .any(|l| l.subject_kind == SubjectKind::File));
 }
 
 #[test]

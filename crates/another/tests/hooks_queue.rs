@@ -32,11 +32,27 @@ fn quiet_events_and_idle_reminder_do_not_renew_files() {
     };
     assert!(run(HookEvent::SessionStart, "Read", "start").is_empty());
     assert!(run(HookEvent::PreEdit, "Write", "write").is_empty());
-    let before = store
-        .right_leases()
+    // Take an explicit file lease for the session's registered actor and verify that
+    // presence hooks and the idle reminder never renew its deadline.
+    let actor_record = std::fs::read_dir(env.another_home.join("adapters/v1/claude"))
         .unwrap()
-        .into_iter()
-        .find(|l| l.subject_kind == SubjectKind::File)
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().is_some_and(|n| n != "participant.json"))
+        .unwrap();
+    let registered: another_core::RegisteredActor =
+        serde_json::from_slice(&std::fs::read(actor_record).unwrap()).unwrap();
+    let file_path = dir.path().join("A").to_string_lossy().into_owned();
+    let before = store
+        .checkout_right(
+            &registered.proof,
+            "explicit_hold",
+            another_core::CheckoutRight {
+                subject_kind: SubjectKind::File,
+                subject_key: file_path,
+                ttl_seconds: None,
+            },
+        )
         .unwrap();
     now.fetch_add(120_001, Ordering::SeqCst);
     let reminder = run(HookEvent::Prompt, "Read", "prompt");

@@ -16,9 +16,9 @@ another holds --project .
 
 Conflicts are all-or-nothing: if any requested path overlaps another agent's live hold, nothing is granted and the command exits with status 3. Presence hooks do not renew holds. Session end releases them immediately.
 
-## The edit guard
+## Advisory holds (no hook execution gate)
 
-With the hook pack installed and running, Claude Code and Codex check supported file edits. Grok CLI has a guard through native `PreToolUse` with a registered root session. Live Grok CLI runtime acceptance on this candidate remains unverified. The `pre-edit` hook takes an exclusive lease on the exact file targets or denies the edit if a target conflicts or the check cannot complete. [HOOKS.md](HOOKS.md) covers client setup and limits.
+Installed hook packs do not install `PreToolUse` and never block tool execution (edits, shell commands, browser tools or MCP calls). Take and check holds explicitly with `another hold acquire`, `another hold check` and `another hold release` (or the `hold_paths` MCP tool). Legacy `--unguarded-repair` still retains the historical edit-guard helpers for explicit operator repair only. [HOOKS.md](HOOKS.md) covers client setup.
 
 Automatic holds name files only. File targets are literal, even when a new or existing filename contains `[`, `{`, `*` or `?`; stored patterns escape these characters. Directory hints in tool input are skipped, and patch headers supply the exact files a patch changes. To hold a directory or use glob syntax, explicitly request it in `another hold acquire` or MCP `hold_paths`. Be careful: a directory hold blocks every file below it, including unrelated work. Prefer individual files whenever possible.
 
