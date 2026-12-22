@@ -1,16 +1,13 @@
 //! A content-free request file for the authenticated Codex actor.
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use another_core::{ActorProof, RegisteredActor, Store};
+use another_core::{ActorProof, Store};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
-use serde_json::json;
 
 use crate::native_patch::{make_private, private_directory, read_file, CodexPatch};
 
 pub(crate) const DIRECTORY: &str = "native-codex-inbox";
-const IDLE: &str = "{\"op\":\"idle\"}\n";
 
 pub(crate) fn enable(store: &Store, home: &Path) -> Result<String> {
     ensure!(cfg!(unix), "native Codex inbox requires Unix");
@@ -91,44 +88,6 @@ fn request(line: &str) -> Result<Request> {
         ensure!(valid_generation(generation), "invalid ready generation");
     }
     Ok(parsed)
-}
-
-pub(crate) fn setup(store: &Store, home: &Path, actor: &RegisteredActor) -> Result<Option<String>> {
-    if !cfg!(unix) {
-        return Ok(None);
-    }
-    let Some(generation) = store.codex_inbox_generation()? else {
-        return Ok(None);
-    };
-    let dir = directory(home, &generation, &actor.proof, true)?;
-    let path = dir.join("request.json");
-    if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(IDLE.as_bytes())?;
-        match file.persist_noclobber(&path) {
-            Ok(_) => (),
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e.error.into()),
-        }
-    }
-    let line = String::from_utf8(read_file(&path)?)?;
-    request(&line)?;
-    let info =
-        json!({"agent":actor.actor.name,"request_path":path,"current":line.trim_end_matches('\n')});
-    let mut setup = format!(
-        "Another inbox setup. To read your unread mail, use apply_patch to update just request_path. Replace its entire current line with {{\"op\":\"inbox\",\"attempt\":\"YOUR_FRESH_ID\"}} using a fresh alphanumeric ID. Your mail arrives in the tool response.\n{info}"
-    );
-    if let Some(ready_generation) = store
-        .codex_native_ready_grant()
-        .ok()
-        .flatten()
-        .map(|grant| grant.generation)
-    {
-        setup.push_str(&format!(
-            "\nTo explicitly discover ready work, use apply_patch on the same request_path with {{\"op\":\"ready\",\"attempt\":\"YOUR_FRESH_ID\",\"generation\":\"{ready_generation}\"}}. Use a fresh alphanumeric ID. The response contains only scoped ready-work summaries."
-        ));
-    }
-    Ok(Some(setup))
 }
 
 enum Target {
@@ -214,33 +173,6 @@ impl<'a> ReadCall<'a> {
             admission: admission_id(call, patch)?,
             call,
         }))
-    }
-
-    pub fn pre(&self, store: &Store, proof: &ActorProof, targets: &[String]) -> Result<()> {
-        ensure!(
-            targets == [self.patch.path]
-                && Some(read_file(Path::new(self.patch.path))?.as_slice())
-                    == self.patch.previous.map(str::as_bytes),
-            "inbox edit must match current request"
-        );
-        match &self.target {
-            Target::Inbox => store.begin_codex_inbox_edit(
-                proof,
-                &self.inbox_generation,
-                self.call,
-                &self.admission,
-                self.patch.path,
-            )?,
-            Target::Ready { generation } => store.begin_codex_ready_edit(
-                proof,
-                &self.inbox_generation,
-                generation,
-                self.call,
-                &self.admission,
-                self.patch.path,
-            )?,
-        };
-        Ok(())
     }
 
     pub fn confirmed(&self, raw: &serde_json::Value) -> bool {

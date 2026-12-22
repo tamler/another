@@ -76,9 +76,9 @@ fn a_development_binary_refuses_an_older_home_until_told_to_migrate_it() {
     assert!(another(&home, &["status"]).status.success());
 }
 
-/// Refused schema never admits an edit and never migrates during admission.
+/// Refused schema fails open on pre-edit and never migrates or denies.
 #[test]
-fn refused_schema_denies_participating_edits_without_migration() {
+fn refused_schema_fails_open_on_pre_edit_without_migration() {
     let dir = tempfile::tempdir().unwrap();
     let (home, _) = older_home(dir.path());
     let db = home.join("another.db");
@@ -89,8 +89,11 @@ fn refused_schema_denies_participating_edits_without_migration() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(body["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        out.stdout.is_empty(),
+        "pre-edit must fail open with empty stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     assert_eq!(std::fs::read(&db).unwrap(), before);
     assert!(!home.join("backups").exists());
 }

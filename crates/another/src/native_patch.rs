@@ -1,7 +1,7 @@
 //! The bounded single-file patch form observed in stock Codex, and local file checks.
 use std::fs::{self, OpenOptions};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::hooks::{Client, HookInput};
 use anyhow::{ensure, Result};
@@ -125,14 +125,4 @@ impl<'a> CodexPatch<'a> {
             && raw["tool_use_id"] == native
             && raw["tool_response"].as_str() == Some(&expected)
     }
-}
-
-pub(crate) fn targets_directory(home: &Path, directory: &str, targets: &[String]) -> bool {
-    if !cfg!(unix) {
-        return false;
-    }
-    let root: PathBuf = crate::hooks::resolve_existing(&home.join(directory));
-    targets
-        .iter()
-        .any(|target| Path::new(target).starts_with(&root))
 }

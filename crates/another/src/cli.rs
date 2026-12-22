@@ -91,6 +91,9 @@ pub enum Command {
         /// Limit to actors with file evidence in this directory and their scope parents.
         #[arg(long, num_args = 0..=1, default_missing_value = ".")]
         repo: Option<PathBuf>,
+        /// Include offline agents, closed actors, ended leases and completed operations.
+        #[arg(long)]
+        all: bool,
     },
     /// Run the daemon: MCP over loopback streamable HTTP (default) or stdio.
     Serve {
@@ -2189,10 +2192,16 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 operations: store.actor_operations()?,
                 authority_now: store.now(),
             };
-            if let Command::Status { repo: Some(repo) } = command {
-                status.retain_repo(&repo)?;
-            }
-            emit(json, &status, output::status)
+            let show_all = match command {
+                Command::Status { repo, all } => {
+                    if let Some(repo) = repo {
+                        status.retain_repo(&repo)?;
+                    }
+                    all
+                }
+                _ => false,
+            };
+            emit(json, &status, |s| output::status_text(s, show_all))
         }
         Command::Project(ProjectCmd::Ensure { path }) => {
             let path = match path {
@@ -3236,33 +3245,26 @@ fn hook_command(
                 }
                 return Ok(ExitCode::SUCCESS);
             }
-            // Native JSON carries admission refusal; bookkeeping failures stay quiet.
+            if *event == HookEvent::PreEdit {
+                // PreToolUse is never an execution gate: fail open immediately with no output.
+                return Ok(ExitCode::SUCCESS);
+            }
+            // Hook bookkeeping always fails open and stays quiet on error.
             let home = another_home().ok();
-            // Tool hooks open without migrating, with a short first lock wait, so a missing
-            // database costs milliseconds. pre-edit then waits longer if the database is
-            // locked, and denies when that bound expires.
+            // Tool and stop hooks open without migrating, with a short lock wait, so a
+            // missing or busy database never stalls the harness.
             let store = match &home {
-                Some(h)
-                    if (event.is_tool_event() || *event == HookEvent::Idle)
-                        && *event != HookEvent::PreEdit =>
-                {
+                Some(h) if event.is_tool_event() || *event == HookEvent::Idle => {
                     let deadline = std::time::Instant::now() + event.busy_timeout();
                     Store::open_quick(h, event.busy_timeout())
                         .map(|store| store.with_io_deadline(deadline))
                         .map_err(anyhow::Error::from)
                 }
-                Some(h) if *event != HookEvent::PreEdit => {
-                    Store::open(h).map_err(anyhow::Error::from)
-                }
-                Some(_) => Err(anyhow::anyhow!("pre-edit opens the store itself")),
+                Some(h) => Store::open(h).map_err(anyhow::Error::from),
                 None => Err(anyhow::anyhow!("no Another home directory")),
             };
             let env = another_home().and_then(HookEnv::detect);
-            let text = if *event == HookEvent::PreEdit {
-                hooks::run_pre_edit(home.as_deref(), env, *client)
-            } else {
-                hooks::run_hook(store, env, home.as_deref(), *event, *client)
-            };
+            let text = hooks::run_hook(store, env, home.as_deref(), *event, *client);
             if !text.is_empty() {
                 println!("{text}");
             }

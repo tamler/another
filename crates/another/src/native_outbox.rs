@@ -85,10 +85,6 @@ pub(crate) fn revoke(store: &Store, grant: &str) -> Result<Value> {
     Ok(json!({"grant_id":grant,"revoked":store.revoke_native_outbox(grant)?}))
 }
 
-pub(crate) fn targets_outbox(home: &Path, targets: &[String]) -> bool {
-    crate::native_patch::targets_directory(home, ROOT, targets)
-}
-
 enum NativeEdit<'a> {
     Claude,
     Codex(CodexPatch<'a>),
@@ -195,23 +191,6 @@ impl<'a> WriteCall<'a> {
             draft(self.content.as_bytes())?;
         } else {
             submit(self.content.as_bytes())?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn pre(&self, store: &Store, proof: &ActorProof) -> Result<()> {
-        self.check_request(store, proof)?;
-        if let NativeEdit::Codex(patch) = self.edit {
-            match patch.previous {
-                Some(old) => ensure!(
-                    read_file(Path::new(self.path))? == old.as_bytes(),
-                    "outbox Update must replace the exact previous line"
-                ),
-                None => ensure!(
-                    matches!(fs::symlink_metadata(self.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
-                    "outbox Add requires a new file"
-                ),
-            }
         }
         Ok(())
     }
