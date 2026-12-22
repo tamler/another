@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -441,12 +441,17 @@ fn macos_plist_key(env: &DaemonEnv) -> Option<String> {
     (env.manager == Manager::Launchd).then(|| env.file_path().display().to_string())
 }
 
+/// Timeout for read-only service manager queries (`id -u`, `launchctl print`,
+/// `systemctl --user show`, `schtasks /Query`) so `doctor` and `status` cannot hang.
+const DAEMON_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout for mutating service manager commands (`bootstrap`, `bootout`, `restart`, etc.).
+const DAEMON_MUTATE_TIMEOUT: Duration = Duration::from_secs(15);
+
 fn uid() -> Result<String> {
-    let out = Command::new("/usr/bin/id")
-        .arg("-u")
-        .stdin(Stdio::null())
-        .output()
-        .context("running id -u")?;
+    let out =
+        crate::scan::run_output_with_timeout("/usr/bin/id", &["-u"], &[], DAEMON_QUERY_TIMEOUT)
+            .map_err(|e| anyhow::anyhow!("running id -u: {}", e.into_message()))?;
     let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) {
         bail!("could not read the user id");
@@ -458,18 +463,30 @@ fn argv(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
-/// Run one recorded command. launchd's tool is called by its fixed path; `systemctl` and
-/// `schtasks` are found on PATH, where the system puts them.
-fn exec(argv: &[String]) -> Result<Output> {
+fn exec_with_timeout(
+    argv: &[String],
+    timeout: Duration,
+) -> std::result::Result<Output, crate::scan::RunError> {
     let program = match argv[0].as_str() {
         "launchctl" => "/bin/launchctl",
         other => other,
     };
-    Command::new(program)
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("running {}", argv[0]))
+    let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+    crate::scan::run_output_with_timeout(program, &args, &[], timeout)
+}
+
+/// Run a read-only service-manager query bounded by [`DAEMON_QUERY_TIMEOUT`].
+fn exec_query(argv: &[String]) -> Result<Output> {
+    exec_with_timeout(argv, DAEMON_QUERY_TIMEOUT)
+        .map_err(|e| anyhow::anyhow!("running {}: {}", argv[0], e.into_message()))
+}
+
+/// Run one recorded mutating command bounded by [`DAEMON_MUTATE_TIMEOUT`]. launchd's tool
+/// is called by its fixed path; `systemctl` and `schtasks` are found on PATH, where the
+/// system puts them.
+fn exec(argv: &[String]) -> Result<Output> {
+    exec_with_timeout(argv, DAEMON_MUTATE_TIMEOUT)
+        .map_err(|e| anyhow::anyhow!("running {}: {}", argv[0], e.into_message()))
 }
 
 /// Run a command that has to succeed. A systemd error that means "no user manager here"
@@ -500,11 +517,22 @@ fn launchd_target(uid: &str, label: &str) -> String {
     format!("gui/{uid}/{label}")
 }
 
-/// Wait (up to 5 s) until launchd no longer knows `target`.
+/// Wait (up to 5 s total) until launchd no longer knows `target`.
 fn wait_unloaded(target: &str) {
-    for _ in 0..50 {
-        match exec(&argv(&["launchctl", "print", target])) {
-            Ok(out) if out.status.success() => std::thread::sleep(Duration::from_millis(100)),
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        match exec_with_timeout(&argv(&["launchctl", "print", target]), remaining) {
+            Ok(out) if out.status.success() => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100).min(left));
+            }
             _ => return,
         }
     }
@@ -802,7 +830,7 @@ fn confirm_gone(env: &DaemonEnv, presence: Presence, failed: &Output) -> Result<
 /// A systemd user unit: running or enabled is present; stopped and not enabled (including
 /// a unit the manager does not know) is absent.
 fn unit_presence(unit: &str) -> Presence {
-    match exec(&argv(&[
+    match exec_query(&argv(&[
         "systemctl",
         "--user",
         "show",
@@ -854,7 +882,7 @@ enum TaskRun {
 }
 
 fn task_run_state(label: &str) -> TaskRun {
-    match exec(&argv(&[
+    match exec_query(&argv(&[
         "schtasks", "/Query", "/TN", label, "/V", "/FO", "CSV", "/NH",
     ])) {
         Ok(out) if out.status.success() => {
@@ -948,7 +976,7 @@ fn csv_fields(line: &str) -> Vec<String> {
 /// names are not translated, so this does not depend on the system language, and a failed
 /// listing is `Unknown` rather than "not registered".
 fn task_presence(label: &str) -> Presence {
-    match exec(&argv(&["schtasks", "/Query", "/FO", "CSV", "/NH"])) {
+    match exec_query(&argv(&["schtasks", "/Query", "/FO", "CSV", "/NH"])) {
         Ok(out) if out.status.success() => {
             let want = format!("\"\\{label}\"");
             let listed = String::from_utf8_lossy(&out.stdout)
@@ -1153,7 +1181,7 @@ pub fn service(env: &DaemonEnv) -> Result<DaemonStatus> {
     let mut detail = None;
     let (mut loaded, mut pid) = match env.manager {
         Manager::Launchd => {
-            let out = exec(&argv(&[
+            let out = exec_query(&argv(&[
                 "launchctl",
                 "print",
                 &launchd_target(&uid()?, &env.label),
@@ -1169,21 +1197,31 @@ pub fn service(env: &DaemonEnv) -> Result<DaemonStatus> {
         }
         Manager::Systemd => {
             let unit = env.unit_name();
-            match exec(&argv(&[
-                "systemctl",
-                "--user",
-                "show",
-                &unit,
-                "--property=LoadState,UnitFileState,ActiveState,MainPID",
-            ])) {
+            match exec_with_timeout(
+                &argv(&[
+                    "systemctl",
+                    "--user",
+                    "show",
+                    &unit,
+                    "--property=LoadState,UnitFileState,ActiveState,MainPID",
+                ]),
+                DAEMON_QUERY_TIMEOUT,
+            ) {
                 Ok(out) if out.status.success() => {
                     systemd_state(&String::from_utf8_lossy(&out.stdout))
+                }
+                Err(crate::scan::RunError::TimedOut(msg)) => {
+                    bail!("running systemctl: {msg}");
                 }
                 // No reachable user manager: nothing is loaded from this session's view.
                 _ => (false, None),
             }
         }
-        Manager::TaskScheduler => (task_presence(&env.label) == Presence::Present, None),
+        Manager::TaskScheduler => match task_presence(&env.label) {
+            Presence::Present => (true, None),
+            Presence::Absent => (false, None),
+            Presence::Unknown(reason) => bail!("checking task {}: {reason}", env.label),
+        },
     };
     if env.manager == Manager::Systemd && (installed_text.is_some() || loaded || pid.is_some()) {
         detail = match installed_text.as_deref().and_then(systemd_home) {

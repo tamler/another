@@ -67,10 +67,9 @@ Statuses are `ok`, `info` (optional and not set up, or worth a look but not a pr
 ## How long it takes
 
 Usually well under a second. It is not bounded overall:
-- **Bounded.** A locked database is waited on for at most 2 s, `/health` gets 2 s, and each external orphan-scan command (`lsof`, `ss`, `ps`) gets a 5 s timeout.
+- **Bounded.** A locked database is waited on for at most 2 s, `/health` gets 2 s, and each external command run by `doctor` (`lsof`, `ss`, `ps`, `id -u`, `launchctl print`, `systemctl --user show`) gets a 5 s timeout.
 - **Not bounded.**
   - `quick_check` reads the whole database, so its time grows with the database's size.
-  - The daemon row runs `id -u` and `launchctl print` on macOS or `systemctl --user show` on Linux, with no timeout of their own. A stuck service manager holds `doctor` up with it.
 
 Press Ctrl-C to stop it; it has changed nothing.
 
@@ -142,6 +141,8 @@ another db compact --dry-run
 another db compact --owner --audit-older-than 14d --ended-older-than 7d
 ```
 
-`another db compact --owner` writes and verifies a backup under `backups/another-compact-v<schema>-<UTC>.db`
-first, prunes only local operational rows (leaving messages, threads, requests, active holds,
-queue history and federation sync cursors untouched), truncates the WAL and runs SQLite `VACUUM`.
+`another db compact --owner` writes and verifies a backup under `backups/another-compact-v<schema>-<UTC>-<ulid>.db`
+first (keeping the three newest pre-compaction backups, matching migration backup retention),
+prunes only local operational rows (leaving messages, threads, requests, active holds,
+current-closed-epoch `session.end` and `leave` idempotency receipts, queue history and
+federation sync cursors untouched), truncates the WAL and runs SQLite `VACUUM`.

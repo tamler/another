@@ -1234,9 +1234,9 @@ fn cli_hint(code: &str, message: &str) -> Option<&'static str> {
             "List requests with `another requests` (`--status`, `--owner` to filter)."
         } else if message.starts_with("unknown message") || message.contains("was not delivered to")
         {
-            "Message ids are shown by `another inbox --agent NAME` and `another thread THREAD_ID`."
+            "Message ids are shown by `another inbox` (or `another --unguarded-repair inbox --agent NAME`)."
         } else if message.starts_with("unknown thread") {
-            "List threads with `another threads --agent NAME`."
+            "List threads with `another threads --agent NAME` (add `--unguarded-repair` in a guarded home)."
         } else if message.starts_with("no live hold") {
             "List live holds with `another holds`; this one may have expired or been released."
         } else if message.starts_with("no registered resource")
