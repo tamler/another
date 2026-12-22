@@ -752,7 +752,10 @@ fn renew_tx(tx: &Tx<'_>, actor: &ActorView, target: &LeaseRef, source: &str) -> 
     lease.evidence_source = source.into();
     tx.execute("UPDATE right_leases SET last_update_at = ?2, expires_at = ?3, evidence_source = ?4 WHERE lease_id = ?1",
         params![lease.lease_id, tx.now, lease.expires_at, source])?;
-    tx.emit(&actor.name, "lease.renewed", json!({"lease_id": lease.lease_id, "generation": lease.generation, "expires_at": lease.expires_at, "evidence_source": source}))?;
+    // Plain presence renewals are ephemeral liveness updates, not durable event-log rows (D2).
+    if lease.subject_kind != SubjectKind::Presence {
+        tx.emit(&actor.name, "lease.renewed", json!({"lease_id": lease.lease_id, "generation": lease.generation, "expires_at": lease.expires_at, "evidence_source": source}))?;
+    }
     Ok(lease)
 }
 

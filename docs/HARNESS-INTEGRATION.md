@@ -956,8 +956,8 @@ fresh Claude Code and Codex sessions both found the same admitted item
 directly through `another serve --stdio --ready-work`. Neither client saw
 the unadmitted proposal. Add `--ready-scope M6` when a client should see
 ready work from only the `M6` queue scope, even if it asks for another scope.
-This discovery route works in MCP-only sessions. The guarded
-PreToolUse hook currently refuses the MCP call.
+This discovery route works in both MCP-only and hook-installed sessions because
+installed hooks never gate tool or MCP calls.
 On Unix, a guarded Claude Code session can also discover admitted tasks
 through its built-in Read tool. The operator enables one queue scope for
 the Another home and gives Claude the printed marker path.

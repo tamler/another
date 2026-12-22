@@ -2020,14 +2020,20 @@ pub fn run_hook(
             let error = format!("{e:#}");
             tracing::warn!(error = %error, "another hook failed; continuing");
             if let Some(home) = another_home {
-                if let Some(reason) = Store::refusal(home) {
-                    // This build refuses the home (docs/DOCTOR.md, "Upgrades and backups"):
-                    // every hook fails the same way until a person acts, so the reason they
-                    // need is logged once, whichever hook met it first.
-                    log_refusal_once(home, event, client, &reason);
+                let busy =
+                    error.contains("database is locked") || error.contains("database is busy");
+                if !busy {
+                    if let Some(reason) = Store::refusal(home) {
+                        // This build refuses the home (docs/DOCTOR.md, "Upgrades and backups"):
+                        // every hook fails the same way until a person acts, so the reason they
+                        // need is logged once, whichever hook met it first.
+                        log_refusal_once(home, event, client, &reason);
+                    } else if event.is_tool_event() {
+                        // Tool hooks run silently inside a task; leave a trace for whoever
+                        // wonders why a notice did not arrive.
+                        log_hook_error(home, event, client, &error);
+                    }
                 } else if event.is_tool_event() {
-                    // Tool hooks run silently inside a task; leave a trace for whoever
-                    // wonders why a notice did not arrive.
                     log_hook_error(home, event, client, &error);
                 }
             }

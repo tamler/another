@@ -1050,7 +1050,7 @@ pub fn run(home: &Path, json: bool, brief_only: bool, limit: u32) -> anyhow::Res
         Err(e) if json => return Err(e),
         Err(e) => {
             if brief_only {
-                println!("{BRIEF_CANNOT_READ}");
+                let _ = crate::cli::write_stdout_line(BRIEF_CANNOT_READ);
             }
             eprintln!("another: {}", display_line(&format!("{e:#}"), 500));
             eprintln!("hint: run another doctor");

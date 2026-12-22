@@ -1183,7 +1183,7 @@ pub fn main() -> ExitCode {
                 if let Some(hint) = hint {
                     out["error"]["hint"] = serde_json::json!(hint);
                 }
-                println!("{out}");
+                let _ = write_stdout_line(&out.to_string());
             } else {
                 eprintln!("another: {}", terminal_safe(&body.message));
                 if let Some(hint) = hint {
@@ -1311,14 +1311,53 @@ fn open(home: Option<&Path>) -> anyhow::Result<Store> {
     Ok(Store::open(&home)?)
 }
 
+const MAX_STDIN_BODY_BYTES: usize = 256 * 1024;
+
 pub(crate) fn body_arg(body: String) -> anyhow::Result<String> {
     if body == "-" {
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
-        Ok(buf)
+        let cap = MAX_STDIN_BODY_BYTES as u64;
+        let mut buf = Vec::new();
+        std::io::stdin().take(cap + 1).read_to_end(&mut buf)?;
+        anyhow::ensure!(
+            buf.len() as u64 <= cap,
+            "message body from stdin exceeds {MAX_STDIN_BODY_BYTES} bytes"
+        );
+        String::from_utf8(buf).context("message body from stdin must be valid UTF-8")
     } else {
         Ok(body)
     }
+}
+
+/// Write `text` to stdout, treating `BrokenPipe` (such as piping to `head`) as a clean stop.
+pub(crate) fn write_stdout(text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    match handle
+        .write_all(text.as_bytes())
+        .and_then(|()| handle.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write one line to stdout, returning `Ok(false)` if the reader closed the pipe (`BrokenPipe`).
+pub(crate) fn write_stdout_line_status(line: &str) -> std::io::Result<bool> {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    match writeln!(handle, "{line}").and_then(|()| handle.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write one line to stdout, treating `BrokenPipe` as a clean stop.
+pub(crate) fn write_stdout_line(line: &str) -> std::io::Result<()> {
+    write_stdout_line_status(line).map(|_| ())
 }
 
 /// Whether a `--project` value names a directory rather than a project slug.
@@ -1586,23 +1625,50 @@ fn release_holds(
     Ok((released, notes))
 }
 
+/// Same as [`emit`], plus a boolean that is `false` when stdout hit `BrokenPipe`.
+fn emit_open<T: Serialize>(
+    json: bool,
+    value: &T,
+    human: impl FnOnce(&T) -> String,
+) -> (ExitCode, bool) {
+    if json {
+        match serde_json::to_string_pretty(value) {
+            Ok(serialized) => match write_stdout_line_status(&serialized) {
+                Ok(open) => (ExitCode::SUCCESS, open),
+                Err(e) => {
+                    eprintln!("another: failed writing output: {e}");
+                    (ExitCode::FAILURE, false)
+                }
+            },
+            Err(e) => {
+                let err_json = serde_json::json!({
+                    "error": { "code": "error", "message": format!("failed serializing JSON output: {e}") }
+                });
+                let _ = write_stdout_line(&err_json.to_string());
+                (ExitCode::FAILURE, false)
+            }
+        }
+    } else {
+        let text = human(value);
+        if text.is_empty() {
+            return (ExitCode::SUCCESS, true);
+        }
+        match write_stdout_line_status(&terminal_safe(text.trim_end())) {
+            Ok(open) => (ExitCode::SUCCESS, open),
+            Err(e) => {
+                eprintln!("another: failed writing output: {e}");
+                (ExitCode::FAILURE, false)
+            }
+        }
+    }
+}
+
 pub(crate) fn emit<T: Serialize>(
     json: bool,
     value: &T,
     human: impl FnOnce(&T) -> String,
 ) -> ExitCode {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(value).unwrap_or_else(|e| e.to_string())
-        );
-    } else {
-        let text = human(value);
-        if !text.is_empty() {
-            println!("{}", terminal_safe(text.trim_end()));
-        }
-    }
-    ExitCode::SUCCESS
+    emit_open(json, value, human).0
 }
 
 /// Text for a person's terminal. Names, paths, subjects and reasons in human output come
@@ -1667,9 +1733,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     // The template listing needs no sender, recipient or database (FINDINGS-177 T1, T2).
     if matches!(&cli.command, Command::Send { template: Some(name), .. } if name == "list") {
         if json {
-            println!("{}", crate::templates::listing_json());
+            write_stdout_line(&crate::templates::listing_json().to_string())?;
         } else {
-            print!("{}", crate::templates::listing());
+            write_stdout(&crate::templates::listing())?;
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -1684,12 +1750,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             .map(Path::to_path_buf)
             .map_or_else(another_core::default_home, Ok)?;
         let session = || {
-            Session::from_credential(Store::open_quick(&home, Duration::from_millis(300))?, path)
+            Session::from_credential(Store::open_quick(&home, Duration::from_millis(2000))?, path)
         };
         match &cli.command {
             Command::Leave => session()?.close()?,
             Command::Adapter(AdapterCmd::Call) => {
-                println!("{}", crate::adapter_stdio::call(&session()?)?);
+                write_stdout_line(&crate::adapter_stdio::call(&session()?)?.to_string())?;
             }
             _ => anyhow::bail!(
                 "use --credential with inbox, send, reply, ack, hold <paths>, hold release, heartbeat, leave or adapter call"
@@ -1703,9 +1769,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let result = crate::adapter_stdio::Session::enroll(open(home)?, name, *away_after)?
                 .onboarding()?;
             if json {
-                println!("{result}");
+                write_stdout_line(&result.to_string())?;
             } else if let Some(line) = result["instruction"].as_str() {
-                println!("{line}");
+                write_stdout_line(line)?;
             }
             return Ok(ExitCode::SUCCESS);
         }
@@ -2151,7 +2217,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     serde_json::json!({"enabled":grant.is_some(),"scope":grant.map(|g| g.scope),"include_codex":include_codex})
                 }
             };
-            println!("{state}");
+            write_stdout_line(&state.to_string())?;
             return Ok(ExitCode::SUCCESS);
         }
         if let AdapterCmd::Stdio { label } = cmd {
@@ -2164,10 +2230,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         if matches!(cmd, AdapterCmd::Enroll) {
             let home = another_home()?;
-            println!(
-                "{}",
-                crate::native_hooks::enroll(&open(Some(&home))?, &home)?
-            );
+            write_stdout_line(
+                &crate::native_hooks::enroll(&open(Some(&home))?, &home)?.to_string(),
+            )?;
             return Ok(ExitCode::SUCCESS);
         }
         if let AdapterCmd::Outbox(action) = cmd {
@@ -2183,7 +2248,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 OutboxCmd::Revoke { grant_id } => crate::native_outbox::revoke(&store, grant_id)?,
             };
-            println!("{}", result);
+            write_stdout_line(&result.to_string())?;
             return Ok(ExitCode::SUCCESS);
         }
         if let AdapterCmd::CodexInbox(action) = cmd {
@@ -2194,7 +2259,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             anyhow::ensure!(cfg!(unix), "native Codex inbox requires Unix");
             let home = another_home()?;
             let store = if matches!(action, CodexInboxCmd::Status) {
-                Store::open_quick(&home, Duration::from_millis(300))?
+                Store::open_quick(&home, Duration::from_millis(2000))?
             } else {
                 open(Some(&home))?
             };
@@ -2212,7 +2277,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     serde_json::json!({"enabled": generation.is_some(), "generation": generation})
                 }
             };
-            println!("{state}");
+            write_stdout_line(&state.to_string())?;
             return Ok(ExitCode::SUCCESS);
         }
         let envelope = match cmd {
@@ -2221,9 +2286,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 anyhow::ensure!(!cli.unguarded_repair, "inbox marker requires guarded hooks");
                 let path = crate::native_inbox::install(&another_home()?)?;
                 if json {
-                    println!("{}", serde_json::json!({"path":path}));
+                    write_stdout_line(&serde_json::json!({"path":path}).to_string())?;
                 } else {
-                    println!("{}", path.display());
+                    write_stdout_line(&path.display().to_string())?;
                 }
                 return Ok(ExitCode::SUCCESS);
             }
@@ -2275,7 +2340,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             _ => open(home)?,
         };
         let response = store.agent_contract(envelope)?;
-        println!("{response}");
+        write_stdout_line(&response.to_string())?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -2288,7 +2353,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             .map_or_else(another_core::default_home, Ok)?;
         open_read_only(&home, Duration::from_secs(5))?
     } else if matches!(cli.command, Command::Status { .. }) {
-        Store::open_quick(&another_home()?, Duration::from_millis(300))?
+        Store::open_quick(&another_home()?, Duration::from_millis(2000))?
     } else {
         open(home)?
     };
@@ -3068,7 +3133,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 let report = crate::fed::sync(&store);
                 match report {
                     Ok(r) => {
-                        let emitted = emit(json, &r, output::sync_report);
+                        let (emitted, stdout_open) = emit_open(json, &r, output::sync_report);
                         if !noted {
                             noted = true;
                             if let Some(hub) = crate::fed::hub_with_unchecked_address(&store) {
@@ -3081,7 +3146,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                                 eprintln!("{}", terminal_safe(&note));
                             }
                         }
-                        if !watch {
+                        if !watch || !stdout_open {
                             break emitted;
                         }
                     }
@@ -3313,12 +3378,9 @@ fn sync_ack(store: &Store, event_id: &str, owner: bool) -> anyhow::Result<ExitCo
         .into());
     }
     let already = |id: &str, at: &str| {
-        println!(
-            "{}",
-            terminal_safe(&format!(
-                "event {id} was acknowledged at {at}; nothing was changed"
-            ))
-        );
+        let _ = write_stdout_line(&terminal_safe(&format!(
+            "event {id} was acknowledged at {at}; nothing was changed"
+        )));
         Ok(ExitCode::SUCCESS)
     };
     let shown_id = another_core::display_line(event_id, 40);
@@ -3347,13 +3409,10 @@ fn sync_ack(store: &Store, event_id: &str, owner: bool) -> anyhow::Result<ExitCo
             bytes,
             ..
         } => {
-            println!(
-                "{}",
-                terminal_safe(&format!(
-                    "acknowledged: event {id} ({kind}, {bytes} bytes) stays in this node's log \
-                     and is still not sent; another sync and another needs no longer report it"
-                ))
-            );
+            let _ = write_stdout_line(&terminal_safe(&format!(
+                "acknowledged: event {id} ({kind}, {bytes} bytes) stays in this node's log \
+                 and is still not sent; another sync and another needs no longer report it"
+            )));
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -3473,7 +3532,7 @@ fn hook_command(
                     result => result?,
                 };
                 if !text.is_empty() {
-                    println!("{text}");
+                    let _ = write_stdout_line(&text);
                 }
                 return Ok(ExitCode::SUCCESS);
             }
@@ -3498,7 +3557,7 @@ fn hook_command(
             let env = another_home().and_then(HookEnv::detect);
             let text = hooks::run_hook(store, env, home.as_deref(), *event, *client);
             if !text.is_empty() {
-                println!("{text}");
+                let _ = write_stdout_line(&text);
             }
             Ok(ExitCode::SUCCESS)
         }

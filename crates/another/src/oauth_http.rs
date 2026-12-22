@@ -87,10 +87,16 @@ pub const REGISTER_BURST: u32 = 8;
 pub const AUTHORIZE_BURST: u32 = 12;
 /// How many requests one client IP may send before `/oauth/token` returns 429.
 pub const TOKEN_BURST: u32 = 20;
+/// How many requests one client IP may send before `/fed/pair` returns 429.
+pub const PAIR_BURST: u32 = 48;
+/// How many requests one client IP may send before `/oauth/pending` or `/oauth/wait` returns 429.
+pub const PENDING_BURST: u32 = 60;
 
 const REGISTER_EVERY: Duration = Duration::from_secs(6);
 const AUTHORIZE_EVERY: Duration = Duration::from_secs(3);
 const TOKEN_EVERY: Duration = Duration::from_secs(2);
+const PAIR_EVERY: Duration = Duration::from_secs(3);
+const PENDING_EVERY: Duration = Duration::from_secs(1);
 
 /// Shared by the auth middleware and the OAuth routes.
 #[derive(Clone)]
@@ -194,7 +200,9 @@ impl RateLimiter {
         let (capacity, every) = match class {
             "register" => (REGISTER_BURST, REGISTER_EVERY),
             "authorize" => (AUTHORIZE_BURST, AUTHORIZE_EVERY),
-            "token" => (TOKEN_BURST, TOKEN_EVERY),
+            "token" | "revoke" => (TOKEN_BURST, TOKEN_EVERY),
+            "pair" => (PAIR_BURST, PAIR_EVERY),
+            "pending" => (PENDING_BURST, PENDING_EVERY),
             _ => return Ok(()),
         };
         self.take(&format!("{class}|{ip}"), capacity, every)
@@ -268,6 +276,7 @@ impl EdgeGuard {
         bound_port: u16,
         allowed_hosts: &[String],
         oauth: Option<&OAuthConfig>,
+        federation: bool,
     ) -> Self {
         let mut extra = allowed_hosts.to_vec();
         let mut origins = Vec::new();
@@ -278,7 +287,7 @@ impl EdgeGuard {
         Self {
             hosts: HostPolicy::for_bind(bound_port, extra),
             origins: OriginPolicy::for_bind(bound_port, origins),
-            limits: oauth.map(|_| RateLimiter::new()),
+            limits: (oauth.is_some() || federation).then(RateLimiter::new),
         }
     }
 }
@@ -489,36 +498,40 @@ struct AuthorizeQuery {
 fn client_ip(headers: &HeaderMap) -> Option<String> {
     for name in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
         if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            let ip = v.split(',').next().unwrap_or(v).trim();
-            return Some(format!("{name}: {ip}"));
+            let ip: String = v
+                .split(',')
+                .next()
+                .unwrap_or(v)
+                .trim()
+                .chars()
+                .take(64)
+                .collect();
+            if !ip.is_empty() {
+                return Some(format!("{name}: {ip}"));
+            }
         }
     }
     None
 }
 
-fn audit_oauth(
+async fn audit_oauth(
     store: &Store,
     operation: &str,
     outcome: &str,
     detail: &str,
     remote: Option<String>,
 ) {
-    let store = store.clone();
-    let operation = operation.to_string();
-    let outcome = outcome.to_string();
-    let detail = detail.to_string();
-    tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || {
-            store.record_audit(another_core::AuditRecord {
-                operation,
-                outcome,
-                detail: Some(detail),
-                remote,
-                ..Default::default()
-            })
-        })
-        .await;
-    });
+    crate::remote::unauthenticated_audit(
+        store,
+        another_core::AuditRecord {
+            operation: operation.to_string(),
+            outcome: outcome.to_string(),
+            detail: Some(detail.to_string()),
+            remote,
+            ..Default::default()
+        },
+    )
+    .await;
 }
 
 fn fail_page(err: &OAuthFail) -> Response {
@@ -565,7 +578,7 @@ async fn authorize(
     let client = match resolve_client(&store, &cfg, &client_id).await {
         Ok(c) => c,
         Err(e) => {
-            audit_oauth(&store, "oauth.authorize", "denied", e.description(), remote);
+            audit_oauth(&store, "oauth.authorize", "denied", e.description(), remote).await;
             return fail_page(&e);
         }
     };
@@ -587,40 +600,39 @@ async fn authorize(
                 crate::hooks::quoted_to(&client.client_id, 120)
             ),
             remote,
-        );
+        )
+        .await;
         return fail_page(&e);
     }
     let trusted = redirect_matches(&client.redirect_uris, &redirect_uri);
     let fail = |e: OAuthFail| {
-        audit_oauth(
-            &store,
-            "oauth.authorize",
-            "denied",
-            e.description(),
-            remote_for_error.clone(),
-        );
-        maybe_redirect(
-            &e,
-            Some(&redirect_for_error),
-            state_for_error.as_deref(),
-            &cfg.issuer,
-            trusted,
-        )
+        let store = store.clone();
+        let remote = remote_for_error.clone();
+        let redirect = redirect_for_error.clone();
+        let state = state_for_error.clone();
+        let issuer = cfg.issuer.clone();
+        async move {
+            audit_oauth(&store, "oauth.authorize", "denied", e.description(), remote).await;
+            maybe_redirect(&e, Some(&redirect), state.as_deref(), &issuer, trusted)
+        }
     };
     if !trusted {
         return fail(OAuthFail::InvalidRequest(
             "redirect_uri is not registered for this client".into(),
-        ));
+        ))
+        .await;
     }
     if q.response_type.as_deref() != Some("code") {
         return fail(OAuthFail::UnsupportedResponseType(
             "response_type must be code".into(),
-        ));
+        ))
+        .await;
     }
     let Some(resource) = q.resource.as_deref() else {
         return fail(OAuthFail::InvalidRequest(
             "resource is required and must be this server's MCP URL".into(),
-        ));
+        ))
+        .await;
     };
     match canonical_resource(resource) {
         Ok(got) if got == cfg.resource => {}
@@ -628,9 +640,10 @@ async fn authorize(
             return fail(OAuthFail::InvalidTarget(format!(
                 "resource must be {}",
                 cfg.resource
-            )));
+            )))
+            .await;
         }
-        Err(m) => return fail(OAuthFail::InvalidTarget(m)),
+        Err(m) => return fail(OAuthFail::InvalidTarget(m)).await,
     }
     let input = AuthorizeInput {
         client,
@@ -660,8 +673,8 @@ async fn authorize(
             );
             no_store(Redirect::to(&loc).into_response())
         }
-        Ok(Err(e)) => fail(e),
-        Err(e) => fail(OAuthFail::Server(e.to_string())),
+        Ok(Err(e)) => fail(e).await,
+        Err(e) => fail(OAuthFail::Server(e.to_string())).await,
     }
 }
 
@@ -1006,6 +1019,11 @@ const rt = new URLSearchParams(location.search).get('rt') || '';
 const state = document.getElementById('state');
 async function poll() {{
   const res = await fetch('/oauth/pending/' + id + '?rt=' + encodeURIComponent(rt), {{ headers: {{ accept: 'application/json' }} }});
+  if (res.status === 429) {{
+    const wait = Math.max(1, parseInt(res.headers.get('retry-after') || '3', 10) || 3);
+    setTimeout(poll, wait * 1000);
+    return;
+  }}
   if (!res.ok) {{ state.textContent = 'this request is not valid'; return; }}
   const body = await res.json();
   state.textContent = body.status;
