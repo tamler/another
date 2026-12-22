@@ -49,7 +49,7 @@ enum McpPolicy {
 
 impl McpPolicy {
     fn allows(&self, name: &str) -> bool {
-        if matches!(name, "another_subscribe" | "another_alerts") {
+        if matches!(name, "another_subscribe" | "another_alerts" | "another_ask") {
             return matches!(self, Self::Joined | Self::Joinable);
         }
         match self {
@@ -71,6 +71,19 @@ impl McpPolicy {
 }
 
 type ToolResult<T> = Result<Json<T>, String>;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AskArgs {
+    /// Recipient agent address.
+    to: String,
+    /// Subject line.
+    subject: String,
+    /// Question body.
+    body: String,
+    /// Seconds to wait for the first reply (default 30, clamped to 300).
+    wait_seconds: Option<u64>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -729,6 +742,97 @@ impl AnotherMcp {
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+
+    #[tool(
+        description = "Send a question from this joined local actor and wait for the first reply in that thread. Returns the reply or ASK_TIMEOUT (leaving the question in the thread)."
+    )]
+    async fn another_ask(
+        &self,
+        Parameters(args): Parameters<AskArgs>,
+    ) -> ToolResult<serde_json::Value> {
+        let session = self.current_actor()?.ok_or_else(|| {
+            tool_error(&ToolErr::Core(another_core::Error::Forbidden(
+                "NO_ACTOR: call another_join first".into(),
+            )))
+        })?;
+        let store = session.store();
+        let proof = session.proof();
+        let wait_secs = args
+            .wait_seconds
+            .unwrap_or(30)
+            .min(another_core::MAX_WAIT_SECONDS);
+        let send_store = store.clone();
+        let send_proof = proof.clone();
+        let to = args.to;
+        let subject = args.subject;
+        let body = args.body;
+        let sent = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
+            let request_id = another_core::crypto::request_nonce()?;
+            let resp = send_store.agent_contract(another_core::AgentEnvelope {
+                major: 1,
+                minor: 0,
+                request_id,
+                required_features: Vec::new(),
+                operation: another_core::AgentOperation::Compatibility {
+                    actor: send_proof,
+                    action: another_core::CompatibilityAction::Send {
+                        to: vec![to],
+                        subject,
+                        body,
+                        create_request: false,
+                        due_in_seconds: None,
+                    },
+                },
+            })?;
+            let proj = &resp["result"]["projection"];
+            let qid = proj["message_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("send returned no message_id"))?
+                .to_string();
+            let tid = proj["thread_id"].as_str().unwrap_or(&qid).to_string();
+            Ok((qid, tid))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| match e.downcast_ref::<another_core::Error>() {
+            Some(core) => serde_json::json!({ "error": core.body() }).to_string(),
+            None => e.to_string(),
+        })?;
+        let (question_id, thread_id) = sent;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+        loop {
+            let poll_store = store.clone();
+            let poll_proof = proof.clone();
+            let tid = thread_id.clone();
+            let qid = question_id.clone();
+            let reply = tokio::task::spawn_blocking(move || {
+                poll_store.actor_thread_reply_after(&poll_proof, &tid, &qid)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| serde_json::json!({ "error": e.body() }).to_string())?;
+            if let Some(msg) = reply {
+                return Ok(Json(serde_json::json!({
+                    "question_id": question_id,
+                    "thread_id": thread_id,
+                    "reply": msg,
+                })));
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(serde_json::json!({
+                    "error": {
+                        "code": "ASK_TIMEOUT",
+                        "message": format!("no reply received within {wait_secs}s"),
+                        "question_id": question_id,
+                        "thread_id": thread_id,
+                    }
+                })
+                .to_string());
+            }
+            tokio::time::sleep(remaining.min(std::time::Duration::from_millis(250))).await;
+        }
     }
 
     #[tool(
@@ -1661,6 +1765,7 @@ mod tests {
     const DENIED_BY_DEFAULT: &[&str] = &[
         "another_actor_event",
         "another_alerts",
+        "another_ask",
         "another_identity",
         "another_join",
         "another_lease",

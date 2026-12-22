@@ -231,6 +231,7 @@ fn joined_mcp_uses_the_connection_actor_for_heartbeat_and_mail() {
         vec![
             "another_actor_event",
             "another_alerts",
+            "another_ask",
             "another_identity",
             "another_subscribe"
         ]

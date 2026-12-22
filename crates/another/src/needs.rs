@@ -216,6 +216,13 @@ struct Closing {
     self_admitted: SelfAdmitted,
     /// Security and data-loss items a keyed delegate admitted, last seven days and total.
     admitted_by_delegate: SelfAdmitted,
+    /// Local message sends refused by the loop/burst guard in the last 10 minutes.
+    #[serde(skip_serializing_if = "is_zero")]
+    message_refusals: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// One thing that needs the owner. Every key is always present in the JSON.
@@ -919,6 +926,7 @@ pub fn report(store: &Store, limit: u32) -> anyhow::Result<Report> {
                     .collect(),
                 total: queue.admitted_by_delegate.total,
             },
+            message_refusals: store.recent_message_refusals(10 * 60 * 1000).unwrap_or(0),
         },
         rows,
     })
@@ -970,6 +978,12 @@ fn closing_lines(c: &Closing) -> Vec<String> {
             c.self_admitted.recent.len(),
             named(c.self_admitted.recent.clone(), 10),
             c.self_admitted.total
+        ));
+    }
+    if c.message_refusals > 0 {
+        lines.push(format!(
+            "{} refused by loop guard in the last 10 minutes: another activity --since 10m",
+            plural(c.message_refusals, "message", "messages")
         ));
     }
     lines

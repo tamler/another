@@ -169,6 +169,206 @@ pub struct ActorInbox {
     pub messages: Vec<InboxItem>,
 }
 
+/// Maximum wait duration (seconds) for `--wait` on inbox and ask commands.
+pub const MAX_WAIT_SECONDS: u64 = 300;
+/// Sliding window for message loop & burst checks (ms).
+pub const MSG_RATE_WINDOW_MS: i64 = 60_000;
+/// Maximum messages one actor may send to one recipient per minute.
+pub const MSG_RATE_PER_RECIPIENT: u32 = 20;
+/// Maximum messages one actor may send across all recipients per minute.
+pub const MSG_RATE_PER_SENDER: u32 = 60;
+/// Window within which identical (sender, recipients, subject, body) messages are refused (ms).
+pub const MSG_REPEAT_WINDOW_MS: i64 = 60_000;
+/// Maximum unread messages from one sender to one recipient before new sends are refused.
+pub const MSG_BACKLOG_CAP: u32 = 50;
+
+/// Ordered, cursor-paginated inbox slice returned by [`Store::actor_inbox_after`].
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct OrderedInbox {
+    pub agent: String,
+    pub messages: Vec<InboxItem>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+fn encode_inbox_cursor(agent_id: &str, rowid: i64) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(format!("v1:{agent_id}:{rowid}").as_bytes())
+}
+
+fn decode_inbox_cursor(raw: &str, expected_agent_id: &str) -> Result<i64> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw)
+        .map_err(|_| Error::Invalid("CURSOR_INVALID: malformed inbox cursor".into()))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Error::Invalid("CURSOR_INVALID: malformed inbox cursor".into()))?;
+    let mut parts = text.splitn(3, ':');
+    let version = parts.next();
+    let agent_id = parts.next();
+    let rowid = parts.next().and_then(|v| v.parse::<i64>().ok());
+    let (Some("v1"), Some(agent_id), Some(rowid)) = (version, agent_id, rowid) else {
+        return Err(Error::Invalid(
+            "CURSOR_INVALID: malformed inbox cursor".into(),
+        ));
+    };
+    if rowid < 0 {
+        return Err(Error::Invalid(
+            "CURSOR_INVALID: malformed inbox cursor".into(),
+        ));
+    }
+    if agent_id != expected_agent_id {
+        return Err(Error::Forbidden(
+            "CURSOR_FOREIGN: inbox cursor belongs to another recipient".into(),
+        ));
+    }
+    Ok(rowid)
+}
+
+struct SendRefusal {
+    code: &'static str,
+    message: String,
+    sender_id: String,
+    sender: String,
+    recipient_ids: Vec<String>,
+    count: u32,
+}
+
+fn check_loop_guard_tx(
+    tx: &Tx<'_>,
+    sender: &AgentRef,
+    recipients: &[(&AgentRef, &str)],
+    subject: &str,
+    body: &str,
+) -> Result<Option<SendRefusal>> {
+    let rate_since = tx.now.saturating_sub(MSG_RATE_WINDOW_MS);
+    let repeat_since = tx.now.saturating_sub(MSG_REPEAT_WINDOW_MS);
+    let mut recipient_ids: Vec<String> = recipients.iter().map(|(a, _)| a.id.clone()).collect();
+    recipient_ids.sort();
+    recipient_ids.dedup();
+
+    // 1. Total per-sender rate cap (60 / minute).
+    let sender_count: u32 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE sender_id = ?1 AND created_at > ?2",
+        params![sender.id, rate_since],
+        |r| r.get(0),
+    )?;
+    if sender_count >= MSG_RATE_PER_SENDER {
+        return Ok(Some(SendRefusal {
+            code: "MSG_RATE_LIMITED",
+            message: format!(
+                "sender {} reached {} messages in 60 seconds; wait before sending again",
+                sender.address, MSG_RATE_PER_SENDER
+            ),
+            sender_id: sender.id.clone(),
+            sender: sender.address.clone(),
+            recipient_ids,
+            count: sender_count,
+        }));
+    }
+
+    // 2. Per-(sender, recipient) rate cap (20 / minute).
+    for (rec, _) in recipients {
+        let pair_count: u32 = tx.query_row(
+            "SELECT COUNT(*) FROM messages m
+             JOIN deliveries d ON d.message_id = m.message_id
+             WHERE m.sender_id = ?1 AND d.agent_id = ?2 AND m.created_at > ?3",
+            params![sender.id, rec.id, rate_since],
+            |r| r.get(0),
+        )?;
+        if pair_count >= MSG_RATE_PER_RECIPIENT {
+            return Ok(Some(SendRefusal {
+                code: "MSG_RATE_LIMITED",
+                message: format!(
+                    "sender {} reached {} messages to {} in 60 seconds; wait before sending again",
+                    sender.address, MSG_RATE_PER_RECIPIENT, rec.address
+                ),
+                sender_id: sender.id.clone(),
+                sender: sender.address.clone(),
+                recipient_ids: vec![rec.id.clone()],
+                count: pair_count,
+            }));
+        }
+    }
+
+    // 3. Identical repeat drop within 60 seconds (same sender, recipient set, subject, body).
+    {
+        let mut stmt = tx.prepare(
+            "SELECT message_id FROM messages
+             WHERE sender_id = ?1 AND created_at > ?2 AND subject = ?3 AND body = ?4
+             ORDER BY rowid DESC",
+        )?;
+        let candidate_ids: Vec<String> = stmt
+            .query_map(params![sender.id, repeat_since, subject, body], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for mid in candidate_ids {
+            let mut rstmt = tx.prepare("SELECT agent_id FROM deliveries WHERE message_id = ?1")?;
+            let mut prev: Vec<String> = rstmt
+                .query_map([&mid], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            prev.sort();
+            prev.dedup();
+            if prev == recipient_ids {
+                return Ok(Some(SendRefusal {
+                    code: "MSG_REPEAT",
+                    message: format!(
+                        "identical message from {} was already sent within 60 seconds",
+                        sender.address
+                    ),
+                    sender_id: sender.id.clone(),
+                    sender: sender.address.clone(),
+                    recipient_ids,
+                    count: 1,
+                }));
+            }
+        }
+    }
+
+    // 4. Unread backlog cap per (sender, recipient) (50 unread).
+    for (rec, _) in recipients {
+        let unread: u32 = tx.query_row(
+            "SELECT COUNT(*) FROM messages m
+             JOIN deliveries d ON d.message_id = m.message_id
+             WHERE m.sender_id = ?1 AND d.agent_id = ?2 AND d.read_at IS NULL",
+            params![sender.id, rec.id],
+            |r| r.get(0),
+        )?;
+        if unread >= MSG_BACKLOG_CAP {
+            return Ok(Some(SendRefusal {
+                code: "MSG_BACKLOG",
+                message: format!(
+                    "{} already has {} unread messages from {}; wait for them to read/ack before sending more",
+                    rec.address, unread, sender.address
+                ),
+                sender_id: sender.id.clone(),
+                sender: sender.address.clone(),
+                recipient_ids: vec![rec.id.clone()],
+                count: unread,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+fn emit_send_refusal_tx(tx: &Tx<'_>, refusal: &SendRefusal) -> Result<()> {
+    tx.emit(
+        &refusal.sender,
+        "message.refused",
+        json!({
+            "code": refusal.code,
+            "sender_id": refusal.sender_id,
+            "recipient_ids": refusal.recipient_ids,
+            "count": refusal.count,
+            "window_secs": MSG_RATE_WINDOW_MS / 1000,
+        }),
+    )?;
+    Ok(())
+}
+
 /// One message a hook announced: sender and subject only, never the body.
 #[derive(Debug, Clone, Serialize)]
 pub struct NewMail {
@@ -714,12 +914,54 @@ impl Store {
 
     /// Send a message (optionally opening a request) to one or more agents.
     pub fn send_message(&self, input: SendMessage) -> Result<Message> {
-        self.write(|tx| send_tx(tx, &input))
+        let guarded = self.is_actor_caller();
+        let outcome: std::result::Result<Message, SendRefusal> = self.write(|tx| {
+            if guarded {
+                check_text(&input.subject, &input.body)?;
+                if input.to.is_empty() {
+                    return Err(Error::Invalid("at least one recipient is required".into()));
+                }
+                let sender = crate::identity::resolve_acting_agent(tx, tx.node_id, &input.from)?;
+                let to = resolve_all(tx, &input.to)?;
+                let cc = resolve_all(tx, &input.cc)?;
+                let mut recipients: Vec<(&AgentRef, &str)> = Vec::new();
+                for (list, role) in [(&to, "to"), (&cc, "cc")] {
+                    for agent in list.iter() {
+                        if !recipients.iter().any(|(a, _)| a.id == agent.id) {
+                            recipients.push((agent, role));
+                        }
+                    }
+                }
+                if let Some(refusal) =
+                    check_loop_guard_tx(tx, &sender, &recipients, &input.subject, &input.body)?
+                {
+                    emit_send_refusal_tx(tx, &refusal)?;
+                    return Ok(Err(refusal));
+                }
+                return Ok(Ok(deliver_tx(
+                    tx,
+                    &input,
+                    &sender,
+                    &to,
+                    &cc,
+                    DeliverySource::Agent { touch_sender: true },
+                )?));
+            }
+            Ok(Ok(send_tx(tx, &input)?))
+        })?;
+        match outcome {
+            Ok(msg) => Ok(msg),
+            Err(refusal) => Err(Error::Invalid(format!(
+                "{}: {}",
+                refusal.code, refusal.message
+            ))),
+        }
     }
 
     /// Reply within the original message's thread.
     pub fn reply(&self, input: Reply) -> Result<Message> {
-        self.write(|tx| {
+        let guarded = self.is_actor_caller();
+        let outcome: std::result::Result<Message, SendRefusal> = self.write(|tx| {
             let me = crate::identity::resolve_acting_agent(tx, tx.node_id, &input.from)?;
             let visible: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages m WHERE m.message_id = ?1
@@ -745,22 +987,54 @@ impl Store {
                 to = original.to.clone();
             }
             let subject = reply_subject(&original.subject);
-            send_tx(
-                tx,
-                &SendMessage {
-                    from: input.from.clone(),
-                    to,
-                    cc,
-                    subject,
-                    body: input.body.clone(),
-                    importance: input.importance.unwrap_or(original.importance),
-                    ack_required: input.ack_required,
-                    reply_to: Some(original.message_id.clone()),
-                    thread_id: None,
-                    request: None,
-                },
-            )
-        })
+            let send = SendMessage {
+                from: input.from.clone(),
+                to,
+                cc,
+                subject,
+                body: input.body.clone(),
+                importance: input.importance.unwrap_or(original.importance),
+                ack_required: input.ack_required,
+                reply_to: Some(original.message_id.clone()),
+                thread_id: None,
+                request: None,
+            };
+            if guarded {
+                check_text(&send.subject, &send.body)?;
+                let to_refs = resolve_all(tx, &send.to)?;
+                let cc_refs = resolve_all(tx, &send.cc)?;
+                let mut recipients: Vec<(&AgentRef, &str)> = Vec::new();
+                for (list, role) in [(&to_refs, "to"), (&cc_refs, "cc")] {
+                    for agent in list.iter() {
+                        if !recipients.iter().any(|(a, _)| a.id == agent.id) {
+                            recipients.push((agent, role));
+                        }
+                    }
+                }
+                if let Some(refusal) =
+                    check_loop_guard_tx(tx, &me, &recipients, &send.subject, &send.body)?
+                {
+                    emit_send_refusal_tx(tx, &refusal)?;
+                    return Ok(Err(refusal));
+                }
+                return Ok(Ok(deliver_tx(
+                    tx,
+                    &send,
+                    &me,
+                    &to_refs,
+                    &cc_refs,
+                    DeliverySource::Agent { touch_sender: true },
+                )?));
+            }
+            Ok(Ok(send_tx(tx, &send)?))
+        })?;
+        match outcome {
+            Ok(msg) => Ok(msg),
+            Err(refusal) => Err(Error::Invalid(format!(
+                "{}: {}",
+                refusal.code, refusal.message
+            ))),
+        }
     }
 
     /// New messages for a hook to show an actor, oldest first. In one transaction it picks at
@@ -908,6 +1182,137 @@ impl Store {
             let page = inbox_page(&snapshot, &actor.actor_id, &actor.name, query, false)?;
             snapshot.commit()?;
             Ok(page)
+        })
+    }
+
+    /// Read-only, delivery-ordered inbox page strictly after an opaque per-recipient
+    /// cursor. Leaves `read_at`, `acked_at`, and `announcements` untouched.
+    pub fn actor_inbox_after(
+        &self,
+        proof: &ActorProof,
+        after: Option<&str>,
+        limit: u32,
+        unread_only: bool,
+        urgent_only: bool,
+    ) -> Result<OrderedInbox> {
+        let limit = limit.clamp(1, MAX_ACTOR_INBOX_MESSAGES);
+        self.read(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let actor = crate::actor_leases::actor_for_read(&snapshot, proof, self.now())?;
+            let after_rowid = match after {
+                Some(raw) => decode_inbox_cursor(raw, &actor.actor_id)?,
+                None => 0,
+            };
+            let fetch = (limit as usize) + 1;
+            let mut stmt = snapshot.prepare(
+                "SELECT d.rowid, d.message_id, d.role, d.read_at, d.acked_at
+                 FROM deliveries d
+                 JOIN messages m ON m.message_id = d.message_id
+                 WHERE d.agent_id = ?1
+                   AND d.rowid > ?2
+                   AND (?3 = 0 OR d.read_at IS NULL)
+                   AND (?4 = 0 OR m.importance IN ('high', 'urgent'))
+                 ORDER BY d.rowid ASC
+                 LIMIT ?5",
+            )?;
+            struct DeliveryRow {
+                rowid: i64,
+                message_id: String,
+                role: String,
+                read_at: Option<i64>,
+                acked_at: Option<i64>,
+            }
+            let mut rows: Vec<DeliveryRow> = stmt
+                .query_map(
+                    params![
+                        actor.actor_id,
+                        after_rowid,
+                        i32::from(unread_only),
+                        i32::from(urgent_only),
+                        fetch as i64
+                    ],
+                    |r| {
+                        Ok(DeliveryRow {
+                            rowid: r.get(0)?,
+                            message_id: r.get(1)?,
+                            role: r.get(2)?,
+                            read_at: r.get(3)?,
+                            acked_at: r.get(4)?,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            drop(stmt);
+            let has_more = rows.len() > limit as usize;
+            if has_more {
+                rows.truncate(limit as usize);
+            }
+            let last_rowid = rows.last().map(|r| r.rowid);
+            let mut messages = Vec::with_capacity(rows.len());
+            for row in rows {
+                let message = load_message(&snapshot, &row.message_id)?;
+                messages.push(InboxItem {
+                    message,
+                    role: row.role,
+                    read_at: row.read_at.map(fmt_ts),
+                    acked_at: row.acked_at.map(fmt_ts),
+                });
+            }
+            let next_cursor = last_rowid
+                .map(|rowid| encode_inbox_cursor(&actor.actor_id, rowid))
+                .or_else(|| after.filter(|s| !s.is_empty()).map(str::to_string));
+            snapshot.commit()?;
+            Ok(OrderedInbox {
+                agent: actor.name,
+                messages,
+                next_cursor,
+                has_more,
+            })
+        })
+    }
+
+    /// Read-only check for the earliest reply to `after_message_id` inside `thread_id`
+    /// delivered to the actor authenticated by `proof` from another sender.
+    pub fn actor_thread_reply_after(
+        &self,
+        proof: &ActorProof,
+        thread_id: &str,
+        after_message_id: &str,
+    ) -> Result<Option<Message>> {
+        self.read(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let actor = crate::actor_leases::actor_for_read(&snapshot, proof, self.now())?;
+            let after_rowid: i64 = snapshot
+                .query_row(
+                    "SELECT rowid FROM messages WHERE message_id = ?1",
+                    [after_message_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let reply_id: Option<String> = snapshot
+                .query_row(
+                    "SELECT m.message_id
+                     FROM messages m
+                     JOIN deliveries d ON d.message_id = m.message_id
+                     WHERE m.thread_id = ?1
+                       AND m.rowid > ?2
+                       AND m.message_id != ?3
+                       AND m.reply_to IS NOT NULL
+                       AND m.sender_id != ?4
+                       AND d.agent_id = ?4
+                     ORDER BY m.rowid ASC
+                     LIMIT 1",
+                    params![thread_id, after_rowid, after_message_id, actor.actor_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let msg = reply_id
+                .as_deref()
+                .map(|id| load_message(&snapshot, id))
+                .transpose()?;
+            snapshot.commit()?;
+            Ok(msg)
         })
     }
 

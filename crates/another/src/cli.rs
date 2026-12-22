@@ -213,6 +213,18 @@ pub enum Command {
         #[arg(long)]
         thread: Option<String>,
     },
+    /// Send a question and wait for the first reply in that thread.
+    Ask {
+        /// Recipient agent address.
+        recipient: String,
+        /// Short subject line.
+        subject: String,
+        /// Question body; `-` reads stdin.
+        body: String,
+        /// Seconds to wait for a reply (clamped to 300).
+        #[arg(long, default_value_t = 30)]
+        wait: u64,
+    },
     /// Reply to a message within its thread.
     Reply {
         /// Id of the message to reply to.
@@ -238,7 +250,7 @@ pub enum Command {
         #[command(flatten)]
         agent: OptionalAgentArg,
         /// Take only mail that has not been announced yet.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["after", "wait"])]
         new: bool,
         /// Only unread messages.
         #[arg(long)]
@@ -246,6 +258,12 @@ pub enum Command {
         /// Only high/urgent messages.
         #[arg(long)]
         urgent: bool,
+        /// Return messages delivered strictly after this opaque cursor (oldest first, read-only).
+        #[arg(long, value_name = "CURSOR")]
+        after: Option<String>,
+        /// Wait up to N seconds (clamped to 300) for a message when none are available yet.
+        #[arg(long, value_name = "SECS")]
+        wait: Option<u64>,
         #[arg(long, default_value_t = 20)]
         limit: u32,
     },
@@ -1079,6 +1097,8 @@ pub enum HoldCmd {
 /// scripts branch on it. Other errors exit 1, including `forbidden` (for example releasing
 /// a request someone else owns), and bad arguments exit 2 (clap).
 pub const EXIT_CONFLICT: u8 = 3;
+/// Exit status when `another ask --wait` times out before a reply arrives.
+pub const EXIT_TIMEOUT: u8 = 5;
 
 /// Stack for the thread the binary runs on.
 const CLI_STACK_BYTES: usize = 16 * 1024 * 1024;
@@ -2117,6 +2137,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             ..
         } => false,
         Command::Send { .. }
+        | Command::Ask { .. }
         | Command::Reply { .. }
         | Command::Ack { .. }
         | Command::Request { .. }
@@ -2302,6 +2323,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             })?;
             emit(json, &m, output::sent)
         }
+        Command::Ask { .. } => {
+            anyhow::bail!("ask requires an authenticated actor credential or native session")
+        }
         Command::Reply {
             message_id,
             from,
@@ -2327,8 +2351,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             urgent,
             limit,
             new,
+            after,
+            wait,
         } => {
             anyhow::ensure!(!new, "inbox --new requires an actor credential");
+            anyhow::ensure!(
+                after.is_none() && wait.is_none(),
+                "inbox --after and --wait require an actor credential"
+            );
             let inbox = store.inbox(
                 &agent.agent.context("inbox needs --agent in repair mode")?,
                 InboxQuery {
@@ -2876,7 +2906,18 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             // Said once: after the first sync that succeeds.
             let mut noted = false;
             loop {
-                let report = crate::fed::sync(&store);
+                let started = std::time::Instant::now();
+                let seq_at_start = store.max_event_seq().unwrap_or(0);
+                let wait_secs = if watch {
+                    every.min(crate::fed::MAX_PULL_WAIT_SECS)
+                } else {
+                    0
+                };
+                let report = if wait_secs > 0 {
+                    crate::fed::sync_waiting(&store, wait_secs)
+                } else {
+                    crate::fed::sync(&store)
+                };
                 match report {
                     Ok(r) => {
                         let emitted = emit(json, &r, output::sync_report);
@@ -2902,7 +2943,27 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     }
                     Err(e) => return Err(e),
                 }
-                std::thread::sleep(Duration::from_secs(every.max(5)));
+                // If local events were written during the long-poll, sync again right away
+                // instead of sleeping; otherwise check every second for new local writes.
+                let seq_after = store.max_event_seq().unwrap_or(seq_at_start);
+                if seq_after > seq_at_start {
+                    continue;
+                }
+                let target_wait = if started.elapsed() >= Duration::from_secs(1) {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(every.max(5))
+                };
+                let sleep_until = std::time::Instant::now() + target_wait;
+                while std::time::Instant::now() < sleep_until {
+                    let step = sleep_until
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(Duration::from_secs(1));
+                    std::thread::sleep(step);
+                    if store.max_event_seq().unwrap_or(seq_after) > seq_after {
+                        break;
+                    }
+                }
             }
         }
         Command::Wake {
