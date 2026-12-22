@@ -178,6 +178,101 @@ fn create_compact_backup(db: &Path, home: &Path, version: i64, now: i64) -> Resu
     Ok(path)
 }
 
+const COMPACT_BACKUPS_KEPT: usize = 3;
+
+/// Parse a filename written by [`create_compact_backup`]:
+/// `another-compact-v<schema>-<YYYYMMDDTHHMMSSZ>-<ULID>.db`.
+/// Requires the schema, UTC timestamp and ULID to round-trip to the exact canonical
+/// format the writer produces so manual files with lookalike names are never counted or
+/// deleted. Returns `(timestamp, schema, ulid)` which orders backups oldest-first.
+fn compact_backup_name(name: &str) -> Option<(String, i64, String)> {
+    let rest = name
+        .strip_prefix("another-compact-v")?
+        .strip_suffix(".db")?;
+    let (schema_str, rest) = rest.split_once('-')?;
+    let (taken, unique) = rest.split_once('-')?;
+    let schema: i64 = schema_str.parse().ok()?;
+    if schema < 0 || schema.to_string() != schema_str {
+        return None;
+    }
+    let ts_body = taken.strip_suffix('Z')?;
+    let dt = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", ts_body).ok()?;
+    if dt.strftime("%Y%m%dT%H%M%SZ").to_string() != taken {
+        return None;
+    }
+    let parsed_ulid = ulid::Ulid::from_string(unique).ok()?;
+    if parsed_ulid.to_string() != unique {
+        return None;
+    }
+    Some((taken.to_string(), schema, unique.to_string()))
+}
+
+fn dir_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Keep [`COMPACT_BACKUPS_KEPT`] pre-compaction backups (the one just written plus the
+/// newest others dated `<= now`), leaving future-dated files, symlinks, migration backups
+/// and manual copies untouched. Refuses to follow a symlinked or replaced `backups`
+/// directory.
+fn prune_compact_backups(home: &Path, taken: &Path, expected_dir_id: Option<(u64, u64)>, now: i64) {
+    let dir = home.join(BACKUP_DIR);
+    let verify_dir = || -> bool {
+        let Ok(meta) = dir.symlink_metadata() else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        if let Some(expected) = expected_dir_id {
+            if dir_identity(&meta) != Some(expected) {
+                return false;
+            }
+        }
+        true
+    };
+    if !verify_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let now_ts = backup_timestamp(now);
+    let mut others: Vec<((String, i64, String), PathBuf)> = entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if path == taken {
+                return None;
+            }
+            let key = compact_backup_name(path.file_name()?.to_str()?)?;
+            if key.0 > now_ts {
+                return None;
+            }
+            path.symlink_metadata()
+                .ok()?
+                .is_file()
+                .then_some((key, path))
+        })
+        .collect();
+    others.sort();
+    let excess = others.len().saturating_sub(COMPACT_BACKUPS_KEPT - 1);
+    for (_, path) in &others[..excess] {
+        if !verify_dir() {
+            return;
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 const AUDIT_PREDICATE: &str = "ts < ?1";
 
 // Only prune local presence `lease.renewed` events (leaving file/resource edit completions
@@ -204,15 +299,22 @@ const ENDED_LEASES_PREDICATE: &str = "((released_at IS NOT NULL AND released_at 
 
 const COMPLETED_OPS_PREDICATE: &str = "completed_at IS NOT NULL AND completed_at < ?1";
 
-// Only prune receipts from superseded epochs opened before the cutoff or permanently
-// retired actors retired before the cutoff; keep the current closed epoch's receipts so
-// idempotent `session.end` retries return the same result.
+// Prune receipts from:
+// 1. superseded epochs opened before the cutoff,
+// 2. permanently retired actors retired before the cutoff, or
+// 3. closed sessions closed before the cutoff, keeping `session.end` (`array`), `leave`
+//    (`null`) and `pending:%` receipts intact so idempotent session-close retries still
+//    return the same result.
 const OLD_RECEIPTS_PREDICATE: &str = "EXISTS ( \
     SELECT 1 FROM contract_actors ca \
     JOIN session_scopes s ON s.scope_id = ca.session_scope_id \
     WHERE ca.actor_id = contract_receipts.actor_id \
       AND ((s.epoch > contract_receipts.session_epoch AND s.opened_at < ?1) \
-           OR (ca.retired_at IS NOT NULL AND ca.retired_at < ?1)))";
+           OR (ca.retired_at IS NOT NULL AND ca.retired_at < ?1) \
+           OR (s.closed_at IS NOT NULL AND s.closed_at < ?1 \
+               AND contract_receipts.fingerprint NOT LIKE 'pending:%' \
+               AND json_valid(contract_receipts.result) \
+               AND json_type(contract_receipts.result) NOT IN ('array', 'null'))))";
 
 // Only prune expired OAuth requests that cannot still be redeemed (`code_expires_at < ?1`)
 // and are not needed for consumed-code replay revocation on a live grant (abandoned pending
@@ -293,7 +395,13 @@ impl Store {
             {
                 Some((db, home)) => {
                     let path = create_compact_backup(db, home, schema_version, now)?;
-                    Some(path.display().to_string())
+                    let dir_id = home
+                        .join(BACKUP_DIR)
+                        .symlink_metadata()
+                        .ok()
+                        .filter(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .and_then(|m| dir_identity(&m));
+                    Some((path, dir_id))
                 }
                 None => None,
             };
@@ -327,6 +435,14 @@ impl Store {
                 )?,
             };
             tx.commit()?;
+            let backup_path = match (db_path.as_deref().and_then(Path::parent), backup_path) {
+                (Some(home), Some((taken, dir_id))) => {
+                    prune_compact_backups(home, &taken, dir_id, now);
+                    Some(taken.display().to_string())
+                }
+                (_, Some((taken, _))) => Some(taken.display().to_string()),
+                (_, None) => None,
+            };
 
             // Deletion is committed; attempt WAL checkpoint + VACUUM and report any vacuum
             // error or busy WAL checkpoint without losing the committed counts or backup path.

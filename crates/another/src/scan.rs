@@ -18,13 +18,13 @@ const SCAN_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const PS_BATCH_SIZE: usize = 200;
 
 #[derive(Debug)]
-enum RunError {
+pub(crate) enum RunError {
     TimedOut(String),
     Failed(String),
 }
 
 impl RunError {
-    fn into_message(self) -> String {
+    pub(crate) fn into_message(self) -> String {
         match self {
             Self::TimedOut(msg) | Self::Failed(msg) => msg,
         }
@@ -256,14 +256,24 @@ fn kill_process_group(pgid: u32) {
     }
 }
 
-fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<String, RunError> {
+/// Run an external command with a hard wall-clock deadline covering both process exit
+/// and pipe draining. On Unix the child runs in its own process group so a timeout stops
+/// descendants holding stdout/stderr open and lets reader threads exit cleanly.
+pub(crate) fn run_output_with_timeout(
+    cmd: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<std::process::Output, RunError> {
     let mut command = Command::new(cmd);
     command
         .args(args)
-        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in env {
+        command.env(k, v);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -304,6 +314,13 @@ fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<Strin
             timeout.as_secs().max(1)
         ))
     };
+    let cleanup_timeout = || {
+        // Best-effort bounded drain after killing the child's process group so a normal
+        // child/descendant is fully reaped without blocking past the deadline if a
+        // descendant escaped to a different process group while keeping a pipe open.
+        let _ = out_rx.recv_timeout(Duration::from_millis(50));
+        let _ = err_rx.recv_timeout(Duration::from_millis(50));
+    };
     let mut sleep = Duration::from_millis(2);
     let status = loop {
         match child.try_wait() {
@@ -315,11 +332,7 @@ fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<Strin
                     kill_process_group(child_pgid);
                     let _ = child.kill();
                     let _ = child.wait();
-                    #[cfg(unix)]
-                    {
-                        let _ = out_handle.join();
-                        let _ = err_handle.join();
-                    }
+                    cleanup_timeout();
                     return Err(timeout_err());
                 }
                 std::thread::sleep(sleep.min(deadline.saturating_duration_since(now)));
@@ -339,11 +352,8 @@ fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<Strin
         Ok(buf) => buf,
         Err(_) => {
             #[cfg(unix)]
-            {
-                kill_process_group(child_pgid);
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-            }
+            kill_process_group(child_pgid);
+            cleanup_timeout();
             return Err(timeout_err());
         }
     };
@@ -351,30 +361,40 @@ fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<Strin
         Ok(buf) => buf,
         Err(_) => {
             #[cfg(unix)]
-            {
-                kill_process_group(child_pgid);
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-            }
+            kill_process_group(child_pgid);
+            cleanup_timeout();
             return Err(timeout_err());
         }
     };
     let _ = out_handle.join();
     let _ = err_handle.join();
 
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<String, RunError> {
+    let out = run_output_with_timeout(cmd, args, &[("LC_ALL", "C")], timeout)?;
+
     // `lsof` and `ps` exit 1 with empty stderr when nothing matches. Any other non-zero
     // exit status (or signal termination) with empty stdout is a failure.
-    if !status.success() && stdout.is_empty() {
-        let stderr_msg = String::from_utf8_lossy(&stderr);
+    if !out.status.success() && out.stdout.is_empty() {
+        let stderr_msg = String::from_utf8_lossy(&out.stderr);
         let trimmed = stderr_msg.trim();
         if !trimmed.is_empty() {
             return Err(RunError::Failed(format!("{cmd}: {trimmed}")));
         }
-        if status.code() != Some(1) {
-            return Err(RunError::Failed(format!("{cmd}: exited with {status}")));
+        if out.status.code() != Some(1) {
+            return Err(RunError::Failed(format!(
+                "{cmd}: exited with {}",
+                out.status
+            )));
         }
     }
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Scan listening TCP sockets with the best available tool.
