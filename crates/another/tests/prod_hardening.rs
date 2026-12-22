@@ -38,6 +38,8 @@ fn broken_pipe_on_stdout_exits_cleanly_without_panic() {
 
 #[tokio::test]
 async fn mcp_rejects_oversized_post_body_with_413() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -56,16 +58,22 @@ async fn mcp_rejects_oversized_post_body_with_413() {
         .await;
     });
 
-    let client = reqwest::Client::new();
-    let big = vec![b'a'; HTTP_BODY_LIMIT_BYTES + 1];
-    let resp = client
-        .post(format!("http://{addr}/mcp"))
-        .header("content-type", "application/json")
-        .body(big)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    // Send only the headers declaring a body 1 byte over the 2 MiB limit so the server
+    // rejects immediately with 413 without triggering a Windows TCP RST race on an unread
+    // 2 MiB write buffer.
+    let over_len = HTTP_BODY_LIMIT_BYTES + 1;
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {over_len}\r\nConnection: close\r\n\r\n"
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = sock.read_to_end(&mut buf).await;
+    let head = String::from_utf8_lossy(&buf);
+    assert!(
+        head.starts_with("HTTP/1.1 413"),
+        "expected HTTP/1.1 413, got: {head:?}"
+    );
 
     ct.cancel();
     server.abort();
