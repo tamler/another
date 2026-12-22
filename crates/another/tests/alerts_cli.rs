@@ -105,6 +105,75 @@ esac
     );
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "known bug: wake --all still prompts idle Herdr sessions instead of leaving mail for the next natural contact"]
+fn wake_all_keeps_idle_herdr_sessions_notification_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fx::new();
+    let store = another_core::Store::open(&fx.home).unwrap();
+    let shim = fx.shop.join("test-herdr");
+    let captures = fx.shop.join("wake-all-calls");
+    std::fs::write(&shim, r#"#!/bin/sh
+case "$2" in
+    get)
+        printf '%s\n' "$3" >> "$TEST_ALERT_WAKES"
+        printf '%s\n' '{"result":{"agent":{"agent":"claude","agent_status":"idle","agent_session":{"kind":"id","value":"wake-all-session"}}}}'
+        ;;
+    prompt)
+        printf '%s\n' "prompt $3 $4" >> "$TEST_ALERT_WAKES"
+        printf '%s\n' '{"result":{"type":"agent_prompted","agent":{"agent_status":"working"}}}'
+        ;;
+    *) exit 1 ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    store
+        .stamp_transport_session(
+            "worker",
+            "wake-all-session",
+            "herdr",
+            "test:p1",
+            "claude",
+            &fx.shop.to_string_lossy(),
+        )
+        .unwrap();
+    fx.repair(&[
+        "send",
+        "--from",
+        "lead",
+        "--to",
+        "worker",
+        "--subject",
+        "wake all mail",
+        "--body",
+        "body",
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_another"))
+        .arg("--home")
+        .arg(&fx.home)
+        .args(["--unguarded-repair", "--json", "wake", "--all"])
+        .env("HERDR_BIN_PATH", &shim)
+        .env("TEST_ALERT_WAKES", &captures)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let plans: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(plans[0]["skipped"]
+        .as_str()
+        .unwrap()
+        .contains("automatic transport submission is disabled"));
+    let seen = std::fs::read_to_string(captures).unwrap_or_default();
+    assert!(
+        seen.lines().all(|line| !line.starts_with("prompt ")),
+        "{seen}"
+    );
+    let inbox = fx.ok(&["--json", "inbox", "--agent", "worker", "--unread"]);
+    let inbox: Value = serde_json::from_str(&inbox).unwrap();
+    assert_eq!(inbox["unread"], 1);
+}
+
 /// One request a listener received.
 struct Received {
     request_line: String,
