@@ -88,7 +88,7 @@ pub const AUTHORIZE_BURST: u32 = 12;
 /// How many requests one client IP may send before `/oauth/token` returns 429.
 pub const TOKEN_BURST: u32 = 20;
 /// How many requests one client IP may send before `/fed/pair` returns 429.
-pub const PAIR_BURST: u32 = 20;
+pub const PAIR_BURST: u32 = 48;
 /// How many requests one client IP may send before `/oauth/pending` or `/oauth/wait` returns 429.
 pub const PENDING_BURST: u32 = 60;
 
