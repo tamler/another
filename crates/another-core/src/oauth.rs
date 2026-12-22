@@ -361,6 +361,19 @@ pub enum OAuthAuthorityError {
     InvalidPort,
 }
 
+impl OAuthAuthorityError {
+    pub fn describe(self, subject: &str) -> String {
+        match self {
+            Self::MissingHost => format!("{subject} is missing a host"),
+            Self::InvalidHost => format!("invalid host in {subject}"),
+            Self::UnbracketedIpv6 => {
+                format!("invalid host in {subject}; wrap IPv6 addresses in brackets")
+            }
+            Self::InvalidPort => format!("invalid port in {subject}"),
+        }
+    }
+}
+
 impl std::fmt::Display for OAuthAuthorityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
