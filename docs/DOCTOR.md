@@ -132,3 +132,18 @@ another doctor                    # with the build that matches that schema
 ```
 
 Everything written after the backup is gone. There is no restore command.
+
+## Reclaiming local database bloat
+
+Over long periods of heavy hook activity, local operational tables (`audit_log`, old local
+`lease.renewed` events, ended `right_leases`, completed `actor_operations`, closed-epoch
+`contract_receipts` and expired OAuth rows) can grow. Preview or reclaim that space with:
+
+```sh
+another db compact --dry-run
+another db compact --owner --audit-older-than 30d --ended-older-than 7d
+```
+
+`another db compact --owner` writes and verifies a backup under `backups/another-compact-v<schema>-<UTC>.db`
+first, prunes only local operational rows (leaving messages, threads, requests, active holds,
+queue history and federation sync cursors untouched), truncates the WAL and runs SQLite `VACUUM`.
