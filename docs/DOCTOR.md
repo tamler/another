@@ -67,11 +67,10 @@ Statuses are `ok`, `info` (optional and not set up, or worth a look but not a pr
 ## How long it takes
 
 Usually well under a second. It is not bounded overall:
-- **Bounded.** A locked database is waited on for at most 2 s, and `/health` gets 2 s.
+- **Bounded.** A locked database is waited on for at most 2 s, `/health` gets 2 s, and each external orphan-scan command (`lsof`, `ss`, `ps`) gets a 5 s timeout.
 - **Not bounded.**
   - `quick_check` reads the whole database, so its time grows with the database's size.
   - The daemon row runs `id -u` and `launchctl print` on macOS or `systemctl --user show` on Linux, with no timeout of their own. A stuck service manager holds `doctor` up with it.
-  - The orphan scan runs `lsof` or `ss` once, and `ps` once for each unregistered listener and each lapsed resource with a pid, with no timeout of their own. A stuck `lsof` holds `doctor` up with it, and the time grows with the number of unregistered listeners ([known limits](#the-orphan-scan)).
 
 Press Ctrl-C to stop it; it has changed nothing.
 
@@ -84,12 +83,11 @@ The `resources` and `listeners` rows show the last recorded lease state and a lo
   - A resource whose only leases were another node's and have run out is listed as `not recorded by a sweep yet` in place of a time.
 - **`listeners`** counts listening TCP sockets that match no registered resource by pid or port, and names up to five by port and program name. System services and Another itself are left out.
   - It is `info`, never a warning, and never changes the exit status. A dev server you started by hand and never registered is counted here; that is expected.
-  - The row runs external programs, found on `PATH`: `lsof -nP -iTCP -sTCP:LISTEN -FpcLn`, or `ss -ltnpH` when `lsof` is missing or fails. Then `ps -o user=,etime=,command= -p <pid>` runs once for each unregistered listener that is not a system service, and once for each lapsed resource registered with a pid. It does not run for a listener that a registered resource accounts for.
-  - When neither `lsof` nor `ss` can run, the row says the listener scan did not run and gives the reason. The `resources` row and the exit status are unaffected. Without `ps`, a listener is named as `lsof` or `ss` named it.
+  - The row runs external programs, found on `PATH`: `lsof -nP -iTCP -sTCP:LISTEN -FpcLn`, or `ss -ltnpH` when `lsof` is missing or fails. On Unix it then runs batched `ps -o pid=,user=,etime=,command= -p <pids>` calls (up to 200 pids per call) for the unregistered listeners that are not system services and any lapsed resources registered with a pid. It does not look up listeners that a registered resource accounts for.
+  - When neither `lsof` nor `ss` can run, or when the scan times out after 5 seconds, the row says the listener scan did not run and gives the reason. The `resources` row and the exit status are unaffected. Without `ps`, a listener is named as `lsof` or `ss` named it.
   - Output from `lsof` that is not its field output is read as no listener.
 - **Known limits.**
-  - None of these programs has a timeout. Doctor waits for `lsof` for as long as `lsof` takes.
-  - `ps` runs for every unregistered listener, though only five are named, so doctor takes longer the more there are.
+  - Each scan subprocess (`lsof`, `ss`, `ps`) is capped at 5 seconds; if `lsof` times out on a busy host, `doctor` falls back to `ss` or reports that the listener scan timed out instead of hanging.
   - A program name is cut at its first space: a program under `/Applications/Some App.app/` is shown as `Some`. `another orphans` shows the whole command line.
 - Names of resources and programs are printed as one line with control characters replaced by spaces.
 
@@ -141,7 +139,7 @@ Over long periods of heavy hook activity, local operational tables (`audit_log`,
 
 ```sh
 another db compact --dry-run
-another db compact --owner --audit-older-than 30d --ended-older-than 7d
+another db compact --owner --audit-older-than 14d --ended-older-than 7d
 ```
 
 `another db compact --owner` writes and verifies a backup under `backups/another-compact-v<schema>-<UTC>.db`

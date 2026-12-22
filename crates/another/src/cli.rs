@@ -22,7 +22,7 @@ use crate::output;
 #[command(
     name = "another",
     version,
-    about = "Background messaging for coding agents working on one project on one machine"
+    about = "Background messaging and coordination for coding agents across checkouts and machines"
 )]
 pub struct Cli {
     /// Data directory (default: $ANOTHER_HOME, else ~/.another).
@@ -1000,8 +1000,8 @@ pub enum HookCmd {
 pub enum DbCmd {
     /// Prune old local operational rows, take a verified backup, and reclaim disk space.
     Compact {
-        /// Prune audit_log rows older than this duration (default: 30d).
-        #[arg(long, default_value = "30d")]
+        /// Prune audit_log rows older than this duration (default: 14d).
+        #[arg(long, default_value = "14d")]
         audit_older_than: String,
         /// Prune ended leases, completed operations, closed receipts, old local
         /// lease.renewed events, and expired OAuth rows older than this duration (default: 7d).
@@ -1778,7 +1778,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 write_stdout_line(&crate::adapter_stdio::call(&session()?)?.to_string())?;
             }
             _ => anyhow::bail!(
-                "use --credential with inbox, send, reply, ack, hold <paths>, hold release, heartbeat, leave or adapter call"
+                "use --credential with inbox, send, ask, reply, ack, hold <paths>, hold release, heartbeat, leave or adapter call"
             ),
         }
         return Ok(ExitCode::SUCCESS);

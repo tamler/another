@@ -214,5 +214,46 @@ async fn fed_pull_long_poll_wakes_promptly_when_peer_pushes() {
         "long-poll should wake promptly on push rather than waiting 10s (took {elapsed:?})"
     );
 
+    // An idle long-poll that times out with 0 events must not append noise rows to `audit_log`,
+    // while immediate pulls and deliveries still record `GET /fed/pull`.
+    let count_pull_audits = || -> i64 {
+        let conn = rusqlite::Connection::open(hub_dir.path().join(another_core::DB_FILE)).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE operation = 'GET /fed/pull' AND outcome = 'ok'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let before_idle = count_pull_audits();
+    assert!(
+        before_idle >= 3,
+        "expected audit rows for initial + delivered pulls: {before_idle}"
+    );
+
+    let sb_idle = spoke_b.clone();
+    let idle_report = tokio::task::spawn_blocking(move || fed::sync_waiting(&sb_idle, 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(idle_report.pulled, 0);
+    assert_eq!(
+        count_pull_audits(),
+        before_idle,
+        "empty long-poll timeout must not write a GET /fed/pull audit row"
+    );
+
+    // An immediate pull (wait = 0) still records an audit row.
+    let sb_immediate = spoke_b.clone();
+    tokio::task::spawn_blocking(move || fed::sync(&sb_immediate))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        count_pull_audits(),
+        before_idle + 1,
+        "immediate pull (wait=0) must still write a GET /fed/pull audit row"
+    );
+
     server.abort();
 }

@@ -666,6 +666,7 @@ async fn pull(
         Ok(resp) => resp,
         Err(e) => return error(status_for(&e), &e),
     };
+    let mut timed_out_empty = false;
     if wait_secs > 0 && resp.events.is_empty() && !resp.reset && !resp.more {
         if let Some(_slot) = wait_hub.try_enter(&node) {
             let probe = store.clone();
@@ -676,6 +677,7 @@ async fn pull(
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
+                    timed_out_empty = resp.events.is_empty() && !resp.reset && !resp.more;
                     break;
                 }
                 let notified = wait_hub.notify.notified();
@@ -705,8 +707,14 @@ async fn pull(
             }
         }
     }
-    let detail = format!("after {after}: {} event(s)", resp.events.len());
-    record(&store, Some(node.clone()), "GET /fed/pull", "ok", detail).await;
+    // Skip audit_log noise only when a long-poll actually waited to its deadline with no
+    // events to deliver; immediate pulls (including busy-slot immediate returns), deliveries,
+    // resets and paged reads still record an audit row, and `answer()` always updates
+    // `peers.last_sync_at`.
+    if !timed_out_empty {
+        let detail = format!("after {after}: {} event(s)", resp.events.len());
+        record(&store, Some(node.clone()), "GET /fed/pull", "ok", detail).await;
+    }
     answer(&store, node, nonce, signature, &resp).await
 }
 

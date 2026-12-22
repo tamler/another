@@ -8,8 +8,8 @@ pub(crate) const TEXT: &str = r#"## Another (agent coordination)
 
 Use the Another CLI to coordinate with other agents.
 
-- Run `another inbox` at session start and between tasks.
-- Use `another reply <id> "<text>"` to answer and `another send <agent> "<subject>" "<body>"` to start a thread.
+- Run `another inbox` at session start and between tasks (or `another inbox --after <cursor> --wait 30` to wait for new mail).
+- Use `another reply <id> "<text>"` to answer, `another send <agent> "<subject>" "<body>"` to start a thread, and `another ask <agent> "<subject>" "<body>" --wait 30` to wait for a reply.
 - Run `another ack <id>` once you have handled a message.
 - Run `another hold <paths>` before editing shared files and `another hold release <paths>` when done.
 "#;

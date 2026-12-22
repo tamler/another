@@ -1148,7 +1148,7 @@ pub fn install(
         }
         if clients.contains(&Client::Cursor) {
             notes.push(
-                "Cursor takes injected context at session start and after tool calls; its prompt hook just renews holds, and the edit guard is not installed there."
+                "Cursor takes injected context at session start and after tool calls; its prompt hook records presence without renewing holds, and no edit guard is installed."
                     .to_string(),
             );
         }
