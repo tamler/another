@@ -74,9 +74,20 @@ pub enum Command {
     },
     /// Close your joined actor and release its rights.
     Leave,
-    /// Permanently revoke one joined actor by exact address.
+    /// Permanently revoke one joined actor by exact address, or bulk-remove stale away actors.
     RemoveJoined {
-        address: String,
+        /// Exact address of one joined actor to remove.
+        #[arg(
+            required_unless_present = "away_older_than",
+            conflicts_with = "away_older_than"
+        )]
+        address: Option<String>,
+        /// Remove every joined actor that has been away for at least this long (e.g. 7d, 24h).
+        #[arg(long, value_name = "DURATION")]
+        away_older_than: Option<String>,
+        /// Show which joined actors would be removed without modifying the database.
+        #[arg(long)]
+        dry_run: bool,
         /// Confirm local owner authority at a terminal.
         #[arg(long)]
         owner: bool,
@@ -471,6 +482,9 @@ pub enum Command {
         #[arg(long)]
         bind: Option<String>,
     },
+    /// Local database maintenance commands.
+    #[command(subcommand)]
+    Db(DbCmd),
     /// Read-only work board, per project: who holds which paths and until when, which paths
     /// the edit hook claimed for each agent recently, edits it stopped, and what is waiting
     /// on whom (unread messages, acknowledgements, pending requests). Writes nothing.
@@ -961,6 +975,26 @@ pub enum HookCmd {
         /// Which client emitted the event.
         #[arg(long)]
         client: Client,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DbCmd {
+    /// Prune old local operational rows, take a verified backup, and reclaim disk space.
+    Compact {
+        /// Prune audit_log rows older than this duration (default: 30d).
+        #[arg(long, default_value = "30d")]
+        audit_older_than: String,
+        /// Prune ended leases, completed operations, closed receipts, old local
+        /// lease.renewed events, and expired OAuth rows older than this duration (default: 7d).
+        #[arg(long, default_value = "7d")]
+        ended_older_than: String,
+        /// Report what would be pruned without writing a backup or modifying the database.
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm local owner authority at a terminal.
+        #[arg(long)]
+        owner: bool,
     },
 }
 
@@ -1675,11 +1709,124 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             return Ok(ExitCode::SUCCESS);
         }
-        Command::RemoveJoined { address, owner } => {
+        Command::RemoveJoined {
+            address,
+            away_older_than,
+            dry_run,
+            owner,
+        } => {
+            let dir = home
+                .map(Path::to_path_buf)
+                .map_or_else(another_core::default_home, Ok)?;
+            if let Some(raw_duration) = away_older_than {
+                let dur_secs = another_core::parse_duration(raw_duration, true)?;
+                let dur_ms = dur_secs
+                    .checked_mul(1_000)
+                    .context("duration is too large")?;
+                // Always preview read-only first so a refused invocation never initializes
+                // or migrates a database, and lock confirmation to the exact previewed set.
+                let preview =
+                    open_read_only(&dir, Duration::from_secs(5))?.stale_joined_actors(dur_ms)?;
+                if *dry_run {
+                    let names: Vec<&str> = preview.iter().map(|a| a.name.as_str()).collect();
+                    return Ok(emit(
+                        json,
+                        &serde_json::json!({
+                            "dry_run": true,
+                            "away_older_than": raw_duration,
+                            "count": preview.len(),
+                            "actors": preview,
+                        }),
+                        |_| {
+                            if names.is_empty() {
+                                format!("no joined actors away for at least {raw_duration}")
+                            } else {
+                                format!(
+                                    "would remove {} joined actor(s) away for at least {}:\n  {}",
+                                    names.len(),
+                                    raw_duration,
+                                    names.join("\n  ")
+                                )
+                            }
+                        },
+                    ));
+                }
+                anyhow::ensure!(*owner, "removing joined actors requires --owner");
+                if preview.is_empty() {
+                    return Ok(emit(
+                        json,
+                        &serde_json::json!({
+                            "dry_run": false,
+                            "away_older_than": raw_duration,
+                            "count": 0,
+                            "removed": [],
+                        }),
+                        |_| format!("no joined actors away for at least {raw_duration}"),
+                    ));
+                }
+                crate::queue_cli::owner_terminal()?;
+                crate::queue_cli::owner_confirm(&format!(
+                    "Remove {} joined actor(s) away for at least {raw_duration} and revoke their credentials",
+                    preview.len()
+                ))?;
+                let approved: Vec<(String, i64)> = preview
+                    .iter()
+                    .map(|a| (a.actor_id.clone(), a.session_epoch))
+                    .collect();
+                let store = open(Some(&dir))?;
+                let removed = store.remove_joined_actors_away(dur_ms, Some(&approved))?;
+                let db = store
+                    .db_path()
+                    .and_then(Path::parent)
+                    .context("missing Another home")?;
+                let mut cred_warnings = Vec::new();
+                for actor in &removed {
+                    let cred = crate::adapter_stdio::credential_path(db, &actor.actor_id);
+                    if let Err(err) = crate::adapter_stdio::remove_credential(&cred) {
+                        cred_warnings.push(format!("{}: {err:#}", cred.display()));
+                    }
+                }
+                for warn in &cred_warnings {
+                    eprintln!(
+                        "another: warning: credential file cleanup failed: {}",
+                        terminal_safe(warn)
+                    );
+                }
+                let names: Vec<String> = removed.iter().map(|a| a.name.clone()).collect();
+                return Ok(emit(
+                    json,
+                    &serde_json::json!({
+                        "dry_run": false,
+                        "away_older_than": raw_duration,
+                        "count": removed.len(),
+                        "removed": names,
+                        "credential_warnings": cred_warnings,
+                    }),
+                    |_| format!("removed {} joined actor(s)", removed.len()),
+                ));
+            }
+            let address = address
+                .as_deref()
+                .context("provide an actor address or --away-older-than DURATION")?;
+            if *dry_run {
+                let store = open_read_only(&dir, Duration::from_secs(5))?;
+                let actor = store
+                    .find_joined_actor(address)?
+                    .ok_or_else(|| another_core::Error::NotFound("joined actor address".into()))?;
+                return Ok(emit(
+                    json,
+                    &serde_json::json!({
+                        "dry_run": true,
+                        "count": 1,
+                        "actors": [actor.name],
+                    }),
+                    |_| format!("would remove joined actor {}", actor.name),
+                ));
+            }
             anyhow::ensure!(*owner, "removing a joined actor requires --owner");
             crate::queue_cli::owner_terminal()?;
             crate::queue_cli::owner_confirm("Remove this joined actor and revoke its credential")?;
-            let store = open(home)?;
+            let store = open(Some(&dir))?;
             let actor = store.agent(address)?;
             store.remove_joined_actor(address)?;
             let db = store
@@ -1910,6 +2057,47 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         } else {
             ExitCode::FAILURE
         });
+    }
+    if let Command::Db(DbCmd::Compact {
+        audit_older_than,
+        ended_older_than,
+        dry_run,
+        owner,
+    }) = &cli.command
+    {
+        let audit_ms = another_core::parse_duration(audit_older_than, true)?
+            .checked_mul(1_000)
+            .context("--audit-older-than duration is too large")?;
+        let ended_ms = another_core::parse_duration(ended_older_than, true)?
+            .checked_mul(1_000)
+            .context("--ended-older-than duration is too large")?;
+        let opts = another_core::CompactOptions {
+            audit_older_than_ms: audit_ms,
+            ended_older_than_ms: ended_ms,
+            dry_run: *dry_run,
+        };
+        if *dry_run {
+            let store = open_read_only(&another_home()?, Duration::from_secs(5))?;
+            let report = store.compact(opts)?;
+            return Ok(emit(json, &report, format_compact_report));
+        }
+        anyhow::ensure!(*owner, "compacting the database requires --owner");
+        let dir = another_home()?;
+        let preview = open_read_only(&dir, Duration::from_secs(5))?.compact(
+            another_core::CompactOptions {
+                dry_run: true,
+                ..opts
+            },
+        )?;
+        crate::queue_cli::owner_terminal()?;
+        crate::queue_cli::owner_confirm(&format!(
+            "Back up, prune {} local operational row(s), and vacuum {}",
+            preview.pruned.total(),
+            dir.join(another_core::DB_FILE).display()
+        ))?;
+        let store = open(Some(&dir))?;
+        let report = store.compact(opts)?;
+        return Ok(emit(json, &report, format_compact_report));
     }
 
     if let Command::Adapter(cmd) = &cli.command {
@@ -2175,6 +2363,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         | Command::Board { .. }
         | Command::Needs { .. }
         | Command::Doctor { .. }
+        | Command::Db(_)
         | Command::Remote(_) => {
             unreachable!("handled above")
         }
@@ -3182,6 +3371,49 @@ fn known_transport(store: &Store, via: &str) -> anyhow::Result<another_core::Wak
         }
     }
     anyhow::bail!("{}", config.why_missing(via))
+}
+
+fn format_compact_report(r: &another_core::CompactReport) -> String {
+    let verb = if r.dry_run { "would prune" } else { "pruned" };
+    let mut lines = vec![format!(
+        "{verb} {} row(s): audit_log={}, lease_renewed_events={}, ended_leases={}, completed_operations={}, old_receipts={}, expired_oauth_requests={}, expired_oauth_tokens={}",
+        r.pruned.total(),
+        r.pruned.audit_log,
+        r.pruned.lease_renewed_events,
+        r.pruned.ended_leases,
+        r.pruned.completed_operations,
+        r.pruned.old_receipts,
+        r.pruned.expired_oauth_requests,
+        r.pruned.expired_oauth_tokens,
+    )];
+    if r.dry_run {
+        lines.push(format!(
+            "database size: {} bytes (wal: {} bytes)",
+            r.before_bytes, r.wal_before_bytes
+        ));
+    } else {
+        if let Some(backup) = &r.backup_path {
+            lines.push(format!("backup: {backup}"));
+        }
+        lines.push(format!(
+            "database size: {} -> {} bytes (wal: {} -> {} bytes{})",
+            r.before_bytes,
+            r.after_bytes,
+            r.wal_before_bytes,
+            r.wal_after_bytes,
+            if r.wal_truncated {
+                ""
+            } else {
+                ", wal checkpoint busy"
+            }
+        ));
+        if let Some(err) = &r.vacuum_error {
+            lines.push(format!(
+                "warning: pruned rows committed, but VACUUM did not complete: {err}"
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 fn daemon_command(cmd: &DaemonCmd, json: bool, another_home: PathBuf) -> anyhow::Result<ExitCode> {

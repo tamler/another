@@ -1191,33 +1191,118 @@ impl Store {
     /// Local operator authority. Retire the proof and close all of the actor's rights.
     pub fn remove_joined_actor(&self, address: &str) -> Result<()> {
         self.write(|tx| {
-            let id: String = tx.query_row(
-                "SELECT actor_id FROM contract_actors WHERE name = ?1",
-                [address],
-                |row| row.get(0),
-            ).optional()?.ok_or_else(|| Error::NotFound("joined actor address".into()))?;
-            let actor = actor_view(tx, &id, tx.now)?;
-            if !joined::is_joined(&actor) {
-                return Err(Error::NotFound("joined actor address".into()));
-            }
-            if actor.closed_at.is_none() {
-                close_scope(tx, &actor, "owner-remove")?;
-            }
-            // A revoked actor keeps no wake row, not even an ended `resume` one.
-            tx.execute(
-                "DELETE FROM transport_sessions WHERE agent_id = ?1",
-                [&actor.actor_id],
-            )?;
-            let changed = tx.execute(
-                "UPDATE contract_actors SET retired_at = ?2 WHERE actor_id = ?1 AND retired_at IS NULL",
-                params![actor.actor_id, tx.now],
-            )?;
-            if changed != 0 {
-                tx.emit("owner", "actor.removed", json!({"actor_id": actor.actor_id}))?;
-            }
-            Ok(())
+            let id: String = tx
+                .query_row(
+                    "SELECT actor_id FROM contract_actors WHERE name = ?1",
+                    [address],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| Error::NotFound("joined actor address".into()))?;
+            remove_joined_actor_tx(tx, &id)
         })
     }
+
+    /// Check whether `address` refers to an existing non-retired joined actor.
+    pub fn find_joined_actor(&self, address: &str) -> Result<Option<ActorView>> {
+        let now = self.now();
+        self.read(|conn| {
+            let Some(id) = conn
+                .query_row(
+                    "SELECT actor_id FROM contract_actors WHERE name = ?1 AND retired_at IS NULL",
+                    [address],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let actor = actor_view(conn, &id, now)?;
+            Ok(joined::is_joined(&actor).then_some(actor))
+        })
+    }
+
+    /// List open joined actors that have been away for at least `away_older_than_ms`,
+    /// oldest first.
+    pub fn stale_joined_actors(&self, away_older_than_ms: i64) -> Result<Vec<JoinedActorView>> {
+        if away_older_than_ms < 0 {
+            return Err(Error::Invalid("away duration must not be negative".into()));
+        }
+        let now = self.now();
+        let mut stale: Vec<JoinedActorView> = self
+            .joined_actors()?
+            .into_iter()
+            .filter(|a| {
+                a.stale_since
+                    .is_some_and(|at| now.saturating_sub(at) >= away_older_than_ms)
+            })
+            .collect();
+        stale.sort_by_key(|a| a.stale_since.unwrap_or(i64::MAX));
+        Ok(stale)
+    }
+
+    /// Local operator authority. Bulk-retire every open joined actor that has been away for
+    /// at least `away_older_than_ms` in one transaction, returning the removed actors.
+    /// When `approved` is `Some`, only actors whose `(actor_id, session_epoch)` appeared in
+    /// the owner's confirmed preview and still meet the away cutoff are retired.
+    pub fn remove_joined_actors_away(
+        &self,
+        away_older_than_ms: i64,
+        approved: Option<&[(String, i64)]>,
+    ) -> Result<Vec<JoinedActorView>> {
+        if away_older_than_ms < 0 {
+            return Err(Error::Invalid("away duration must not be negative".into()));
+        }
+        let (stale_seconds, hung_seconds) = joined_actor_thresholds()?;
+        self.write(|tx| {
+            let mut matching: Vec<JoinedActorView> =
+                joined::joined_actors_in(tx, tx.node_id, tx.now, stale_seconds, hung_seconds)?
+                    .into_iter()
+                    .filter(|a| {
+                        let old_enough = a
+                            .stale_since
+                            .is_some_and(|at| tx.now.saturating_sub(at) >= away_older_than_ms);
+                        let permitted = approved.is_none_or(|set| {
+                            set.iter()
+                                .any(|(id, ep)| id == &a.actor_id && *ep == a.session_epoch)
+                        });
+                        old_enough && permitted
+                    })
+                    .collect();
+            matching.sort_by_key(|a| a.stale_since.unwrap_or(i64::MAX));
+            for actor in &matching {
+                remove_joined_actor_tx(tx, &actor.actor_id)?;
+            }
+            Ok(matching)
+        })
+    }
+}
+
+fn remove_joined_actor_tx(tx: &Tx<'_>, actor_id: &str) -> Result<()> {
+    let actor = actor_view(tx, actor_id, tx.now)?;
+    if !joined::is_joined(&actor) {
+        return Err(Error::NotFound("joined actor address".into()));
+    }
+    if actor.closed_at.is_none() {
+        close_scope(tx, &actor, "owner-remove")?;
+    }
+    // A revoked actor keeps no wake row, not even an ended `resume` one.
+    tx.execute(
+        "DELETE FROM transport_sessions WHERE agent_id = ?1",
+        [&actor.actor_id],
+    )?;
+    let changed = tx.execute(
+        "UPDATE contract_actors SET retired_at = ?2 WHERE actor_id = ?1 AND retired_at IS NULL",
+        params![actor.actor_id, tx.now],
+    )?;
+    if changed != 0 {
+        tx.emit(
+            "owner",
+            "actor.removed",
+            json!({"actor_id": actor.actor_id}),
+        )?;
+    }
+    Ok(())
 }
 
 fn close_scope(tx: &Tx<'_>, actor: &ActorView, native_event_id: &str) -> Result<Vec<String>> {

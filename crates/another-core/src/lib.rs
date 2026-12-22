@@ -12,6 +12,7 @@ mod agent_contract;
 pub mod alerts;
 mod board;
 mod checkout;
+mod compact;
 pub mod crypto;
 mod dashboard;
 /// Alert detectors: stale agents, runaway and duplicate processes, host pressure.
@@ -58,6 +59,7 @@ pub use board::{
     EDIT_HOOK_HOLD_REASON, MAX_BOARD_LIMIT,
 };
 pub use checkout::{shell_word, ListedHold, PathRelease, ReleasePath};
+pub use compact::{CompactCounts, CompactOptions, CompactReport};
 pub use dashboard::{
     DashAccess, DashActivityItem, DashActivityPage, DashActivityQuery, DashAgent, DashBlocked,
     DashClash, DashCounts, DashEdit, DashHold, DashMessage, DashProject, DashRequest, DashThread,
