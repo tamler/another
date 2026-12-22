@@ -3018,7 +3018,6 @@ impl Store {
                 end_waits_tx(tx, &me, scope)?;
             }
             sweep_tx(tx)?;
-            let owned = owned_holds(tx, &me.id, &[], scope)?;
             let session_payload = || {
                 json!({
                     "agent_id": me.id,
@@ -3026,14 +3025,12 @@ impl Store {
                     "session_id": info.session_id,
                 })
             };
-            let release_leases = phase == SessionPhase::End;
-            let resource_leases = if release_leases {
-                crate::resources::session_leases_tx(tx, &me, true, scope)?
-            } else {
-                0
-            };
-            let (renewed, released, status) = if phase == SessionPhase::End {
-                let ids: Vec<String> = owned.into_iter().map(|(id, _)| id).collect();
+            let (released_holds, resource_leases, status) = if phase == SessionPhase::End {
+                let resource_leases = crate::resources::session_leases_tx(tx, &me, true, scope)?;
+                let ids: Vec<String> = owned_holds(tx, &me.id, &[], scope)?
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
                 release_tx(tx, &me.address, &ids, "session_end")?;
                 let ended = tx.emit(&me.address, "session.ended", session_payload())?;
                 tx.execute(
@@ -3045,7 +3042,7 @@ impl Store {
                 if scope.is_none() {
                     crate::queue::session_ended_tx(tx, &me.id, &info, &ended)?;
                 }
-                (Vec::new(), ids, "offline")
+                (ids, resource_leases, "offline")
             } else {
                 if phase == SessionPhase::Start {
                     tx.emit(&me.address, "session.started", session_payload())?;
@@ -3054,7 +3051,7 @@ impl Store {
                 if scope.is_none() {
                     crate::queue::session_seen_tx(tx, &me.id, &info)?;
                 }
-                (Vec::new(), Vec::new(), "active")
+                (Vec::new(), 0, "active")
             };
             // After this agent's own sign of life, and never against its own claims.
             crate::queue::queue_sweep_tx(tx, Some(&me.id))?;
@@ -3068,10 +3065,10 @@ impl Store {
             let open_requests = crate::requests::list_requests_for_inbox(tx, &me.id)?.len() as u32;
             Ok(HeartbeatReport {
                 agent: me.address,
-                status: status.to_string(),
+                status: status.into(),
                 last_seen_at: fmt_ts(tx.now),
-                renewed_holds: renewed,
-                released_holds: released,
+                renewed_holds: vec![],
+                released_holds,
                 resource_leases,
                 unread,
                 urgent_unread,
