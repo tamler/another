@@ -63,18 +63,11 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     end
 }
 
-fn is_canonical_u32(s: &str) -> bool {
+fn is_canonical_uint<T: std::str::FromStr>(s: &str) -> bool {
     !s.is_empty()
         && s.bytes().all(|b| b.is_ascii_digit())
         && (s.len() == 1 || !s.starts_with('0'))
-        && s.parse::<u32>().is_ok()
-}
-
-fn is_canonical_u64(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && (s.len() == 1 || !s.starts_with('0'))
-        && s.parse::<u64>().is_ok()
+        && s.parse::<T>().is_ok()
 }
 
 /// True iff `suffix` matches the exact `<pid>.<seq>.<rand>` grammar produced by [`write_file`]:
@@ -89,8 +82,8 @@ fn is_valid_temp_suffix(suffix: &[u8]) -> bool {
     else {
         return false;
     };
-    is_canonical_u32(pid)
-        && is_canonical_u64(seq)
+    is_canonical_uint::<u32>(pid)
+        && is_canonical_uint::<u64>(seq)
         && rand.len() == RAND_HEX_LEN
         && rand.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

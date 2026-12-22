@@ -100,6 +100,14 @@ impl Drop for QuickTunnel {
     }
 }
 
+fn quick_tunnel_timeout(child: &mut Child, seen: &str) -> Result<QuickTunnel> {
+    let _ = child.kill();
+    bail!(
+        "cloudflared did not print a tunnel URL within 45s.\n{}\n{NAMED_TUNNEL}",
+        tail(seen)
+    );
+}
+
 fn start_quick_tunnel(local_url: &str) -> Result<QuickTunnel> {
     let mut child = Command::new("cloudflared")
         .args(["tunnel", "--url", local_url, "--no-autoupdate"])
@@ -124,11 +132,7 @@ fn start_quick_tunnel(local_url: &str) -> Result<QuickTunnel> {
     loop {
         let wait = deadline.saturating_duration_since(Instant::now());
         if wait.is_zero() {
-            let _ = child.kill();
-            bail!(
-                "cloudflared did not print a tunnel URL within 45s.\n{}\n{NAMED_TUNNEL}",
-                tail(&seen)
-            );
+            return quick_tunnel_timeout(&mut child, &seen);
         }
         match rx.recv_timeout(wait) {
             Ok(line) => {
@@ -142,11 +146,7 @@ fn start_quick_tunnel(local_url: &str) -> Result<QuickTunnel> {
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = child.kill();
-                bail!(
-                    "cloudflared did not print a tunnel URL within 45s.\n{}\n{NAMED_TUNNEL}",
-                    tail(&seen)
-                );
+                return quick_tunnel_timeout(&mut child, &seen);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let status = child.wait().ok();
