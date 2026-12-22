@@ -153,10 +153,11 @@ fn joined_actors_use_short_commands_and_incremental_mail() {
 
     let oversized = "🦀".repeat(1000);
     let oversized_subject = "🦀".repeat(120);
-    for _ in 0..12 {
+    for i in 0..12 {
+        let body = format!("{oversized}-{i}");
         json(
             as_actor(&alice),
-            &["send", bob_name, &oversized_subject, &oversized],
+            &["send", bob_name, &oversized_subject, &body],
         );
     }
     let first = execute(as_actor(&bob), &["inbox", "--new", "--json"]);
