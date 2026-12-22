@@ -148,12 +148,7 @@ fn read_small(path: &Path) -> Option<String> {
 
 /// Resolve `rel` against `base` lexically (no filesystem access).
 fn join_lexical(base: &Path, rel: &str) -> PathBuf {
-    let rel = Path::new(rel);
-    if rel.is_absolute() {
-        lexical(rel)
-    } else {
-        lexical(&base.join(rel))
-    }
+    lexical(&base.join(rel))
 }
 
 /// `path` with `.` and `..` applied as text (no filesystem access, no symlinks followed).
