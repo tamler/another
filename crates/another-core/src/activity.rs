@@ -922,7 +922,10 @@ pub(crate) fn is_local_only(kind: &str) -> bool {
         // Alerting's records and emitted external facts name local subscriptions, lanes
         // and files: they stay on the node that has the subscriptions.
         "contract" | "actor" | "lease" | "edit" | "alert" | "external"
-    ) || matches!(kind, "session.closed" | "session.resumed")
+    ) || matches!(
+        kind,
+        "session.closed" | "session.resumed" | "message.refused"
+    )
 }
 
 /// Events after `since`, oldest first; without `since`, the newest `limit` events.

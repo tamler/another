@@ -137,6 +137,14 @@ impl Session {
         Ok(Self::from_actor(store, actor, end_id))
     }
 
+    pub(crate) fn store(&self) -> Store {
+        self.store.clone()
+    }
+
+    pub(crate) fn proof(&self) -> ActorProof {
+        self.proof.clone()
+    }
+
     fn from_actor(store: Store, actor: RegisteredActor, end_id: String) -> Self {
         Self {
             store,

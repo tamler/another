@@ -6,6 +6,10 @@ pub(crate) enum HttpClient {
     Federation {
         direct: bool,
     },
+    FederationLongPoll {
+        direct: bool,
+        timeout_secs: u64,
+    },
     Doctor,
     Daemon,
     Cimd {
@@ -23,6 +27,10 @@ impl HttpClient {
     pub(crate) fn config(self) -> Config {
         let (seconds, direct, https_only) = match self {
             Self::Federation { direct } => (30, direct, false),
+            Self::FederationLongPoll {
+                direct,
+                timeout_secs,
+            } => (timeout_secs.max(30), direct, false),
             Self::Doctor | Self::Daemon => (2, true, false),
             Self::Cimd { https_only, direct } => (5, direct, https_only),
             Self::Webhook { direct } => (10, direct, false),

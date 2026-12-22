@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::adapter_stdio::{load_joined_credential, no_actor};
 use crate::cli::{
-    body_arg, terminal_safe, write_stdout_line, Cli, Command, HoldCmd, EXIT_CONFLICT,
+    body_arg, terminal_safe, write_stdout_line, Cli, Command, HoldCmd, EXIT_CONFLICT, EXIT_TIMEOUT,
 };
 
 const MAX_MAIL: u32 = 10;
@@ -23,6 +23,7 @@ pub(crate) fn handles(command: &Command) -> bool {
         command,
         Command::Inbox { .. }
             | Command::Send { .. }
+            | Command::Ask { .. }
             | Command::Reply { .. }
             | Command::Ack { .. }
             | Command::Hold {
@@ -96,11 +97,74 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
             new,
             unread,
             urgent,
+            after,
+            wait,
             limit,
             ..
         } => {
             let limit = (*limit).clamp(1, MAX_MAIL);
             anyhow::ensure!(!new || !urgent, "--new and --urgent cannot be combined");
+            anyhow::ensure!(
+                !new || (after.is_none() && wait.is_none()),
+                "--new cannot be combined with --after or --wait"
+            );
+            if after.is_some() || wait.is_some() {
+                let wait_secs = wait.unwrap_or(0).min(another_core::MAX_WAIT_SECONDS);
+                let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
+                let page = loop {
+                    let page = store.actor_inbox_after(
+                        &proof,
+                        after.as_deref(),
+                        limit,
+                        *unread,
+                        *urgent,
+                    )?;
+                    if !page.messages.is_empty() || std::time::Instant::now() >= deadline {
+                        break page;
+                    }
+                    let step = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(Duration::from_millis(250));
+                    std::thread::sleep(step);
+                };
+                let now = store.now();
+                let messages: Vec<_> = page
+                    .messages
+                    .into_iter()
+                    .map(|item| {
+                        let message = item.message;
+                        let created = another_core::parse_ts(&message.created_at).unwrap_or(now);
+                        MailLine {
+                            id: message.message_id,
+                            from: preview(&message.from, 120),
+                            age_seconds: now.saturating_sub(created).max(0) / 1000,
+                            subject: preview(&message.subject, 120),
+                            preview: preview(&message.body, 120),
+                        }
+                    })
+                    .collect();
+                if cli.json {
+                    write_stdout_line(
+                        &serde_json::json!({
+                            "messages": messages,
+                            "next_cursor": page.next_cursor,
+                            "has_more": page.has_more,
+                        })
+                        .to_string(),
+                    )?;
+                } else {
+                    for item in &messages {
+                        write_stdout_line(&format!(
+                            "{} {} {}s {} | {}",
+                            item.id, item.from, item.age_seconds, item.subject, item.preview
+                        ))?;
+                    }
+                    if let Some(cursor) = page.next_cursor {
+                        write_stdout_line(&format!("next_cursor: {cursor}"))?;
+                    }
+                }
+                return Ok(Some(ExitCode::SUCCESS));
+            }
             let page = if *new {
                 store.take_actor_cli_mail(&proof, limit)?
             } else {
@@ -140,6 +204,87 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
                 }
             }
             return Ok(Some(ExitCode::SUCCESS));
+        }
+        Command::Ask {
+            recipient,
+            subject,
+            body,
+            wait,
+        } => {
+            let sent = apply(CompatibilityAction::Send {
+                to: vec![recipient.clone()],
+                subject: subject.clone(),
+                body: body_arg(body.clone())?,
+                create_request: false,
+                due_in_seconds: None,
+            })?;
+            let question_id = sent["message_id"]
+                .as_str()
+                .context("send returned no message_id")?
+                .to_string();
+            let thread_id = sent["thread_id"]
+                .as_str()
+                .unwrap_or(&question_id)
+                .to_string();
+            let wait_secs = (*wait).min(another_core::MAX_WAIT_SECONDS);
+            let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
+            let reply = loop {
+                if let Some(msg) =
+                    store.actor_thread_reply_after(&proof, &thread_id, &question_id)?
+                {
+                    break Some(msg);
+                }
+                if std::time::Instant::now() >= deadline {
+                    break None;
+                }
+                let step = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(Duration::from_millis(250));
+                std::thread::sleep(step);
+            };
+            match reply {
+                Some(msg) => {
+                    if cli.json {
+                        write_stdout_line(
+                            &serde_json::json!({
+                                "question_id": question_id,
+                                "thread_id": thread_id,
+                                "reply": msg,
+                            })
+                            .to_string(),
+                        )?;
+                    } else {
+                        write_stdout_line(&format!(
+                            "{} {} {} | {}",
+                            msg.message_id,
+                            preview(&msg.from, 120),
+                            preview(&msg.subject, 120),
+                            preview(&msg.body, 500)
+                        ))?;
+                    }
+                    return Ok(Some(ExitCode::SUCCESS));
+                }
+                None => {
+                    if cli.json {
+                        write_stdout_line(
+                            &serde_json::json!({
+                                "error": {
+                                    "code": "ASK_TIMEOUT",
+                                    "message": format!("no reply received within {wait_secs}s"),
+                                    "question_id": question_id,
+                                    "thread_id": thread_id,
+                                }
+                            })
+                            .to_string(),
+                        )?;
+                    } else {
+                        eprintln!(
+                            "another: ASK_TIMEOUT: no reply within {wait_secs}s (question {question_id}, thread {thread_id})"
+                        );
+                    }
+                    return Ok(Some(ExitCode::from(EXIT_TIMEOUT)));
+                }
+            }
         }
         Command::Send {
             recipient,

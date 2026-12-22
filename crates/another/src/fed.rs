@@ -169,8 +169,54 @@ pub fn router_with(store: Store, limits: Limits) -> axum::Router {
     router_as(store, limits, Exchange::Signed)
 }
 
+/// Maximum seconds `GET /fed/pull?wait=N` holds an idle connection waiting for new events.
+pub const MAX_PULL_WAIT_SECS: u64 = 25;
+
+/// Shared wakeup coordinator for hub long-poll pulls (`GET /fed/pull?wait=N`).
+/// Enforces at most one concurrent waiting pull per peer node.
+#[derive(Default)]
+struct FedWaitHub {
+    notify: tokio::sync::Notify,
+    waiting: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+struct WaitSlot {
+    hub: std::sync::Arc<FedWaitHub>,
+    node: String,
+}
+
+impl Drop for WaitSlot {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.hub.waiting.lock() {
+            set.remove(&self.node);
+        }
+    }
+}
+
+impl FedWaitHub {
+    fn try_enter(self: &std::sync::Arc<Self>, node: &str) -> Option<WaitSlot> {
+        let mut set = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if set.insert(node.to_string()) {
+            Some(WaitSlot {
+                hub: self.clone(),
+                node: node.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn wake_all(&self) {
+        self.notify.notify_waiters();
+    }
+}
+
 /// [`router_with`] as a hub of the build `exchange` names.
 pub fn router_as(store: Store, limits: Limits, exchange: Exchange) -> axum::Router {
+    let wait_hub = std::sync::Arc::new(FedWaitHub::default());
     let mut push = axum::routing::post(push).layer(DefaultBodyLimit::max(limits.push_body));
     if limits.unknown_sender_refused_first {
         push = push.layer(axum::middleware::from_fn_with_state(
@@ -187,6 +233,7 @@ pub fn router_as(store: Store, limits: Limits, exchange: Exchange) -> axum::Rout
         .route("/fed/pull", axum::routing::get(pull))
         .layer(axum::Extension(limits))
         .layer(axum::Extension(exchange))
+        .layer(axum::Extension(wait_hub))
         .with_state(store)
 }
 
@@ -495,6 +542,7 @@ async fn nonce_of(
 async fn push(
     State(store): State<Store>,
     axum::Extension(exchange): axum::Extension<Exchange>,
+    axum::Extension(wait_hub): axum::Extension<std::sync::Arc<FedWaitHub>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -518,6 +566,9 @@ async fn push(
     let (s, n) = (store.clone(), node.clone());
     match blocking(move || s.ingest(&n, &req.events, &[])).await {
         Ok(report) => {
+            if report.accepted > 0 {
+                wait_hub.wake_all();
+            }
             let detail = format!(
                 "accepted {}, duplicates {}, rejected {} (hold ownership {})",
                 report.accepted,
@@ -578,6 +629,7 @@ async fn pull(
     State(store): State<Store>,
     axum::Extension(limits): axum::Extension<Limits>,
     axum::Extension(exchange): axum::Extension<Exchange>,
+    axum::Extension(wait_hub): axum::Extension<std::sync::Arc<FedWaitHub>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -592,28 +644,70 @@ async fn pull(
     };
     let mut after = 0i64;
     let mut limit = BATCH;
+    let mut wait_secs = 0u64;
     let mut anchors = PullAnchors::default();
     for pair in uri.query().unwrap_or_default().split('&') {
         match pair.split_once('=') {
             Some(("after", v)) => after = v.parse().unwrap_or(0),
             Some(("limit", v)) => limit = v.parse().unwrap_or(BATCH).clamp(1, 2000),
+            Some(("wait", v)) => wait_secs = v.parse().unwrap_or(0).min(MAX_PULL_WAIT_SECS),
             Some(("after_id", v)) if is_plain_id(v) => anchors.received = Some(v.to_string()),
             Some(("after_id_seq", v)) => anchors.received_seq = v.parse().ok(),
             Some(("pushed_id", v)) if is_plain_id(v) => anchors.pushed = Some(v.to_string()),
             _ => {}
         }
     }
-    let (s, n) = (store.clone(), node.clone());
     let budget = limits.pull_budget;
+    let pull_once = |s: Store, n: String, a: PullAnchors| async move {
+        blocking(move || s.pull_answer(&n, after, &a, limit, budget)).await
+    };
     // The markers for the events this page steps past are written before it is answered.
-    match blocking(move || s.pull_answer(&n, after, &anchors, limit, budget)).await {
-        Ok(resp) => {
-            let detail = format!("after {after}: {} event(s)", resp.events.len());
-            record(&store, Some(node.clone()), "GET /fed/pull", "ok", detail).await;
-            answer(&store, node, nonce, signature, &resp).await
+    let mut resp = match pull_once(store.clone(), node.clone(), anchors.clone()).await {
+        Ok(resp) => resp,
+        Err(e) => return error(status_for(&e), &e),
+    };
+    if wait_secs > 0 && resp.events.is_empty() && !resp.reset && !resp.more {
+        if let Some(_slot) = wait_hub.try_enter(&node) {
+            let probe = store.clone();
+            let mut seen_seq = blocking(move || probe.max_event_seq())
+                .await
+                .unwrap_or(after);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let notified = wait_hub.notify.notified();
+                let step = remaining.min(std::time::Duration::from_millis(500));
+                tokio::select! {
+                    () = notified => {}
+                    () = tokio::time::sleep(step) => {}
+                }
+                let probe = store.clone();
+                let cur_seq = blocking(move || probe.max_event_seq())
+                    .await
+                    .unwrap_or(seen_seq);
+                if cur_seq <= seen_seq {
+                    continue;
+                }
+                seen_seq = cur_seq;
+                match pull_once(store.clone(), node.clone(), anchors.clone()).await {
+                    Ok(next) => {
+                        let done = !next.events.is_empty() || next.reset || next.more;
+                        resp = next;
+                        if done {
+                            break;
+                        }
+                    }
+                    Err(e) => return error(status_for(&e), &e),
+                }
+            }
         }
-        Err(e) => error(status_for(&e), &e),
     }
+    let detail = format!("after {after}: {} event(s)", resp.events.len());
+    record(&store, Some(node.clone()), "GET /fed/pull", "ok", detail).await;
+    answer(&store, node, nonce, signature, &resp).await
 }
 
 // ---------------------------------------------------------------------------
@@ -622,6 +716,20 @@ async fn pull(
 fn agent_for(url: &str) -> ureq::Agent {
     let direct = plain_http_loopback(url) == Some(true);
     ureq::Agent::new_with_config(crate::http_client::HttpClient::Federation { direct }.config())
+}
+
+fn agent_for_wait(url: &str, wait_secs: u64) -> ureq::Agent {
+    if wait_secs == 0 {
+        return agent_for(url);
+    }
+    let direct = plain_http_loopback(url) == Some(true);
+    ureq::Agent::new_with_config(
+        crate::http_client::HttpClient::FederationLongPoll {
+            direct,
+            timeout_secs: wait_secs.saturating_add(15),
+        }
+        .config(),
+    )
 }
 
 fn plain_http_loopback(url: &str) -> Option<bool> {
@@ -1174,12 +1282,33 @@ pub fn sync_with(store: &Store, limits: &Limits) -> Result<SyncReport> {
     sync_as(store, limits, Exchange::Signed)
 }
 
+/// [`sync`] that asks the hub to long-poll up to `wait_secs` (clamped to [`MAX_PULL_WAIT_SECS`])
+/// when caught up, returning immediately if new events arrive on the hub or the hub is an
+/// older build that ignores `wait`.
+pub fn sync_waiting(store: &Store, wait_secs: u64) -> Result<SyncReport> {
+    sync_as_wait(
+        store,
+        &Limits::CURRENT,
+        Exchange::Signed,
+        wait_secs.min(MAX_PULL_WAIT_SECS),
+    )
+}
+
 /// [`sync_with`] as a spoke of the build `exchange` names.
 pub fn sync_as(store: &Store, limits: &Limits, exchange: Exchange) -> Result<SyncReport> {
+    sync_as_wait(store, limits, exchange, 0)
+}
+
+fn sync_as_wait(
+    store: &Store,
+    limits: &Limits,
+    exchange: Exchange,
+    wait_secs: u64,
+) -> Result<SyncReport> {
     let (hub, url) = store
         .hub()?
         .ok_or_else(|| anyhow!("this node has no hub; pair it with `another pair join <code>` (hubs do not sync, spokes dial them)"))?;
-    let agent = agent_for(&url);
+    let agent = agent_for_wait(&url, wait_secs);
     let mut report = SyncReport {
         hub: url.clone(),
         ..Default::default()
@@ -1199,12 +1328,12 @@ pub fn sync_as(store: &Store, limits: &Limits, exchange: Exchange) -> Result<Syn
         limits,
         exchange,
     };
-    if !sync_pass(store, &to, &mut report, &mut last)? {
+    if !sync_pass(store, &to, &mut report, &mut last, wait_secs)? {
         report.hub_reset = true;
         store.reset_sync_cursors(&hub)?;
         last = PassLast::default();
         // From zero no anchor is sent, so the hub cannot report reset again.
-        if !sync_pass(store, &to, &mut report, &mut last)? {
+        if !sync_pass(store, &to, &mut report, &mut last, 0)? {
             return Err(anyhow!(
                 "the hub at {url} reported its log reset twice in one sync; try again"
             ));
@@ -1249,6 +1378,7 @@ fn sync_pass(
     to: &Dial<'_>,
     report: &mut SyncReport,
     last: &mut PassLast,
+    wait_secs: u64,
 ) -> Result<bool> {
     let Dial {
         hub, url, limits, ..
@@ -1326,9 +1456,14 @@ fn sync_pass(
     // what this node reads: the page is then asked for again with half the count, down to
     // one event, for the rest of this pass. The anchors go with every try of the first page.
     let mut limit = BATCH;
+    let mut first_pull = true;
     loop {
         let (_, cursor) = store.push_cursor(hub)?;
         let mut path = format!("/fed/pull?after={cursor}&limit={limit}");
+        if wait_secs > 0 && first_pull {
+            path.push_str(&format!("&wait={wait_secs}"));
+        }
+        first_pull = false;
         if let Some(a) = &anchors {
             if let Some(id) = a
                 .received

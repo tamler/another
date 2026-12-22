@@ -1026,6 +1026,29 @@ impl Store {
         }
     }
 
+    pub(crate) fn is_actor_caller(&self) -> bool {
+        matches!(self.caller, Caller::Actor(_))
+    }
+
+    /// Highest `seq` currently in the local `events` table (`0` when empty).
+    pub fn max_event_seq(&self) -> Result<i64> {
+        self.read(|conn| {
+            Ok(conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
+        })
+    }
+
+    /// Count local `message.refused` loop-guard events within `within_ms` of `now`.
+    pub fn recent_message_refusals(&self, within_ms: i64) -> Result<u32> {
+        let cutoff = self.now().saturating_sub(within_ms.max(0));
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'message.refused' AND ts >= ?1",
+                [cutoff],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// A handle whose mutations act as the actor that `proof` authenticates. Each
     /// mutation revalidates the proof inside its own transaction.
     pub(crate) fn with_actor(&self, proof: &crate::ActorProof) -> Store {

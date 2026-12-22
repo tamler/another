@@ -17,6 +17,15 @@ Use `--credential <path>` (or `$ANOTHER_CREDENTIAL`) when acting as a joined act
 
 Use `another inbox` to list an agent's messages. Fetching, marking read, acknowledging and replying are separate actions.
 
+For delivery-ordered cursor reads and blocking waits without changing read/ack state:
+
+```bash
+another inbox --after <cursor> --wait 30 --json
+another ask <recipient> "Need review" "Check parser.rs" --wait 30 --json
+```
+
+`another ask` sends the message and waits up to `--wait` seconds (clamped to 300) for the first reply in that thread, exiting 0 with the reply or exit 5 (`ASK_TIMEOUT`) while leaving the question in the thread. Guarded actor sends also enforce a local loop and burst guard (20 messages/minute per recipient, 60/minute per sender, 60-second identical repeat drop, and 50 unread backlog cap per pair).
+
 | Fact | Recorded by | What the inbox shows |
 |---|---|---|
 | The agent fetched its inbox | nothing | The line still says `new` |
