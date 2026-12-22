@@ -88,10 +88,12 @@ pub fn check_bind(addr: &str, opts: &HttpOptions) -> Result<SocketAddr> {
 pub fn spawn_sweeper(store: Store, every: Duration, ct: CancellationToken) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
+        let mut ticks: u64 = 0;
         loop {
             tokio::select! {
                 _ = ct.cancelled() => break,
                 _ = tick.tick() => {
+                    ticks = ticks.wrapping_add(1);
                     let sweeper = store.clone();
                     match tokio::task::spawn_blocking(move || sweeper.sweep()).await {
                         Ok(Ok(r)) if r.expired_holds + r.stale_requests > 0 => tracing::info!(
@@ -112,6 +114,14 @@ pub fn spawn_sweeper(store: Store, every: Duration, ct: CancellationToken) {
                         Ok(Ok(_)) => {}
                         Ok(Err(e)) => tracing::warn!(error = %e, "queue sweep failed"),
                         Err(e) => tracing::warn!(error = %e, "queue sweep task failed"),
+                    }
+                    if ticks.is_multiple_of(10) {
+                        let sweeper = store.clone();
+                        match tokio::task::spawn_blocking(move || sweeper.checkpoint_wal(false)).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => tracing::warn!(error = %e, "wal checkpoint failed"),
+                            Err(e) => tracing::warn!(error = %e, "wal checkpoint task failed"),
+                        }
                     }
                 }
             }
@@ -199,7 +209,7 @@ pub fn spawn_waker(store: Store, every: Duration, ct: CancellationToken) {
 }
 
 /// Resolves on Ctrl-C, or on SIGTERM (what launchd and systemd send to stop a service).
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -289,11 +299,48 @@ pub async fn serve_stdio_with_policy(
     result.and(handler.close_joined())
 }
 
-/// Largest request body a route reads through an axum extractor, unless the route states
-/// its own: the value the HTTP library applied by default before D99, now stated. It covers
-/// the OAuth and dashboard POST routes and `/fed/pair`. `/mcp` is served by the MCP
-/// library, which reads its own body, and is not covered.
+/// Largest request body a route accepts unless the route states its own: covers the OAuth,
+/// dashboard, `/fed/pair`, and `/mcp` POST routes.
 pub const HTTP_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Enforce [`HTTP_BODY_LIMIT_BYTES`] on `/mcp` requests before `rmcp` reads the body.
+async fn limit_mcp_body(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) {
+        return next.run(req).await;
+    }
+    if let Some(len) = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if len > HTTP_BODY_LIMIT_BYTES {
+            return (
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeds 2 MiB limit",
+            )
+                .into_response();
+        }
+    }
+    let (parts, body) = req.into_parts();
+    match axum::body::to_bytes(body, HTTP_BODY_LIMIT_BYTES).await {
+        Ok(bytes) => {
+            let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+            next.run(req).await
+        }
+        Err(_) => (
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds 2 MiB limit",
+        )
+            .into_response(),
+    }
+}
 
 /// Build the HTTP app: MCP at `/mcp`, the activity feed at `GET /activity`, and
 /// `GET /health`. With `auth`, `/mcp` and `/activity` require a bearer token.
@@ -320,8 +367,10 @@ pub fn http_router(store: Store, ct: CancellationToken, opts: &HttpOptions) -> a
         Default::default(),
         config,
     );
-    let protected = axum::Router::new()
+    let mcp_router = axum::Router::new()
         .nest_service("/mcp", mcp)
+        .layer(axum::middleware::from_fn(limit_mcp_body));
+    let protected = mcp_router
         .route("/activity", axum::routing::get(crate::remote::activity))
         .with_state(store.clone());
     let federation_only = opts.federation && !opts.auth;
@@ -373,8 +422,12 @@ pub fn http_router(store: Store, ct: CancellationToken, opts: &HttpOptions) -> a
     // requires a token; other listeners retain the existing dashboard policy.
     // The dashboard also enforces loopback Host and bound-port Origin checks.
     if dashboard_mode.enabled() {
-        let dashboard =
-            crate::dashboard::router(store.clone(), dashboard_mode, opts.dashboard_bound);
+        let dashboard = crate::dashboard::router_with_shutdown(
+            store.clone(),
+            dashboard_mode,
+            opts.dashboard_bound,
+            ct.child_token(),
+        );
         let dashboard = if opts.federation && opts.auth {
             dashboard.layer(axum::middleware::from_fn_with_state(
                 store,
@@ -395,6 +448,7 @@ pub fn http_router(store: Store, ct: CancellationToken, opts: &HttpOptions) -> a
         opts.bound_port,
         &opts.allowed_hosts,
         opts.oauth.as_ref(),
+        opts.federation,
     );
     // `/fed/push` states its own, larger limit on its route, which wins over this one.
     app.layer(axum::extract::DefaultBodyLimit::max(HTTP_BODY_LIMIT_BYTES))
@@ -413,6 +467,18 @@ async fn enforce_edge(
 ) -> axum::response::Response {
     let path = req.uri().path();
     if path.starts_with("/fed/") {
+        if path == "/fed/pair" {
+            if let Some(limits) = &guard.limits {
+                let ip = req
+                    .extensions()
+                    .get::<axum::extract::ConnectInfo<SocketAddr>>()
+                    .map(|peer| peer.0.ip())
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                if let Err(retry_after) = limits.allow("pair", ip) {
+                    return too_many(retry_after);
+                }
+            }
+        }
         return next.run(req).await;
     }
     let host_ok = req
@@ -465,11 +531,18 @@ fn changes_state(method: &axum::http::Method) -> bool {
 }
 
 fn limit_class(path: &str) -> Option<&'static str> {
-    match path {
-        "/oauth/token" => Some("token"),
-        "/oauth/register" => Some("register"),
-        "/authorize" => Some("authorize"),
-        _ => None,
+    if path == "/oauth/token" {
+        Some("token")
+    } else if path == "/oauth/register" {
+        Some("register")
+    } else if path == "/authorize" {
+        Some("authorize")
+    } else if path == "/oauth/revoke" {
+        Some("revoke")
+    } else if path.starts_with("/oauth/pending/") || path.starts_with("/oauth/wait/") {
+        Some("pending")
+    } else {
+        None
     }
 }
 

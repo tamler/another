@@ -158,10 +158,9 @@ independent lifetime.
 | Session end | Close the authenticated epoch and release its complete dependent scope tree immediately |
 | Late Post/failure | Record old outcome history without restoring released or expired rights or reopening the session |
 
-Sibling checkout warnings appear in the PreToolUse notice and include the
-holder, checkout and machine when known. The lookup is local and best effort.
-Like cross-machine warnings, the hook checks each edit independently and can repeat the same warning on later edits.
-See [Holds and checkouts](HOLDS.md#holds-and-checkouts).
+Installed hooks never install `PreToolUse` and never deny edits or shell commands.
+To check or claim holds across checkouts, use `another holds`, `another hold acquire`
+and `another hold release` (or MCP `hold_paths`). See [Holds and checkouts](HOLDS.md#holds-and-checkouts).
 
 ## Check it live
 
@@ -178,12 +177,9 @@ trial=$(mktemp -d) && mkdir "$trial/project" &&
 ```
 
 From that shell, launch the client whose current hook pack you want to check.
-Ask it to create `hello.txt` with a distinctive marker using its native
-structured edit tool. End the session normally and run
-`another --json activity --since 10m` from the same shell. Check the file
-contents and look for actor registration, checkout, edit completion, lease
-release and session close. A successful Post can also record a renewal.
-Remove the scratch directory after the check.
+Ask it to answer a short prompt or run a tool, then end the session normally and run
+`another --json activity --since 10m` from the same shell. Check the activity feed for
+actor registration, presence and session close. Remove the scratch directory after the check.
 
 ## Runtime evidence
 
@@ -199,10 +195,9 @@ to **30 seconds through 24 hours**, stored and returned. Renew uses the stored
 duration. No heartbeat, process poll, writer timer, stage or in-flight reference
 adds another ownership clock. Presence is a separate subject.
 
-Pre waits 300 ms and may use another 2700 ms when SQLite remains locked, within
-a 3-second total bound. Post uses a short 50 ms store budget and may leave an
-outcome unconfirmed; it cannot extend the prior lease because of a failure.
-These are IO budgets, not lease clocks.
+Post uses a short 50 ms store budget and debounces presence writes to at most once
+every 30 seconds so tool hooks do not contend on SQLite locks. That is an IO budget,
+not a lease clock.
 
 ### Earlier name-based checks
 
@@ -252,15 +247,9 @@ after a successful tool call or when the agent is about to stop.
   and its prompt hook can only answer `continue`, so Cursor gets messages at session
   start and after tool calls.
 
-On macOS and Linux, native pre-tool hooks admit direct shell calls to the
-same Another executable for the agent CLI's `inbox`, `send`, `reply`,
-`ack`, `hold` and `heartbeat` commands. The CLI still authenticates the
-actor. Run each as a separate shell call with the executable's absolute path
-and literal arguments. If you pass `--home`, use an absolute path that resolves
-to the active Another home. The hook checks `--home` only when it appears in
-the command. The hook cannot verify how a shell resolves a bare `another`
-name. Shell loops, chaining, expansions, redirection and wrappers still
-require authenticated shell call context.
+Agents can call the `another` CLI directly (`inbox`, `send`, `reply`, `ack`,
+`hold`, `heartbeat`) without any pre-tool shell gate blocking them. The CLI
+still authenticates the actor using its private credential or native adapter grant.
 
 Hooks that deliver messages share the same text format (`mail_delivery.rs`) and
 wrap it in the harness's own reply format.
@@ -300,25 +289,12 @@ The reminder neither extends nor releases rights and sends no wake. Read-only
 status can show it without acknowledging it. Longer requested checkouts keep
 their actual deadlines. Reads/searches do not mean the actor moved on.
 
-## Shell coverage and queue lines
+## Shell commands and queue lines
 
-Shell Pre is installed too. An opaque shell/script/build may write and cannot be
-admitted by guessing paths. The required ordering is matched Pre, then an actual
-private per-call handle or proven callback/ancestry association, then epoch and
-generation validation at commit. Ancestry identifies a session, not a
-shared-process child. No ordinary environment injection is assumed.
-
-Until that carriage is implemented/tested, stock shell mutation routes visibly
-refuse `NO_CALL_CONTEXT`/`NO_ACTOR`. The private integration channel can
-declare exact targets without model-selected actor names. Ambiguity is among
-live concurrent actors only; idle registrations are not additional candidates.
-There is no fallback to the one name that happens to be visible.
-
-Edit tools are admitted only on targets read from one source. Patch headers
-are read only for Codex `apply_patch`. Another writer whose input also
-carries a patch, an `apply_patch` call with two different patches, and one
-whose path field names a file its patch headers do not are refused
-`NO_CALL_CONTEXT` and take no lease.
+Installed hooks do not gate shell commands or file edits. Any tool call runs
+without waiting on Another. Agents coordinate through messages, explicit
+advisory holds (`another hold acquire` / `another hold release`), and the
+private `another.agent/1` channel.
 
 The old automatic queue lines and D96 digest behavior are superseded. Query the
 queue explicitly; proposed items still require admission before a claim.
@@ -350,9 +326,8 @@ it; no internal error selects it automatically.
 
 ### Waiting for a held file
 
-Installed hooks deny conflicting edits without recording a wait. The three-second
-database lock budget is separate from hold conflicts. An explicit
-`--unguarded-repair` pre-edit run can deny the edit and record a legacy wait.
+Installed hooks do not deny edits or record hold waits. An explicit
+`--unguarded-repair` pre-edit run can still deny an edit and record a legacy wait.
 Repeat attempts against the same blockers use a backoff from 30 to 300 seconds.
 Release of the blocking hold or an expiry sweep rechecks the checkout, including replacement
 holds. Once every blocker clears, the waiter receives one `Hold free` inbox

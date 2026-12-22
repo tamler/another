@@ -442,26 +442,24 @@ pub fn event(
     if event == HookEvent::Idle && client != Client::Agy {
         return Ok(idle(store, client, &registered, input));
     }
-    let patch = crate::native_patch::CodexPatch::parse(client, input);
-    let inbox = crate::codex_inbox::ReadCall::recognize(
-        store,
-        &env.another_home,
-        proof,
-        patch,
-        input.call_id.as_deref(),
-    )?;
-    let outbox =
-        crate::native_outbox::WriteCall::recognize(&env.another_home, client, input, patch);
-    let outbox_admission = match (&outbox, input.call_id.as_deref()) {
-        (Some(write), Some(call)) => Some(write.admission_id(call)?),
-        _ => None,
-    };
     let mut mail_context = None;
     let mut structured_reply = false;
     if event == HookEvent::PostTool {
+        let patch = crate::native_patch::CodexPatch::parse(client, input);
+        let inbox = crate::codex_inbox::ReadCall::recognize(
+            store,
+            &env.another_home,
+            proof,
+            patch,
+            input.call_id.as_deref(),
+        )?;
+        let outbox =
+            crate::native_outbox::WriteCall::recognize(&env.another_home, client, input, patch);
+        let outbox_admission = match (&outbox, input.call_id.as_deref()) {
+            (Some(write), Some(call)) => Some(write.admission_id(call)?),
+            _ => None,
+        };
         if let Some(call_id) = input.call_id.as_deref() {
-            // Finish an admitted edit even if the operator revoked its policy or the
-            // request directory disappeared between callbacks. Never disclose mail here.
             let revoked = if inbox.is_none() {
                 patch
                     .filter(|p| {
@@ -488,7 +486,9 @@ pub fn event(
             {
                 outcome = EditOutcome::Unknown;
             }
-            // A read, shell or denied Pre has no admitted operation. It cannot renew.
+            // Core checks `actor_operations` read-only first, so ordinary calls without an
+            // admitted operation never acquire a SQLite write lock, while admitted edits and
+            // closed-epoch late completions still record their outcome.
             let admission = inbox
                 .as_ref()
                 .map(|r| r.admission.as_str())

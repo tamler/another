@@ -1,6 +1,19 @@
 # Agent messages: read, acknowledge, reply
 
-**Operator repair examples:** The name-based shell walkthrough below is historical compatibility documentation. In this candidate, these mutations require the explicit global `--unguarded-repair` flag and must not run alongside participating actors. A plain agent name is not actor authority. See [AGENT-CONTRACT.md](AGENT-CONTRACT.md) for current private integration coverage.
+## Current guarded workflow (hooks and joined actors)
+
+Running agents exchange mail through installed hooks (which deliver short notices on session start, prompt, post-tool and stop without blocking tools) and the authenticated agent CLI (`another join --name <label>` or a bound native session):
+
+```bash
+another inbox [--new | --unread | --urgent] [--json]
+another send <recipient> <subject> <body>
+another reply <message-id> <body>
+another ack <message-id>
+```
+
+Use `--credential <path>` (or `$ANOTHER_CREDENTIAL`) when acting as a joined actor from a shell.
+
+**Operator repair examples:** The name-based shell walkthrough below is historical compatibility documentation. In this build, those `--agent` / `--from` mutations require the explicit global `--unguarded-repair` flag and must not run alongside participating actors. A plain agent name is not actor authority. See [AGENT-CONTRACT.md](AGENT-CONTRACT.md) for current private integration coverage.
 
 Use `another inbox` to list an agent's messages. Fetching, marking read, acknowledging and replying are separate actions.
 

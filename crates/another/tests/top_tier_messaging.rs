@@ -184,9 +184,10 @@ async fn fed_pull_long_poll_wakes_promptly_when_peer_pushes() {
     // After 250ms, spoke_a writes an event and pushes it to the hub.
     tokio::time::sleep(Duration::from_millis(250)).await;
     let sa_push = spoke_a.clone();
+    let proj_dir = spoke_a_dir.path().to_string_lossy().into_owned();
     tokio::task::spawn_blocking(move || {
         let repair = sa_push.clone().unguarded_repair();
-        let proj = repair.ensure_project("pinger", "/tmp/fed-lp-test").unwrap();
+        let proj = repair.ensure_project("pinger", &proj_dir).unwrap();
         repair
             .register_agent(another_core::RegisterAgent {
                 name: "pinger".into(),

@@ -12,7 +12,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::adapter_stdio::{load_joined_credential, no_actor};
-use crate::cli::{body_arg, terminal_safe, Cli, Command, HoldCmd, EXIT_CONFLICT, EXIT_TIMEOUT};
+use crate::cli::{
+    body_arg, terminal_safe, write_stdout_line, Cli, Command, HoldCmd, EXIT_CONFLICT, EXIT_TIMEOUT,
+};
 
 const MAX_MAIL: u32 = 10;
 
@@ -45,7 +47,7 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
         .home
         .clone()
         .map_or_else(another_core::default_home, Ok)?;
-    let open = || Store::open_quick(&home, Duration::from_millis(300));
+    let open = || Store::open_quick(&home, Duration::from_millis(2000));
     let (store, proof) = if let Some(path) = &cli.credential {
         let store = open()?;
         let proof = match native_credential(&home, path) {
@@ -142,23 +144,23 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
                     })
                     .collect();
                 if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
+                    write_stdout_line(
+                        &serde_json::json!({
                             "messages": messages,
                             "next_cursor": page.next_cursor,
                             "has_more": page.has_more,
                         })
-                    );
+                        .to_string(),
+                    )?;
                 } else {
                     for item in &messages {
-                        println!(
+                        write_stdout_line(&format!(
                             "{} {} {}s {} | {}",
                             item.id, item.from, item.age_seconds, item.subject, item.preview
-                        );
+                        ))?;
                     }
                     if let Some(cursor) = page.next_cursor {
-                        println!("next_cursor: {cursor}");
+                        write_stdout_line(&format!("next_cursor: {cursor}"))?;
                     }
                 }
                 return Ok(Some(ExitCode::SUCCESS));
@@ -192,13 +194,13 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
                 })
                 .collect();
             if cli.json {
-                println!("{}", serde_json::json!({"messages": messages}));
+                write_stdout_line(&serde_json::json!({"messages": messages}).to_string())?;
             } else {
                 for item in messages {
-                    println!(
+                    write_stdout_line(&format!(
                         "{} {} {}s {} | {}",
                         item.id, item.from, item.age_seconds, item.subject, item.preview
-                    );
+                    ))?;
                 }
             }
             return Ok(Some(ExitCode::SUCCESS));
@@ -243,30 +245,29 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
             match reply {
                 Some(msg) => {
                     if cli.json {
-                        println!(
-                            "{}",
-                            serde_json::json!({
+                        write_stdout_line(
+                            &serde_json::json!({
                                 "question_id": question_id,
                                 "thread_id": thread_id,
                                 "reply": msg,
                             })
-                        );
+                            .to_string(),
+                        )?;
                     } else {
-                        println!(
+                        write_stdout_line(&format!(
                             "{} {} {} | {}",
                             msg.message_id,
                             preview(&msg.from, 120),
                             preview(&msg.subject, 120),
                             preview(&msg.body, 500)
-                        );
+                        ))?;
                     }
                     return Ok(Some(ExitCode::SUCCESS));
                 }
                 None => {
                     if cli.json {
-                        println!(
-                            "{}",
-                            serde_json::json!({
+                        write_stdout_line(
+                            &serde_json::json!({
                                 "error": {
                                     "code": "ASK_TIMEOUT",
                                     "message": format!("no reply received within {wait_secs}s"),
@@ -274,7 +275,8 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
                                     "thread_id": thread_id,
                                 }
                             })
-                        );
+                            .to_string(),
+                        )?;
                     } else {
                         eprintln!(
                             "another: ASK_TIMEOUT: no reply within {wait_secs}s (question {question_id}, thread {thread_id})"
@@ -420,22 +422,22 @@ pub(crate) fn run(cli: &Cli) -> Result<Option<ExitCode>> {
         .as_array()
         .is_some_and(|items| !items.is_empty());
     if cli.json || conflict {
-        println!("{result}");
+        write_stdout_line(&result.to_string())?;
     } else if let Some(id) = result["message_id"].as_str() {
-        println!("{id}");
+        write_stdout_line(id)?;
     } else if let Some(ids) = result["released"].as_array() {
         if let Some(notes) = result["notes"].as_array() {
             for note in notes.iter().filter_map(Value::as_str) {
                 eprintln!("another: {}", terminal_safe(note));
             }
         }
-        println!("{} released", ids.len());
+        write_stdout_line(&format!("{} released", ids.len()))?;
     } else if let Some(holds) = result["granted"].as_array() {
-        println!("{} held", holds.len());
+        write_stdout_line(&format!("{} held", holds.len()))?;
     } else if let Some(ids) = result["updated"].as_array() {
-        println!("{} acknowledged", ids.len());
+        write_stdout_line(&format!("{} acknowledged", ids.len()))?;
     } else {
-        println!("ok");
+        write_stdout_line("ok")?;
     }
     Ok(Some(if conflict {
         ExitCode::from(EXIT_CONFLICT)

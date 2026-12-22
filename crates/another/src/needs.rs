@@ -682,6 +682,13 @@ pub fn report(store: &Store, limit: u32) -> anyhow::Result<Report> {
             (Kind::JoinedHung, "hung", actor.hung_since),
         ] {
             let Some(at) = onset else { continue };
+            let mut steps = vec![kind.more().to_string()];
+            if kind == Kind::JoinedStale {
+                steps.push(format!(
+                    "another remove-joined --owner -- {}",
+                    another_core::shell_word(&agent)
+                ));
+            }
             let mut row = Row::new(
                 kind,
                 format!(
@@ -693,7 +700,7 @@ pub fn report(store: &Store, limit: u32) -> anyhow::Result<Report> {
                 format!("joined {reason}  {agent}, since {}", fmt_ts(at)),
             )
             .since(Some(at), now)
-            .steps(vec![kind.more().to_string()], false);
+            .steps(steps, false);
             row.agent = Some(agent.clone());
             row.reason = Some(reason.to_string());
             row.as_of = Some(fmt_ts(now));
@@ -1057,7 +1064,7 @@ pub fn run(home: &Path, json: bool, brief_only: bool, limit: u32) -> anyhow::Res
         Err(e) if json => return Err(e),
         Err(e) => {
             if brief_only {
-                println!("{BRIEF_CANNOT_READ}");
+                let _ = crate::cli::write_stdout_line(BRIEF_CANNOT_READ);
             }
             eprintln!("another: {}", display_line(&format!("{e:#}"), 500));
             eprintln!("hint: run another doctor");

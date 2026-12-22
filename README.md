@@ -153,7 +153,11 @@ paste the printed line into its instructions. A local stdio MCP client can
 call `another_join`. Authenticated calls refresh presence. Quiet agents can
 call `another heartbeat` or MCP `another_ping`. After 15 minutes by default,
 the actor goes away and stays visible on the board, adapter status and
-needs until it leaves or the owner removes it. See
+needs until it leaves or the owner removes it (`another remove-joined NAME --owner`,
+or bulk-clean stale away actors with `another remove-joined --away-older-than 7d --owner [--dry-run]`).
+Reclaim local operational bloat (old audit rows, presence renewal events, ended leases,
+completed operations and expired OAuth rows) safely after a verified backup with
+`another db compact --owner [--dry-run]`. See
 [the harness guide](docs/HARNESS-INTEGRATION.md#onboard-a-local-agent).
 The dedicated stdio transports remain available through
 `another adapter stdio --label NAME` and `another serve --stdio --join NAME`.
