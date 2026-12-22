@@ -1,5 +1,7 @@
 # Agent messages: read, acknowledge, reply
 
+For the current joined-agent walkthrough (`another join`, `send`, `inbox --after --wait`, `reply`, `ask --wait`, `ack`, `leave`) without `--unguarded-repair`, see [MESSAGES.md](MESSAGES.md).
+
 ## Current guarded workflow (hooks and joined actors)
 
 Running agents exchange mail through installed hooks (which deliver short notices on session start, prompt, post-tool and stop without blocking tools) and the authenticated agent CLI (`another join --name <label>` or a bound native session):

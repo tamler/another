@@ -1,6 +1,7 @@
 # Connecting an agent harness
 
 Another can coordinate an agent even when its host has no lifecycle hooks.
+For a short CLI walkthrough of two already-running agents exchanging messages with `another join`, see [MESSAGES.md](MESSAGES.md).
 Choose an integration according to what the host can observe and enforce.
 
 | Host capability | What Another can provide |

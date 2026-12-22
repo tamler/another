@@ -96,8 +96,34 @@ fn lapse_age(store: &Store, resource: &Resource) -> Option<i64> {
 }
 
 fn orphans_among(store: &Store, registered: Vec<Resource>, scan_listeners: bool) -> OrphanReport {
+    let lapsed: Vec<&Resource> = registered.iter().filter(|r| r.status == "lapsed").collect();
+    let scan = scan_listeners.then(scan::scan_listeners);
+    let me = std::process::id();
+    let unregistered_listeners: Vec<&Listener> = scan
+        .as_ref()
+        .map(|result| {
+            result
+                .listeners
+                .iter()
+                .filter(|l| {
+                    let known = registered
+                        .iter()
+                        .any(|r| accounts_for_listener(r, l.pid, l.port));
+                    !known && l.pid != me && !scan::is_system(&l.command)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut pids: Vec<u32> = lapsed
+        .iter()
+        .filter_map(|r| r.pid.filter(|_| r.node.is_none() && !r.pid_unverified))
+        .collect();
+    pids.extend(unregistered_listeners.iter().map(|l| l.pid));
+    let proc_infos = scan::process_info_batch(&pids);
+
     let mut orphans = Vec::new();
-    for r in registered.iter().filter(|r| r.status == "lapsed") {
+    for r in lapsed {
         orphans.push(Orphan {
             source: "lapsed_lease".into(),
             target: r.resource_id.clone(),
@@ -107,35 +133,22 @@ fn orphans_among(store: &Store, registered: Vec<Resource>, scan_listeners: bool)
             command: r
                 .pid
                 .filter(|_| r.node.is_none() && !r.pid_unverified)
-                .and_then(scan::process_info)
-                .map(|p| p.command),
+                .and_then(|pid| proc_infos.get(&pid))
+                .map(|p| p.command.clone()),
             age_seconds: lapse_age(store, r),
         });
     }
-    let scan = scan_listeners.then(scan::scan_listeners);
-    if let Some(result) = &scan {
-        let me = std::process::id();
-        for l in &result.listeners {
-            let known = registered
-                .iter()
-                .any(|r| accounts_for_listener(r, l.pid, l.port));
-            if known || l.pid == me || scan::is_system(&l.command) {
-                continue;
-            }
-            let info = scan::process_info(l.pid);
-            orphans.push(Orphan {
-                source: "unregistered_listener".into(),
-                target: format!("pid:{}", l.pid),
-                resource: None,
-                pid: Some(l.pid),
-                port: Some(l.port),
-                command: Some(
-                    info.as_ref()
-                        .map_or(l.command.clone(), |i| i.command.clone()),
-                ),
-                age_seconds: info.map(|i| i.elapsed_seconds),
-            });
-        }
+    for l in unregistered_listeners {
+        let info = proc_infos.get(&l.pid);
+        orphans.push(Orphan {
+            source: "unregistered_listener".into(),
+            target: format!("pid:{}", l.pid),
+            resource: None,
+            pid: Some(l.pid),
+            port: Some(l.port),
+            command: Some(info.map_or_else(|| l.command.clone(), |i| i.command.clone())),
+            age_seconds: info.map(|i| i.elapsed_seconds),
+        });
     }
     OrphanReport { orphans, scan }
 }
@@ -197,6 +210,7 @@ pub fn plan(store: &Store, target: &str, grace_seconds: i64) -> anyhow::Result<R
     if grace_seconds < 0 {
         anyhow::bail!("grace must not be negative");
     }
+    let mut observed: Option<scan::ProcInfo> = None;
     if let Some(raw) = target.strip_prefix("pid:") {
         let pid: u32 = raw
             .parse()
@@ -223,7 +237,8 @@ pub fn plan(store: &Store, target: &str, grace_seconds: i64) -> anyhow::Result<R
         match observe_for_plan(&mut plan, pid) {
             Some(info) => {
                 plan.age_seconds = Some(info.elapsed_seconds);
-                plan.command = Some(info.command);
+                plan.command = Some(info.command.clone());
+                observed = Some(info);
             }
             None => plan.blockers.push(format!("pid {pid} is not running")),
         }
@@ -264,7 +279,10 @@ pub fn plan(store: &Store, target: &str, grace_seconds: i64) -> anyhow::Result<R
                     .into(),
             ),
             Some(pid) => match observe_for_plan(&mut plan, pid) {
-                Some(info) => plan.command = Some(info.command),
+                Some(info) => {
+                    plan.command = Some(info.command.clone());
+                    observed = Some(info);
+                }
                 None => plan.blockers.push(format!(
                     "pid {pid} is not running; mark it gone with `{release_stopped}` using any registered agent"
                 )),
@@ -289,20 +307,27 @@ pub fn plan(store: &Store, target: &str, grace_seconds: i64) -> anyhow::Result<R
             plan.blockers.push(format!("refusing to signal pid {pid}"));
         }
         #[cfg(not(windows))]
-        if let Some(info) = scan::process_info(pid) {
-            if scan::is_system(&info.command) {
-                plan.blockers
-                    .push(format!("{} is a protected system process", info.command));
+        match observed.as_ref() {
+            Some(info) if !info.command.trim().is_empty() => {
+                if scan::is_system(&info.command) {
+                    plan.blockers
+                        .push(format!("{} is a protected system process", info.command));
+                }
+                match scan::current_user() {
+                    Some(me) if me == info.user => {}
+                    _ => plan.blockers.push(format!(
+                        "pid {pid} is owned by {}, not the current user",
+                        info.user
+                    )),
+                }
             }
-            match scan::current_user() {
-                Some(me) if me == info.user => {}
-                _ => plan.blockers.push(format!(
-                    "pid {pid} is owned by {}, not the current user",
-                    info.user
-                )),
-            }
+            _ => plan
+                .blockers
+                .push("process identity or ownership could not be verified".into()),
         }
     }
+    #[cfg(windows)]
+    let _ = &observed;
     #[cfg(windows)]
     if plan.pid.is_some() {
         match plan.windows_identity.as_ref() {
