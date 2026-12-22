@@ -575,7 +575,27 @@ impl Store {
             use_wal(&conn)?;
         }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Cap retained WAL size after checkpointing at 64 MiB on every writable connection
+        // (journal_size_limit is connection-local in SQLite).
+        let _ = conn.pragma_update(None, "journal_size_limit", 67_108_864i64);
         Self::init(conn, clock, Some(path), build)
+    }
+
+    /// Run a WAL checkpoint. `truncate = false` uses non-blocking `PASSIVE` mode for
+    /// periodic background maintenance; `truncate = true` uses `TRUNCATE` to reclaim WAL
+    /// file size during maintenance or clean shutdown.
+    /// Returns `true` when SQLite reports `busy == 0` (checkpoint completed without being
+    /// blocked by active readers).
+    pub fn checkpoint_wal(&self, truncate: bool) -> Result<bool> {
+        let sql = if truncate {
+            "PRAGMA wal_checkpoint(TRUNCATE)"
+        } else {
+            "PRAGMA wal_checkpoint(PASSIVE)"
+        };
+        self.read(|conn| {
+            let busy: i64 = conn.query_row(sql, [], |r| r.get(0))?;
+            Ok(busy == 0)
+        })
     }
 
     /// Look at the database in `home` for `another doctor`: its schema version against this
@@ -1783,7 +1803,13 @@ fn use_wal(conn: &Connection) -> Result<()> {
             {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            other => return Ok(other?),
+            other => {
+                other?;
+                // Cap retained WAL size after checkpointing at 64 MiB so long-lived daemons
+                // do not keep an unbounded WAL file on disk.
+                let _ = conn.pragma_update(None, "journal_size_limit", 67_108_864i64);
+                return Ok(());
+            }
         }
     }
 }
@@ -1808,6 +1834,27 @@ fn migrate(conn: &mut Connection, db: Option<&Path>, build: &Build, now: i64) ->
     // inside a transaction, so it is turned off before the lock when a migration may
     // run, and back on after the transaction has closed.
     let hinted: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    // Fast read-only path when the database is already at the latest schema: verify the
+    // schema inside one read snapshot without acquiring a SQLite write lock.
+    if hinted == latest {
+        let (current, mark) = {
+            let snapshot = conn.unchecked_transaction()?;
+            let (current, _) = refuse(&snapshot, home, build, Mark::Forget)?;
+            // Capture the schema cookie inside the exact snapshot that verified the catalog.
+            let mark = if current == latest {
+                verified(&snapshot, latest).ok().flatten()
+            } else {
+                None
+            };
+            (current, mark)
+        };
+        if current == latest {
+            if let Some(home) = home {
+                remember_mark(mark, home, build, now);
+            }
+            return Ok(());
+        }
+    }
     let rebuild = hinted < latest;
     if rebuild {
         conn.pragma_update(None, "foreign_keys", "OFF")?;
@@ -1823,10 +1870,11 @@ fn migrate(conn: &mut Connection, db: Option<&Path>, build: &Build, now: i64) ->
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (current, origin) = refuse(&tx, home, build, Mark::Forget)?;
     if current == latest {
+        let mark = verified(&tx, latest).ok().flatten();
         drop(tx);
         restore_fk(conn)?;
         if let Some(home) = home {
-            remember(conn, home, build, now);
+            remember_mark(mark, home, build, now);
         }
         return Ok(());
     }
@@ -1973,14 +2021,14 @@ fn forget_verified(home: &Path) {
 /// build. The record is read again here, just before it is written, so a change another
 /// process made since this open began is kept. Best effort: the open has already succeeded,
 /// and a record that cannot be written only means the next open tries again.
-fn remember(conn: &Connection, home: &Path, build: &Build, now: i64) {
+fn remember_mark(mark: Option<Verified>, home: &Path, build: &Build, now: i64) {
     let latest = MIGRATIONS.len() as i64;
     let before = HomeOrigin::read(home);
     let mut origin = before.clone();
     if !build.development && !origin.used_by_release() {
         origin.adopted = Some(build.stamp(latest, now));
     }
-    if let Ok(Some(mark)) = verified(conn, latest) {
+    if let Some(mark) = mark {
         origin.verified = Some(mark);
     }
     if origin != before {
@@ -2028,27 +2076,51 @@ fn backup(db: &Path, home: &Path, version: i64, now: i64) -> Result<PathBuf> {
         n += 1;
         path = dir.join(format!("another-v{version}-{taken}-{n}.db"));
     }
-    let target = path
-        .to_str()
-        .ok_or_else(|| Error::Invalid(format!("{} is not valid UTF-8", path.display())))?;
     let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    Connection::open_with_flags(db, read_only)?.execute("VACUUM INTO ?1", [target])?;
+    // Stage the copy inside a 0700 directory so the file is never briefly world-readable
+    // before chmod 0600, and clean up the staging copy automatically if verification fails.
+    let stage_dir = dir.join(format!(".staging-{}", new_id()));
+    std::fs::create_dir(&stage_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let copy = Connection::open_with_flags(&path, read_only)?;
-    let check: String = copy.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-    let saved: i64 = copy.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if check != "ok" || saved != version {
-        return Err(Error::Invalid(format!(
-            "{} did not verify (quick_check {check}, schema v{saved})",
-            path.display()
-        )));
-    }
+    let staged = stage_dir.join("backup.db");
+    let copy_and_verify = (|| -> Result<()> {
+        let target = staged
+            .to_str()
+            .ok_or_else(|| Error::Invalid(format!("{} is not valid UTF-8", staged.display())))?;
+        let src = Connection::open_with_flags(db, read_only)?;
+        src.busy_timeout(std::time::Duration::from_secs(5))?;
+        src.execute("VACUUM INTO ?1", [target])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let copy = Connection::open_with_flags(&staged, read_only)?;
+        copy.busy_timeout(std::time::Duration::from_secs(5))?;
+        let check: String = copy.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        let saved: i64 = copy.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if check != "ok" || saved != version {
+            return Err(Error::Invalid(format!(
+                "{} did not verify (quick_check {check}, schema v{saved})",
+                path.display()
+            )));
+        }
+        drop(copy);
+        std::fs::rename(&staged, &path)?;
+        #[cfg(unix)]
+        if let Ok(dir_handle) = std::fs::File::open(&dir) {
+            dir_handle.sync_all()?;
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    copy_and_verify?;
     Ok(path)
 }
 
@@ -2300,6 +2372,25 @@ fn ensure_local_node(
     conn: &mut Connection,
     now: i64,
 ) -> Result<(String, ed25519_dalek::SigningKey)> {
+    // Fast read-only path: when the local node already has a signing key and no unsigned
+    // local events remain, return without acquiring a SQLite write lock.
+    let existing_ro: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT node_id, secret_key FROM nodes WHERE is_local = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((node_id, Some(secret))) = existing_ro {
+        let has_unsigned: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE node_id = ?1 AND sig IS NULL)",
+            [&node_id],
+            |r| r.get(0),
+        )?;
+        if !has_unsigned {
+            return Ok((node_id, crate::crypto::decode_secret(&secret)?));
+        }
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing: Option<(String, Option<String>)> = tx
         .query_row(

@@ -792,7 +792,8 @@ impl Store {
             )?;
             let spent = any
                 && channel == "stop"
-                && stop_continues_used(&snapshot, &actor.actor_id)? >= MAX_STOP_CONTINUES;
+                && stop_continues_used(&snapshot, &actor.actor_id, actor.session_epoch)?
+                    >= MAX_STOP_CONTINUES;
             snapshot.commit()?;
             Ok(any && !spent)
         })?;
@@ -811,7 +812,10 @@ impl Store {
             // Two agents that answer each other must not keep each other running: a
             // session gets a limited number of Stop continuations. Its mail still shows
             // at the next session start, prompt or tool call.
-            if channel == "stop" && stop_continues_used(tx, &actor.actor_id)? >= MAX_STOP_CONTINUES {
+            if channel == "stop"
+                && stop_continues_used(tx, &actor.actor_id, actor.session_epoch)?
+                    >= MAX_STOP_CONTINUES
+            {
                 return Ok(empty);
             }
             let candidates: Vec<String> = {
@@ -848,7 +852,14 @@ impl Store {
                 )?);
                 at = end;
             }
-            crate::stats::emit_notified(tx, &me, &claimed, channel, client)?;
+            crate::stats::emit_notified(
+                tx,
+                &me,
+                &claimed,
+                channel,
+                client,
+                Some(actor.session_epoch),
+            )?;
             let mut items = Vec::new();
             for id in &claimed {
                 let message = load_message(tx, id)?;
@@ -1155,15 +1166,29 @@ fn thread_participants(conn: &Connection, thread_id: &str) -> Result<Vec<String>
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Stop continuations already used by a session: one `push.notified` event on channel
-/// `stop` is written per continuation that showed messages. Suppressed claims (closed
-/// holds, repeats) write none, and the count does not depend on timestamps.
-fn stop_continues_used(conn: &rusqlite::Connection, actor_id: &str) -> Result<u32> {
+/// Stop continuations already used by a session epoch: one `push.notified` event on
+/// channel `stop` is written per continuation that showed messages. Counting per epoch
+/// ensures a resumed session (`epoch >= 2`) starts with a fresh continuation budget while
+/// counting legacy events written without `session_epoch` only if they happened in the
+/// current epoch (`ts >= session_scopes.opened_at`).
+fn stop_continues_used(
+    conn: &rusqlite::Connection,
+    actor_id: &str,
+    session_epoch: i64,
+) -> Result<u32> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM events WHERE kind = 'push.notified'
            AND json_extract(payload, '$.agent_id') = ?1
-           AND json_extract(payload, '$.channel') = 'stop'",
-        [actor_id],
+           AND json_extract(payload, '$.channel') = 'stop'
+           AND (json_extract(payload, '$.session_epoch') = ?2
+                OR (json_extract(payload, '$.session_epoch') IS NULL
+                    AND ts >= COALESCE(
+                        (SELECT s.opened_at FROM contract_actors ca
+                         JOIN session_scopes s ON s.scope_id = ca.session_scope_id
+                         WHERE ca.actor_id = ?1),
+                        0
+                    )))",
+        rusqlite::params![actor_id, session_epoch],
         |r| r.get(0),
     )?)
 }

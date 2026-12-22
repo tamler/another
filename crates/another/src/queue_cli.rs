@@ -477,7 +477,7 @@ fn say_what_is_next(store: &Store, agent: &str, json: bool) {
     if json {
         eprintln!("{line}");
     } else {
-        println!("{line}");
+        let _ = crate::cli::write_stdout_line(&line);
     }
 }
 

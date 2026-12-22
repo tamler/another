@@ -163,7 +163,7 @@ pub(crate) fn claim_announcement_tx(
     client: Option<&str>,
 ) -> Result<Vec<String>> {
     let claimed = claim_announcements_quiet(tx, me, message_ids, channel)?;
-    emit_notified(tx, me, &claimed, channel, client)?;
+    emit_notified(tx, me, &claimed, channel, client, None)?;
     Ok(claimed)
 }
 
@@ -236,19 +236,20 @@ pub(crate) fn emit_notified(
     claimed: &[String],
     channel: &str,
     client: Option<&str>,
+    session_epoch: Option<i64>,
 ) -> Result<()> {
     if !claimed.is_empty() && matches!(channel, "post_tool" | "prompt" | "stop") {
-        tx.emit(
-            &me.address,
-            NOTICE_EVENT,
-            json!({
-                "agent_id": me.id,
-                "agent": me.address,
-                "channel": channel,
-                "client": client,
-                "message_ids": ids(claimed),
-            }),
-        )?;
+        let mut payload = json!({
+            "agent_id": me.id,
+            "agent": me.address,
+            "channel": channel,
+            "client": client,
+            "message_ids": ids(claimed),
+        });
+        if let Some(epoch) = session_epoch {
+            payload["session_epoch"] = json!(epoch);
+        }
+        tx.emit(&me.address, NOTICE_EVENT, payload)?;
     }
     Ok(())
 }

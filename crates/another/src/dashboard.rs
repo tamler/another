@@ -8,6 +8,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use another_core::{
@@ -23,7 +24,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Semaphore;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+
+/// Maximum concurrent dashboard SSE clients per server instance.
+const MAX_SSE_CLIENTS: usize = 16;
 
 const HTML: &str = include_str!("dashboard/assets/index.html");
 const CSS: &str = include_str!("dashboard/assets/app.css");
@@ -99,10 +105,27 @@ struct DashState {
     /// The address this process bound, when known. Its exact `Host` form is allowed
     /// in addition to `127.0.0.1`, `localhost`, and `[::1]`.
     bound: Option<SocketAddr>,
+    ct: CancellationToken,
+    sse_slots: Arc<Semaphore>,
 }
 
 pub fn router(store: Store, mode: DashboardMode, bound: Option<SocketAddr>) -> Router {
-    let state = DashState { store, mode, bound };
+    router_with_shutdown(store, mode, bound, CancellationToken::new())
+}
+
+pub fn router_with_shutdown(
+    store: Store,
+    mode: DashboardMode,
+    bound: Option<SocketAddr>,
+    ct: CancellationToken,
+) -> Router {
+    let state = DashState {
+        store,
+        mode,
+        bound,
+        ct,
+        sse_slots: Arc::new(Semaphore::new(MAX_SSE_CLIENTS)),
+    };
     Router::new()
         .route("/ui", get(index))
         .route("/ui/", get(index))
@@ -217,8 +240,7 @@ pub async fn serve_standalone(
     let local = listener.local_addr()?;
     let url = format!("http://{local}/ui");
     if json_out {
-        println!("{}", json!({ "url": url, "mode": "local" }));
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = crate::cli::write_stdout_line(&json!({ "url": url, "mode": "local" }).to_string());
     } else {
         eprintln!("another: dashboard at {url}");
         eprintln!(
@@ -228,7 +250,8 @@ pub async fn serve_standalone(
     if open {
         open_browser(&url);
     }
-    let app = router(store, DashboardMode::Local, Some(local))
+    let ct = CancellationToken::new();
+    let app = router_with_shutdown(store, DashboardMode::Local, Some(local), ct.child_token())
         .route(
             "/health",
             get(|| async { Json(json!({ "ok": true, "dashboard": "local" })) }),
@@ -237,8 +260,9 @@ pub async fn serve_standalone(
             crate::serve::HTTP_BODY_LIMIT_BYTES,
         ));
     axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            crate::serve::shutdown_signal().await;
+            ct.cancel();
         })
         .await?;
     Ok(())
@@ -262,11 +286,17 @@ pub fn open_browser(url: &str) {
             c
         }
     };
-    let _ = cmd
+    if let Ok(mut child) = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        // Reap the launcher child so it does not sit as a zombie while the server runs.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 async fn index() -> Response {
@@ -398,15 +428,22 @@ async fn revision(State(state): State<DashState>) -> Response {
     }
 }
 
-async fn stream(
-    State(state): State<DashState>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
+async fn stream(State(state): State<DashState>) -> Response {
+    let Ok(permit) = state.sse_slots.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": { "code": "busy", "message": "too many dashboard stream clients" } })),
+        )
+            .into_response();
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(8);
     let store = state.store.clone();
+    let ct = state.ct.clone();
     tokio::spawn(async move {
+        let _permit = permit;
         let mut last = i64::MIN;
         loop {
-            if tx.is_closed() {
+            if tx.is_closed() || ct.is_cancelled() {
                 break;
             }
             let probe = store.clone();
@@ -417,21 +454,29 @@ async fn stream(
                 let ev = Event::default()
                     .event("revision")
                     .data(json!({ "seq": seq }).to_string());
-                if tx.send(Ok(ev)).await.is_err() {
-                    break;
+                tokio::select! {
+                    () = ct.cancelled() => break,
+                    res = tx.send(Ok(ev)) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             tokio::select! {
+                () = ct.cancelled() => break,
                 () = tx.closed() => break,
                 () = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
         }
     });
-    Sse::new(ReceiverStream::new(rx)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("tick"),
-    )
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("tick"),
+        )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
